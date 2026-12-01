@@ -57,6 +57,28 @@ namespace irr
 			io::IFileSystem* FileSystem;
 		};
 
+		//! FXC optimisation flags, selected exactly as CD3D11MaterialRenderer::init() does
+		//! Release: O3 + AVOID_FLOW_CONTROL, or PREFER_FLOW_CONTROL when a pixel/compute source carries the marker; Debug: unoptimised
+		//! Both: IEEE strictness when a pixel/compute source carries IEEE_STRICT
+		static UINT getOptimizationFlags(const c8* pixelSource, const c8* pixelEntry, const c8* computeSource, bool shaderModel51)
+		{
+			const UINT strict = ((pixelSource && strstr(pixelSource, "IEEE_STRICT") != nullptr) ||
+				(computeSource && strstr(computeSource, "IEEE_STRICT") != nullptr)) ? D3DCOMPILE_IEEE_STRICTNESS : 0;
+#ifdef _DEBUG
+			return D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION | strict;
+#else
+			// FXC rejects AVOID_FLOW_CONTROL on SM 5.1+ without it; every table slot is a valid or typed-null descriptor.
+			UINT flags = D3DCOMPILE_OPTIMIZATION_LEVEL3 | (shaderModel51 ? D3DCOMPILE_ALL_RESOURCES_BOUND : 0);
+			// Marker must sit in the top-level source, D3DCompile resolves includes later.
+			const bool preferFlowControl =
+				(pixelSource && strstr(pixelSource, "PREFER_FLOW_CONTROL") != nullptr) ||
+				(computeSource && strstr(computeSource, "PREFER_FLOW_CONTROL") != nullptr) ||
+				(pixelEntry && strstr(pixelEntry, "pixelNoiseMain") != nullptr);
+			flags |= preferFlowControl ? D3DCOMPILE_PREFER_FLOW_CONTROL : D3DCOMPILE_AVOID_FLOW_CONTROL;
+			return flags | strict;
+#endif
+		}
+
 		CD3D12MaterialRenderer::~CD3D12MaterialRenderer()
 		{
 			if (CallBack)
@@ -95,13 +117,7 @@ namespace irr
 		bool CD3D12MaterialRenderer::compileBuiltIn(const c8* hlslSource, const c8* vertexShaderEntryPoint,
 			const c8* pixelShaderEntryPoint, const c8* vertexShaderEntryPoint2TCoords, const c8* pixelShaderEntryPointUV2)
 		{
-			UINT compileFlags = 0;
-#ifdef _DEBUG
-			compileFlags |= D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
-#else
-			//compileFlags |= D3DCOMPILE_OPTIMIZATION_LEVEL3;
-			//compileFlags |= D3DCOMPILE_AVOID_FLOW_CONTROL;
-#endif
+			const UINT compileFlags = getOptimizationFlags(hlslSource, pixelShaderEntryPoint, nullptr, true);
 			ComPtr<ID3DBlob> vs, ps, errors;
 
 			HRESULT hr = D3DCompile(hlslSource, strlen(hlslSource), "D3D12DefaultShaderHLSL",
@@ -281,6 +297,35 @@ namespace irr
 			return true;
 		}
 
+		void CD3D12MaterialRenderer::reflectTextureDimensions(ID3DBlob* code)
+		{
+			if (!code)
+				return;
+
+			ComPtr<ID3D12ShaderReflection> reflector;
+			if (FAILED(D3DReflect(code->GetBufferPointer(), code->GetBufferSize(), IID_PPV_ARGS(&reflector))))
+				return;
+
+			D3D12_SHADER_DESC shaderDesc = {};
+			reflector->GetDesc(&shaderDesc);
+
+			for (UINT i = 0; i < shaderDesc.BoundResources; ++i)
+			{
+				D3D12_SHADER_INPUT_BIND_DESC bindDesc = {};
+				reflector->GetResourceBindingDesc(i, &bindDesc);
+				if (bindDesc.Type != D3D_SIT_TEXTURE || bindDesc.Space != 0)
+					continue;
+
+				// A Texture2D arr[N] declaration occupies BindCount consecutive registers (0 = unbounded).
+				const UINT count = bindDesc.BindCount ? bindDesc.BindCount : static_cast<UINT>(TextureDimensions.size());
+				for (UINT r = bindDesc.BindPoint; r < bindDesc.BindPoint + count && r < TextureDimensions.size(); ++r)
+				{
+					if (TextureDimensions[r] == D3D12_SRV_DIMENSION_UNKNOWN)
+						TextureDimensions[r] = static_cast<D3D12_SRV_DIMENSION>(bindDesc.Dimension);
+				}
+			}
+		}
+
 		bool CD3D12MaterialRenderer::compileFromHLSL(
 			const c8* vertexShaderProgram, const c8* vertexShaderEntryPointName, E_VERTEX_SHADER_TYPE vsCompileTarget,
 			const c8* pixelShaderProgram, const c8* pixelShaderEntryPointName, E_PIXEL_SHADER_TYPE psCompileTarget,
@@ -320,25 +365,14 @@ namespace irr
 				psCompileTarget = EPST_PS_5_0;
 			}
 
-#ifdef _DEBUG
-			compileFlags |= D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
-#else
-			// These flags allow maximum performance
-			/*compileFlags |= D3DCOMPILE_OPTIMIZATION_LEVEL3;
-			if (strstr(pixelShaderEntryPointName, "pixelNoiseMain") == NULL)
-			{
-				compileFlags |= D3DCOMPILE_AVOID_FLOW_CONTROL;
-			}
-			else
-			{
-				compileFlags |= D3DCOMPILE_PREFER_FLOW_CONTROL;
-			}*/
-#endif
+			compileFlags |= getOptimizationFlags(hasPixel ? pixelShaderProgram : nullptr, pixelShaderEntryPointName, nullptr, false);
+			// Only an SM 5.1 vertex stage needs it for AVOID_FLOW_CONTROL; the other stages compile at 5.0.
+			const UINT vsFlags = compileFlags | (vsCompileTarget == EVST_VS_5_1 && !(compileFlags & D3DCOMPILE_SKIP_OPTIMIZATION) ? D3DCOMPILE_ALL_RESOURCES_BOUND : 0);
 
 			ComPtr<ID3DBlob> vs, ps, errors;
 			HRESULT hr = D3DCompile(vertexShaderProgram, strlen(vertexShaderProgram), "user_vertex_shader",
 				nullptr, pInclude, vertexShaderEntryPointName && vertexShaderEntryPointName[0] ? vertexShaderEntryPointName : "main",
-				VERTEX_SHADER_TYPE_NAMES[vsCompileTarget], compileFlags, 0, &vs, &errors);
+				VERTEX_SHADER_TYPE_NAMES[vsCompileTarget], vsFlags, 0, &vs, &errors);
 			if (FAILED(hr))
 			{
 				if (errors)
@@ -365,6 +399,9 @@ namespace irr
 			if (!reflectCBuffer(vs.Get(), VSBuffers, VSVariables) ||
 				!reflectCBuffer(ps.Get(), PSBuffers, PSVariables))
 				return false;
+			TextureDimensions = {};
+			reflectTextureDimensions(vs.Get());
+			reflectTextureDimensions(ps.Get());
 
 			ComPtr<ID3DBlob> gs;
 			if (geometryShaderProgram && geometryShaderProgram[0])
@@ -386,6 +423,7 @@ namespace irr
 
 				if (!reflectCBuffer(gs.Get(), GSBuffers, GSVariables))
 					return false;
+				reflectTextureDimensions(gs.Get());
 			}
 
 			// HS/DS only exist together (see the HS/DS comment in CD3D12MaterialRenderer.h) -- only
@@ -435,6 +473,8 @@ namespace irr
 				if (!reflectCBuffer(hs.Get(), HSBuffers, HSVariables) ||
 					!reflectCBuffer(ds.Get(), DSBuffers, DSVariables))
 					return false;
+				reflectTextureDimensions(hs.Get());
+				reflectTextureDimensions(ds.Get());
 			}
 
 			VS = vs;
@@ -491,14 +531,9 @@ namespace irr
 			CD3D12ShaderInclude includeHandler(fileSystem);
 			ID3DInclude* pInclude = fileSystem ? &includeHandler : nullptr;
 
-			UINT compileFlags = 0;
-#ifdef _DEBUG
-			compileFlags |= D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
-#endif
-			// Same opt-in the D3D11 driver honours: a kernel whose branches must survive (per-body
-			// selects, traversal loops) says so with this marker in its top-level source.
-			if (strstr(computeShaderProgram, "PREFER_FLOW_CONTROL") != nullptr)
-				compileFlags |= D3DCOMPILE_PREFER_FLOW_CONTROL;
+			// D3D11's compute ctor passes vs/ps targets of 0, which sets this flag there too.
+			UINT compileFlags = D3DCOMPILE_ENABLE_BACKWARDS_COMPATIBILITY;
+			compileFlags |= getOptimizationFlags(nullptr, nullptr, computeShaderProgram, false);
 
 			ComPtr<ID3DBlob> cs, errors;
 			HRESULT hr = D3DCompile(computeShaderProgram, strlen(computeShaderProgram), "user_compute_shader",

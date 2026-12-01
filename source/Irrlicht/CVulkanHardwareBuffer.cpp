@@ -17,6 +17,11 @@ namespace irr
 			const VkMemoryPropertyFlags HostMemoryFlags =
 				VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 
+			// Region starts stay aligned for vertex attributes and 32-bit index binds.
+			const VkDeviceSize RegionAlignment = 16;
+			// Smallest renaming arena, so a buffer updated many times a frame retires one per few updates.
+			const VkDeviceSize MinArenaSize = 16 * 1024;
+
 			//! Same rule as CD3D11HardwareBuffer: a scene::EBT_STREAM source is a stream-output
 			//! target, anything else is plain geometry.
 			E_HARDWARE_BUFFER_TYPE hardwareTypeOf(scene::E_BUFFER_TYPE type)
@@ -277,7 +282,58 @@ namespace irr
 				return false;
 			}
 
+			// The compute and indirect-argument users bind from offset 0, so they never rename.
+			Renames = !DeviceLocal && Access == EHBA_DYNAMIC && (Type == EHBT_VERTEX || Type == EHBT_INDEX) &&
+				!(Flags & (EHBF_SHADER_ADDITIONAL_BIND | EHBF_DRAW_INDIRECT_ARGS));
+			ArenaCapacity = Size;
+			ArenaNext = (static_cast<VkDeviceSize>(Size) + RegionAlignment - 1) & ~(RegionAlignment - 1);
+			RegionOffset = 0;
+
 			RequiredUpdate = false;
+			return true;
+		}
+
+		bool CVulkanHardwareBuffer::renameOnUpdate(u32 size, const void* data)
+		{
+			const VkDeviceSize needed = (static_cast<VkDeviceSize>(size) + RegionAlignment - 1) & ~(RegionAlignment - 1);
+			if (Buffer == VK_NULL_HANDLE || ArenaNext + needed > ArenaCapacity)
+			{
+				VkDeviceSize capacity = needed * 4;
+				if (capacity < MinArenaSize)
+					capacity = MinArenaSize;
+
+				VkBuffer buffer = VK_NULL_HANDLE;
+				VkDeviceMemory memory = VK_NULL_HANDLE;
+				if (!createVulkanBuffer(Context, capacity, bufferUsageFlags(), HostMemoryFlags, buffer, memory))
+					return false;
+
+				void* mapped = 0;
+				if (vulkanFailed("CVulkanHardwareBuffer: vkMapMemory (arena)",
+					vk::MapMemory(Context.Device, memory, 0, VK_WHOLE_SIZE, 0, &mapped)))
+				{
+					vk::DestroyBuffer(Context.Device, buffer, 0);
+					vk::FreeMemory(Context.Device, memory, 0);
+					return false;
+				}
+
+				// Recorded draws may still read the old arena, so it is handed to the frame's retire list.
+				if (Buffer != VK_NULL_HANDLE)
+				{
+					vk::UnmapMemory(Context.Device, Memory);
+					Upload.retireBuffer(Buffer, Memory);
+				}
+				Buffer = buffer;
+				Memory = memory;
+				MappedData = mapped;
+				ArenaCapacity = capacity;
+				ArenaNext = 0;
+			}
+
+			RegionOffset = ArenaNext;
+			memcpy(static_cast<u8*>(MappedData) + RegionOffset, data, size);
+			ArenaNext += needed;
+			if (size > Size)
+				Size = size;
 			return true;
 		}
 
@@ -459,6 +515,14 @@ namespace irr
 			// CPU data replaces whatever transform feedback captured.
 			StreamOutputCaptured = false;
 
+			if (Renames)
+			{
+				if (!renameOnUpdate(size, data))
+					return false;
+				RequiredUpdate = false;
+				return true;
+			}
+
 			// A VkBuffer has a fixed size: growing past the allocation means destroying it and
 			// building a new one, with the new content as its initial data.
 			if (size > Size || Buffer == VK_NULL_HANDLE)
@@ -486,7 +550,7 @@ namespace irr
 		void* CVulkanHardwareBuffer::lock(bool readOnly)
 		{
 			if (!DeviceLocal)
-				return MappedData; // persistently mapped, nothing to do
+				return MappedData ? static_cast<u8*>(MappedData) + RegionOffset : 0; // persistently mapped
 
 			if (Buffer == VK_NULL_HANDLE || Size == 0 || StagingBuffer != VK_NULL_HANDLE)
 				return 0;
@@ -501,6 +565,7 @@ namespace irr
 			if (readOnly)
 			{
 				// Pull the current content down first, and wait: the caller reads on return.
+				Upload.flushOpenFrame();
 				VkCommandBuffer commandBuffer = Upload.beginUpload();
 				if (commandBuffer == VK_NULL_HANDLE)
 				{

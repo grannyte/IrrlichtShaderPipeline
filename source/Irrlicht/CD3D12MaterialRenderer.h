@@ -24,6 +24,7 @@
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <vector>
+#include <array>
 
 #include "IVertexDescriptor.h" // IMaterialRenderer::OnRender() needs this, not included by IMaterialRenderer.h itself
 #include "IMaterialRenderer.h"
@@ -175,6 +176,11 @@ namespace irr
 			//! the per-draw bind plan. Empty for built-in types.
 			std::vector<SD3D12UserCBVTable> UserCBVTables;
 
+			//! Per texture register t0..t(MATERIAL_MAX_TEXTURES-1) of space0, the SRV dimension the
+			//! graphics stages declare (D3D12_SRV_DIMENSION_UNKNOWN = not declared, or built-in).
+			//! Lets an empty slot get a null descriptor of the declared dimension.
+			std::array<D3D12_SRV_DIMENSION, MATERIAL_MAX_TEXTURES> TextureDimensions = {};
+
 			//! The reflected cbuffers of one stage, so callers can walk all 5 in a loop.
 			std::vector<SD3D12UserShaderCBuffer>* getStageBuffers(E_D3D12_USER_CBV_STAGE stage);
 			const std::vector<SD3D12UserShaderCBuffer>* getStageBuffers(E_D3D12_USER_CBV_STAGE stage) const;
@@ -234,6 +240,13 @@ namespace irr
 			//! warning rather than failing the whole compilation.
 			static bool reflectCBuffer(ID3DBlob* code, std::vector<SD3D12UserShaderCBuffer>& outBuffers,
 				std::vector<SD3D12UserShaderVariable>& outVariables);
+
+			/**
+			 * @brief Records into TextureDimensions the SRV dimension of every texture register of space0
+			 * that `code` declares; a register already recorded by an earlier stage keeps its value.
+			 * @param code compiled stage blob, may be null.
+			 */
+			void reflectTextureDimensions(ID3DBlob* code);
 		};
 
 		//! An entry in the CD3D12Driver::MaterialRenderers registry, indexed by

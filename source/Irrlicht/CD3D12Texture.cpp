@@ -8,6 +8,7 @@
 #include "DDSTextureLoader12.h"
 #include "CImage.h"
 #include "coreutil.h"
+#include "CDriverProfile.h"
 #include <vector>
 
 namespace irr
@@ -239,29 +240,7 @@ namespace irr
 					return;
 				}
 
-				Resource = ddsResult.Resource;
-				DxgiFormat = ddsResult.Format;
-				OriginalSize = Size = core::dimension2d<u32>(ddsResult.Width, ddsResult.Height);
-				MipLevelCount = ddsResult.MipLevels;
-				MipMaps = MipLevelCount > 1;
-				NumberOfArraySlices = ddsResult.ArraySize;
-				CurrentState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-				TextureType = ddsResult.IsCubeMap ?
-					((ddsResult.ArraySize > 6) ? ETT_CUBE_ARRAY : ETT_CUBE) :
-					(ddsResult.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? ETT_3D :
-					((ddsResult.ArraySize > 1) ? ETT_2D_ARRAY : ETT_2D);
-				// ColorFormat becomes ECF_UNKNOWN for an exotic DXGI .dds format with no
-				// matching ECOLOR_FORMAT; the GPU texture stays valid and sampleable.
-				// Pitch is left unset here: meaningless for a block-compressed format
-				// and recomputed by lock() anyway. The loader's format wins where DXGI
-				// cannot tell: DXT2/DXT4 (premultiplied alpha) share BC2/BC3 with DXT3/DXT5.
-				ColorFormat = getColorFormatFromD3D12Format(DxgiFormat);
-				const ECOLOR_FORMAT loaded = image->getColorFormat();
-				if (loaded == ECF_DXT2 || loaded == ECF_DXT4)
-					ColorFormat = loaded;
-				HasAlpha = IImage::hasAlphaFormat(ColorFormat);
-
-				createShaderResourceView();
+				adoptDDSResource(ddsResult, image->getColorFormat());
 				return;
 			}
 
@@ -308,12 +287,35 @@ namespace irr
 			Pitch = expandR8G8B8 ? Size.Width * 4 : image->getPitch();
 
 			if (MipMaps && MipLevelCount > 1)
-				generateMips();
+				generateMips(0, NumberOfArraySlices);
+		}
+
+		void CD3D12Texture::adoptDDSResource(const SDDSTexture12Result& ddsResult, ECOLOR_FORMAT loaded)
+		{
+			Resource = ddsResult.Resource;
+			DxgiFormat = ddsResult.Format;
+			OriginalSize = Size = core::dimension2d<u32>(ddsResult.Width, ddsResult.Height);
+			MipLevelCount = ddsResult.MipLevels;
+			MipMaps = MipLevelCount > 1;
+			NumberOfArraySlices = ddsResult.ArraySize;
+			CurrentState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+			TextureType = ddsResult.IsCubeMap ?
+				((ddsResult.ArraySize > 6) ? ETT_CUBE_ARRAY : ETT_CUBE) :
+				(ddsResult.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? ETT_3D :
+				((ddsResult.ArraySize > 1) ? ETT_2D_ARRAY : ETT_2D);
+			// ECF_UNKNOWN for an exotic DXGI format, still sampleable. Pitch stays unset: lock() sets it.
+			// The loader's format wins for DXT2/DXT4, which share BC2/BC3 with DXT3/DXT5.
+			ColorFormat = getColorFormatFromD3D12Format(DxgiFormat);
+			if (loaded == ECF_DXT2 || loaded == ECF_DXT4)
+				ColorFormat = loaded;
+			HasAlpha = IImage::hasAlphaFormat(ColorFormat);
+
+			createShaderResourceView();
 		}
 
 		CD3D12Texture::CD3D12Texture(CD3D12Driver* driver, const core::dimension2d<u32>& size,
 			const io::path& name, ECOLOR_FORMAT format, bool renderTarget,
-			u32 sampleCount, u32 sampleQuality, u32 arraySlices, bool unorderedAccess, E_TEXTURE_TYPE type)
+			u32 sampleCount, u32 sampleQuality, u32 arraySlices, bool unorderedAccess, E_TEXTURE_TYPE type, u32 mipLevels)
 			: ITexture(name), Driver(driver)
 		{
 			if (unorderedAccess && renderTarget)
@@ -360,7 +362,36 @@ namespace irr
 			if (DxgiFormat == DXGI_FORMAT_UNKNOWN)
 				return;
 
+			// generateMips() blits through an RTV per mip, so only a single-sample colour target qualifies.
+			if (renderTarget && mipLevels != 1 && SampleCount == 1 && !isDepthFormat(DxgiFormat)
+				&& supportsRenderTarget(Driver, DxgiFormat))
+			{
+				const UINT fullChain = computeMipLevels(Size.Width, Size.Height);
+				MipLevelCount = (mipLevels && mipLevels < fullChain) ? mipLevels : fullChain;
+				MipMaps = MipLevelCount > 1;
+			}
+
 			createResource(renderTarget);
+		}
+
+		CD3D12Texture::CD3D12Texture(CD3D12Driver* driver, const core::vector3d<u32>& size,
+			const io::path& name, ECOLOR_FORMAT format, u32 mipLevels)
+			: ITexture(name), Driver(driver)
+		{
+			IsUnorderedAccess = true;
+			DriverType = EDT_DIRECT3D12;
+			TextureType = ETT_3D;
+			Source = ETS_UNKNOWN;
+			NumberOfArraySlices = size.Z;
+			MipLevelCount = mipLevels ? mipLevels : 1;
+			MipMaps = MipLevelCount > 1;
+			OriginalSize = Size = core::dimension2d<u32>(size.X, size.Y);
+			ColorFormat = (format == ECF_UNKNOWN) ? ECF_A8R8G8B8 : format;
+			DxgiFormat = getD3D12ColorFormat(ColorFormat);
+			Pitch = size.X * (video::IImage::getBitsPerPixelFromFormat(ColorFormat) / 8);
+			if (DxgiFormat == DXGI_FORMAT_UNKNOWN)
+				return;
+			createResource(false);
 		}
 
 		// Every texture release passes through this destructor, regardless of origin
@@ -386,6 +417,8 @@ namespace irr
 				Driver->retireDescriptor(Driver->getSRVHeap(), SRVHeapIndex);
 			if (HasUAV)
 				Driver->retireDescriptor(Driver->getSRVHeap(), UAVHeapIndex);
+			for (size_t i = 1; i < MipUAVHeapIndices.size(); ++i)
+				Driver->retireDescriptor(Driver->getSRVHeap(), MipUAVHeapIndices[i]);
 			if (HasDSV)
 				Driver->retireDescriptor(Driver->getDSVHeap(), DSVHeapIndex);
 
@@ -451,9 +484,9 @@ namespace irr
 			if (IsDepth)
 			{
 				// DepthStencil clear value, not Color (a color clear value is also an
-				// E_INVALIDARG here). 1.0 = far plane.
+				// E_INVALIDARG here). Reversed-Z: far plane = 0, matching every depth clear.
 				clearValue.Format = DxgiFormat;
-				clearValue.DepthStencil.Depth = 1.0f;
+				clearValue.DepthStencil.Depth = 0.0f;
 				clearValue.DepthStencil.Stencil = 0;
 				pClearValue = &clearValue;
 			}
@@ -590,6 +623,28 @@ namespace irr
 
 			D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc = {};
 			uavDesc.Format = DxgiFormat;
+			if (TextureType == ETT_3D)
+			{
+				uavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+				for (UINT m = 0; m < MipLevelCount; ++m)
+				{
+					if (m > 0 && !Driver->getSRVHeap().allocate(UAVHeapIndex, handle))
+					{
+						os::Printer::log("CD3D12Texture: heap UAV plein", ELL_ERROR);
+						return false;
+					}
+					uavDesc.Texture3D.MipSlice = m;
+					uavDesc.Texture3D.FirstWSlice = 0;
+					uavDesc.Texture3D.WSize = (NumberOfArraySlices >> m) ? (NumberOfArraySlices >> m) : 1;
+					device->CreateUnorderedAccessView(Resource.Get(), nullptr, &uavDesc, handle);
+					MipUAVHandles.push_back(handle);
+					MipUAVHeapIndices.push_back(UAVHeapIndex);
+				}
+				UAVHandle = MipUAVHandles[0];
+				UAVHeapIndex = MipUAVHeapIndices[0];
+				HasUAV = true;
+				return true;
+			}
 			if (IsArrayLikeType(TextureType))
 			{
 				uavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
@@ -862,7 +917,7 @@ namespace irr
 			}
 			uploadBuffer->Unmap(0, nullptr);
 
-			CD3D12Driver::UploadScope upload(Driver);
+			CD3D12Driver::UploadScope upload(Driver, EDSS_TEXTURE_UPLOAD);
 			ID3D12GraphicsCommandList* cmdList = upload.commandList();
 			if (!cmdList)
 				return;
@@ -897,15 +952,16 @@ namespace irr
 			CD3DX12_RESOURCE_BARRIER barrier = CD3DX12_RESOURCE_BARRIER::Transition(
 				Resource.Get(), CurrentState, newState);
 			cmdList->ResourceBarrier(1, &barrier);
+			if (profile::on())
+				profile::add(profile::Counters.Barriers, 1);
 			CurrentState = newState;
 		}
 
 		void* CD3D12Texture::lock(E_TEXTURE_LOCK_MODE mode, u32 mipmapLevel)
 		{
-			// mipmapLevel is bounded by MipLevelCount (always 1 outside
-			// ETCF_CREATE_MIP_MAPS). For ETT_2D_ARRAY/CUBE/CUBE_ARRAY, MipLevelCount is
-			// always 1, so subresourceIndex = mip + slice*MipLevels reduces to slice,
-			// letting callers address a slice/face through the same parameter. ETT_3D
+			// mipmapLevel is the flat subresource index, mip + slice * MipLevelCount: a
+			// plain mip level for ETT_2D, and for ETT_2D_ARRAY/CUBE/CUBE_ARRAY a slice/face
+			// (times MipLevelCount when the array has mips, e.g. a mipped render target). ETT_3D
 			// stays bounded by MipLevelCount alone: a D3D12 volume has one subresource
 			// per mip (all Z slices combined), so reading an individual slice means
 			// indexing into the blob from lock(0) (RowPitch*Height per slice).
@@ -973,7 +1029,7 @@ namespace irr
 				if (FAILED(hr))
 					return nullptr;
 
-				CD3D12Driver::UploadScope upload(Driver);
+				CD3D12Driver::UploadScope upload(Driver, EDSS_TEXTURE_READBACK);
 			ID3D12GraphicsCommandList* cmdList = upload.commandList();
 				if (!cmdList)
 					return nullptr;
@@ -1064,7 +1120,7 @@ namespace irr
 				UINT64 totalBytes = 0;
 				device->GetCopyableFootprints(&destDesc, LastLockMipLevel, 1, 0, &footprint, &numRows, &rowSizeBytes, &totalBytes);
 
-				CD3D12Driver::UploadScope upload(Driver);
+				CD3D12Driver::UploadScope upload(Driver, EDSS_TEXTURE_UNLOCK);
 			ID3D12GraphicsCommandList* cmdList = upload.commandList();
 				if (cmdList)
 				{
@@ -1104,7 +1160,19 @@ namespace irr
 					"mipmaps (ETCF_CREATE_MIP_MAPS non actif a la creation)", ELL_WARNING);
 				return;
 			}
-			generateMips();
+			generateMips(0, NumberOfArraySlices);
+		}
+
+		void CD3D12Texture::regenerateMipMapLevels(u32 firstSlice, u32 sliceCount)
+		{
+			if (MipLevelCount <= 1)
+				return;
+			if (sliceCount == 0 || firstSlice >= NumberOfArraySlices || sliceCount > NumberOfArraySlices - firstSlice)
+			{
+				os::Printer::log("CD3D12Texture::regenerateMipMapLevels: slice range out of bounds", getName().getPath(), ELL_WARNING);
+				return;
+			}
+			generateMips(firstSlice, sliceCount);
 		}
 
 		UINT CD3D12Texture::computeMipLevels(UINT width, UINT height)
@@ -1121,7 +1189,7 @@ namespace irr
 			return levels;
 		}
 
-		void CD3D12Texture::generateMips()
+		void CD3D12Texture::generateMips(UINT firstSlice, UINT sliceCount)
 		{
 			if (MipLevelCount <= 1 || !Resource)
 				return;
@@ -1142,6 +1210,13 @@ namespace irr
 				return;
 			}
 
+			// A volume's mips are not 2D slices: the blit's array views cannot address them.
+			if (TextureType == ETT_3D || TextureType == ETT_3D_ARRAY)
+			{
+				os::Printer::log("CD3D12Texture::generateMips: no mip generation for 3D textures", getName().getPath(), ELL_WARNING);
+				return;
+			}
+
 			ID3D12Device2* device = Driver->getDevice();
 			ID3D12PipelineState* pso = Driver->getOrCreateMipGenPSO(DxgiFormat);
 			if (!pso)
@@ -1151,11 +1226,16 @@ namespace irr
 				return;
 			}
 
+			// A render target's mip 0 was drawn on the open frame command list; the blits below go straight to the queue.
+			if (IsRenderTarget)
+				Driver->flushCommandList();
+
 			// "Resting" state shared by all subresources before/after this loop. Each
-			// iteration transitions only the destination mip, reads the source mip
-			// without a barrier (already in that state), then restores the destination
-			// mip - so CurrentState itself never needs updating here.
-			const D3D12_RESOURCE_STATES restState = CurrentState;
+			// iteration transitions only the destination subresource, reads the source mip
+			// without a barrier (already in that state), then restores the destination.
+			// A resting state no shader can read (a render target's) moves to one first.
+			const D3D12_RESOURCE_STATES restState = (CurrentState & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) ? CurrentState
+				: (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
 			// One upload submission per mip level, not one for the whole loop:
 			// MipGenSRVHeap has a single descriptor, rewritten every iteration. A D3D12
@@ -1163,87 +1243,99 @@ namespace irr
 			// iterations on one command list would make every draw read the last
 			// iteration's descriptor. Submitting synchronously each time guarantees the
 			// previous draw finished reading before the descriptor is rewritten.
-			for (UINT level = 1; level < MipLevelCount; ++level)
+			for (UINT slice = firstSlice; slice < firstSlice + sliceCount; ++slice)
 			{
-				const UINT srcLevel = level - 1;
-				UINT dstWidth = Size.Width >> level;
-				UINT dstHeight = Size.Height >> level;
-				if (dstWidth < 1) dstWidth = 1;
-				if (dstHeight < 1) dstHeight = 1;
-
-				// Transient single-mip SRV on the source mip: allocated in the CPU-only
-				// heap, copied to the mip-gen's shader-visible heap, then freed - it only
-				// needs to survive this one draw.
-				UINT srvIndex = 0;
-				CD3DX12_CPU_DESCRIPTOR_HANDLE srvHandle;
-				if (!Driver->getSRVHeap().allocate(srvIndex, srvHandle))
+				for (UINT level = 1; level < MipLevelCount; ++level)
 				{
-					os::Printer::log("CD3D12Texture::generateMips: heap SRV plein", ELL_WARNING);
-					break;
-				}
-				D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-				srvDesc.Format = DxgiFormat;
-				srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-				srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-				srvDesc.Texture2D.MostDetailedMip = srcLevel;
-				srvDesc.Texture2D.MipLevels = 1;
-				device->CreateShaderResourceView(Resource.Get(), &srvDesc, srvHandle);
+					const UINT srcLevel = level - 1;
+					UINT dstWidth = Size.Width >> level;
+					UINT dstHeight = Size.Height >> level;
+					if (dstWidth < 1) dstWidth = 1;
+					if (dstHeight < 1) dstHeight = 1;
 
-				device->CopyDescriptorsSimple(1, Driver->getMipGenSRVHeapCPU(), srvHandle,
-					D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-				Driver->getSRVHeap().free(srvIndex);
+					// Transient single-mip, single-slice SRV on the source: allocated in the CPU-only
+					// heap, copied to the mip-gen's shader-visible heap, then freed - it only
+					// needs to survive this one draw. An array view, as PSMipGen reads a Texture2DArray.
+					UINT srvIndex = 0;
+					CD3DX12_CPU_DESCRIPTOR_HANDLE srvHandle;
+					if (!Driver->getSRVHeap().allocate(srvIndex, srvHandle))
+					{
+						os::Printer::log("CD3D12Texture::generateMips: heap SRV plein", ELL_WARNING);
+						return;
+					}
+					D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
+					srvDesc.Format = DxgiFormat;
+					srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+					srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+					srvDesc.Texture2DArray.MostDetailedMip = srcLevel;
+					srvDesc.Texture2DArray.MipLevels = 1;
+					srvDesc.Texture2DArray.FirstArraySlice = slice;
+					srvDesc.Texture2DArray.ArraySize = 1;
+					device->CreateShaderResourceView(Resource.Get(), &srvDesc, srvHandle);
 
-				// Transient RTV on the destination mip alone.
-				UINT rtvIndex = 0;
-				CD3DX12_CPU_DESCRIPTOR_HANDLE rtvHandle;
-				if (!Driver->getRTVHeap().allocate(rtvIndex, rtvHandle))
-				{
-					os::Printer::log("CD3D12Texture::generateMips: heap RTV plein", ELL_WARNING);
-					break;
-				}
-				D3D12_RENDER_TARGET_VIEW_DESC rtvDesc = {};
-				rtvDesc.Format = DxgiFormat;
-				rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-				rtvDesc.Texture2D.MipSlice = level;
-				device->CreateRenderTargetView(Resource.Get(), &rtvDesc, rtvHandle);
+					device->CopyDescriptorsSimple(1, Driver->getMipGenSRVHeapCPU(), srvHandle,
+						D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+					Driver->getSRVHeap().free(srvIndex);
 
-				CD3D12Driver::UploadScope upload(Driver);
-			ID3D12GraphicsCommandList* cmdList = upload.commandList();
-				if (!cmdList)
-				{
+					// Transient RTV on the destination mip of this slice alone.
+					UINT rtvIndex = 0;
+					CD3DX12_CPU_DESCRIPTOR_HANDLE rtvHandle;
+					if (!Driver->getRTVHeap().allocate(rtvIndex, rtvHandle))
+					{
+						os::Printer::log("CD3D12Texture::generateMips: heap RTV plein", ELL_WARNING);
+						return;
+					}
+					D3D12_RENDER_TARGET_VIEW_DESC rtvDesc = {};
+					rtvDesc.Format = DxgiFormat;
+					rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+					rtvDesc.Texture2DArray.MipSlice = level;
+					rtvDesc.Texture2DArray.FirstArraySlice = slice;
+					rtvDesc.Texture2DArray.ArraySize = 1;
+					device->CreateRenderTargetView(Resource.Get(), &rtvDesc, rtvHandle);
+
+					CD3D12Driver::UploadScope upload(Driver, EDSS_MIPGEN);
+					ID3D12GraphicsCommandList* cmdList = upload.commandList();
+					if (!cmdList)
+					{
+						Driver->getRTVHeap().free(rtvIndex);
+						return;
+					}
+
+					// No-op once the resource rests in restState, i.e. after the first iteration.
+					transitionTo(cmdList, restState);
+
+					ID3D12DescriptorHeap* heaps[] = { Driver->getMipGenSRVHeap() };
+					cmdList->SetDescriptorHeaps(1, heaps);
+					cmdList->SetGraphicsRootSignature(Driver->getMipGenRootSignature());
+					cmdList->SetPipelineState(pso);
+					cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+					// D3D12CalcSubresource(level, slice, 0, MipLevelCount, NumberOfArraySlices).
+					const UINT subresource = level + slice * MipLevelCount;
+					CD3DX12_RESOURCE_BARRIER toRT = CD3DX12_RESOURCE_BARRIER::Transition(
+						Resource.Get(), restState, D3D12_RESOURCE_STATE_RENDER_TARGET, subresource);
+					cmdList->ResourceBarrier(1, &toRT);
+
+					D3D12_CPU_DESCRIPTOR_HANDLE rtvCpu = rtvHandle;
+					cmdList->OMSetRenderTargets(1, &rtvCpu, FALSE, nullptr);
+
+					D3D12_VIEWPORT viewport = { 0.0f, 0.0f, static_cast<float>(dstWidth),
+						static_cast<float>(dstHeight), 0.0f, 1.0f };
+					D3D12_RECT scissor = { 0, 0, static_cast<LONG>(dstWidth), static_cast<LONG>(dstHeight) };
+					cmdList->RSSetViewports(1, &viewport);
+					cmdList->RSSetScissorRects(1, &scissor);
+
+					cmdList->SetGraphicsRootDescriptorTable(0, Driver->getMipGenSRVHeapGPU());
+					cmdList->DrawInstanced(3, 1, 0, 0);
+
+					CD3DX12_RESOURCE_BARRIER toRest = CD3DX12_RESOURCE_BARRIER::Transition(
+						Resource.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, restState, subresource);
+					cmdList->ResourceBarrier(1, &toRest);
+
+					upload.endAndWait();
+
 					Driver->getRTVHeap().free(rtvIndex);
-					break;
 				}
-
-				ID3D12DescriptorHeap* heaps[] = { Driver->getMipGenSRVHeap() };
-				cmdList->SetDescriptorHeaps(1, heaps);
-				cmdList->SetGraphicsRootSignature(Driver->getMipGenRootSignature());
-				cmdList->SetPipelineState(pso);
-				cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-
-				CD3DX12_RESOURCE_BARRIER toRT = CD3DX12_RESOURCE_BARRIER::Transition(
-					Resource.Get(), restState, D3D12_RESOURCE_STATE_RENDER_TARGET, level);
-				cmdList->ResourceBarrier(1, &toRT);
-
-				D3D12_CPU_DESCRIPTOR_HANDLE rtvCpu = rtvHandle;
-				cmdList->OMSetRenderTargets(1, &rtvCpu, FALSE, nullptr);
-
-				D3D12_VIEWPORT viewport = { 0.0f, 0.0f, static_cast<float>(dstWidth),
-					static_cast<float>(dstHeight), 0.0f, 1.0f };
-				D3D12_RECT scissor = { 0, 0, static_cast<LONG>(dstWidth), static_cast<LONG>(dstHeight) };
-				cmdList->RSSetViewports(1, &viewport);
-				cmdList->RSSetScissorRects(1, &scissor);
-
-				cmdList->SetGraphicsRootDescriptorTable(0, Driver->getMipGenSRVHeapGPU());
-				cmdList->DrawInstanced(3, 1, 0, 0);
-
-				CD3DX12_RESOURCE_BARRIER toRest = CD3DX12_RESOURCE_BARRIER::Transition(
-					Resource.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, restState, level);
-				cmdList->ResourceBarrier(1, &toRest);
-
-				upload.endAndWait();
-
-				Driver->getRTVHeap().free(rtvIndex);
 			}
 		}
 
@@ -1274,6 +1366,30 @@ namespace irr
 			IImage* first = images[0];
 			OriginalSize = Size = first->getDimension();
 			NumberOfArraySlices = images.size();
+
+			// Raw .dds slices: their own mip chains go straight into the array.
+			if (first->isCompressed() && TextureType == ETT_2D_ARRAY)
+			{
+				std::vector<const unsigned char*> bytes(images.size());
+				std::vector<size_t> sizes(images.size());
+				for (u32 i = 0; i < images.size(); ++i)
+				{
+					if (!images[i]->isCompressed())
+					{
+						os::Printer::log("CD3D12Texture: array mixes .dds and plain images", name, ELL_ERROR);
+						return;
+					}
+					bytes[i] = static_cast<const unsigned char*>(images[i]->lock());
+					sizes[i] = static_cast<CImage*>(images[i])->CompressedSize;
+				}
+				SDDSTexture12Result ddsResult;
+				const bool ok = CreateDDSTextureArrayFromMemory12(driver, images.size(), bytes.data(), sizes.data(), ddsResult);
+				for (u32 i = 0; i < images.size(); ++i)
+					images[i]->unlock();
+				if (ok)
+					adoptDDSResource(ddsResult, first->getColorFormat());
+				return;
+			}
 
 			for (u32 i = 1; i < images.size(); ++i)
 			{
@@ -1311,7 +1427,7 @@ namespace irr
 			D3D12_RESOURCE_DESC destDesc = Resource->GetDesc();
 			const bool isVolume = (TextureType == ETT_3D);
 
-			CD3D12Driver::UploadScope upload(Driver);
+			CD3D12Driver::UploadScope upload(Driver, EDSS_TEXTURE_UPLOAD);
 			ID3D12GraphicsCommandList* cmdList = upload.commandList();
 			if (!cmdList)
 				return;
@@ -1557,7 +1673,7 @@ namespace irr
 			if (!createResource(false))
 				return;
 
-			CD3D12Driver::UploadScope upload(Driver);
+			CD3D12Driver::UploadScope upload(Driver, EDSS_TEXTURE_UPLOAD);
 			ID3D12GraphicsCommandList* cmdList = upload.commandList();
 			if (!cmdList)
 				return;

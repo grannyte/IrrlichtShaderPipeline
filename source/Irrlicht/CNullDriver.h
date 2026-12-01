@@ -789,6 +789,13 @@ namespace irr
 			//! Creates a texture from a loaded IImage.
 			virtual ITexture* addTexture(const io::path& name, IImage* image, void* mipmapData = 0) _IRR_OVERRIDE_;
 
+			//! Creates an array, cube or volume texture from loaded IImages, one per slice.
+			virtual ITexture* addTextureArray(const core::array<IImage*>& images, E_TEXTURE_TYPE type, const io::path& name) _IRR_OVERRIDE_;
+
+			//! returns a device dependent texture array from images, one per slice
+			//! Default: one texture per slice, then the texture array path. Drivers override it to skip the slices.
+			virtual video::ITexture* createDeviceDependentTexture(const core::array<IImage*>& images, const E_TEXTURE_TYPE Type, const io::path& name);
+
 			//! returns a device dependent texture from a software surface (IImage)
 			//! THIS METHOD HAS TO BE OVERRIDDEN BY DERIVED DRIVERS WITH OWN TEXTURES
 			virtual video::ITexture* createDeviceDependentTexture(IImage* surface, const io::path& name, void* mipmapData = 0);

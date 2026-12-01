@@ -19,6 +19,7 @@
 #include "CD3D11NormalMapRenderer.h"
 #include "CD3D11ParallaxMapRenderer.h"
 #include "CD3D11VertexDescriptor.h"
+#include "CDriverProfile.h"
 #include <iostream>
 #include <vector>
 #include <chrono>
@@ -178,6 +179,7 @@ namespace irr
 			if (Adapter)
 				Adapter->Release();
 
+			if (Annotation) Annotation->Release();
 			if (Context2) Context2->Release();
 			if (Context1) Context1->Release();
 			if (Device3) Device3->Release();
@@ -522,39 +524,15 @@ namespace irr
 				present.BufferDesc.RefreshRate.Numerator = 0;
 
 			present.BufferDesc.RefreshRate.Denominator = 1;
-			present.Windowed = !Params.Fullscreen;
+			// Always windowed: the device changes the display mode and covers the monitor for
+			// fullscreen, so every driver shares one path (no DXGI exclusive state).
+			present.Windowed = TRUE;
 
-			// Adjust for full screen
-			if (Params.Fullscreen)
-			{
-				present.BufferDesc.Scaling = DXGI_MODE_SCALING_STRETCHED;
-				present.BufferDesc.ScanlineOrdering = DXGI_MODE_SCANLINE_ORDER_UPPER_FIELD_FIRST;
-				present.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
-
-				// Optimization: query a display mode closest to requested.
-				// This will make surface flip, instead of blit
-				if (Output)
-				{
-					DXGI_MODE_DESC* request = &(present.BufferDesc);
-					DXGI_MODE_DESC match;
-					ZeroMemory(&match, sizeof(DXGI_MODE_DESC));
-					hr = Output->FindClosestMatchingMode(request, &match, Device);
-					if (SUCCEEDED(hr))
-					{
-						present.BufferDesc.Format = match.Format;
-						present.BufferDesc.Height = match.Height;
-						present.BufferDesc.RefreshRate = match.RefreshRate;
-						present.BufferDesc.Scaling = match.Scaling;
-						present.BufferDesc.ScanlineOrdering = match.ScanlineOrdering;
-						present.BufferDesc.Width = match.Width;
-
-						// Adjust screen size accordingly
-						ScreenSize.Width = match.Width;
-						ScreenSize.Height = match.Height;
-						Params.WindowSize = ScreenSize;
-					}
-				}
-			}
+			BOOL allowTearing = FALSE;
+			TearingSupported = DXGIFactory && SUCCEEDED(DXGIFactory->CheckFeatureSupport(
+				DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allowTearing, sizeof(allowTearing))) && allowTearing;
+			if (TearingSupported)
+				present.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
 
 			// check anti alias, ONLY if driver is pure hardware (just for performance reasons)
 			if (Params.AntiAlias > 0 && DriverType != D3D_DRIVER_TYPE_WARP)
@@ -596,6 +574,9 @@ namespace irr
 				}
 			}
 			DXGIDevice->Release();
+			SwapChainFlags = present.Flags;
+			// The device owns window modes; DXGI's own Alt+Enter would fight it (same as D3D12).
+			DXGIFactory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
 
 			// Get default render target
 			ID3D11Texture2D* backBuffer = NULL;
@@ -774,6 +755,7 @@ namespace irr
 					available = (Context->GetData(reinterpret_cast<ID3D11Query*>(OcclusionQueries[index].PID), &pixelsVisible, size, 0) == S_OK);
 				else
 				{
+					const u64 waitStart = profile::on() ? profile::nowNs() : 0;
 					do
 					{
 						HRESULT hr = Context->GetData(reinterpret_cast<ID3D11Query*>(OcclusionQueries[index].PID), &pixelsVisible, size, 0);
@@ -781,6 +763,8 @@ namespace irr
 						if (hr != S_FALSE)
 							break;
 					} while (!available);
+					if (waitStart)
+						profile::syncWait(EDSS_OTHER, profile::nowNs() - waitStart);
 				}
 
 				if (available)
@@ -1019,6 +1003,27 @@ namespace irr
 			return index != -1 ? GpuTimers[index].Result : 0.f;
 		}
 
+		void CD3D11Driver::beginDebugEvent(const core::stringc& name)
+		{
+			// Recording a deferred context swaps Context; the annotation belongs to the immediate one.
+			if (!Annotation || SavedImmediateContext)
+				return;
+			const core::stringw wide(name.c_str());
+			Annotation->BeginEvent(wide.c_str());
+		}
+
+		void CD3D11Driver::endDebugEvent()
+		{
+			if (!Annotation || SavedImmediateContext)
+				return;
+			Annotation->EndEvent();
+		}
+
+		bool CD3D11Driver::areDebugEventsActive() const
+		{
+			return DebugEventsActive && !SavedImmediateContext;
+		}
+
 		//! applications must call this method before performing any rendering. returns false if failed.
 		bool CD3D11Driver::beginScene(bool backBuffer, bool zBuffer, SColor color,
 			const SExposedVideoData& videoData, core::rect<s32>* sourceRect)
@@ -1026,6 +1031,10 @@ namespace irr
 			CNullDriver::beginScene(backBuffer, zBuffer, color, videoData, sourceRect);
 
 			ensureGpuDisjointQueries();
+
+			if (!Annotation && Context && !SavedImmediateContext)
+				Context->QueryInterface(__uuidof(ID3DUserDefinedAnnotation), reinterpret_cast<void**>(&Annotation));
+			DebugEventsActive = Annotation && Annotation->GetStatus();
 
 			// Re-entered without endScene() (double beginScene, or back-to-back SceneEnd()+
 			// SceneBegin() finding one open) -- close and drop it, never leave it unended.
@@ -1074,6 +1083,7 @@ namespace irr
 				Context->ClearDepthStencilView(DefaultDepthBuffer->dsView, flags, 0.0f, 0);
 			}
 
+			SceneOpen = true;
 			return true;
 		}
 
@@ -1105,6 +1115,28 @@ namespace irr
 			queue->Release();
 		}
 
+		//! Drops expired entries from a hardware buffer list.
+		static void compactHardwareBuffers(std::vector<std::weak_ptr<CD3D11HardwareBuffer>>& buffers)
+		{
+			buffers.erase(std::remove_if(buffers.begin(), buffers.end(),
+				[](const std::weak_ptr<CD3D11HardwareBuffer>& b) { return b.expired(); }), buffers.end());
+		}
+
+		//! Appends without a free-slot scan; compacts only when the append would reallocate.
+		static void appendHardwareBuffer(std::vector<std::weak_ptr<CD3D11HardwareBuffer>>& buffers,
+			const std::shared_ptr<CD3D11HardwareBuffer>& buffer)
+		{
+			if (buffers.size() == buffers.capacity())
+			{
+				compactHardwareBuffers(buffers);
+				// keep at least half the capacity free so compaction stays amortized O(1)
+				const size_t grown = buffers.capacity() * 2;
+				if (buffers.size() * 2 > buffers.capacity() || grown < 64)
+					buffers.reserve(grown < 64 ? 64 : grown);
+			}
+			buffers.push_back(buffer);
+		}
+
 		//! applications must call this method after performing any rendering. returns false if failed.
 		bool CD3D11Driver::endScene()
 		{
@@ -1122,7 +1154,22 @@ namespace irr
 
 			HRESULT hr = S_OK;
 
-			hr = SwapChain->Present(Params.Vsync ? 1 : 0, 0);
+			const u64 presentStart = profile::on() ? profile::nowNs() : 0;
+			hr = SwapChain->Present(Params.Vsync ? 1 : 0,
+				(TearingSupported && !Params.Vsync) ? DXGI_PRESENT_ALLOW_TEARING : 0);
+			SceneOpen = false;
+			if (presentStart)
+			{
+				const u64 dt = profile::nowNs() - presentStart;
+				profile::add(profile::Counters.PresentCalls, 1);
+				profile::add(profile::Counters.PresentNs, dt);
+				profile::raiseMax(profile::Counters.PresentMaxNs, dt);
+				if (dt > PresentLongNsThreshold)
+				{
+					profile::add(profile::Counters.PresentLong, 1);
+					profile::add(profile::Counters.PresentLongNs, dt);
+				}
+			}
 
 			revertTempHWBuffers();
 			drainD3D11DebugMessages(Device);
@@ -1132,7 +1179,12 @@ namespace irr
 				logFormatError(Device->GetDeviceRemovedReason(), "device removed because");
 				return false;
 			}
-			HardwareBuffer.erase(std::remove_if(HardwareBuffer.begin(), HardwareBuffer.end(), [](std::weak_ptr<video::IHardwareBuffer> i) { return i.expired(); }), HardwareBuffer.end());
+			compactHardwareBuffers(HardwareBuffer);
+			if (ResizePending)
+			{
+				ResizePending = false;
+				applyResize(PendingResize);
+			}
 			return true;
 		}
 
@@ -1410,6 +1462,8 @@ namespace irr
 
 			BridgeCalls->setPrimitiveTopology(getTopology(pType));
 
+			if (profile::on())
+				profile::add(profile::Counters.Draws, 1);
 			// finally, draw
 			if (pType == scene::EPT_POINTS || pType == scene::EPT_POINT_SPRITES)
 				Context->Draw(vertexCount, 0);
@@ -1426,20 +1480,7 @@ namespace irr
 
 			auto hardwareBuffer = std::make_shared<CD3D11HardwareBuffer>(indexBuffer, this);
 			indexBuffer->setHardwareBuffer(hardwareBuffer);
-			bool extendArray = true;
-
-			for (u32 i = 0; i < HardwareBuffer.size(); ++i)
-			{
-				if (!HardwareBuffer[i].lock())
-				{
-					HardwareBuffer[i] = hardwareBuffer;
-					extendArray = false;
-					break;
-				}
-			}
-
-			if (extendArray)
-				HardwareBuffer.push_back(hardwareBuffer);
+			appendHardwareBuffer(HardwareBuffer, hardwareBuffer);
 
 			return hardwareBuffer;
 		}
@@ -1451,19 +1492,7 @@ namespace irr
 
 			auto hardwareBuffer = std::make_shared<CD3D11HardwareBuffer>(vertexBuffer, this);
 			vertexBuffer->setHardwareBuffer(hardwareBuffer);
-			bool extendArray = true;
-			for (u32 i = 0; i < HardwareBuffer.size(); ++i)
-			{
-				if (!HardwareBuffer[i].lock())
-				{
-					HardwareBuffer[i] = hardwareBuffer;
-					extendArray = false;
-					break;
-				}
-			}
-
-			if (extendArray)
-				HardwareBuffer.push_back(hardwareBuffer);
+			appendHardwareBuffer(HardwareBuffer, hardwareBuffer);
 
 			return hardwareBuffer;
 		}
@@ -1475,20 +1504,7 @@ namespace irr
 
 			auto hardwareBuffer = std::make_shared<CD3D11HardwareBuffer>(computeBuffer, this);
 			computeBuffer->setHardwareBuffer(hardwareBuffer);
-			bool extendArray = true;
-
-			for (u32 i = 0; i < HardwareBuffer.size(); ++i)
-			{
-				if (!HardwareBuffer[i].lock())
-				{
-					HardwareBuffer[i] = hardwareBuffer;
-					extendArray = false;
-					break;
-				}
-			}
-
-			if (extendArray)
-				HardwareBuffer.push_back(hardwareBuffer);
+			appendHardwareBuffer(HardwareBuffer, hardwareBuffer);
 
 			return hardwareBuffer;
 		}
@@ -1607,7 +1623,7 @@ namespace irr
 			}
 		}
 
-		void CD3D11Driver::bindComputeTexture(u32 slot, ITexture* texture, bool asUAV)
+		void CD3D11Driver::bindComputeTexture(u32 slot, ITexture* texture, bool asUAV, u32 mipSlice)
 		{
 			const u32 maxSlot = asUAV ? EMCS_MAX_COMPUTE_UAV_SLOTS : EMCS_MAX_COMPUTE_SRV_SLOTS;
 			if (slot >= maxSlot)
@@ -1624,7 +1640,7 @@ namespace irr
 					os::Printer::log("CD3D11Driver::bindComputeTexture: texture has no UAV - use addUAVTexture()", ELL_ERROR);
 					return;
 				}
-				ComputeUAV[slot] = tex ? tex->getUnorderedAccessView() : NULL;
+				ComputeUAV[slot] = tex ? tex->getUnorderedAccessView(mipSlice) : NULL;
 				ComputeUAVSource[slot] = NULL;
 				if (tex && slot >= ComputeUAVCount)
 					ComputeUAVCount = slot + 1;
@@ -1825,6 +1841,8 @@ namespace irr
 			BridgeCalls->setPrimitiveTopology(BridgeCalls->hasTessellationStages()
 				? D3D11_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST : getTopology(mb->getPrimitiveType()));
 
+			if (profile::on())
+				profile::add(profile::Counters.Draws, 1);
 			Context->DrawIndexedInstancedIndirect(args->getBuffer(), byteOffset);
 
 			for (u32 i = 0; i < slotCount; ++i)
@@ -1910,6 +1928,8 @@ namespace irr
 			CurrentDepthBuffer = 0;
 			MrtBlendActive = false;
 			Context->OMSetRenderTargets(1, &view, NULL);
+			// Binding the RTV unbound the texture from every SRV slot.
+			BridgeCalls->invalidateTextureBinding(texture);
 			// Shaders sizing in pixels read getCurrentRenderTargetSize(); D3D12 already sets it here.
 			CurrentRendertargetSize = texture->getSize();
 
@@ -1920,16 +1940,8 @@ namespace irr
 				Context->ClearRenderTargetView(view, clear);
 			}
 
-			D3D11_VIEWPORT vp;
-			vp.TopLeftX = 0; vp.TopLeftY = 0;
-			vp.Width = (f32)texture->getSize().Width;
-			vp.Height = (f32)texture->getSize().Height;
-			vp.MinDepth = 0.f; vp.MaxDepth = 1.f;
-			Context->RSSetViewports(1, &vp);
-
-			// The bridge caches bound state; it cannot know about a view bound behind its back.
-			if (BridgeCalls)
-				BridgeCalls->invalidateCache();
+			// Not invalidateCache(): the context keeps its shaders, and a cache claiming none never unbinds them.
+			BridgeCalls->setViewPort(core::rect<s32>(0, 0, (s32)texture->getSize().Width, (s32)texture->getSize().Height));
 			return true;
 		}
 
@@ -2216,6 +2228,20 @@ namespace irr
 		{
 			return new CD3D11Texture(&surfaces, this, TextureCreationFlags, name, Type, surfaces.size(), mipmapData);
 		}
+
+		video::ITexture* CD3D11Driver::createDeviceDependentTexture(const core::array<IImage*>& images, const E_TEXTURE_TYPE Type, const io::path& name)
+		{
+			if (Type != ETT_2D_ARRAY || !images[0]->isCompressed())
+				return CNullDriver::createDeviceDependentTexture(images, Type, name);
+
+			CD3D11Texture* texture = new CD3D11Texture(images, this, name);
+			if (!texture->getTextureResource())
+			{
+				texture->drop();
+				return 0;
+			}
+			return texture;
+		}
 		void CD3D11Driver::renderArray(u32 vertexCount, u32 indexCount, scene::E_PRIMITIVE_TYPE pType, u32 numInstances)
 		{
 			// Bind depth-stencil view
@@ -2241,6 +2267,8 @@ namespace irr
 				os::Printer::log("renderArray: drawing with NO vertex shader bound", ELL_ERROR);
 #endif
 
+			if (profile::on())
+				profile::add(profile::Counters.Draws, 1);
 			// finally, draw
 			if (!numInstances)
 			{
@@ -2707,7 +2735,8 @@ namespace irr
 
 				setRenderStates2DMode(color.getAlpha() < 255, false, false);
 
-				draw2DVertexPrimitiveList(vtx, 2, 0, 1, EVT_STANDARD, scene::EPT_LINES, EIT_16BIT);
+				const u16 indices[2] = { 0, 1 };
+				draw2DVertexPrimitiveList(vtx, 2, indices, 1, EVT_STANDARD, scene::EPT_LINES, EIT_16BIT);
 			}
 		}
 
@@ -2990,6 +3019,21 @@ namespace irr
 		void CD3D11Driver::OnResize(const core::dimension2d<u32>& size)
 		{
 			if (!Device || !SwapChain)
+				return;
+
+			// Reached from IrrlichtDevice::run(), which the game calls with a scene open.
+			if (SceneOpen)
+			{
+				PendingResize = size;
+				ResizePending = true;
+				return;
+			}
+			applyResize(size);
+		}
+
+		void CD3D11Driver::applyResize(const core::dimension2d<u32>& size)
+		{
+			if (size == ScreenSize && present.BufferDesc.Width == size.Width && present.BufferDesc.Height == size.Height)
 				return;
 
 			CNullDriver::OnResize(size);
@@ -3461,18 +3505,39 @@ namespace irr
 			const io::path& name, const ECOLOR_FORMAT format,
 			u32 sampleCount, u32 sampleQuality, u32 arraySlices, E_TEXTURE_TYPE type)
 		{
+			return CD3D11Driver::addRenderTargetTexture(size, name, format, sampleCount, sampleQuality, arraySlices, type, 1);
+		}
+
+		ITexture* CD3D11Driver::addRenderTargetTexture(const core::dimension2d<u32>& size,
+			const io::path& name, const ECOLOR_FORMAT format,
+			u32 sampleCount, u32 sampleQuality, u32 arraySlices, E_TEXTURE_TYPE type, u32 mipLevels)
+		{
 			if ((type == ETT_CUBE || type == ETT_CUBE_ARRAY) && sampleCount > 1)
 			{
 				os::Printer::log("Multisampled cube RTTs are not supported, falling back to 1 sample", ELL_WARNING);
 				sampleCount = 1;
 				sampleQuality = 0;
 			}
-			ITexture* tex = new CD3D11Texture(this, size, name, format, arraySlices, sampleCount, sampleQuality, false, type);
+			ITexture* tex = new CD3D11Texture(this, size, name, format, arraySlices, sampleCount, sampleQuality, false, type, mipLevels);
 			if (tex)
 			{
 				addTexture(tex);
 				tex->drop();
 			}
+			return tex;
+		}
+
+		ITexture* CD3D11Driver::addUAVTexture3D(const core::vector3d<u32>& size,
+			const io::path& name, const ECOLOR_FORMAT format, u32 mipLevels)
+		{
+			CD3D11Texture* tex = new CD3D11Texture(this, size, name, format, mipLevels);
+			if (!tex->getTextureResource())
+			{
+				tex->drop();
+				return nullptr;
+			}
+			addTexture(tex);
+			tex->drop();
 			return tex;
 		}
 
@@ -3583,77 +3648,98 @@ namespace irr
 
 			if (format == video::ECF_UNKNOWN)
 				format = video::ECF_A8R8G8B8;
+			if (!DefaultBackBuffer)
+				return NULL;
 
-			core::dimension2du size = getCurrentRenderTargetSize();
+			// The back buffer's own size and format: a bound RTT's differ, and CopyResource needs both to match.
+			ID3D11Resource* backBuffer = 0;
+			DefaultBackBuffer->GetResource(&backBuffer);
+			ID3D11Texture2D* backTexture = 0;
+			if (!backBuffer || FAILED(backBuffer->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&backTexture))))
+			{
+				if (backBuffer)
+					backBuffer->Release();
+				return NULL;
+			}
+			D3D11_TEXTURE2D_DESC desc;
+			backTexture->GetDesc(&desc);
+			backTexture->Release();
 
+			const bool bgra = desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+			const bool rgba = desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM || desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+			if (!bgra && !rgba)
+			{
+				os::Printer::log("createScreenShot: back buffer format is not 8-bit RGBA/BGRA", ELL_WARNING);
+				backBuffer->Release();
+				return NULL;
+			}
+
+			desc.MipLevels = 1;
+			desc.ArraySize = 1;
+			desc.SampleDesc.Count = 1;
+			desc.SampleDesc.Quality = 0;
+			desc.Usage = D3D11_USAGE_STAGING;
+			desc.BindFlags = 0;
+			desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+			desc.MiscFlags = 0;
 			ID3D11Texture2D* bufftex = 0;
-			D3D11_MAPPED_SUBRESOURCE mappedData;
-			ZeroMemory(&mappedData, sizeof(D3D11_MAPPED_SUBRESOURCE));
-			CD3D11_TEXTURE2D_DESC tex_desc(getD3DFormatFromColorFormat(format), size.Width, size.Height, 1, 1, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE);
-
-			// First, create a texture buffer
-			HRESULT hr = Device->CreateTexture2D(&tex_desc, NULL, &bufftex);
+			HRESULT hr = Device->CreateTexture2D(&desc, NULL, &bufftex);
 			if (FAILED(hr))
 			{
 				logFormatError(hr, "Could not create texture buffer");
-
+				backBuffer->Release();
 				return NULL;
 			}
-
-			// Copy back buffer to our texture buffer
-			ID3D11Resource* backBuffer = 0;
-			DefaultBackBuffer->GetResource(&backBuffer);
 			Context->CopyResource(bufftex, backBuffer);
 			backBuffer->Release();
 
-			// Get buffer data
-			hr = Context->Map(bufftex, 0, D3D11_MAP_READ_WRITE, 0, &mappedData);
+			D3D11_MAPPED_SUBRESOURCE mappedData;
+			ZeroMemory(&mappedData, sizeof(D3D11_MAPPED_SUBRESOURCE));
+			hr = Context->Map(bufftex, 0, D3D11_MAP_READ, 0, &mappedData);
 			if (FAILED(hr))
 			{
 				logFormatError(hr, "Could not map texture buffer");
-
+				bufftex->Release();
 				return NULL;
 			}
 
-			IImage* newImage = new CImage(format, size);
-			if (!newImage)
-				return NULL;
-
-			u32* buff = (u32*)newImage->lock();
-
-			convertColor(mappedData.pData, format, size.getArea(), buff, video::ECF_A8R8G8B8);
-
-			// Process data in place, handling alpha channel
+			// Rows are RowPitch apart in the staging copy and getPitch() apart in the image.
+			const core::dimension2du size(desc.Width, desc.Height);
+			IImage* argb = new CImage(video::ECF_A8R8G8B8, size);
+			u8* dst = static_cast<u8*>(argb->lock());
+			const u32 dstPitch = argb->getPitch();
 			for (u32 y = 0; y < size.Height; ++y)
 			{
-				u8* ptr = (u8*)buff + y * mappedData.RowPitch + 3;
+				const u8* srcRow = static_cast<const u8*>(mappedData.pData) + y * mappedData.RowPitch;
+				u8* dstRow = dst + y * dstPitch;
+				if (bgra)
+				{
+					memcpy(dstRow, srcRow, size.Width * 4);
+					continue;
+				}
+				// ECF_A8R8G8B8 is B,G,R,A in memory.
 				for (u32 x = 0; x < size.Width; ++x)
 				{
-					//change blue / red channel
-					u8 blue = *(ptr + 1);
-					u8 red = *(ptr + 3);
-
-					ptr++;
-					*ptr = red;
-
-					ptr += 2;
-
-					*ptr = blue;
-					ptr++;
+					dstRow[x * 4 + 0] = srcRow[x * 4 + 2];
+					dstRow[x * 4 + 1] = srcRow[x * 4 + 1];
+					dstRow[x * 4 + 2] = srcRow[x * 4 + 0];
+					dstRow[x * 4 + 3] = srcRow[x * 4 + 3];
 				}
 			}
-
-			convertColor(buff, video::ECF_A8R8G8B8, size.getArea(), buff, format);
-
-			// Unlock image and texture
-			newImage->unlock();
 			Context->Unmap(bufftex, 0);
-
-			// Release texture buffer
 			bufftex->Release();
 
-			// Return image
-			return newImage;
+			if (format == video::ECF_A8R8G8B8)
+			{
+				argb->unlock();
+				return argb;
+			}
+			IImage* converted = new CImage(format, size);
+			convertColor(dst, video::ECF_A8R8G8B8, size.getArea(), converted->lock(), format);
+			converted->unlock();
+			argb->unlock();
+			argb->drop();
+			return converted;
 		}
 
 		bool CD3D11Driver::setClipPlane(u32 index, const core::plane3df& plane, bool enable)
@@ -4455,27 +4541,17 @@ namespace irr
 
 			if (DefaultBackBuffer)
 				DefaultBackBuffer->Release();
+			DefaultBackBuffer = NULL;
 			if (DefaultDepthBuffer)
 				DefaultDepthBuffer->drop();
+			DefaultDepthBuffer = NULL;
+			// Deferred destruction may still hold the old back buffer; ResizeBuffers needs it gone.
+			Context->Flush();
 
-			// If fullscreen, do it
-			if (Params.Fullscreen)
-			{
-				SwapChain->SetFullscreenState(TRUE, Output);
-			}
-
-			HRESULT hr = S_OK;
-
-			// resize targets. Shows error when working with Parallel NSight
-#ifdef _DEBUG
-			hr = SwapChain->ResizeBuffers(2, ScreenSize.Width, ScreenSize.Height, D3DColorFormat, DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH);
+			HRESULT hr = SwapChain->ResizeBuffers(present.BufferCount, ScreenSize.Width, ScreenSize.Height,
+				present.BufferDesc.Format, SwapChainFlags);
 			if (FAILED(hr))
-			{
 				logFormatError(hr, "Could not resize back buffer");
-
-				return;
-			}
-#endif
 
 			// Get default render target
 			ID3D11Texture2D* backBuffer = NULL;
@@ -4501,15 +4577,14 @@ namespace irr
 			// create depth buffer
 
 			DefaultDepthBuffer = createDepthStencilView(core::dimension2du(tdesc.Width, tdesc.Height), getColorFormatFromD3DFormat(DepthStencilFormat));
-			size = DepthBuffers.size();
-			for (i = 0; i < size; ++i)
-			{
-				auto ldep = DepthBuffers[i];
-				ldep->drop();
-				DepthBuffers[i] = createDepthStencilView(ldep->Size, ldep->ColorFormat);
-			}
+			// Pooled DepthBuffers are sized by their RTTs, not the window, and RTTs hold them by pointer.
 			// Set render targets
 			Context->OMSetRenderTargets(1, &DefaultBackBuffer, DefaultDepthBuffer->dsView);
+			// The cached views were just released; the bridge still holds the pre-resize viewport.
+			CurrentBackBuffer = DefaultBackBuffer;
+			CurrentDepthBuffer = DefaultDepthBuffer;
+			CurrentRendertargetSize = core::dimension2d<u32>(0, 0);
+			setViewPort(ViewPort);
 
 			ResetRenderStates = true;
 

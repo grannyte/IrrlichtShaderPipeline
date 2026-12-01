@@ -9,6 +9,7 @@
 #include "matrix4.h"
 #include "os.h"
 #include <algorithm>
+#include <stdlib.h>
 #include <string.h>
 
 namespace irr
@@ -37,14 +38,18 @@ namespace irr
 			{
 				SpvDecorationBlock = 2, SpvDecorationBufferBlock = 3, SpvDecorationRowMajor = 4,
 				SpvDecorationColMajor = 5, SpvDecorationArrayStride = 6, SpvDecorationMatrixStride = 7,
+				SpvDecorationBuiltIn = 11, SpvDecorationLocation = 30,
 				SpvDecorationBinding = 33, SpvDecorationDescriptorSet = 34, SpvDecorationOffset = 35
 			};
 
 			enum
 			{
-				SpvStorageClassUniformConstant = 0, SpvStorageClassUniform = 2,
+				SpvStorageClassUniformConstant = 0, SpvStorageClassInput = 1, SpvStorageClassUniform = 2,
 				SpvStorageClassPushConstant = 9, SpvStorageClassStorageBuffer = 12
 			};
+
+			//! OpTypeImage operands: Dim 5 is a texel buffer, Sampled 2 a storage image.
+			enum { SpvDimBuffer = 5, SpvImageStorage = 2 };
 
 			//! Matrix majorness as SPIR-V decorates it, which is the MIRROR of the source language's:
 			//! a SPIR-V matrix is a list of columns, an HLSL one a list of rows.
@@ -67,6 +72,8 @@ namespace irr
 				u32 Value = 0;
 				u32 Set = SpirvNoValue;
 				u32 Binding = SpirvNoValue;
+				u32 Location = SpirvNoValue;
+				bool BuiltIn = false;
 				u32 ArrayStride = 0;
 				bool IsBlock = false;
 				bool IsBufferBlock = false;
@@ -416,6 +423,8 @@ namespace irr
 						case SpvDecorationArrayStride: if (wordCount >= 4) id.ArrayStride = words[3]; break;
 						case SpvDecorationBinding: if (wordCount >= 4) id.Binding = words[3]; break;
 						case SpvDecorationDescriptorSet: if (wordCount >= 4) id.Set = words[3]; break;
+						case SpvDecorationLocation: if (wordCount >= 4) id.Location = words[3]; break;
+						case SpvDecorationBuiltIn: id.BuiltIn = true; break;
 						default: break;
 						}
 					}
@@ -436,12 +445,28 @@ namespace irr
 					}
 					break;
 				case SpvOpTypeBool:
-				case SpvOpTypeImage:
 				case SpvOpTypeSampler:
 					if (wordCount >= 2 && words[1] < bound)
 						ids[words[1]].Op = opcode;
 					break;
+				case SpvOpTypeImage:
+					// Result, sampled type, Dim, Depth, Arrayed, MS, Sampled, Format.
+					if (wordCount >= 9 && words[1] < bound)
+					{
+						ids[words[1]].Op = opcode;
+						ids[words[1]].Word0 = words[3];
+						ids[words[1]].Word1 = words[7];
+					}
+					break;
 				case SpvOpTypeInt:
+					// Width, then signedness: an unfed vertex input is aliased with a matching format.
+					if (wordCount >= 4 && words[1] < bound)
+					{
+						ids[words[1]].Op = opcode;
+						ids[words[1]].Word0 = words[2];
+						ids[words[1]].Word1 = words[3];
+					}
+					break;
 				case SpvOpTypeFloat:
 				case SpvOpTypeRuntimeArray:
 				case SpvOpTypeSampledImage:
@@ -506,6 +531,8 @@ namespace irr
 
 			// Pass two: every variable is now complete -- its pointer type, its decorations and the
 			// names of the struct it points at have all been seen, wherever they appeared.
+			u32 vertexInputCount = 0;
+			u32 semanticInputCount = 0;
 			for (size_t v = 0; v < variables.size(); ++v)
 			{
 				const SSpirvVariable& variable = variables[v];
@@ -621,13 +648,62 @@ namespace irr
 
 					addDescriptorBinding(set, binding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, stageBit, blockName);
 				}
+				else if (variable.StorageClass == SpvStorageClassInput)
+				{
+					if (stage != EVUS_VERTEX || self.BuiltIn || self.Location == SpirvNoValue)
+						continue;
+					++vertexInputCount;
+					// DXC names a stage input "in.var.<SEMANTIC>"; a matrix or array spans consecutive indices.
+					if (self.Name.size() <= 7 || self.Name.subString(0, 7) != "in.var.")
+						continue;
+					++semanticInputCount;
+
+					u32 locations = descriptorCount;
+					u32 scalarType = typeId;
+					if (type.Op == SpvOpTypeMatrix)
+					{
+						locations *= type.Word1;
+						scalarType = type.Word0;
+					}
+					if (scalarType < ids.size() && ids[scalarType].Op == SpvOpTypeVector)
+						scalarType = ids[scalarType].Word0;
+					u32 numericClass = 0;
+					if (scalarType < ids.size() && ids[scalarType].Op == SpvOpTypeInt)
+						numericClass = ids[scalarType].Word1 ? 1 : 2;
+
+					const core::stringc semantic = self.Name.subString(7, (s32)self.Name.size() - 7);
+					u32 digits = 0;
+					while (digits < semantic.size() && semantic[semantic.size() - 1 - digits] >= '0' &&
+						semantic[semantic.size() - 1 - digits] <= '9')
+						++digits;
+					core::stringc name = semantic.subString(0, (s32)(semantic.size() - digits));
+					name.make_upper();
+					const u32 index = (digits && digits < semantic.size()) ?
+						(u32)atoi(semantic.c_str() + semantic.size() - digits) : 0;
+					for (u32 l = 0; l < locations; ++l)
+					{
+						SVulkanVertexSemanticInput input;
+						input.Name = name;
+						input.Index = index + l;
+						input.Location = self.Location + l;
+						input.NumericClass = numericClass;
+						VertexInputs.push_back(input);
+					}
+				}
 				else if (variable.StorageClass == SpvStorageClassUniformConstant)
 				{
-					if (type.Op != SpvOpTypeSampledImage)
+					// Texture2D and SamplerState arrive separately from HLSL: t# and s# are their own bindings.
+					VkDescriptorType descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+					if (type.Op == SpvOpTypeSampler)
+						descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+					else if (type.Op == SpvOpTypeImage && type.Word0 != SpvDimBuffer)
+						descriptorType = (type.Word1 == SpvImageStorage) ?
+							VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+					else if (type.Op != SpvOpTypeSampledImage)
 					{
-						if (type.Op == SpvOpTypeImage || type.Op == SpvOpTypeSampler)
-							logStage(stageName, "separate images and samplers are not supported, only "
-								"combined image samplers, skipped: ", self.Name.c_str(), ELL_WARNING);
+						if (type.Op == SpvOpTypeImage)
+							logStage(stageName, "texel buffers are not served by user materials, skipped: ",
+								self.Name.c_str(), ELL_WARNING);
 						continue;
 					}
 
@@ -645,8 +721,7 @@ namespace irr
 						return false;
 					}
 
-					addDescriptorBinding(set, binding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-						descriptorCount, stageBit, self.Name);
+					addDescriptorBinding(set, binding, descriptorType, descriptorCount, stageBit, self.Name);
 				}
 				else if (variable.StorageClass == SpvStorageClassPushConstant)
 				{
@@ -655,6 +730,13 @@ namespace irr
 				}
 			}
 
+			if (stage == EVUS_VERTEX)
+			{
+				// Every input named by DXC: matched by semantic. Otherwise the fixed GLSL location table applies.
+				SemanticVertexInputs = semanticInputCount == vertexInputCount && (HlslSource || vertexInputCount > 0);
+				if (!SemanticVertexInputs)
+					VertexInputs.clear();
+			}
 			return true;
 		}
 
@@ -671,8 +753,24 @@ namespace irr
 			// given the transform feedback layout the vertexTypeOut descriptor describes.
 			const bool streamOutput = (stage == EVUS_GEOMETRY && StreamOutputLayout && context.HasTransformFeedback);
 
+			core::stringc directory;
+			if (source.FileName)
+			{
+				directory = source.FileName;
+				directory.replace('\\', '/');
+				const s32 slash = directory.findLast('/');
+				directory = (slash >= 0) ? directory.subString(0, slash + 1) : core::stringc();
+			}
+			SVulkanHlslStageOptions options;
+			// A captured stream keeps D3D's clip space: nothing rasterizes it, a later draw reads it as data.
+			options.InvertY = stage == LastPreRasterStage && !streamOutput;
+			options.PreferFlowControl = PreferFlowControl;
+			options.IeeeStrict = IeeeStrict;
+			options.SourceName = source.FileName;
+
 			if (!CVulkanShaderCompiler::compileToSpirv(source.Source, source.SourceLength, entryPoint,
-				info.ShaderType, lang, spirv, compileError, 0, 0, streamOutput))
+				info.ShaderType, lang, spirv, compileError, FileSystem, directory.size() ? directory.c_str() : 0,
+				streamOutput, &options))
 			{
 				core::stringc message = "compilation failed (";
 				message += CVulkanShaderCompiler::getLanguageName(lang);
@@ -757,6 +855,14 @@ namespace irr
 					"together or not at all", ELL_ERROR);
 				return false;
 			}
+
+			HlslSource = lang == EGSL_DEFAULT && strcmp(CVulkanShaderCompiler::getLanguageName(lang), "HLSL") == 0;
+			LastPreRasterStage = hasStageSource(stages[EVUS_GEOMETRY]) ? EVUS_GEOMETRY :
+				(hasStageSource(stages[EVUS_DOMAIN]) ? EVUS_DOMAIN : EVUS_VERTEX);
+			PreferFlowControl = CVulkanShaderCompiler::prefersFlowControl(stages[EVUS_FRAGMENT].Source,
+				stages[EVUS_FRAGMENT].SourceLength, stages[EVUS_FRAGMENT].EntryPoint);
+			IeeeStrict = CVulkanShaderCompiler::requiresIeeeStrictness(stages[EVUS_FRAGMENT].Source,
+				stages[EVUS_FRAGMENT].SourceLength);
 
 			for (u32 stage = 0; stage < EVUS_COUNT; ++stage)
 			{

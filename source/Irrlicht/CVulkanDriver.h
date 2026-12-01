@@ -81,8 +81,9 @@ namespace irr
 			u8* UniformRingMapped = nullptr;
 			VkDeviceSize UniformRingCapacity = 0;
 			VkDeviceSize UniformRingNext = 0;
-			//! Rings this frame outgrew. Descriptor sets already written still point into them, so
-			//! they are only freed once the fence proves the GPU is done with this frame.
+			//! Rings this frame outgrew, and dynamic-buffer arenas it replaced (retireBuffer()). Descriptor
+			//! sets and commands already recorded still point into them, so they are only freed once the
+			//! fence proves the GPU is done with this frame.
 			std::vector<VkBuffer> RetiredUniformBuffers;
 			std::vector<VkDeviceMemory> RetiredUniformMemory;
 			//! Transient vertex storage for the 2D/immediate paths, rewound when the frame comes
@@ -316,7 +317,7 @@ namespace irr
 			//! at those slots (see CVulkanComputeMaterial's reflected binding table).
 			virtual void bindComputeBuffer(u32 slot, scene::IComputeBuffer* buffer,
 				E_HARDWARE_BUFFER_TYPE binding) _IRR_OVERRIDE_;
-			virtual void bindComputeTexture(u32 slot, ITexture* texture, bool asUAV) _IRR_OVERRIDE_;
+			virtual void bindComputeTexture(u32 slot, ITexture* texture, bool asUAV, u32 mipSlice = 0) _IRR_OVERRIDE_;
 			virtual void dispatchComputeShaderBound(const core::vector3d<u32>& groupCount) _IRR_OVERRIDE_;
 			virtual void unbindComputeResources() _IRR_OVERRIDE_;
 			virtual void computeBarrier(scene::IComputeBuffer* buffer) _IRR_OVERRIDE_;
@@ -356,8 +357,7 @@ namespace irr
 				E_COMPUTE_SHADER_TYPE csCompileTarget = ECST_CS_5_0,
 				IShaderConstantSetCallBack* callback = 0, s32 userData = 0) _IRR_OVERRIDE_;
 
-			//! Reads the last presented swapchain image back. Call after endScene(), like the D3D12
-			//! driver: before that the image holds the previous frame.
+			//! Reads the last presented swapchain image back, also while the next scene is already open.
 			virtual IImage* createScreenShot(video::ECOLOR_FORMAT format = video::ECF_UNKNOWN,
 				video::E_RENDER_TARGET target = video::ERT_FRAME_BUFFER) _IRR_OVERRIDE_;
 
@@ -548,6 +548,8 @@ namespace irr
 			// --- IVulkanUploadContext: one-shot upload command buffers for textures and buffers ---
 			virtual VkCommandBuffer beginUpload() _IRR_OVERRIDE_;
 			virtual void endUploadAndWait(VkCommandBuffer commandBuffer) _IRR_OVERRIDE_;
+			virtual void retireBuffer(VkBuffer buffer, VkDeviceMemory memory) _IRR_OVERRIDE_;
+			virtual void flushOpenFrame() _IRR_OVERRIDE_;
 
 			//! Shared device state handed to textures, buffers and the pipeline cache instead of a
 			//! back-pointer to this class.
@@ -570,6 +572,9 @@ namespace irr
 			//! Only the ResourceOwner's instances are ever locked.
 			std::mutex QueueMutex;
 			std::recursive_mutex UploadMutex;
+			//! Guards every frame's Retired* lists: a deferred context's worker thread retires into
+			//! the owner's while the owner's beginScene() drains one.
+			std::mutex RetireMutex;
 
 			bool createInstance();
 			//! Hooks the debug-utils messenger up to the log. No-op unless the instance was built
@@ -675,6 +680,11 @@ namespace irr
 			//! through LayoutCache so materials declaring the same bindings share one object.
 			//! False (logged) when a layout could not be created.
 			bool buildUserMaterialLayout(const CVulkanUserMaterial& material, SVulkanUserLayout& out);
+
+			//! The ResourceOwner's layout of a user material, read under the registry lock.
+			/** \param index material type; an empty layout for anything that is not a user material.
+			\return a copy, safe while other threads register materials. */
+			SVulkanUserLayout getUserLayout(s32 index) const;
 
 			//! Compiles, reflects and registers one user material -- the single point every
 			//! addHighLevelShaderMaterial*/addShaderMaterial* overload funnels into, once its sources
@@ -783,6 +793,9 @@ namespace irr
 			std::vector<VkImageView> SwapchainImageViews;
 			//! Index returned by the last AcquireNextImageKHR; the image being rendered to.
 			u32 CurrentImageIndex = 0;
+			//! The image the last endScene() presented, what createScreenShot() reads while the next scene is already open.
+			u32 LastPresentedImageIndex = 0;
+			bool HasPresentedImage = false;
 			//! Whether the surface granted TRANSFER_SRC on its images, i.e. whether a screenshot can
 			//! be copied out of them at all. Optional per the spec, so it has to be checked.
 			bool SwapchainCanReadBack = false;
@@ -850,6 +863,9 @@ namespace irr
 			s32 ActiveMaterialRendererIndex = -1;
 			bool WarnedUserEntryPoints = false;
 			bool WarnedUserDescriptorType = false;
+			bool WarnedUnfedVertexInput = false;
+			//! ShaderManager registers materials from several threads; LayoutCache is not thread safe.
+			std::mutex UserLayoutMutex;
 
 			//! Whether createLogicalDevice() could enable the geometry stage, which is what
 			//! queryFeature(EVDF_GEOMETRY_SHADER) reports: a user material may well declare one.
@@ -918,7 +934,13 @@ namespace irr
 			//! Set between beginScene() and endScene(); drawing outside that is ignored with one
 			//! logged warning, as a Vulkan command buffer that is not recording accepts nothing.
 			bool SceneOpen = false;
+			//! The acquired image's semaphore was consumed by a flushOpenFrame() submit, so endScene() must not wait on it again.
+			bool FrameImageWaited = false;
+			//! An OnResize() arriving with a scene open, applied after the present in endScene().
+			bool ResizePending = false;
+			core::dimension2d<u32> PendingResize;
 			bool WarnedDrawOutsideScene = false;
+			bool WarnedPatchWithoutTess = false;
 			bool WarnedTextureLayout = false;
 			bool RenderingActive = false;
 

@@ -138,6 +138,12 @@ namespace irr
 		//! Resize the render window.
 		virtual void setWindowSize(const irr::core::dimension2d<u32>& size) _IRR_OVERRIDE_ {}
 
+		//! No window to change on this device.
+		virtual bool setWindowMode(E_WINDOW_MODE mode, const core::dimension2d<u32>& size) _IRR_OVERRIDE_ { return false; }
+
+		//! Mode the device was created with.
+		virtual E_WINDOW_MODE getWindowMode() const _IRR_OVERRIDE_ { return CreationParams.WindowMode; }
+
 	protected:
 
 		void createGUIAndScene();

@@ -52,10 +52,9 @@ namespace irr
 			// as blue and needs no shader swizzle.
 			case ECF_A8R8G8B8:      return VK_FORMAT_B8G8R8A8_UNORM;
 			case ECF_A8R8G8B8S:     return VK_FORMAT_R8G8B8A8_SNORM;
-			// No unpacked 24 bit format is guaranteed to be sampleable, so ECF_R8G8B8 is
-			// promoted to 32 bit (alpha forced to 0xFF on upload) and the caller updates
-			// ColorFormat to ECF_A8R8G8B8.
-			case ECF_R8G8B8:        return VK_FORMAT_R8G8B8A8_UNORM;
+			// No unpacked 24 bit format is guaranteed to be sampleable, so ECF_R8G8B8 is promoted to
+			// A8R8G8B8 (alpha forced to 0xFF, bytes reordered on upload) and the caller updates ColorFormat.
+			case ECF_R8G8B8:        return VK_FORMAT_B8G8R8A8_UNORM;
 			case ECF_A1R5G5B5:      return VK_FORMAT_A1R5G5B5_UNORM_PACK16;
 			case ECF_R5G6B5:        return VK_FORMAT_R5G6B5_UNORM_PACK16;
 			case ECF_R8:            return VK_FORMAT_R8_UNORM;
@@ -192,11 +191,26 @@ namespace irr
 		CVulkanTexture::CVulkanTexture(const SVulkanContext& context, IVulkanUploadContext& upload,
 			const core::dimension2d<u32>& size, ECOLOR_FORMAT format, bool renderTarget,
 			const io::path& name, u32 arrayLayers, bool storage, u32 sampleCount)
+			: CVulkanTexture(context, upload, size, format, renderTarget, name, arrayLayers, storage,
+				sampleCount, ETT_2D)
+		{
+		}
+
+		CVulkanTexture::CVulkanTexture(const SVulkanContext& context, IVulkanUploadContext& upload,
+			const core::dimension2d<u32>& size, ECOLOR_FORMAT format, bool renderTarget,
+			const io::path& name, u32 arrayLayers, bool storage, u32 sampleCount, E_TEXTURE_TYPE type)
 			: ITexture(name), Context(context), Upload(upload)
 		{
 			DriverType = EDT_VULKAN;
 			LayerCount = arrayLayers ? arrayLayers : 1;
 			TextureType = (LayerCount > 1) ? ETT_2D_ARRAY : ETT_2D;
+			if (type == ETT_CUBE && LayerCount == 6)
+				TextureType = ETT_CUBE;
+			else if (type == ETT_CUBE_ARRAY && LayerCount % 6 == 0)
+				TextureType = ETT_CUBE_ARRAY;
+			else if (type == ETT_CUBE || type == ETT_CUBE_ARRAY)
+				os::Printer::log("CVulkanTexture: a cube needs a multiple of 6 layers, falling back to ETT_2D_ARRAY",
+					name, ELL_WARNING);
 			Source = ETS_UNKNOWN;
 
 			OriginalSize = Size = size;
@@ -205,12 +219,15 @@ namespace irr
 			Format = getVulkanFormat(ColorFormat);
 			if (Format == VK_FORMAT_UNDEFINED)
 				return;
+			// D3D11 keeps colour targets R8G8B8A8 and plain textures B8G8R8A8; lock() bytes and shader channels follow.
+			if (renderTarget && ColorFormat == ECF_A8R8G8B8)
+				Format = VK_FORMAT_R8G8B8A8_UNORM;
 
 			IsDepthStencil = isDepthFormat(Format);
 			IsRenderTarget = renderTarget;
 			HasAlpha = (ColorFormat == ECF_A8R8G8B8 || ColorFormat == ECF_A16B16G16R16F ||
 				ColorFormat == ECF_A32B32G32R32F);
-			Pitch = size.Width * (IImage::getBitsPerPixelFromFormat(ColorFormat) / 8);
+			Pitch = size.Width * getBytesPerPixel();
 
 			// A depth format can never be a color attachment, and only the combined
 			// formats carry a stencil aspect.
@@ -698,8 +715,8 @@ namespace irr
 
 			if (expandR8G8B8)
 			{
-				// 24 -> 32 bit widening, alpha forced opaque. Byte order is preserved, so
-				// the R8G8B8A8 image ends up with the same channel order as the source.
+				// 24 -> 32 bit widening, alpha forced opaque. The source is R,G,B in memory; D3D11
+				// stores the promoted texture B,G,R,A (an A8R8G8B8 texel), so the bytes are reversed.
 				const u8* source = static_cast<const u8*>(data);
 				u8* dest = static_cast<u8*>(mapped);
 				for (u32 y = 0; y < Size.Height; ++y)
@@ -707,9 +724,9 @@ namespace irr
 					const u8* sourceRow = source + static_cast<size_t>(y) * sourcePitchBytes;
 					for (u32 x = 0; x < Size.Width; ++x)
 					{
-						*dest++ = sourceRow[x * 3 + 0];
-						*dest++ = sourceRow[x * 3 + 1];
 						*dest++ = sourceRow[x * 3 + 2];
+						*dest++ = sourceRow[x * 3 + 1];
+						*dest++ = sourceRow[x * 3 + 0];
 						*dest++ = 0xff;
 					}
 				}
@@ -974,7 +991,14 @@ namespace irr
 		{
 			if (IImage::isCompressedFormat(ColorFormat))
 				return 0;
-			return IImage::getBitsPerPixelFromFormat(ColorFormat) / 8;
+			// IImage reports 0 bits for these three.
+			switch (ColorFormat)
+			{
+			case ECF_R8S:           return 1;
+			case ECF_A8R8G8B8S:     return 4;
+			case ECF_B32G32R32F:    return 12;
+			default:                return IImage::getBitsPerPixelFromFormat(ColorFormat) / 8;
+			}
 		}
 
 		void CVulkanTexture::destroyStagingBuffer()
@@ -996,18 +1020,22 @@ namespace irr
 					getName().getPath(), ELL_ERROR);
 				return nullptr;
 			}
-			if (mipmapLevel >= MipLevelCount)
+			// Read as CD3D12Texture::lock() reads it, a subresource index (mip + layer * mips), so a layer is reachable.
+			const u32 mipCount = MipLevelCount ? MipLevelCount : 1;
+			const u32 layer = mipmapLevel / mipCount;
+			mipmapLevel %= mipCount;
+			if (layer >= LayerCount)
 			{
 				os::Printer::log("CVulkanTexture::lock: mipmapLevel out of range", ELL_WARNING);
 				return nullptr;
 			}
 
-			// A block-compressed level has no linear CPU layout to hand out, and the
-			// engine's pixel helpers cannot address it either.
+			// Block-compressed levels hand out raw 4x4 blocks, one pitch per block row, as CD3D11Texture does.
+			const bool compressed = IImage::isCompressedFormat(ColorFormat);
 			const u32 bytesPerPixel = getBytesPerPixel();
-			if (!bytesPerPixel)
+			if (!compressed && !bytesPerPixel)
 			{
-				os::Printer::log("CVulkanTexture::lock: compressed format cannot be locked", ELL_WARNING);
+				os::Printer::log("CVulkanTexture::lock: format has no CPU layout", ELL_WARNING);
 				return nullptr;
 			}
 
@@ -1017,8 +1045,10 @@ namespace irr
 			u32 levelWidth = 0;
 			u32 levelHeight = 0;
 			getMipDimension(Size, mipmapLevel, levelWidth, levelHeight);
-			const VkDeviceSize rowPitch = static_cast<VkDeviceSize>(levelWidth) * bytesPerPixel;
-			StagingSize = rowPitch * levelHeight;
+			const VkDeviceSize rowPitch = compressed ?
+				static_cast<VkDeviceSize>((levelWidth + 3) / 4) * IImage::getBlockBytes(ColorFormat) :
+				static_cast<VkDeviceSize>(levelWidth) * bytesPerPixel;
+			StagingSize = rowPitch * (compressed ? (levelHeight + 3) / 4 : levelHeight);
 
 			// TRANSFER_DST as well as SRC: the same buffer receives the readback and
 			// feeds unlock()'s upload, unlike a D3D12 readback heap.
@@ -1030,11 +1060,14 @@ namespace irr
 
 			LastLockMode = mode;
 			LastLockMipLevel = mipmapLevel;
+			LastLockLayer = layer;
 			// Pitch has to describe the level actually handed out, not level 0.
 			Pitch = static_cast<u32>(rowPitch);
 
 			if (mode != ETLM_WRITE_ONLY)
 			{
+				// The draws that produced this image may still sit in the open frame's command buffer.
+				Upload.flushOpenFrame();
 				VkCommandBuffer commandBuffer = Upload.beginUpload();
 				if (commandBuffer == VK_NULL_HANDLE)
 				{
@@ -1048,6 +1081,7 @@ namespace irr
 				VkBufferImageCopy region = {};
 				region.imageSubresource.aspectMask = Aspect;
 				region.imageSubresource.mipLevel = mipmapLevel;
+				region.imageSubresource.baseArrayLayer = layer;
 				region.imageSubresource.layerCount = 1;
 				region.imageExtent.width = levelWidth;
 				region.imageExtent.height = levelHeight;
@@ -1093,6 +1127,7 @@ namespace irr
 					VkBufferImageCopy region = {};
 					region.imageSubresource.aspectMask = Aspect;
 					region.imageSubresource.mipLevel = LastLockMipLevel;
+					region.imageSubresource.baseArrayLayer = LastLockLayer;
 					region.imageSubresource.layerCount = 1;
 					region.imageExtent.width = levelWidth;
 					region.imageExtent.height = levelHeight;

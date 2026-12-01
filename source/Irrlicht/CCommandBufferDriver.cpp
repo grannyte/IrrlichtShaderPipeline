@@ -155,6 +155,11 @@ ITexture* CCommandBufferDriver::addTexture(const io::path& name, IImage* image, 
 	return Driver->addTexture(name, image, mipmapData);
 }
 
+ITexture* CCommandBufferDriver::addTextureArray(const core::array<IImage*>& images, E_TEXTURE_TYPE type, const io::path& name)
+{
+	return Driver->addTextureArray(images, type, name);
+}
+
 ITexture* CCommandBufferDriver::addRenderTargetTexture(const core::dimension2d<u32>& size, const io::path& name, const ECOLOR_FORMAT format)
 {
 	return Driver->addRenderTargetTexture(size, name, format);
@@ -1054,11 +1059,11 @@ void CCommandBufferDriver::bindComputeBuffer(u32 slot, scene::IComputeBuffer* bu
 		});
 }
 
-void CCommandBufferDriver::bindComputeTexture(u32 slot, ITexture* texture, bool asUAV)
+void CCommandBufferDriver::bindComputeTexture(u32 slot, ITexture* texture, bool asUAV, u32 mipSlice)
 {
 	std::lock_guard<std::mutex> lock(QueueMutex);
-	deferedcalls.push([slot, texture, asUAV](IVideoDriver* driver) {
-		driver->bindComputeTexture(slot, texture, asUAV);
+	deferedcalls.push([slot, texture, asUAV, mipSlice](IVideoDriver* driver) {
+		driver->bindComputeTexture(slot, texture, asUAV, mipSlice);
 		});
 }
 

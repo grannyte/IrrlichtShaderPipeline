@@ -94,6 +94,7 @@ namespace irr
 			virtual void renameTexture(ITexture* texture, const io::path& newName) override;
 			virtual ITexture* addTexture(const core::dimension2d<u32>& size, const io::path& name, ECOLOR_FORMAT format = ECF_A8R8G8B8) override;
 			virtual ITexture* addTexture(const io::path& name, IImage* image, void* mipmapData = 0) override;
+			virtual ITexture* addTextureArray(const core::array<IImage*>& images, E_TEXTURE_TYPE type, const io::path& name) override;
 			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size, const io::path& name = "rt", const ECOLOR_FORMAT format = ECF_UNKNOWN) override;
 			virtual void removeTexture(ITexture* texture) override;
 			virtual void removeAllTextures() override;
@@ -414,7 +415,7 @@ namespace irr
 
 			void bindComputeBuffer(u32 slot, scene::IComputeBuffer* buffer, E_HARDWARE_BUFFER_TYPE binding) override;
 
-			void bindComputeTexture(u32 slot, ITexture* texture, bool asUAV) override;
+			void bindComputeTexture(u32 slot, ITexture* texture, bool asUAV, u32 mipSlice = 0) override;
 
 			void dispatchComputeShaderBound(const core::vector3d<u32>& groupCount) override;
 

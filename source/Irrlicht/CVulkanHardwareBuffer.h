@@ -78,6 +78,8 @@ namespace irr
 			void setStreamOutputCaptured(bool captured) { StreamOutputCaptured = captured; }
 
 			VkBuffer getBuffer() const { return Buffer; }
+			//! Byte offset of the live content inside getBuffer(): 0 except for a renaming dynamic buffer.
+			VkDeviceSize getOffset() const { return RegionOffset; }
 			VkDeviceMemory getMemory() const { return Memory; }
 			u32 getSize() const { return Size; }
 			E_HARDWARE_BUFFER_ACCESS getAccess() const { return Access; }
@@ -110,6 +112,14 @@ namespace irr
 			VkDeviceMemory Memory = VK_NULL_HANDLE;
 			void* MappedData = 0;
 			bool DeviceLocal = false;
+
+			//! Dynamic vertex/index buffers rename on update() like D3D11 WRITE_DISCARD: each call takes a
+			//! fresh region of the mapped arena, and a full arena is retired to the frame's list.
+			bool Renames = false;
+			VkDeviceSize ArenaCapacity = 0;
+			VkDeviceSize ArenaNext = 0;
+			VkDeviceSize RegionOffset = 0;
+			bool renameOnUpdate(u32 size, const void* data);
 
 			//! Scratch for lock()/unlock() on the device-local path, rebuilt on each lock.
 			VkBuffer StagingBuffer = VK_NULL_HANDLE;

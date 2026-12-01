@@ -55,6 +55,11 @@ namespace irr
 		//! buffer n'est pas un .dds valide ou si la creation de la ressource echoue.
 		bool CreateDDSTextureFromMemory12(CD3D12Driver* driver, const unsigned char* ddsData,
 			size_t ddsDataSize, SDDSTexture12Result& outResult);
+
+		//! One 2D array, slice i from .dds file i (plain 2D, same size, format and mip count).
+		//! Uploaded in batches through one reused upload buffer.
+		bool CreateDDSTextureArrayFromMemory12(CD3D12Driver* driver, unsigned int count, const unsigned char* const* ddsData,
+			const size_t* ddsDataSize, SDDSTexture12Result& outResult);
 	}
 }
 

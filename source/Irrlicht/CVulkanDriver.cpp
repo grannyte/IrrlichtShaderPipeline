@@ -195,6 +195,7 @@ namespace irr
 				case scene::EPT_TRIANGLE_STRIP:	return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
 				case scene::EPT_TRIANGLES:		return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 				case scene::EPT_TRIANGLE_FAN:	return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+				case scene::EPT_CONTROL_POINT:	return VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
 				default:						return VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
 				}
 			}
@@ -525,6 +526,12 @@ namespace irr
 			if (!createBuiltInMaterialRenderers())
 				return false;
 
+			// Every game material is HLSL: a missing or SPIR-V-less dxcompiler.dll is said once, at start-up.
+			core::stringc dxcError;
+			if (!CVulkanShaderCompiler::probeHlsl(dxcError))
+				os::Printer::log("CVulkanDriver: HLSL materials will not work, DXC cannot compile HLSL to SPIR-V",
+					dxcError.c_str(), ELL_ERROR);
+
 			VendorInfo = "Vulkan (native) - ";
 			VendorInfo += Context.DeviceProperties.deviceName;
 
@@ -625,6 +632,8 @@ namespace irr
 
 			// A renderer this driver did not build leaves a null hole in both tables: still reachable
 			// through getMaterialRenderer(), but bindDrawState() can get no shader modules out of it.
+			// Same lock as MaterialRenderers, as on D3D12: ShaderManager registers from several threads.
+			std::lock_guard<std::shared_mutex> lock(shaderArrayLock);
 			NativeRenderers.resize(MaterialRenderers.size(), nullptr);
 			UserRenderers.resize(MaterialRenderers.size(), nullptr);
 			ComputeRenderers.resize(MaterialRenderers.size(), nullptr);
@@ -640,6 +649,7 @@ namespace irr
 		// was created.
 		CVulkanComputeMaterial* CVulkanDriver::getComputeMaterial(s32 index) const
 		{
+			std::shared_lock<std::shared_mutex> lock(ResourceOwner->shaderArrayLock);
 			const std::vector<CVulkanComputeMaterial*>& table = ResourceOwner->ComputeRenderers;
 			if (index < 0 || static_cast<size_t>(index) >= table.size())
 				return nullptr;
@@ -648,6 +658,7 @@ namespace irr
 
 		CVulkanMaterialRenderer* CVulkanDriver::getNativeRenderer(s32 index) const
 		{
+			std::shared_lock<std::shared_mutex> lock(ResourceOwner->shaderArrayLock);
 			const std::vector<CVulkanMaterialRenderer*>& table = ResourceOwner->NativeRenderers;
 			if (index < 0 || static_cast<size_t>(index) >= table.size())
 				return nullptr;
@@ -656,9 +667,19 @@ namespace irr
 
 		CVulkanUserMaterial* CVulkanDriver::getUserMaterial(s32 index) const
 		{
+			std::shared_lock<std::shared_mutex> lock(ResourceOwner->shaderArrayLock);
 			const std::vector<CVulkanUserMaterial*>& table = ResourceOwner->UserRenderers;
 			if (index < 0 || static_cast<size_t>(index) >= table.size())
 				return nullptr;
+			return table[index];
+		}
+
+		CVulkanDriver::SVulkanUserLayout CVulkanDriver::getUserLayout(s32 index) const
+		{
+			std::shared_lock<std::shared_mutex> lock(ResourceOwner->shaderArrayLock);
+			const std::vector<SVulkanUserLayout>& table = ResourceOwner->UserLayouts;
+			if (index < 0 || static_cast<size_t>(index) >= table.size())
+				return SVulkanUserLayout();
 			return table[index];
 		}
 
@@ -1208,6 +1229,7 @@ namespace irr
 					vk::DestroyImageView(Context.Device, SwapchainImageViews[i], nullptr);
 			SwapchainImageViews.clear();
 			SwapchainImages.clear();
+			HasPresentedImage = false;
 
 			if (Swapchain)
 				vk::DestroySwapchainKHR(Context.Device, Swapchain, nullptr);
@@ -1218,7 +1240,14 @@ namespace irr
 		{
 			vk::DeviceWaitIdle(Context.Device);
 			destroySwapchain();
-			return createSwapchain(size);
+			if (!createSwapchain(size))
+				return false;
+			// The surface's currentExtent wins over size; keep getScreenSize() on what was built.
+			const core::dimension2d<u32> built(SwapchainExtent.width, SwapchainExtent.height);
+			CNullDriver::OnResize(built);
+			if (!RenderTargetActive)
+				CurrentRenderTargetSize = built;
+			return true;
 		}
 
 		bool CVulkanDriver::createFrameContexts()
@@ -1321,16 +1350,23 @@ namespace irr
 			// Plain UNIFORM_BUFFER, not the _DYNAMIC flavour: getVulkanDriverUniformBindings()
 			// declares set 4 with that type, and a pool has to carry the types its sets ask for.
 			// One draw takes one set of each kind, hence the two multipliers.
-			VkDescriptorPoolSize sizes[2] = {};
+			// HLSL user materials add separate images and samplers, t# and s# each a binding of its own.
+			VkDescriptorPoolSize sizes[5] = {};
 			sizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
 			sizes[0].descriptorCount = kDescriptorSetsPerFrame * EVDU_COUNT;
 			sizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 			sizes[1].descriptorCount = kDescriptorSetsPerFrame * VulkanMaterialTextureBindingCount;
+			sizes[2].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+			sizes[2].descriptorCount = kDescriptorSetsPerFrame * 4;
+			sizes[3].type = VK_DESCRIPTOR_TYPE_SAMPLER;
+			sizes[3].descriptorCount = kDescriptorSetsPerFrame * 4;
+			sizes[4].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+			sizes[4].descriptorCount = kDescriptorSetsPerFrame / 8;
 
 			VkDescriptorPoolCreateInfo dpInfo = {};
 			dpInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
 			dpInfo.maxSets = kDescriptorSetsPerFrame;
-			dpInfo.poolSizeCount = 2;
+			dpInfo.poolSizeCount = 5;
 			dpInfo.pPoolSizes = sizes;
 
 			VkDescriptorPool pool = VK_NULL_HANDLE;
@@ -1424,9 +1460,13 @@ namespace irr
 			// OUT_OF_POOL_MEMORY is spent for this frame but still valid, so it is simply skipped.
 			for (;;)
 			{
-				if (frame.CurrentDescriptorPool >= frame.DescriptorPools.size() &&
-					!addDescriptorPool(frame))
-					return VK_NULL_HANDLE;
+				bool freshPool = false;
+				if (frame.CurrentDescriptorPool >= frame.DescriptorPools.size())
+				{
+					if (!addDescriptorPool(frame))
+						return VK_NULL_HANDLE;
+					freshPool = true;
+				}
 
 				info.descriptorPool = frame.DescriptorPools[frame.CurrentDescriptorPool];
 
@@ -1434,7 +1474,8 @@ namespace irr
 				const VkResult result = vk::AllocateDescriptorSets(Context.Device, &info, &set);
 				if (result == VK_SUCCESS)
 					return set;
-				if (result != VK_ERROR_OUT_OF_POOL_MEMORY && result != VK_ERROR_FRAGMENTED_POOL)
+				// An empty pool that cannot hold the set never will: stop instead of adding pools forever.
+				if ((result != VK_ERROR_OUT_OF_POOL_MEMORY && result != VK_ERROR_FRAGMENTED_POOL) || freshPool)
 				{
 					vulkanFailed("CVulkanDriver: vkAllocateDescriptorSets", result);
 					return VK_NULL_HANDLE;
@@ -1447,6 +1488,10 @@ namespace irr
 			const SExposedVideoData& videoData, core::rect<s32>* sourceRect)
 		{
 			CNullDriver::beginScene(backBuffer, zBuffer, color, videoData, sourceRect);
+
+			// A recreate refused for a 0x0 (minimised) surface leaves none; retry until it has an area.
+			if (!Swapchain && !recreateSwapchain(ScreenSize))
+				return false;
 
 			SVulkanFrameContext& frame = Frames[CurrentFrameIndex];
 			vk::WaitForFences(Context.Device, 1, &frame.Fence, VK_TRUE, UINT64_MAX);
@@ -1477,13 +1522,16 @@ namespace irr
 			frame.CurrentDescriptorPool = 0;
 			frame.UniformRingNext = 0;
 			// The fence above proves the GPU is done with the sets that pointed into these.
-			for (size_t r = 0; r < frame.RetiredUniformBuffers.size(); ++r)
 			{
-				vk::DestroyBuffer(Context.Device, frame.RetiredUniformBuffers[r], nullptr);
-				vk::FreeMemory(Context.Device, frame.RetiredUniformMemory[r], nullptr);
+				std::lock_guard<std::mutex> retireLock(RetireMutex);
+				for (size_t r = 0; r < frame.RetiredUniformBuffers.size(); ++r)
+				{
+					vk::DestroyBuffer(Context.Device, frame.RetiredUniformBuffers[r], nullptr);
+					vk::FreeMemory(Context.Device, frame.RetiredUniformMemory[r], nullptr);
+				}
+				frame.RetiredUniformBuffers.clear();
+				frame.RetiredUniformMemory.clear();
 			}
-			frame.RetiredUniformBuffers.clear();
-			frame.RetiredUniformMemory.clear();
 			// true: the fence above proves the GPU is done with everything this slot recorded, so
 			// buffers a previous frame retired on growth can go now.
 			frame.Immediate->reset(true);
@@ -1511,6 +1559,7 @@ namespace irr
 				GpuTimer->beginTimer(frame.CommandBuffer, GPU_TIMER_WHOLE_FRAME, CurrentFrameIndex);
 
 			SceneOpen = true;
+			FrameImageWaited = false;
 			beginRendering(backBuffer, zBuffer, color);
 			return true;
 		}
@@ -1643,7 +1692,7 @@ namespace irr
 			VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
 			VkSubmitInfo submit = {};
 			submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-			submit.waitSemaphoreCount = 1;
+			submit.waitSemaphoreCount = FrameImageWaited ? 0 : 1;
 			submit.pWaitSemaphores = &frame.ImageAvailable;
 			submit.pWaitDstStageMask = &waitStage;
 			submit.commandBufferCount = 1;
@@ -1668,6 +1717,11 @@ namespace irr
 					return false;
 				presented = vk::QueuePresentKHR(Context.GraphicsQueue, &present);
 			}
+			if (presented == VK_SUCCESS)
+			{
+				LastPresentedImageIndex = CurrentImageIndex;
+				HasPresentedImage = true;
+			}
 			if (presented == VK_ERROR_OUT_OF_DATE_KHR || presented == VK_SUBOPTIMAL_KHR)
 				recreateSwapchain(ScreenSize);
 			else if (presented != VK_SUCCESS)
@@ -1678,6 +1732,11 @@ namespace irr
 			// waited on, one stamped with the new value is still being recorded.
 			++FrameCounter;
 			SceneOpen = false;
+			if (ResizePending)
+			{
+				ResizePending = false;
+				OnResize(PendingResize);
+			}
 			return true;
 		}
 
@@ -1732,21 +1791,84 @@ namespace irr
 				std::lock_guard<std::mutex> queueLock(ResourceOwner->QueueMutex);
 				if (!vulkanFailed("CVulkanDriver: submit upload",
 					vk::QueueSubmit(Context.GraphicsQueue, 1, &submit, VK_NULL_HANDLE)))
-					vk::QueueWaitIdle(Context.GraphicsQueue);
+					vulkanFailed("CVulkanDriver: wait for upload", vk::QueueWaitIdle(Context.GraphicsQueue));
 			}
 
 			vk::FreeCommandBuffers(Context.Device, UploadPool, 1, &commandBuffer);
 			ResourceOwner->UploadMutex.unlock();
 		}
 
+		void CVulkanDriver::flushOpenFrame()
+		{
+			if (!SceneOpen)
+				return;
+
+			SVulkanFrameContext& frame = Frames[CurrentFrameIndex];
+			const bool wasRendering = RenderingActive;
+			endRendering();
+
+			if (vulkanFailed("CVulkanDriver::flushOpenFrame: vkEndCommandBuffer", vk::EndCommandBuffer(frame.CommandBuffer)))
+				return;
+
+			// The queue sees this slice before any upload scope a readback records next, which is the point.
+			VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+			VkSubmitInfo submit = {};
+			submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+			if (!FrameImageWaited)
+			{
+				submit.waitSemaphoreCount = 1;
+				submit.pWaitSemaphores = &frame.ImageAvailable;
+				submit.pWaitDstStageMask = &waitStage;
+			}
+			submit.commandBufferCount = 1;
+			submit.pCommandBuffers = &frame.CommandBuffer;
+			{
+				std::lock_guard<std::mutex> queueLock(ResourceOwner->QueueMutex);
+				if (!vulkanFailed("CVulkanDriver::flushOpenFrame: vkQueueSubmit",
+					vk::QueueSubmit(Context.GraphicsQueue, 1, &submit, VK_NULL_HANDLE)))
+					vulkanFailed("CVulkanDriver::flushOpenFrame: vkQueueWaitIdle", vk::QueueWaitIdle(Context.GraphicsQueue));
+			}
+			FrameImageWaited = true;
+
+			// Rings, descriptor pools and the fence stay as they are; only the buffer is reopened.
+			vk::ResetCommandBuffer(frame.CommandBuffer, 0);
+			VkCommandBufferBeginInfo begin = {};
+			begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+			begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+			if (vulkanFailed("CVulkanDriver::flushOpenFrame: vkBeginCommandBuffer",
+				vk::BeginCommandBuffer(frame.CommandBuffer, &begin)))
+				return;
+
+			if (wasRendering)
+				resumeRendering();
+		}
+
+		void CVulkanDriver::retireBuffer(VkBuffer buffer, VkDeviceMemory memory)
+		{
+			CVulkanDriver& owner = *ResourceOwner;
+			std::lock_guard<std::mutex> lock(owner.RetireMutex);
+			// Between frames the last submitted slot is the one whose fence covers the buffer's last use.
+			const u32 slot = owner.SceneOpen ? owner.CurrentFrameIndex :
+				(owner.CurrentFrameIndex + FrameCount - 1) % FrameCount;
+			owner.Frames[slot].RetiredUniformBuffers.push_back(buffer);
+			owner.Frames[slot].RetiredUniformMemory.push_back(memory);
+		}
+
 		void CVulkanDriver::OnResize(const core::dimension2d<u32>& size)
 		{
-			CNullDriver::OnResize(size);
-			if (Context.Device && Swapchain)
-				recreateSwapchain(size);
-
-			CurrentRenderTargetSize = core::dimension2d<u32>(SwapchainExtent.width, SwapchainExtent.height);
-			ViewPort = core::rect<s32>(0, 0, (s32)SwapchainExtent.width, (s32)SwapchainExtent.height);
+			if (!Context.Device)
+				return;
+			// The recording frame references the acquired swapchain image and its view.
+			if (SceneOpen)
+			{
+				PendingResize = size;
+				ResizePending = true;
+				return;
+			}
+			if (Swapchain && size.Width == SwapchainExtent.width && size.Height == SwapchainExtent.height)
+				return;
+			if (recreateSwapchain(size))
+				ViewPort = core::rect<s32>(0, 0, (s32)SwapchainExtent.width, (s32)SwapchainExtent.height);
 		}
 
 		core::dimension2du CVulkanDriver::getMaxTextureSize() const
@@ -2021,7 +2143,7 @@ namespace irr
 				out.Geometry = user->getModule(EVUS_GEOMETRY);
 				out.TessControl = user->getModule(EVUS_HULL);
 				out.TessEval = user->getModule(EVUS_DOMAIN);
-				out.Layout = ResourceOwner->UserLayouts[material.MaterialType].PipelineLayout;
+				out.Layout = getUserLayout(material.MaterialType).PipelineLayout;
 				out.EntryPoints.Vertex = user->getEntryPoint(EVUS_VERTEX);
 				out.EntryPoints.Fragment = user->getEntryPoint(EVUS_FRAGMENT);
 				out.EntryPoints.Geometry = user->getEntryPoint(EVUS_GEOMETRY);
@@ -2146,16 +2268,15 @@ namespace irr
 			// No depth attachment means no depth test at all, not just a missing format.
 			const bool hasDepth = key.DepthFormat != VK_FORMAT_UNDEFINED;
 			key.DepthTestEnable = hasDepth && material.ZBuffer != ECFN_DISABLED;
-			key.DepthWriteEnable = material.ZWriteEnable && key.DepthTestEnable;
+			// Same gate as CD3D11Driver::setBasicRenderStates(); a foreign renderer counts as opaque.
+			key.DepthWriteEnable = material.ZWriteEnable && key.DepthTestEnable &&
+				(AllowZWriteOnTransparent || (!material.isTransparent() &&
+				!(renderer && renderer->isTransparent()) && !(user && user->isTransparent())));
 			key.DepthCompareOp = getVulkanCompareOp(static_cast<E_COMPARISON_FUNC>(material.ZBuffer));
 
-			// SMaterial allows both culling flags at once (nothing drawn); Vulkan's FRONT_AND_BACK
-			// says exactly that, so unlike D3D12 no approximation is needed here.
-			key.CullMode = VK_CULL_MODE_NONE;
-			if (material.BackfaceCulling)
-				key.CullMode |= VK_CULL_MODE_BACK_BIT;
-			if (material.FrontfaceCulling)
-				key.CullMode |= VK_CULL_MODE_FRONT_BIT;
+			// Both flags set: front wins, exactly as CD3D11Driver::setBasicRenderStates().
+			key.CullMode = material.FrontfaceCulling ? VK_CULL_MODE_FRONT_BIT :
+				(material.BackfaceCulling ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE);
 			key.FrontFace = VK_FRONT_FACE_CLOCKWISE; // Irrlicht winds front faces clockwise
 
 			key.PolygonMode = material.Wireframe ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
@@ -2164,6 +2285,11 @@ namespace irr
 			// vertices as points is the same approximation the D3D12 driver makes.
 			if (material.PointCloud)
 				key.Topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+
+			// A bound HS+DS pair needs a patch topology whatever the mesh declares, as D3D11's 3-point patch list.
+			if (program.TessControl != VK_NULL_HANDLE && program.TessEval != VK_NULL_HANDLE)
+				key.Topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
+			key.PatchControlPoints = 3;
 
 			// The ECP_* bits do not line up numerically with VK_COLOR_COMPONENT_*.
 			key.ColorWriteMask =
@@ -2462,11 +2588,14 @@ namespace irr
 				// Reserved up front: the write structs hold pointers into these two, so a
 				// reallocation partway through would leave the earlier writes dangling.
 				const size_t bindingCount = shader.DescriptorBindings.size();
+				size_t elementCount = 0;
+				for (size_t i = 0; i < bindingCount; ++i)
+					elementCount += shader.DescriptorBindings[i].Count;
 				std::vector<VkDescriptorBufferInfo> buffers;
 				std::vector<VkDescriptorImageInfo> images;
 				std::vector<VkWriteDescriptorSet> writes;
 				buffers.reserve(bindingCount);
-				images.reserve(bindingCount);
+				images.reserve(elementCount);
 				writes.reserve(bindingCount);
 
 				// Same reason as bindDriverUniforms(): every uniform binding in this set has to end
@@ -2551,26 +2680,42 @@ namespace irr
 						buffers.push_back(info);
 						write.pBufferInfo = &buffers.back();
 					}
-					else if (binding.Type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+					else if (binding.Type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+						binding.Type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || binding.Type == VK_DESCRIPTOR_TYPE_SAMPLER)
 					{
-						// Binding number indexes SMaterial::TextureLayer, the same convention the
-						// built-in set 0 uses; NullTexture keeps the set complete either way.
-						CVulkanTexture* texture = static_cast<CVulkanTexture*>(material.getTexture(binding.Binding));
-						if (texture && texture->getImageLayout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
-							texture = nullptr; // see bindMaterialTextures(), already warned there
-						if (!texture || texture->getImageView() == VK_NULL_HANDLE)
-							texture = NullTexture;
+						// t# and s# both name SMaterial::TextureLayer[#] in every stage, as D3D11 binds
+						// them; an array takes consecutive layers. NullTexture keeps the set complete.
+						const bool samplerOnly = binding.Type == VK_DESCRIPTOR_TYPE_SAMPLER;
+						const u32 layerBase = (samplerOnly && binding.Binding >= VulkanComputeSamplerBindingBase) ?
+							binding.Binding - VulkanComputeSamplerBindingBase : binding.Binding;
+						write.descriptorCount = binding.Count;
+						write.pImageInfo = images.data() + images.size();
+						for (u32 element = 0; element < binding.Count; ++element)
+						{
+							const u32 layer = layerBase + element;
+							CVulkanTexture* texture = (layer < MATERIAL_MAX_TEXTURES) ?
+								static_cast<CVulkanTexture*>(material.getTexture(layer)) : nullptr;
+							if (texture && texture->getImageLayout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+								texture = nullptr; // see bindMaterialTextures(), already warned there
+							if (!texture || texture->getImageView() == VK_NULL_HANDLE)
+								texture = NullTexture;
 
-						VkDescriptorImageInfo info = {};
-						info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-						info.imageView = texture->getImageView();
-						info.sampler = binding.Binding < MATERIAL_MAX_TEXTURES ?
-							Samplers.getOrCreate(Context, material.TextureLayer[binding.Binding], material.UseMipMaps) :
-							VK_NULL_HANDLE;
-						if (info.sampler == VK_NULL_HANDLE)
-							info.sampler = texture->getSampler();
-						images.push_back(info);
-						write.pImageInfo = &images.back();
+							VkDescriptorImageInfo info = {};
+							if (!samplerOnly)
+							{
+								info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+								info.imageView = texture->getImageView();
+							}
+							if (binding.Type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)
+							{
+								info.sampler = (layer < MATERIAL_MAX_TEXTURES) ?
+									Samplers.getOrCreate(Context, material.TextureLayer[layer], material.UseMipMaps) :
+									VK_NULL_HANDLE;
+								if (info.sampler == VK_NULL_HANDLE)
+									info.sampler = texture->getSampler();
+							}
+							images.push_back(info);
+						}
 					}
 					else
 					{
@@ -2615,10 +2760,29 @@ namespace irr
 				}
 				return false;
 			}
-			// An unmapped topology or a layout with no attribute would both make pipeline creation
-			// fail; refuse quietly, the caller already logged what it could not translate.
-			if (topology == VK_PRIMITIVE_TOPOLOGY_MAX_ENUM || vertexInput.empty())
+			if (topology == VK_PRIMITIVE_TOPOLOGY_MAX_ENUM)
 				return false;
+
+			// A DXC vertex stage numbers its inputs in declaration order, so its layout is matched by
+			// semantic as a D3D11 input layout is; a vertex stage reading no attribute is legitimate.
+			const SVulkanVertexInputState* input = &vertexInput;
+			SVulkanVertexInputState semanticInput;
+			const CVulkanUserMaterial* semanticUser = getUserMaterial(material.MaterialType);
+			if (semanticUser && semanticUser->SemanticVertexInputs)
+			{
+				u32 unfed = 0;
+				if (!buildVulkanVertexInputStateBySemantic(descriptor, semanticUser->VertexInputs, semanticInput, &unfed))
+					return false;
+				if (unfed && !WarnedUnfedVertexInput)
+				{
+					os::Printer::log("CVulkanDriver: a user material's vertex stage reads an input the mesh does not "
+						"provide; it reads the first attribute instead", semanticUser->Name.c_str(), ELL_WARNING);
+					WarnedUnfedVertexInput = true;
+				}
+				input = &semanticInput;
+			}
+			else if (vertexInput.empty())
+				return false; // the caller already logged what it could not translate
 
 			// Resolved once and handed to both the key and the cache: the pipeline the cache builds
 			// has to be the one the key describes.
@@ -2628,11 +2792,24 @@ namespace irr
 				return false;
 
 			const SVulkanPipelineKey key = buildPipelineKeyFromMaterial(material, program,
-				vertexInput, topology, stencil);
+				*input, topology, stencil);
+
+			// A patch list with no HS+DS pair makes pipeline creation invalid.
+			if (key.Topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST &&
+				(program.TessControl == VK_NULL_HANDLE || program.TessEval == VK_NULL_HANDLE))
+			{
+				if (!WarnedPatchWithoutTess)
+				{
+					os::Printer::log("CVulkanDriver: EPT_CONTROL_POINT needs a hull+domain shader pair -- draw ignored",
+						ELL_WARNING);
+					WarnedPatchWithoutTess = true;
+				}
+				return false;
+			}
 
 			VkPipeline pipeline = PipelineCache.getOrCreate(Context, key, program.Vertex,
-				program.Fragment, vertexInput.get(), program.Layout, program.Geometry,
-				program.TessControl, program.TessEval, 3, &program.EntryPoints);
+				program.Fragment, input->get(), program.Layout, program.Geometry,
+				program.TessControl, program.TessEval, &program.EntryPoints);
 			if (pipeline == VK_NULL_HANDLE)
 				return false;
 
@@ -2662,7 +2839,7 @@ namespace irr
 			// built-in two-texture set 0. The uploads must come after OnSetConstants() above: that
 			// is what just filled the scratch mirrors.
 			const bool bound = shader ?
-				bindUserMaterialDescriptors(*shader, material, ResourceOwner->UserLayouts[ActiveMaterialRendererIndex]) :
+				bindUserMaterialDescriptors(*shader, material, getUserLayout(ActiveMaterialRendererIndex)) :
 				bindMaterialTextures(material, program.Layout);
 
 			// Last, once nothing can fail any more: the draw site that follows ends it, and a begin
@@ -2872,6 +3049,7 @@ namespace irr
 
 				CVulkanHardwareBuffer* nativeVb = static_cast<CVulkanHardwareBuffer*>(streamHardware.get());
 				vertexBuffers[i] = nativeVb->getBuffer();
+				vertexOffsets[i] = nativeVb->getOffset();
 				if (vertexBuffers[i] == VK_NULL_HANDLE)
 					return;
 				if (captured)
@@ -2896,10 +3074,9 @@ namespace irr
 			}
 
 			// The descriptor's own layout, or the EVT_STANDARD fallback: resolved once and used both
-			// for the pipeline key and for pipeline creation, so the two cannot drift. A user material
-			// sees the vertex colour in D3D byte order, see resolveVulkanVertexInputState().
+			// for the pipeline key and for pipeline creation, so the two cannot drift.
 			SVulkanVertexInputState vertexInput;
-			resolveVulkanVertexInputState(descriptor, vertexInput, getUserMaterial(Material.MaterialType) != nullptr);
+			resolveVulkanVertexInputState(descriptor, vertexInput);
 
 			if (!bindDrawState(Material, Matrices[ETS_WORLD], Matrices[ETS_VIEW], Matrices[ETS_PROJECTION],
 				descriptor, vertexInput, topology))
@@ -2942,7 +3119,7 @@ namespace irr
 				CVulkanHardwareBuffer* nativeIb = static_cast<CVulkanHardwareBuffer*>(ibHardware.get());
 				if (nativeIb->getBuffer() == VK_NULL_HANDLE)
 					return;
-				vk::CmdBindIndexBuffer(frame.CommandBuffer, nativeIb->getBuffer(), 0,
+				vk::CmdBindIndexBuffer(frame.CommandBuffer, nativeIb->getBuffer(), nativeIb->getOffset(),
 					(ib->getType() == EIT_32BIT) ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
 				vk::CmdDrawIndexed(frame.CommandBuffer, ib->getIndexCount(), instanceCount, 0, 0, 0);
 			}
@@ -3458,7 +3635,9 @@ namespace irr
 			}
 
 			RenderTargetActive = true;
-			return activateRenderTarget(clearBackBuffer, clearZBufferFlag, color);
+			// D3D11 swaps red and blue of the clear colour for a texture target (the default target is not swapped).
+			return activateRenderTarget(clearBackBuffer, clearZBufferFlag,
+				SColor(color.getAlpha(), color.getBlue(), color.getGreen(), color.getRed()));
 		}
 
 		bool CVulkanDriver::setRenderTarget(const core::array<video::IRenderTarget>& targets,
@@ -3553,7 +3732,9 @@ namespace irr
 			// One VkRenderingInfo, one loadOp per attachment kind: the first flag decides for all.
 			const bool clearColor = clearBackBuffer.empty() ? true : clearBackBuffer[0];
 			RenderTargetActive = true;
-			return activateRenderTarget(clearColor, clearZBufferFlag, color);
+			// Swapped red/blue as in the single-target overload.
+			return activateRenderTarget(clearColor, clearZBufferFlag,
+				SColor(color.getAlpha(), color.getBlue(), color.getGreen(), color.getRed()));
 		}
 
 		IImage* CVulkanDriver::createScreenShot(video::ECOLOR_FORMAT format, video::E_RENDER_TARGET target)
@@ -3572,9 +3753,11 @@ namespace irr
 					ELL_WARNING);
 				return nullptr;
 			}
-			if (SceneOpen || SwapchainImages.empty())
+			// With a scene open (the engine keeps one open between frames) the finished frame is the last presented image.
+			const bool readLastPresented = SceneOpen;
+			if (SwapchainImages.empty() || (readLastPresented && (!HasPresentedImage || LastPresentedImageIndex == CurrentImageIndex)))
 			{
-				os::Printer::log("CVulkanDriver::createScreenShot: call this after endScene()", ELL_WARNING);
+				os::Printer::log("CVulkanDriver::createScreenShot: no finished frame to read", ELL_WARNING);
 				return nullptr;
 			}
 			if (!SwapchainCanReadBack)
@@ -3597,7 +3780,7 @@ namespace irr
 				readback, readbackMemory))
 				return nullptr;
 
-			VkImage image = SwapchainImages[CurrentImageIndex];
+			VkImage image = SwapchainImages[readLastPresented ? LastPresentedImageIndex : CurrentImageIndex];
 			VkCommandBuffer cb = beginUpload();
 			if (cb == VK_NULL_HANDLE)
 			{
@@ -3773,6 +3956,7 @@ namespace irr
 				}
 			}
 
+			material->FileSystem = FileSystem;
 			if (!material->compileFromSource(Context, lang, stages))
 			{
 				os::Printer::log("CVulkanDriver::addHighLevelShaderMaterial: the material was not "
@@ -3785,7 +3969,12 @@ namespace irr
 			// registration: without a pipeline layout the material would be selectable but
 			// undrawable, since every pipeline of its is created against that layout.
 			SVulkanUserLayout layout;
-			if (!buildUserMaterialLayout(*material, layout))
+			bool layoutBuilt = false;
+			{
+				std::lock_guard<std::mutex> lock(UserLayoutMutex);
+				layoutBuilt = buildUserMaterialLayout(*material, layout);
+			}
+			if (!layoutBuilt)
 			{
 				os::Printer::log("CVulkanDriver::addHighLevelShaderMaterial: no pipeline layout could "
 					"be built for this material", ELL_ERROR);
@@ -3819,6 +4008,7 @@ namespace irr
 			if (materialType < 0)
 				return -1;
 
+			std::lock_guard<std::shared_mutex> lock(shaderArrayLock);
 			UserLayouts[materialType] = layout;
 			return materialType;
 		}
@@ -3918,6 +4108,12 @@ namespace irr
 			fillStage(stages[EVUS_GEOMETRY], gs, geometryShaderEntryPointName);
 			fillStage(stages[EVUS_HULL], hs, hullShaderEntryPointName);
 			fillStage(stages[EVUS_DOMAIN], ds, domainShaderEntryPointName);
+			// Relative includes resolve from the file's own directory, and diagnostics name it.
+			stages[EVUS_VERTEX].FileName = vertexShaderProgramFile.c_str();
+			stages[EVUS_FRAGMENT].FileName = pixelShaderProgramFile.c_str();
+			stages[EVUS_GEOMETRY].FileName = geometryShaderProgramFileName.c_str();
+			stages[EVUS_HULL].FileName = hullShaderProgram.c_str();
+			stages[EVUS_DOMAIN].FileName = domainShaderProgram.c_str();
 
 			return registerUserShaderMaterial(stages, shadingLang, callback, baseMaterial, userData, vertexTypeOut);
 		}
@@ -4749,7 +4945,7 @@ namespace irr
 			target.Texture = nullptr;
 		}
 
-		void CVulkanDriver::bindComputeTexture(u32 slot, ITexture* texture, bool asUAV)
+		void CVulkanDriver::bindComputeTexture(u32 slot, ITexture* texture, bool asUAV, u32 mipSlice)
 		{
 			const u32 maxSlot = asUAV ? (u32)EMCS_MAX_COMPUTE_UAV_SLOTS : (u32)EMCS_MAX_COMPUTE_SRV_SLOTS;
 			if (slot >= maxSlot)
@@ -5116,7 +5312,9 @@ namespace irr
 				if (!streamHardware)
 					return;
 
-				vertexBuffers[i] = static_cast<CVulkanHardwareBuffer*>(streamHardware.get())->getBuffer();
+				CVulkanHardwareBuffer* nativeStream = static_cast<CVulkanHardwareBuffer*>(streamHardware.get());
+				vertexBuffers[i] = nativeStream->getBuffer();
+				vertexOffsets[i] = nativeStream->getOffset();
 				if (vertexBuffers[i] == VK_NULL_HANDLE)
 					return;
 			}
@@ -5137,14 +5335,14 @@ namespace irr
 
 			const VkPrimitiveTopology topology = mapPrimitiveType(mb->getPrimitiveType());
 			SVulkanVertexInputState vertexInput;
-			resolveVulkanVertexInputState(descriptor, vertexInput, getUserMaterial(Material.MaterialType) != nullptr);
+			resolveVulkanVertexInputState(descriptor, vertexInput);
 			if (!bindDrawState(Material, Matrices[ETS_WORLD], Matrices[ETS_VIEW], Matrices[ETS_PROJECTION],
 				descriptor, vertexInput, topology))
 				return;
 
 			SVulkanFrameContext& frame = Frames[CurrentFrameIndex];
 			vk::CmdBindVertexBuffers(frame.CommandBuffer, 0, vbCount, vertexBuffers, vertexOffsets);
-			vk::CmdBindIndexBuffer(frame.CommandBuffer, nativeIb->getBuffer(), 0,
+			vk::CmdBindIndexBuffer(frame.CommandBuffer, nativeIb->getBuffer(), nativeIb->getOffset(),
 				(ib->getType() == EIT_32BIT) ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
 			// The five D3D arguments (IndexCountPerInstance, InstanceCount, StartIndexLocation,
 			// BaseVertexLocation, StartInstanceLocation) are VkDrawIndexedIndirectCommand in order.
@@ -5321,7 +5519,6 @@ namespace irr
 			const io::path& name, const ECOLOR_FORMAT format, u32 sampleCount, u32 sampleQuality,
 			u32 arraySlices, E_TEXTURE_TYPE type)
 		{
-			// type (ETT_CUBE/ETT_CUBE_ARRAY) is not yet honoured on this backend -- always ETT_2D(_ARRAY).
 			const ECOLOR_FORMAT actual = (format == ECF_UNKNOWN) ? ECF_A8R8G8B8 : format;
 
 			// The same two rules as CD3D12Driver::addRenderTargetTexture(): an array is never
@@ -5342,7 +5539,7 @@ namespace irr
 			}
 
 			CVulkanTexture* texture = new CVulkanTexture(Context, *this, size, actual, true, name,
-				arraySlices ? arraySlices : 1, false, samples);
+				arraySlices ? arraySlices : 1, false, samples, type);
 			if (!texture->hasDeviceResource())
 			{
 				os::Printer::log("CVulkanDriver::addRenderTargetTexture: image creation failed", name, ELL_ERROR);

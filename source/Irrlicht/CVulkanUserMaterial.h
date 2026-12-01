@@ -32,6 +32,8 @@
 #include "irrString.h"
 #include "CVulkanHelpers.h"
 #include "CVulkanPipelineCache.h" // SVulkanPipelineKey::EBlendMode, MaxUserDescriptorSets
+#include "CVulkanShaderCompiler.h"
+#include "CVulkanVertexDescriptor.h"
 
 namespace irr
 {
@@ -56,6 +58,7 @@ namespace irr
 			const c8* Source = nullptr;
 			u32 SourceLength = 0;   //!< In BYTES; 0 means "null-terminated, measure it".
 			const c8* EntryPoint = nullptr; //!< 0 or "" is read as "main", as the compiler does.
+			const c8* FileName = nullptr; //!< File the source came from: diagnostics and relative includes.
 		};
 
 		//! A reflected member of a uniform block: the same Name -> {block, offset, size} table
@@ -148,6 +151,14 @@ namespace irr
 			//! draws capture into the bound stream-output buffer and rasterize nothing.
 			bool StreamOutput = false;
 
+			//! Where HLSL #includes are opened; set before compileFromSource(), 0 falls back to fopen().
+			io::IFileSystem* FileSystem = nullptr;
+
+			//! The vertex stage's inputs by D3D semantic, valid when SemanticVertexInputs is set: a
+			//! DXC module numbers its inputs in declaration order, so attributes are matched by name.
+			std::vector<SVulkanVertexSemanticInput> VertexInputs;
+			bool SemanticVertexInputs = false;
+
 			CVulkanUserMaterial() = default;
 			virtual ~CVulkanUserMaterial();
 
@@ -234,6 +245,12 @@ namespace irr
 
 			//! Captured by compileFromSource() so the destructor needs no context.
 			VkDevice Device = VK_NULL_HANDLE;
+
+			//! Decided once per material by compileFromSource(), read by compileStage().
+			E_VULKAN_USER_STAGE LastPreRasterStage = EVUS_VERTEX;
+			bool PreferFlowControl = false;
+			bool IeeeStrict = false;
+			bool HlslSource = false;
 		};
 
 	} // end namespace video

@@ -79,6 +79,7 @@ namespace irr
 			virtual ITexture* addTexture(const core::dimension2d<u32>& size, const io::path& name,
 				ECOLOR_FORMAT format = ECF_A8R8G8B8) _IRR_OVERRIDE_ { return ImmediateDriver->addTexture(size, name, format); }
 			virtual ITexture* addTexture(const io::path& name, IImage* image, void* mipmapData = 0) _IRR_OVERRIDE_ { return ImmediateDriver->addTexture(name, image, mipmapData); }
+			virtual ITexture* addTextureArray(const core::array<IImage*>& images, E_TEXTURE_TYPE type, const io::path& name) _IRR_OVERRIDE_ { return ImmediateDriver->addTextureArray(images, type, name); }
 			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
 				const io::path& name = "rt", const ECOLOR_FORMAT format = ECF_UNKNOWN) _IRR_OVERRIDE_
 			{
@@ -89,6 +90,13 @@ namespace irr
 				u32 sampleCount, u32 sampleQuality, u32 arraySlices, E_TEXTURE_TYPE type = ETT_2D) _IRR_OVERRIDE_
 			{
 				return ImmediateDriver->addRenderTargetTexture(size, name, format, sampleCount, sampleQuality, arraySlices, type);
+			}
+			//! Through IVideoDriver: CVulkanDriver does not override this overload, so its own scope hides it.
+			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
+				const io::path& name, const ECOLOR_FORMAT format,
+				u32 sampleCount, u32 sampleQuality, u32 arraySlices, E_TEXTURE_TYPE type, u32 mipLevels) _IRR_OVERRIDE_
+			{
+				return static_cast<IVideoDriver*>(ImmediateDriver)->addRenderTargetTexture(size, name, format, sampleCount, sampleQuality, arraySlices, type, mipLevels);
 			}
 			virtual ITexture* addUAVTexture(const core::dimension2d<u32>& size, const io::path& name,
 				const ECOLOR_FORMAT format = ECF_UNKNOWN) _IRR_OVERRIDE_

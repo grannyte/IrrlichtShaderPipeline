@@ -700,6 +700,43 @@ namespace irr
 			return t;
 		}
 
+		//! Creates an array, cube or volume texture from loaded IImages.
+		ITexture* CNullDriver::addTextureArray(const core::array<IImage*>& images, E_TEXTURE_TYPE type, const io::path& name)
+		{
+			if (0 == name.size() || images.size() == 0)
+				return 0;
+			if ((type == ETT_CUBE && images.size() != 6) || (type == ETT_CUBE_ARRAY && images.size() % 6 != 0))
+			{
+				os::Printer::log("Cube textures need 6 images per cube", name, ELL_ERROR);
+				return 0;
+			}
+
+			for (u32 i = 0; i < images.size(); ++i)
+			{
+				if (!images[i])
+				{
+					os::Printer::log("Texture array slice has no image", core::stringc(i), ELL_ERROR);
+					return 0;
+				}
+				if (images[i]->getDimension() != images[0]->getDimension() ||
+					images[i]->getColorFormat() != images[0]->getColorFormat() ||
+					images[i]->isCompressed() != images[0]->isCompressed())
+				{
+					os::Printer::log("Array textures must share size and format, slice", core::stringc(i), ELL_ERROR);
+					return 0;
+				}
+			}
+
+			ITexture* t = createDeviceDependentTexture(images, type, name);
+			if (t)
+			{
+				addTexture(t);
+				t->drop();
+				os::Printer::log("Loaded texture array from images, levels", core::stringc(images.size()));
+			}
+			return t;
+		}
+
 		//! creates a Texture
 		ITexture* CNullDriver::addTexture(const core::dimension2d<u32>& size,
 			const io::path& name, ECOLOR_FORMAT format)
@@ -736,6 +773,30 @@ namespace irr
 		ITexture* CNullDriver::createDeviceDependentTexture(const core::array<ITexture*>& surfaces, const E_TEXTURE_TYPE Type, const io::path& name, void* mipmapData)
 		{
 			return new SDummyTexture(name);
+		}
+
+		//! returns a device dependent texture array from images, through one texture per slice
+		ITexture* CNullDriver::createDeviceDependentTexture(const core::array<IImage*>& images, const E_TEXTURE_TYPE Type, const io::path& name)
+		{
+			core::array<ITexture*> slices;
+			slices.reallocate(images.size());
+			ITexture* tex = 0;
+			bool failed = false;
+			for (u32 i = 0; i < images.size() && !failed; ++i)
+			{
+				io::path sliceName = name;
+				sliceName += "#";
+				sliceName += core::stringc(i);
+				ITexture* slice = createDeviceDependentTexture(images[i], sliceName);
+				failed = !slice;
+				if (slice)
+					slices.push_back(slice);
+			}
+			if (!failed)
+				tex = createDeviceDependentTexture(slices, Type, name);
+			for (u32 i = 0; i < slices.size(); ++i)
+				slices[i]->drop();
+			return tex;
 		}
 
 		//! sets a render target

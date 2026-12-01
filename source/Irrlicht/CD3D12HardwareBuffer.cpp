@@ -5,11 +5,74 @@
 #include "CD3D12HardwareBuffer.h"
 #ifdef _IRR_COMPILE_WITH_DIRECT3D_12_
 #include "CD3D12Driver.h"
+#include "CDriverProfile.h"
 
 namespace irr
 {
 	namespace video
 	{
+		namespace
+		{
+			// Meets every vertex/index view and buffer copy offset rule.
+			const UINT64 VersionAlignment = 256;
+			// Upload blocks are committed resources, 64 KB granular anyway.
+			const UINT64 BlockGranularity = 64 * 1024;
+
+			UINT64 alignUp(UINT64 value, UINT64 alignment)
+			{
+				return (value + alignment - 1) & ~(alignment - 1);
+			}
+
+			// GetCompletedValue() per fence at most once per pass.
+			struct SCompletedFences
+			{
+				explicit SCompletedFences(const CD3D12Driver* owner) : Owner(owner) {}
+
+				UINT64 recorder(UINT slot)
+				{
+					if (!Read[slot])
+					{
+						Value[slot] = Owner->getRecorderFenceCompleted(slot);
+						Read[slot] = true;
+					}
+					return Value[slot];
+				}
+
+				UINT64 upload()
+				{
+					if (!UploadRead)
+					{
+						Upload = Owner->getUploadFenceCompleted();
+						UploadRead = true;
+					}
+					return Upload;
+				}
+
+				const CD3D12Driver* Owner;
+				UINT64 Value[MaxRecorderSlots] = {};
+				bool Read[MaxRecorderSlots] = {};
+				UINT64 Upload = 0;
+				bool UploadRead = false;
+			};
+
+			bool stampsComplete(const UINT64 (&stamps)[MaxRecorderSlots], SCompletedFences& fences)
+			{
+				for (UINT slot = 0; slot < MaxRecorderSlots; ++slot)
+				{
+					if (stamps[slot] && fences.recorder(slot) < stamps[slot])
+						return false;
+				}
+				return true;
+			}
+
+			// Each recorder writes only its own slot, so draws on different threads never share a word.
+			void stamp(UINT64 (&stamps)[MaxRecorderSlots], UINT slot, UINT64 value)
+			{
+				if (slot < MaxRecorderSlots && stamps[slot] < value)
+					stamps[slot] = value;
+			}
+		}
+
 		CD3D12HardwareBuffer::CD3D12HardwareBuffer(CD3D12Driver* driver, E_HARDWARE_BUFFER_TYPE type,
 			scene::E_HARDWARE_MAPPING mapping, u32 size, u32 flags, u32 stride, const void* initialData)
 			: IHardwareBuffer(mapping, flags, size, type, EDT_DIRECT3D12), Driver(driver), Stride(stride)
@@ -37,11 +100,7 @@ namespace irr
 				EDT_DIRECT3D12),
 			Driver(driver), Stride(vertexBuffer->getVertexSize())
 		{
-			// A scene::EBT_STREAM buffer (stream-output target) must always live on the default
-			// heap (GPU-local, transitionable to D3D12_RESOURCE_STATE_STREAM_OUT, see
-			// CD3D12Driver::setStreamOutputBuffer()) regardless of its mapping hint -- the
-			// persistent upload-heap path (createDynamicResources()) stays fixed in GENERIC_READ
-			// for its whole life and can never serve as a GPU write target.
+			// A stream-output target must reach D3D12_RESOURCE_STATE_STREAM_OUT, which an upload heap never can.
 			IsDefaultHeapPath = (Mapping == scene::EHM_STATIC) || (Type == EHBT_STREAM_OUTPUT);
 			if (IsDefaultHeapPath)
 				createStaticOrComputeResource(vertexBuffer->getVertices(), false, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
@@ -67,25 +126,19 @@ namespace irr
 				computeBuffer->getBufferSize(), EHBT_COMPUTE, EDT_DIRECT3D12),
 			Driver(driver), Stride(computeBuffer->getStructureStride())
 		{
-			// Always default-heap regardless of the mapping hint -- see the .h file header
-			// comment: a compute buffer must be able to carry UNORDERED_ACCESS, which a
-			// persistent mapped upload heap cannot.
+			// Default heap whatever the hint: a compute buffer must be able to carry UNORDERED_ACCESS.
 			IsDefaultHeapPath = true;
 			createStaticOrComputeResource(computeBuffer->getBufferPointer(), true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 			createComputeViews();
 		}
 
-		// Same lifetime rule as ~CD3D12Texture: a vertex/index/compute buffer is just as likely
-		// to still be referenced by an in-flight command list (in fact the common case -- it is
-		// bound on every draw). Releasing it here would trigger
-		// OBJECT_DELETED_WHILE_STILL_IN_USE and eventually device removal, so it's queued on the
-		// driver's fenced retirement queue instead.
+		// Everything goes through the fenced retirement queue: an in-flight list may still read it.
 		CD3D12HardwareBuffer::~CD3D12HardwareBuffer()
 		{
-			for (size_t i = 0; i < Resources.size(); ++i)
+			for (SVersionBlock& block : Blocks)
 			{
-				if (Resources[i] && i < MappedData.size() && MappedData[i])
-					Resources[i]->Unmap(0, nullptr); // no precise "written range": upload heap, coherent by construction
+				if (block.Resource)
+					block.Resource->Unmap(0, nullptr);
 			}
 
 			if (!Driver)
@@ -98,6 +151,9 @@ namespace irr
 
 			for (size_t i = 0; i < Resources.size(); ++i)
 				Driver->retireResource(std::move(Resources[i]));
+			for (SVersionBlock& block : Blocks)
+				Driver->retireResource(std::move(block.Resource));
+			retireShadowResources();
 			Driver->retireResource(std::move(StagingResource));
 			Driver->retireResource(std::move(CounterResource));
 			for (u32 i = 0; i < ReadbackSlotCount; ++i)
@@ -194,10 +250,8 @@ namespace irr
 				readback.Size = Size;
 			}
 
-			// Same shape as lock(true): the copy rides the synchronous upload list, so the slot is
-			// complete on return.
-			CD3D12Driver::UploadScope upload(Driver);
-			ID3D12GraphicsCommandList* cmdList = upload.commandList();
+			CD3D12Driver::PendingComputeScope pending(Driver);
+			ID3D12GraphicsCommandList* cmdList = pending.commandList();
 			if (!cmdList)
 				return false;
 
@@ -205,13 +259,15 @@ namespace irr
 			transitionTo(cmdList, D3D12_RESOURCE_STATE_COPY_SOURCE);
 			cmdList->CopyBufferRegion(readback.Resource.Get(), 0, Resources[0].Get(), 0, Size);
 			transitionTo(cmdList, previous);
-			upload.endAndWait();
 
+			readback.FenceValue = Driver->pendingComputeFenceLocked();
 			readback.Ready = true;
+			if (profile::on())
+				profile::add(profile::Counters.AsyncReadbacks, 1);
 			return true;
 		}
 
-		bool CD3D12HardwareBuffer::tryAsyncReadback(u32 slot, void* dst, u32 bytes, bool /*wait*/)
+		bool CD3D12HardwareBuffer::tryAsyncReadback(u32 slot, void* dst, u32 bytes, bool wait)
 		{
 			if (slot >= ReadbackSlotCount || !dst || bytes == 0)
 				return false;
@@ -219,6 +275,10 @@ namespace irr
 			SReadbackSlot& readback = Readback[slot];
 			if (!readback.Ready || !readback.Resource)
 				return false;
+			// Not reached yet: dst stays untouched, as a D3D11 DO_NOT_WAIT map.
+			if (readback.FenceValue && !Driver->reachUploadFence(readback.FenceValue, wait))
+				return false;
+			readback.FenceValue = 0;
 
 			const UINT64 count = (bytes < readback.Size) ? bytes : readback.Size;
 			D3D12_RANGE readRange = { 0, static_cast<SIZE_T>(count) };
@@ -231,27 +291,202 @@ namespace irr
 			return true;
 		}
 
+		/**
+		 * @brief Dynamic path: the first upload block, holding `initialData` as the first version.
+		 * @param initialData Size bytes, or null for undefined content.
+		 * @return False without a device, at zero size or when the block cannot be created.
+		 */
 		bool CD3D12HardwareBuffer::createDynamicResources(const void* initialData)
 		{
-			ID3D12Device2* device = Driver->getDevice();
-			if (!device || Size == 0)
+			if (!Driver->getDevice() || Size == 0)
 			{
 				os::Printer::log("CD3D12HardwareBuffer: no device or zero size", ELL_ERROR);
 				return false;
 			}
 
-			UINT frameCount = Driver->getFrameCount();
-			Resources.assign(frameCount, ComPtr<ID3D12Resource>());
-			MappedData.assign(frameCount, nullptr);
+			u8* version = allocateVersion();
+			if (!version)
+				return false;
+			if (initialData)
+				memcpy(version, initialData, Size);
+
+			if (isDynamicStreamShadow() && Size >= DynamicStreamShadowMinBytes && (Type == EHBT_VERTEX || Type == EHBT_INDEX)
+				&& createShadowResources())
+				refreshShadow();
+
+			RequiredUpdate = false;
+			return true;
+		}
+
+		/**
+		 * @brief Bytes one version occupies in a block.
+		 * @return Size rounded up to VersionAlignment.
+		 */
+		UINT64 CD3D12HardwareBuffer::versionBytes() const
+		{
+			return alignUp(Size, VersionAlignment);
+		}
+
+		/**
+		 * @brief Finds a block by id.
+		 * @param id SVersionBlock::Id.
+		 * @return The block, or null once it was retired.
+		 */
+		const CD3D12HardwareBuffer::SVersionBlock* CD3D12HardwareBuffer::findBlock(UINT64 id) const
+		{
+			for (size_t i = Blocks.size(); i-- > 0; )
+			{
+				if (Blocks[i].Id == id)
+					return &Blocks[i];
+			}
+			return nullptr;
+		}
+
+		/**
+		 * @brief Drops superseded versions no recorded draw or pending copy still reads, oldest first,
+		 *        then retires every block no remaining version lives in. The current version always stays.
+		 */
+		void CD3D12HardwareBuffer::reclaimVersions()
+		{
+			SCompletedFences fences(Driver);
+			while (Versions.size() > 1)
+			{
+				const SVersion& oldest = Versions.front();
+				if ((oldest.PendingCopy && fences.upload() < oldest.PendingCopy) || !stampsComplete(oldest.Stamps, fences))
+					break;
+				Versions.pop_front();
+			}
+
+			const UINT64 oldestLiveBlock = Versions.empty() ? NextBlockId : Versions.front().Block;
+			while (Blocks.size() > 1 && Blocks.front().Id < oldestLiveBlock)
+			{
+				Blocks.front().Resource->Unmap(0, nullptr);
+				Driver->retireResource(std::move(Blocks.front().Resource));
+				Blocks.erase(Blocks.begin());
+			}
+		}
+
+		/**
+		 * @brief Creates the next active block: one version for the first, else room for a frame-in-flight ring.
+		 * @param minBytes Bytes of the version that did not fit.
+		 * @return False when the upload resource cannot be created or mapped.
+		 */
+		bool CD3D12HardwareBuffer::growBlock(UINT64 minBytes)
+		{
+			ID3D12Device2* device = Driver->getDevice();
+			if (!device)
+				return false;
+
+			UINT64 capacity = minBytes;
+			if (!Blocks.empty())
+				capacity = core::max_(Blocks.back().Capacity * 2, minBytes * Driver->getFrameCount());
+			capacity = alignUp(capacity, BlockGranularity);
 
 			D3D12_HEAP_PROPERTIES heapProps = {};
 			heapProps.Type = D3D12_HEAP_TYPE_UPLOAD;
-			heapProps.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
-			heapProps.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
-
 			D3D12_RESOURCE_DESC desc = {};
 			desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-			desc.Alignment = 0;
+			desc.Width = capacity;
+			desc.Height = 1;
+			desc.DepthOrArraySize = 1;
+			desc.MipLevels = 1;
+			desc.Format = DXGI_FORMAT_UNKNOWN;
+			desc.SampleDesc = { 1, 0 };
+			desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+			SVersionBlock block;
+			HRESULT hr = device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc,
+				D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&block.Resource));
+			if (FAILED(hr))
+			{
+				logD3D12Failure("CD3D12HardwareBuffer: CreateCommittedResource (dynamic block)", hr, device);
+				return false;
+			}
+			void* mapped = nullptr;
+			D3D12_RANGE noRead = { 0, 0 };
+			hr = block.Resource->Map(0, &noRead, &mapped);
+			if (FAILED(hr) || !mapped)
+			{
+				logD3D12Failure("CD3D12HardwareBuffer: Map (dynamic block)", hr, device);
+				return false;
+			}
+			block.Mapped = static_cast<u8*>(mapped);
+			block.Capacity = capacity;
+			block.Id = NextBlockId++;
+			Blocks.push_back(std::move(block));
+			return true;
+		}
+
+		/**
+		 * @brief Appends a new current version after the live ones in the active block (a ring), or
+		 *        in a new block when they leave no room. Earlier versions are never written again.
+		 * @return CPU pointer to the version's versionBytes() bytes, or null when no block can be created.
+		 */
+		u8* CD3D12HardwareBuffer::allocateVersion()
+		{
+			reclaimVersions();
+
+			const UINT64 bytes = versionBytes();
+			UINT64 offset = 0;
+			bool placed = false;
+			if (!Blocks.empty())
+			{
+				const SVersionBlock& block = Blocks.back();
+				size_t first = Versions.size();
+				while (first > 0 && Versions[first - 1].Block == block.Id)
+					--first;
+				if (first == Versions.size())
+					placed = bytes <= block.Capacity;
+				else
+				{
+					const UINT64 tail = Versions[first].Begin;
+					const UINT64 head = Versions.back().End;
+					if (head > tail)
+					{
+						if (head + bytes <= block.Capacity)
+						{
+							offset = head;
+							placed = true;
+						}
+						else
+							placed = bytes <= tail;
+					}
+					else if (head + bytes <= tail)
+					{
+						offset = head;
+						placed = true;
+					}
+				}
+			}
+			if (!placed)
+			{
+				if (!growBlock(bytes))
+					return nullptr;
+				offset = 0;
+			}
+
+			SVersion version;
+			version.Id = NextVersionId++;
+			version.Block = Blocks.back().Id;
+			version.Begin = offset;
+			version.End = offset + bytes;
+			Versions.push_back(version);
+			return Blocks.back().Mapped + offset;
+		}
+
+		/**
+		 * @brief One default-heap shadow per frame in flight, sized to Size; none holds a version yet.
+		 * @return False (and no shadows) when one cannot be created.
+		 */
+		bool CD3D12HardwareBuffer::createShadowResources()
+		{
+			ID3D12Device2* device = Driver->getDevice();
+			if (!device)
+				return false;
+			D3D12_HEAP_PROPERTIES heapProps = {};
+			heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
+			D3D12_RESOURCE_DESC desc = {};
+			desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
 			desc.Width = Size;
 			desc.Height = 1;
 			desc.DepthOrArraySize = 1;
@@ -259,58 +494,123 @@ namespace irr
 			desc.Format = DXGI_FORMAT_UNKNOWN;
 			desc.SampleDesc = { 1, 0 };
 			desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-			desc.Flags = D3D12_RESOURCE_FLAG_NONE;
 
-			// If a slot fails partway through, slots [0..i) are already created/mapped: leaving
-			// them half-filled in Resources/MappedData would let a future update() pick a slot in
-			// [i..frameCount) that was never mapped (MappedData[slot] == nullptr) and memcpy into
-			// it -- hence this rollback, which empties the buffer entirely rather than leaving it
-			// half-built. These resources were just created and never submitted to the GPU, so a
-			// direct release (via Resources.clear()) is safe -- no need to go through
-			// retireResource().
-			auto rollbackPartial = [&](UINT createdCount)
+			Shadows.assign(Driver->getFrameCount(), SShadow());
+			for (SShadow& shadow : Shadows)
 			{
-				for (UINT j = 0; j < createdCount; ++j)
-				{
-					if (MappedData[j])
-						Resources[j]->Unmap(0, nullptr);
-				}
-				Resources.clear();
-				MappedData.clear();
-			};
-
-			// Each frame-in-flight slot gets its own resource, always GENERIC_READ (upload heap)
-			// so no resource barrier is ever needed. The N resources start out with the SAME
-			// initial data: a slot that hasn't received its own explicit update() yet must never
-			// read uninitialized data.
-			for (UINT i = 0; i < frameCount; ++i)
-			{
-				HRESULT hr = device->CreateCommittedResource(
-					&heapProps, D3D12_HEAP_FLAG_NONE, &desc,
-					D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-					IID_PPV_ARGS(&Resources[i]));
+				HRESULT hr = device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc,
+					D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&shadow.Resource));
 				if (FAILED(hr))
 				{
-					logD3D12Failure("CD3D12HardwareBuffer: CreateCommittedResource (upload, frame-in-flight)", hr, device);
-					rollbackPartial(i);
+					logD3D12Failure("CD3D12HardwareBuffer: CreateCommittedResource (dynamic shadow)", hr, device);
+					Shadows.clear();
 					return false;
 				}
-
-				D3D12_RANGE noRead = { 0, 0 };
-				hr = Resources[i]->Map(0, &noRead, &MappedData[i]);
-				if (FAILED(hr))
-				{
-					logD3D12Failure("CD3D12HardwareBuffer: Map", hr, device);
-					rollbackPartial(i);
-					return false;
-				}
-
-				if (initialData)
-					memcpy(MappedData[i], initialData, Size);
 			}
-
-			RequiredUpdate = false;
+			CurrentShadow = -1;
 			return true;
+		}
+
+		/**
+		 * @brief Records version -> shadow on cmdList and leaves the shadow in its vertex/index read state.
+		 * @param cmdList The pending compute list.
+		 * @param shadow Destination.
+		 * @param source Upload block holding the version.
+		 * @param sourceOffset The version's offset in it.
+		 */
+		void CD3D12HardwareBuffer::recordShadowCopy(ID3D12GraphicsCommandList* cmdList, SShadow& shadow,
+			ID3D12Resource* source, UINT64 sourceOffset)
+		{
+			const D3D12_RESOURCE_STATES rest = (Type == EHBT_INDEX) ? D3D12_RESOURCE_STATE_INDEX_BUFFER
+				: D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+			if (shadow.State != D3D12_RESOURCE_STATE_COPY_DEST)
+			{
+				CD3DX12_RESOURCE_BARRIER barrier = CD3DX12_RESOURCE_BARRIER::Transition(shadow.Resource.Get(), shadow.State,
+					D3D12_RESOURCE_STATE_COPY_DEST);
+				cmdList->ResourceBarrier(1, &barrier);
+			}
+			cmdList->CopyBufferRegion(shadow.Resource.Get(), 0, source, sourceOffset, Size);
+			CD3DX12_RESOURCE_BARRIER barrier = CD3DX12_RESOURCE_BARRIER::Transition(shadow.Resource.Get(),
+				D3D12_RESOURCE_STATE_COPY_DEST, rest);
+			cmdList->ResourceBarrier(1, &barrier);
+			shadow.State = rest;
+			if (profile::on())
+			{
+				profile::add(profile::Counters.ShadowCopies, 1);
+				profile::add(profile::Counters.ShadowCopyBytes, Size);
+			}
+		}
+
+		/**
+		 * @brief Copies the current version into a shadow whose stamps all completed, on the pending
+		 *        compute list (which reaches the queue ahead of every later frame or deferred list). A
+		 *        shadow a recorded draw still reads is never rewritten, so with none free the version is
+		 *        drawn from its upload block instead.
+		 */
+		void CD3D12HardwareBuffer::refreshShadow()
+		{
+			if (Shadows.empty() || Versions.empty())
+				return;
+			SVersion& current = Versions.back();
+			if (CurrentShadow >= 0 && Shadows[CurrentShadow].Version == current.Id)
+				return;
+			CurrentShadow = -1;
+
+			SCompletedFences fences(Driver);
+			int target = -1;
+			for (size_t i = 0; i < Shadows.size() && target < 0; ++i)
+			{
+				if (stampsComplete(Shadows[i].Stamps, fences))
+					target = static_cast<int>(i);
+			}
+			const SVersionBlock* block = findBlock(current.Block);
+			if (target < 0 || !block)
+				return;
+
+			CD3D12Driver::PendingComputeScope pending(Driver);
+			ID3D12GraphicsCommandList* cmdList = pending.commandList();
+			if (!cmdList)
+				return;
+			SShadow& shadow = Shadows[target];
+			recordShadowCopy(cmdList, shadow, block->Resource.Get(), current.Begin);
+			current.PendingCopy = Driver->pendingComputeFenceLocked();
+			shadow.Version = current.Id;
+			memset(shadow.Stamps, 0, sizeof(shadow.Stamps));
+			CurrentShadow = target;
+		}
+
+		void CD3D12HardwareBuffer::retireShadowResources()
+		{
+			for (SShadow& shadow : Shadows)
+				Driver->retireResource(std::move(shadow.Resource));
+			Shadows.clear();
+			CurrentShadow = -1;
+		}
+
+		/**
+		 * @brief Stamps the current version (and the shadow holding it) with `recorder`'s next fence value.
+		 * @param recorder Driver whose command list records the draw.
+		 * @return GPU address of the bytes the draw reads; 0 when the buffer has none.
+		 */
+		D3D12_GPU_VIRTUAL_ADDRESS CD3D12HardwareBuffer::bindCurrent(const CD3D12Driver* recorder)
+		{
+			if (IsDefaultHeapPath)
+				return (!Resources.empty() && Resources[0]) ? Resources[0]->GetGPUVirtualAddress() : 0;
+			if (Versions.empty())
+				return 0;
+
+			SVersion& current = Versions.back();
+			const UINT slot = recorder ? recorder->getRecorderSlot() : MaxRecorderSlots;
+			const UINT64 value = recorder ? recorder->getRecordingFenceValue() : 0;
+			stamp(current.Stamps, slot, value);
+			if (CurrentShadow >= 0 && Shadows[CurrentShadow].Version == current.Id)
+			{
+				SShadow& shadow = Shadows[CurrentShadow];
+				stamp(shadow.Stamps, slot, value);
+				return shadow.Resource->GetGPUVirtualAddress();
+			}
+			const SVersionBlock* block = findBlock(current.Block);
+			return block ? block->Resource->GetGPUVirtualAddress() + current.Begin : 0;
 		}
 
 		bool CD3D12HardwareBuffer::createStaticOrComputeResource(const void* initialData, bool asUAV, D3D12_RESOURCE_STATES finalState)
@@ -322,23 +622,13 @@ namespace irr
 				return false;
 			}
 
-			// On an update() (as opposed to construction), Resources[0] already exists and was
-			// most likely just drawn with -- an in-flight command list may still reference it.
-			// Letting Resources.assign() below destroy it in place would trigger
-			// OBJECT_DELETED_WHILE_STILL_IN_USE, so it's queued on the driver's fenced retirement
-			// queue instead, exactly like ~CD3D12HardwareBuffer() does.
+			// On an update() the old resource was most likely just drawn with: retired, not destroyed.
 			for (size_t i = 0; i < Resources.size(); ++i)
 			{
-				if (Resources[i] && i < MappedData.size() && MappedData[i])
-					Resources[i]->Unmap(0, nullptr);
 				if (Resources[i] && Driver)
 					Driver->retireResource(std::move(Resources[i]));
 			}
-			Resources.clear();
-			MappedData.clear();
-
 			Resources.assign(1, ComPtr<ID3D12Resource>());
-			MappedData.assign(1, nullptr); // never mapped on this path
 
 			D3D12_HEAP_PROPERTIES heapProps = {};
 			heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -364,57 +654,64 @@ namespace irr
 				return false;
 			}
 
+			// The copy and the transition ride the pending compute list, which reaches the queue ahead
+			// of every list submitted after it, so each later reader sees the data without a wait.
+			CD3D12Driver::PendingComputeScope pending(Driver);
+			ID3D12GraphicsCommandList* cmdList = pending.commandList();
+			if (!cmdList)
+				return false;
 			if (initialData)
 			{
-				// Intermediate upload resource, discarded after the transfer -- same mechanism as
-				// CD3D12Texture::uploadInitialData(), but CopyBufferRegion for a linear buffer (no
-				// pitch footprint/alignment to compute like for a texture).
-				D3D12_HEAP_PROPERTIES uploadHeapProps = {};
-				uploadHeapProps.Type = D3D12_HEAP_TYPE_UPLOAD;
-
-				D3D12_RESOURCE_DESC uploadDesc = desc;
-				uploadDesc.Flags = D3D12_RESOURCE_FLAG_NONE; // an upload heap cannot carry ALLOW_UNORDERED_ACCESS
-
-				ComPtr<ID3D12Resource> uploadBuffer;
-				hr = device->CreateCommittedResource(&uploadHeapProps, D3D12_HEAP_FLAG_NONE, &uploadDesc,
-					D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&uploadBuffer));
-				if (FAILED(hr))
-				{
-					os::Printer::log("CD3D12HardwareBuffer: CreateCommittedResource (intermediate upload) failed", ELL_ERROR);
+				ComPtr<ID3D12Resource> dedicated;
+				ID3D12Resource* staging = nullptr;
+				UINT64 stagingOffset = 0;
+				u8* mapped = nullptr;
+				if (!createPendingStaging(Size, dedicated, staging, stagingOffset, mapped))
 					return false;
-				}
-
-				void* mapped = nullptr;
-				D3D12_RANGE noRead = { 0, 0 };
-				uploadBuffer->Map(0, &noRead, &mapped);
 				memcpy(mapped, initialData, Size);
-				uploadBuffer->Unmap(0, nullptr);
-
-				CD3D12Driver::UploadScope upload(Driver);
-			ID3D12GraphicsCommandList* cmdList = upload.commandList();
-				if (!cmdList)
-					return false;
-
-				cmdList->CopyBufferRegion(Resources[0].Get(), 0, uploadBuffer.Get(), 0, Size);
-				transitionTo(cmdList, finalState);
-
-				upload.endAndWait(); // blocking, like CD3D12Texture -- uploadBuffer can be discarded on return
+				if (dedicated)
+					dedicated->Unmap(0, nullptr);
+				cmdList->CopyBufferRegion(Resources[0].Get(), 0, staging, stagingOffset, Size);
+				Driver->retireResource(std::move(dedicated));
 			}
-			else
-			{
-				// No initial data (e.g. a compute buffer created empty): still transitions to the
-				// expected final state, via a dedicated upload command list to stay consistent
-				// with the rest of the lifecycle (no "cold" barrier outside a command list).
-				CD3D12Driver::UploadScope upload(Driver);
-			ID3D12GraphicsCommandList* cmdList = upload.commandList();
-				if (cmdList)
-				{
-					transitionTo(cmdList, finalState);
-					upload.endAndWait();
-				}
-			}
+			transitionTo(cmdList, finalState);
 
 			RequiredUpdate = false;
+			return true;
+		}
+
+		bool CD3D12HardwareBuffer::createPendingStaging(UINT64 size, ComPtr<ID3D12Resource>& dedicated,
+			ID3D12Resource*& staging, UINT64& offset, u8*& mapped)
+		{
+			if (size <= PendingRingCopyMaxBytes)
+				return Driver->allocatePendingUploadLocked(size, staging, offset, mapped);
+
+			// Large copies get their own upload buffer, so the shared ring never grows to their size.
+			D3D12_HEAP_PROPERTIES heapProps = {};
+			heapProps.Type = D3D12_HEAP_TYPE_UPLOAD;
+			D3D12_RESOURCE_DESC desc = {};
+			desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+			desc.Width = size;
+			desc.Height = 1;
+			desc.DepthOrArraySize = 1;
+			desc.MipLevels = 1;
+			desc.Format = DXGI_FORMAT_UNKNOWN;
+			desc.SampleDesc = { 1, 0 };
+			desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+			ID3D12Device2* device = Driver->getDevice();
+			void* map = nullptr;
+			D3D12_RANGE noRead = { 0, 0 };
+			if (!device || FAILED(device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc,
+				D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&dedicated)))
+				|| FAILED(dedicated->Map(0, &noRead, &map)) || !map)
+			{
+				os::Printer::log("CD3D12HardwareBuffer: CreateCommittedResource (intermediate upload) failed", ELL_ERROR);
+				dedicated.Reset();
+				return false;
+			}
+			staging = dedicated.Get();
+			offset = 0;
+			mapped = static_cast<u8*>(map);
 			return true;
 		}
 
@@ -498,56 +795,28 @@ namespace irr
 				Resources[0].Get(), CurrentState, newState);
 			cmdList->ResourceBarrier(1, &barrier);
 			CurrentState = newState;
-		}
-
-		UINT CD3D12HardwareBuffer::currentFrameSlot() const
-		{
-			if (Resources.size() <= 1)
-				return 0;
-			return Driver->getCurrentFrameIndex() % static_cast<UINT>(Resources.size());
+			if (profile::on())
+				profile::add(profile::Counters.Barriers, 1);
 		}
 
 		bool CD3D12HardwareBuffer::recordPendingCopy(u32 offset, const void* data, u32 length)
 		{
-			ID3D12Device2* device = Driver ? Driver->getDevice() : nullptr;
-			if (!device || !data || length == 0 || Resources.empty() || !Resources[0] || offset + length > Size)
+			if (!Driver || !data || length == 0 || Resources.empty() || !Resources[0] || offset + length > Size)
 				return false;
 
-			D3D12_HEAP_PROPERTIES uploadHeapProps = {};
-			uploadHeapProps.Type = D3D12_HEAP_TYPE_UPLOAD;
-			D3D12_RESOURCE_DESC uploadDesc = {};
-			uploadDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-			uploadDesc.Width = length;
-			uploadDesc.Height = 1;
-			uploadDesc.DepthOrArraySize = 1;
-			uploadDesc.MipLevels = 1;
-			uploadDesc.Format = DXGI_FORMAT_UNKNOWN;
-			uploadDesc.SampleDesc = { 1, 0 };
-			uploadDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-
-			ComPtr<ID3D12Resource> uploadBuffer;
-			if (FAILED(device->CreateCommittedResource(&uploadHeapProps, D3D12_HEAP_FLAG_NONE, &uploadDesc,
-				D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&uploadBuffer))))
-				return false;
-			void* mapped = nullptr;
-			D3D12_RANGE noRead = { 0, 0 };
-			if (FAILED(uploadBuffer->Map(0, &noRead, &mapped)) || !mapped)
+			CD3D12Driver::PendingComputeScope pending(Driver);
+			ID3D12GraphicsCommandList* cmdList = pending.commandList();
+			ID3D12Resource* staging = nullptr;
+			UINT64 stagingOffset = 0;
+			u8* mapped = nullptr;
+			if (!cmdList || !Driver->allocatePendingUploadLocked(length, staging, stagingOffset, mapped))
 				return false;
 			memcpy(mapped, data, length);
-			uploadBuffer->Unmap(0, nullptr);
 
-			{
-				CD3D12Driver::PendingComputeScope pending(Driver);
-				ID3D12GraphicsCommandList* cmdList = pending.commandList();
-				if (!cmdList)
-					return false;
-				const D3D12_RESOURCE_STATES restore = CurrentState;
-				transitionTo(cmdList, D3D12_RESOURCE_STATE_COPY_DEST);
-				cmdList->CopyBufferRegion(Resources[0].Get(), offset, uploadBuffer.Get(), 0, length);
-				transitionTo(cmdList, restore);
-			}
-			// Stamped with the next frame fence, which is signalled only after the pending list is submitted.
-			Driver->retireResource(std::move(uploadBuffer));
+			const D3D12_RESOURCE_STATES restore = CurrentState;
+			transitionTo(cmdList, D3D12_RESOURCE_STATE_COPY_DEST);
+			cmdList->CopyBufferRegion(Resources[0].Get(), offset, staging, stagingOffset, length);
+			transitionTo(cmdList, restore);
 			return true;
 		}
 
@@ -563,9 +832,7 @@ namespace irr
 					return true;
 				}
 
-				// EHM_STATIC / EHBT_COMPUTE: no directly mapped pointer, so this recreates the
-				// resource entirely via the default-heap+copy path -- consistent with these
-				// buffers being expected to change rarely (see the .h file header comment).
+				// EHM_STATIC / EHBT_COMPUTE: no directly mapped pointer, so this recreates the resource.
 				bool asUAV = (Type == EHBT_COMPUTE);
 				D3D12_RESOURCE_STATES finalState = asUAV ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS :
 					(Type == EHBT_INDEX ? D3D12_RESOURCE_STATE_INDEX_BUFFER : D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
@@ -577,44 +844,26 @@ namespace irr
 				return ok;
 			}
 
-			if (Resources.empty() || MappedData.empty())
-				return false;
-
 			if (size > Size)
 			{
-				// Buffer must grow: recreates all frame-in-flight slots at the new size.
-				//
-				// Same rule as createStaticOrComputeResource(): older slots may still be read by
-				// the GPU (frames N-1/N-2 in flight), so they're queued on the fenced retirement
-				// queue instead of being destroyed in place.
-				for (size_t i = 0; i < Resources.size(); ++i)
-				{
-					if (Resources[i] && i < MappedData.size() && MappedData[i])
-						Resources[i]->Unmap(0, nullptr);
-					if (Resources[i] && Driver)
-						Driver->retireResource(std::move(Resources[i]));
-				}
-				Resources.clear();
-				MappedData.clear();
+				// Later versions are carved at the new size; shadows are re-sized, re-decided as at creation.
 				Size = size;
-				Mapping = mapping;
-				return createDynamicResources(data);
+				retireShadowResources();
+				if (isDynamicStreamShadow() && Size >= DynamicStreamShadowMinBytes && (Type == EHBT_VERTEX || Type == EHBT_INDEX))
+					createShadowResources();
 			}
 
-			// Only writes into the resource for the CURRENT frame slot -- never into a slot the
-			// GPU might still be reading from a previous frame. See the .h file header comment
-			// for the accepted trade-off (a slot that isn't updated keeps its last content).
-			UINT slot = currentFrameSlot();
-			if (!MappedData[slot])
-			{
-				// Should no longer happen given the rollback in createDynamicResources() -- kept
-				// as a diagnostic to confirm whether this path is still reachable, rather than
-				// silently crashing on a memcpy to a null pointer.
-				os::Printer::log("CD3D12HardwareBuffer::update: MappedData[slot] is null -- previous "
-					"creation likely failed under memory pressure, update skipped", ELL_ERROR);
+			u8* version = allocateVersion();
+			if (!version)
 				return false;
+			if (data)
+				memcpy(version, data, size);
+			if (profile::on())
+			{
+				profile::add(profile::Counters.DynamicUploads, 1);
+				profile::add(profile::Counters.DynamicUploadBytes, size);
 			}
-			memcpy(MappedData[slot], data, size);
+			refreshShadow();
 			Mapping = mapping;
 			RequiredUpdate = false;
 			return true;
@@ -663,7 +912,7 @@ namespace irr
 			memcpy(mapped, (const u8*)data + begin, length);
 			uploadBuffer->Unmap(0, nullptr);
 
-			CD3D12Driver::UploadScope upload(Driver);
+			CD3D12Driver::UploadScope upload(Driver, EDSS_BUFFER_RANGE);
 			ID3D12GraphicsCommandList* cmdList = upload.commandList();
 			if (!cmdList)
 				return false;
@@ -683,12 +932,18 @@ namespace irr
 		{
 			if (!IsDefaultHeapPath)
 			{
-				// Upload-heap "dynamic" path: already mapped persistently per frame slot (see
-				// createDynamicResources()) -- no extra Map() needed. Returns the active slot's
-				// pointer.
-				if (Resources.empty() || MappedData.empty())
+				if (Versions.empty())
 					return nullptr;
-				return MappedData[currentFrameSlot()];
+				const SVersion current = Versions.back();
+				const SVersionBlock* block = findBlock(current.Block);
+				u8* currentData = block ? block->Mapped + current.Begin : nullptr;
+				if (readOnly || !currentData)
+					return currentData;
+				// A write lock is a new version (WRITE_DISCARD), seeded with the current bytes for partial writes.
+				u8* version = allocateVersion();
+				if (version)
+					memcpy(version, currentData, static_cast<size_t>(core::min_(current.End - current.Begin, versionBytes())));
+				return version;
 			}
 
 			// Default-heap path (EHM_STATIC for writes, EHBT_COMPUTE for reads or writes): no
@@ -721,8 +976,8 @@ namespace irr
 				if (FAILED(hr))
 					return nullptr;
 
-				CD3D12Driver::UploadScope upload(Driver);
-			ID3D12GraphicsCommandList* cmdList = upload.commandList();
+				CD3D12Driver::UploadScope upload(Driver, EDSS_BUFFER_READBACK);
+				ID3D12GraphicsCommandList* cmdList = upload.commandList();
 				if (!cmdList)
 					return nullptr;
 
@@ -755,7 +1010,11 @@ namespace irr
 		void CD3D12HardwareBuffer::unlock()
 		{
 			if (!IsDefaultHeapPath)
-				return; // nothing to do: already mapped persistently, see lock()
+			{
+				// No-op after a read lock: the current version already sits in its shadow.
+				refreshShadow();
+				return;
+			}
 
 			if (!StagingResource || !MappedStagingData)
 				return;
@@ -769,8 +1028,8 @@ namespace irr
 				D3D12_RANGE writtenRange = { 0, Size };
 				StagingResource->Unmap(0, &writtenRange);
 
-				CD3D12Driver::UploadScope upload(Driver);
-			ID3D12GraphicsCommandList* cmdList = upload.commandList();
+				CD3D12Driver::UploadScope upload(Driver, EDSS_BUFFER_UNLOCK);
+				ID3D12GraphicsCommandList* cmdList = upload.commandList();
 				if (cmdList)
 				{
 					D3D12_RESOURCE_STATES stateBeforeCopy = CurrentState;
@@ -787,31 +1046,32 @@ namespace irr
 
 		ID3D12Resource* CD3D12HardwareBuffer::getResource() const
 		{
-			if (Resources.empty())
+			if (IsDefaultHeapPath)
+				return Resources.empty() ? nullptr : Resources[0].Get();
+			if (Versions.empty())
 				return nullptr;
-			return Resources[currentFrameSlot()].Get();
+			const SVersionBlock* block = findBlock(Versions.back().Block);
+			return block ? block->Resource.Get() : nullptr;
 		}
 
-		D3D12_VERTEX_BUFFER_VIEW CD3D12HardwareBuffer::getVertexBufferView() const
+		D3D12_VERTEX_BUFFER_VIEW CD3D12HardwareBuffer::getVertexBufferView(const CD3D12Driver* recorder)
 		{
 			D3D12_VERTEX_BUFFER_VIEW view = {};
-			ID3D12Resource* resource = getResource();
-			if (resource)
+			view.BufferLocation = bindCurrent(recorder);
+			if (view.BufferLocation)
 			{
-				view.BufferLocation = resource->GetGPUVirtualAddress();
 				view.SizeInBytes = Size;
 				view.StrideInBytes = Stride;
 			}
 			return view;
 		}
 
-		D3D12_INDEX_BUFFER_VIEW CD3D12HardwareBuffer::getIndexBufferView() const
+		D3D12_INDEX_BUFFER_VIEW CD3D12HardwareBuffer::getIndexBufferView(const CD3D12Driver* recorder)
 		{
 			D3D12_INDEX_BUFFER_VIEW view = {};
-			ID3D12Resource* resource = getResource();
-			if (resource)
+			view.BufferLocation = bindCurrent(recorder);
+			if (view.BufferLocation)
 			{
-				view.BufferLocation = resource->GetGPUVirtualAddress();
 				view.SizeInBytes = Size;
 				view.Format = (IndexType == video::EIT_32BIT) ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT;
 			}

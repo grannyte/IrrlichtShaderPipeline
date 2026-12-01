@@ -321,7 +321,7 @@ namespace irr
 			//! (ComputeDescriptorHeap) so a dispatch mid-scene never disturbs the frame's heap.
 			virtual void bindComputeBuffer(u32 slot, scene::IComputeBuffer* buffer,
 				E_HARDWARE_BUFFER_TYPE binding) _IRR_OVERRIDE_;
-			virtual void bindComputeTexture(u32 slot, ITexture* texture, bool asUAV) _IRR_OVERRIDE_;
+			virtual void bindComputeTexture(u32 slot, ITexture* texture, bool asUAV, u32 mipSlice = 0) _IRR_OVERRIDE_;
 			virtual void dispatchComputeShaderBound(const core::vector3d<u32>& groupCount) _IRR_OVERRIDE_;
 			virtual void unbindComputeResources() _IRR_OVERRIDE_;
 			virtual void computeBarrier(scene::IComputeBuffer* buffer) _IRR_OVERRIDE_;
@@ -483,12 +483,19 @@ namespace irr
 			virtual void updateAllGpuTimers(bool block = true) _IRR_OVERRIDE_;
 			virtual f32 getGpuTimerResult(const core::stringc& name) const _IRR_OVERRIDE_;
 
+			//! Open a capture-tool event group (PIX/RenderDoc) on the frame's command list.
+			virtual void beginDebugEvent(const core::stringc& name) _IRR_OVERRIDE_;
+			//! Close the innermost capture-tool event group.
+			virtual void endDebugEvent() _IRR_OVERRIDE_;
+			//! True while a PIX or RenderDoc capturer is loaded in the process.
+			virtual bool areDebugEventsActive() const _IRR_OVERRIDE_;
+
 			// --- IVideoDriver: screenshot capture ---
 			// Copies the back buffer that was actually presented on the last endScene() (see
 			// LastPresentedFrameIndex below, distinct from CurrentFrameIndex, which already points at
 			// the next back buffer to draw once endScene() has returned) into a READBACK resource, same
-			// scheme as CD3D12Texture::lock(ETLM_READ_ONLY). Only ECF_A8R8G8B8/ERT_FRAME_BUFFER are
-			// supported; anything else returns nullptr with a warning rather than a truncated/wrong image.
+			// scheme as CD3D12Texture::lock(ETLM_READ_ONLY). Only ERT_FRAME_BUFFER is supported (nullptr
+			// otherwise); any ECOLOR_FORMAT goes through CNullDriver::convertColor() from A8R8G8B8.
 			virtual IImage* createScreenShot(video::ECOLOR_FORMAT format = video::ECF_UNKNOWN, video::E_RENDER_TARGET target = video::ERT_FRAME_BUFFER) _IRR_OVERRIDE_;
 
 			// --- IVideoDriver: D3D12-specific only. Everything not listed here (image loaders/
@@ -543,8 +550,13 @@ namespace irr
 			//! has access to the concrete type. virtual (not _IRR_OVERRIDE_, nothing to override) to
 			//! stay consistent with CD3D11Driver.h and let a future derived driver override it.
 			virtual u32 queryMultisampleLevels(ECOLOR_FORMAT format, u32 numSamples) const;
-			virtual core::stringc getVendorInfo() _IRR_OVERRIDE_ { return "D3D12 (native)"; }
-			virtual core::dimension2du getMaxTextureSize() const _IRR_OVERRIDE_ { return core::dimension2du(16384, 16384); } // D3D_FEATURE_LEVEL_11_0 limit
+			//! Vendor name from the adapter's PCI vendor id, as CD3D11Driver::getVendorInfo().
+			virtual core::stringc getVendorInfo() _IRR_OVERRIDE_ { return ResourceOwner ? ResourceOwner->VendorName : VendorName; }
+			//! Every D3D12 device is feature level 11_0 or above, where CD3D11Driver::getMaxTextureSize() answers 16384.
+			virtual core::dimension2du getMaxTextureSize() const _IRR_OVERRIDE_
+			{
+				return core::dimension2du(D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION, D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION);
+			}
 			//! 8 == MAX_LIGHTS on the shader side (CD3D12DefaultShaders.h/bindLighting()) -- the
 			//! CNullDriver default (0) would be misleading now that dynamic lighting actually works.
 			//! Storage (CNullDriver::Lights) and the other five accessors belong to the base class.
@@ -682,25 +694,20 @@ namespace irr
 				const io::path& name, const ECOLOR_FORMAT format,
 				u32 sampleCount, u32 sampleQuality, u32 arraySlices,
 				E_TEXTURE_TYPE type = ETT_2D) _IRR_OVERRIDE_;
+			//! mipLevels != 1 (0 = full chain) gives a single-sample colour target a mip chain (see CD3D12Texture.h).
+			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
+				const io::path& name, const ECOLOR_FORMAT format,
+				u32 sampleCount, u32 sampleQuality, u32 arraySlices,
+				E_TEXTURE_TYPE type, u32 mipLevels) _IRR_OVERRIDE_;
 
-			//! 2D array / cube / cube array / 3D texture, built from N already-loaded 2D images (one
-			//! per slice/face/Z-layer). Complements getTexture(files[], Type) (inherited from
-			//! CNullDriver, which loads each file then goes through
-			//! createDeviceDependentTexture(array<ITexture*>&, ...) above): here the caller already has
-			//! its IImages in hand and has no files to read. ETT_CUBE requires exactly 6 images,
-			//! ETT_CUBE_ARRAY a multiple of 6; ETT_3D_ARRAY is accepted but treated as ETT_3D (see
-			//! CD3D12Texture.h -- no D3D API supports an array of 3D textures).
-			//! Virtual despite being outside IVideoDriver: CD3D12Driver isn't exported via a class
-			//! dllexport macro, so a direct call from another module to a non-virtual method defined
-			//! out-of-line (CD3D12Driver.cpp) would be an unresolved symbol at link time -- calling
-			//! through the vtable of a virtual method needs no export (same reasoning as
-			//! setClipPlane()/addTexture() above, which also call unexported things like
-			//! os::Printer::log() or CD3D12Texture's constructor). getClipPlane() just above gets away
-			//! without this (inline, trivial body) because it calls nothing like that.
-			virtual ITexture* addTextureArray(const core::array<IImage*>& images, E_TEXTURE_TYPE type, const io::path& name);
+			//! 2D array / cube / cube array / 3D texture from N loaded images (see CD3D12Texture.h).
+			//! ETT_3D_ARRAY is treated as ETT_3D: no D3D API supports an array of 3D textures.
+			virtual ITexture* addTextureArray(const core::array<IImage*>& images, E_TEXTURE_TYPE type, const io::path& name) _IRR_OVERRIDE_;
 
 			//! addUAVTexture() creates a texture a compute shader can write to directly (see
 			//! dispatchComputeShaderToTexture()), rather than only a structured buffer.
+			virtual ITexture* addUAVTexture3D(const core::vector3d<u32>& size,
+				const io::path& name = "uav3d", const ECOLOR_FORMAT format = ECF_A8R8G8B8, u32 mipLevels = 1) _IRR_OVERRIDE_;
 			virtual ITexture* addUAVTexture(const core::dimension2d<u32>& size,
 				const io::path& name = "uav", const ECOLOR_FORMAT format = ECF_A32B32G32R32F) _IRR_OVERRIDE_;
 
@@ -748,7 +755,8 @@ namespace irr
 			class UploadScope
 			{
 			public:
-				explicit UploadScope(CD3D12Driver* driver);
+				//! site: E_DRIVER_SYNC_SITE, only read by the profiling counters.
+				explicit UploadScope(CD3D12Driver* driver, u32 site = 0);
 				~UploadScope();
 				UploadScope(const UploadScope&) = delete;
 				UploadScope& operator=(const UploadScope&) = delete;
@@ -765,6 +773,7 @@ namespace irr
 				CD3D12Driver* Driver;
 				std::unique_lock<std::mutex> Lock;
 				ID3D12GraphicsCommandList* CmdList;
+				u32 Site;
 			};
 
 			//! Records GPU-only compute work (dispatches, compute-buffer copies) on the owner's pending
@@ -786,13 +795,29 @@ namespace irr
 				ID3D12GraphicsCommandList* CmdList;
 			};
 
+			//! CommandList in a scene; outside one a synchronous UploadScope list, so clears and barriers still land.
+			class StateRecorder
+			{
+			public:
+				explicit StateRecorder(CD3D12Driver* driver);
+				StateRecorder(const StateRecorder&) = delete;
+				StateRecorder& operator=(const StateRecorder&) = delete;
+
+				//! nullptr if no list could be opened: record nothing.
+				ID3D12GraphicsCommandList* commandList() const { return List; }
+
+			private:
+				std::unique_ptr<UploadScope> Scope;
+				ID3D12GraphicsCommandList* List;
+			};
+
 			//! Submits the pending compute list, if anything is recorded on it; `wait` also blocks until
 			//! the GPU has run it. Takes UploadMutex.
 			void flushPendingCompute(bool wait = false);
 
 		private:
 			ID3D12GraphicsCommandList* beginUpload();
-			void endUploadAndWait();
+			void endUploadAndWait(u32 site = 0);
 			//! UploadMutex held by the caller for the three below.
 			ID3D12GraphicsCommandList* beginPendingComputeLocked();
 			void flushPendingComputeLocked();
@@ -861,12 +886,17 @@ namespace irr
 			//! frame. No-op outside beginScene()/endScene() (nothing recorded to submit).
 			void flushCommandList();
 
-			//! Needed by CD3D12HardwareBuffer for its per frame-in-flight N-buffering of non-EHM_STATIC
-			//! vertex/index buffers: each buffer writes into the current slot's resource rather than a
-			//! single pointer shared across all frames (see the header comment of
-			//! CD3D12HardwareBuffer.h on the tearing risk this fixes).
 			UINT getCurrentFrameIndex() const { return CurrentFrameIndex; }
 			UINT getFrameCount() const { return NativeFrameCount; }
+
+			//! This recorder's slot in the owner's fence registry (0: the immediate driver).
+			UINT getRecorderSlot() const { return RecorderSlot; }
+			//! Fence value this recorder signals once everything recorded so far has executed.
+			UINT64 getRecordingFenceValue() const { return FenceValue + 1; }
+			//! Completed value of a registry slot's fence; UINT64 max for a slot without one.
+			UINT64 getRecorderFenceCompleted(UINT slot) const;
+			//! Completed value of the shared upload / pending-compute fence.
+			UINT64 getUploadFenceCompleted() const { return UploadFence ? UploadFence->GetCompletedValue() : 0; }
 
 			//! The DEFAULT root signature -- the built-in material layout, see createRootSignature()
 			//! and the header comment of CD3D12PSOCache.h. NOT the signature every PSO uses: a user
@@ -1005,6 +1035,9 @@ namespace irr
 			//! Register-based path (assembly shaders): not applicable here, see addShaderMaterial().
 			virtual void setVertexShaderConstant(const f32* data, s32 startRegister, s32 constantAmount = 1) _IRR_OVERRIDE_;
 			virtual void setPixelShaderConstant(const f32* data, s32 startRegister, s32 constantAmount = 1) _IRR_OVERRIDE_;
+			virtual void setGeometryShaderConstant(const f32* data, s32 startRegister, s32 constantAmount = 1) _IRR_OVERRIDE_;
+			virtual void setHullShaderConstant(const f32* data, s32 startRegister, s32 constantAmount = 1) _IRR_OVERRIDE_;
+			virtual void setDomainShaderConstant(const f32* data, s32 startRegister, s32 constantAmount = 1) _IRR_OVERRIDE_;
 			virtual IVideoDriver* getVideoDriver() _IRR_OVERRIDE_ { return this; }
 
 		private:
@@ -1012,6 +1045,9 @@ namespace irr
 			bool createSwapChain(HWND hwnd, uint32_t width, uint32_t height);
 			bool createDescriptorHeaps();
 			void updateRenderTargetViews();
+			/** @brief Waits for the GPU, resizes the swap chain and rebuilds back-buffer RTVs and depth.
+			 *  @param size New client size; never called with a scene open. */
+			void applyResize(const core::dimension2d<u32>& size);
 			bool createDepthStencilBuffer(UINT width, UINT height);
 			//! Depth/stencil buffer dedicated to a render-target-texture, cached by size (same pooling
 			//! strategy -- "one buffer per distinct size, reused across calls" -- as
@@ -1312,7 +1348,11 @@ namespace irr
 			//! comment. Grows the frame's shader-visible heap on demand (growShaderVisibleSRVHeap()) if
 			//! needed -- only returns a null handle if THAT growth fails, or if no fallback texture is
 			//! available for slot 0.
-			D3D12_GPU_DESCRIPTOR_HANDLE allocateSRVTableSlot(const std::array<CD3D12Texture*, MaxUserShaderTextureSlots>& textures);
+			//! renderer: when non-null, an empty register whose shader declares a non-2D dimension
+			//! (TextureCube, Texture3D, arrays...) gets a null descriptor of that dimension instead of
+			//! NullTexture's 2D one; an empty 2D register still reads NullTexture.
+			D3D12_GPU_DESCRIPTOR_HANDLE allocateSRVTableSlot(const std::array<CD3D12Texture*, MaxUserShaderTextureSlots>& textures,
+				const CD3D12MaterialRenderer* renderer = nullptr);
 
 			//! Grows the frame's ShaderVisibleSRVHeap so it can hold at least minCapacity more
 			//! descriptors starting at ShaderVisibleSRVNext: creates a new shader-visible heap (current
@@ -1422,6 +1462,8 @@ namespace irr
 			//! useMipMaps (SMaterial::UseMipMaps): true by default for all callers that don't pass an
 			//! SMaterial (2D/immediate drawing, shadow volumes) -- only bindDrawState() fills it in from
 			//! the material actually being drawn.
+			//! renderer: the material's renderer, forwarded to allocateSRVTableSlot() so empty
+			//! registers get null descriptors of the dimension the shader declares.
 			void bindTransformsAndTexture(const core::matrix4& world, const core::matrix4& view,
 				const core::matrix4& proj, video::ITexture* texture,
 				const SMaterialLayer& layer = SMaterialLayer(),
@@ -1430,7 +1472,8 @@ namespace irr
 				video::ITexture* const* extraTextures = nullptr,
 				const SMaterialLayer* extraLayers = nullptr,
 				UINT extraCount = 0,
-				bool useMipMaps = true);
+				bool useMipMaps = true,
+				const CD3D12MaterialRenderer* renderer = nullptr);
 
 			//! CBV b3 (root descriptor, see createRootSignature()) -- dynamic lighting
 			//! (SMaterial::Lighting/AmbientColor/DiffuseColor/SpecularColor/EmissiveColor/ColorMaterial/
@@ -1507,6 +1550,8 @@ namespace irr
 
 			ComPtr<IDXGIFactory6> DXGIFactory;
 			ComPtr<IDXGIAdapter4> Adapter;
+			//! Set by createDeviceAndQueue() from the adapter's vendor id; read through getVendorInfo().
+			core::stringc VendorName;
 			ComPtr<ID3D12Device2> Device;
 			//! D3D12_FEATURE_D3D12_OPTIONS of Device, queried once in initDriver(): logic ops,
 			//! conservative rasterization tier, ROVs, pixel-shader stencil ref, tiled resources tier.
@@ -1700,8 +1745,24 @@ namespace irr
 			UINT64 FenceValue = 0;
 			HANDLE FenceEvent = nullptr;
 
+			//! Owner only: deferred-context fences, kept for the owner's life so a slot's values never
+			//! go backwards when the next context takes it (dynamic buffer stamps name slots, not contexts).
+			ComPtr<ID3D12Fence> RecorderFences[MaxRecorderSlots];
+			UINT64 RecorderFenceLast[MaxRecorderSlots] = {};
+			bool RecorderSlotBusy[MaxRecorderSlots] = {};
+			std::mutex RecorderSlotMutex;
+			UINT RecorderSlot = 0;
+			//! Owner only: a free slot's fence and the value its previous holder reached; false when all are taken.
+			bool acquireRecorderSlot(UINT& slot, ComPtr<ID3D12Fence>& fence, UINT64& value);
+			void releaseRecorderSlot(UINT slot, UINT64 value);
+
 			bool TearingSupported = false;
 			core::dimension2d<u32> WindowSize;
+			//! An OnResize() arriving with a scene open, applied at the end of endScene().
+			bool ResizePending = false;
+			core::dimension2d<u32> PendingResize;
+			//! Back-buffer RTVs live in these slots for the driver's lifetime; a resize rewrites them.
+			bool BackBufferRTVsAllocated = false;
 
 			//! True between beginScene() and endScene(), i.e. exactly when CommandList is open (Reset()
 			//! done, Close() not yet called). Unlike the D3D11 immediate context, which is always
@@ -1711,6 +1772,8 @@ namespace irr
 			//! beginScene(), must be rejected here rather than taking down the whole device -- see
 			//! endScene().
 			bool SceneOpen = false;
+			//! Sampled once per beginScene(): is a PIX or RenderDoc capturer loaded.
+			bool DebugEventsActive = false;
 
 			//! bindDrawState() refuses to draw outside a scene (see SceneOpen); a misbehaving caller
 			//! typically does this thousands of times per second, so the warning is only logged once.
@@ -1768,6 +1831,7 @@ namespace irr
 			{
 				scene::IComputeBuffer* Buffer = nullptr;
 				ITexture* Texture = nullptr;
+				u32 Mip = 0;
 			};
 			SD3D12ComputeSlot ComputeSRV[EMCS_MAX_COMPUTE_SRV_SLOTS];
 			SD3D12ComputeSlot ComputeUAV[EMCS_MAX_COMPUTE_UAV_SLOTS];
@@ -1793,6 +1857,25 @@ namespace irr
 			UINT PendingComputeAllocatorIndex = 0;
 			ComPtr<ID3D12GraphicsCommandList> PendingComputeList;
 			bool PendingComputeOpen = false;
+			//! Upload-heap staging each allocator slot's copies read from, rewound when the slot is.
+			struct SPendingComputeUpload
+			{
+				ComPtr<ID3D12Resource> Buffer;
+				u8* Mapped = nullptr;
+				UINT64 Size = 0;
+				UINT64 Used = 0;
+			};
+			SPendingComputeUpload PendingComputeUploads[PendingComputeAllocatorCount];
+		public:
+			//! Staging for one copy on the open pending list; UploadMutex held, list open. False on failure.
+			bool allocatePendingUploadLocked(UINT64 size, ID3D12Resource*& resource, UINT64& offset, u8*& mapped);
+			//! Upload-fence value the open pending list signals; UploadMutex held, list open. Every
+			//! other UploadFenceValue increment flushes that list first, so its flush is the next one.
+			UINT64 pendingComputeFenceLocked() const { return UploadFenceValue + 1; }
+			//! True once the upload fence reached value. Submits the pending list if value is still on
+			//! it, so a poll always makes progress; wait blocks without holding UploadMutex.
+			bool reachUploadFence(UINT64 value, bool wait);
+		private:
 			ComPtr<ID3D12DescriptorHeap> ComputeDescriptorHeap;
 			D3D12_CPU_DESCRIPTOR_HANDLE ComputeDescriptorHeapStartCPU = {};
 			D3D12_GPU_DESCRIPTOR_HANDLE ComputeDescriptorHeapStartGPU = {};
@@ -1974,9 +2057,8 @@ namespace irr
 			struct SD3D12OcclusionQuery
 			{
 				UINT Slot = 0;
-				std::vector<core::vector3df> Positions; // flattened local geometry, snapshotted at addOcclusionQuery()
 				UINT64 PendingFenceValue = 0; // 0 = no GPU request in flight for this slot
-				u32 LastResult = 0;
+				u32 LastResult = ~0u; // "no result yet", as SOccQuery::Result on D3D11; the mesh lives in CNullDriver::OcclusionQueries
 			};
 			std::unordered_map<std::shared_ptr<scene::ISceneNode>, SD3D12OcclusionQuery> OcclusionQueries;
 			std::vector<UINT> FreeOcclusionSlots;
@@ -2008,6 +2090,24 @@ namespace irr
 			void stampGpuTimerBegin(const core::stringc& name);
 			UINT gpuTimerQueryIndex(UINT ring, UINT slot) const { return (ring * GpuTimerCapacity + slot) * 2; }
 			static const UINT GpuTimerQueryCount = GpuTimerCapacity * 2 * NativeFrameCount;
+
+			// --- Profiling only (profile::on()): pending compute list timestamps, Present classification ---
+			static const UINT ProfComputePairs = 64;
+			static const UINT ProfComputeNone = ~0u;
+			ComPtr<ID3D12QueryHeap> ProfComputeQueryHeap;
+			ComPtr<ID3D12Resource> ProfComputeReadback;
+			void* ProfComputeReadbackMapped = nullptr;
+			UINT64 ProfComputePairFence[ProfComputePairs] = {}; // UploadFence value; 0 = free
+			UINT ProfComputeNext = 0;
+			UINT ProfComputeOpenPair = ProfComputeNone;
+			bool ProfComputeFailed = false;
+			ComPtr<ID3D12Fence> ProfFrameFence;
+			UINT64 ProfFrameFenceValue = 0;
+			bool ensureProfComputeResources();
+			//! Reads every finished pair into the profile counters; UploadMutex held.
+			void drainProfComputePairsLocked();
+			//! Present, timed and classified against the GPU's progress when profiling; returns its HRESULT.
+			HRESULT presentProfiled(UINT syncInterval, UINT flags);
 
 			// DriverAttributes and the vertex descriptors (CNullDriver::VertexDescriptor, pre-filled
 			// with "standard"/"2tcoords"/"tangents"/"standardcolorf" by

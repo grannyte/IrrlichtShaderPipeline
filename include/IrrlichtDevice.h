@@ -10,6 +10,7 @@
 #include "IVideoDriver.h"
 #include "EDriverTypes.h"
 #include "EDeviceTypes.h"
+#include "SIrrCreationParameters.h"
 #include "IEventReceiver.h"
 #include "ICursorControl.h"
 #include "IVideoModeList.h"
@@ -292,6 +293,15 @@ namespace irr
 		/** This allows the user to check which windowing system is currently being
 		used. */
 		virtual E_DEVICE_TYPE getType() const = 0;
+
+		//! Switches between windowed, borderless fullscreen and fullscreen; call from the device's thread.
+		/** \param mode Requested mode.
+		\param size Windowed client size or fullscreen display mode; borderless ignores it, (0,0) keeps the current one.
+		\return false if the mode could not be applied. The driver sees the change through OnResize. */
+		virtual bool setWindowMode(E_WINDOW_MODE mode, const core::dimension2d<u32>& size) = 0;
+
+		//! Returns the current window mode.
+		virtual E_WINDOW_MODE getWindowMode() const = 0;
 
 		//! Check if a driver type is supported by the engine.
 		/** Even if true is returned the driver may not be available

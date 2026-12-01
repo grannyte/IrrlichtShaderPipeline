@@ -111,14 +111,9 @@ namespace irr
 				default: return VK_FORMAT_UNDEFINED;
 				}
 			case EVAT_UBYTE:
-				// A four-byte colour is B8G8R8A8_UNORM, not R8G8B8A8_UNORM: SColor packs 0xAARRGGBB
-				// into a u32, so the bytes read B,G,R,A and only B8G8R8A8 delivers aColor.rgb as the
-				// true colour. CD3D11VertexDescriptor::getFormat() and kS3DVertexInputLayout instead
-				// declare R8G8B8A8_UNORM and leave the shader to undo the shift with a ".bgra"
-				// swizzle. The built-in GLSL in source/Irrlicht/vulkan/shaders/ reads "aColor"
-				// straight, so it takes the corrected format; a user material's HLSL was written
-				// against the D3D drivers and carries the ".bgra", so it takes the D3D order
-				// (d3dColorOrder) and ends up with the same colour on every driver.
+				// SColor packs 0xAARRGGBB, so the bytes read B,G,R,A. D3D11 declares them R8G8B8A8_UNORM
+				// and its built-in shaders read them as-is (red/blue swapped on screen), HLSL content undoes
+				// that with ".bgra"; d3dColorOrder follows D3D11, false gives the true colour in B8G8R8A8.
 				if (semantic == EVAS_COLOR && elementCount == 4)
 					return d3dColorOrder ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_B8G8R8A8_UNORM;
 				switch (elementCount)
@@ -261,8 +256,8 @@ namespace irr
 
 			out.Attributes.push_back(makeAttribute(EVVL_POSITION, 0, VK_FORMAT_R32G32B32_SFLOAT, 0));
 			out.Attributes.push_back(makeAttribute(EVVL_NORMAL, 0, VK_FORMAT_R32G32B32_SFLOAT, 12));
-			// B8G8R8A8 rather than R8G8B8A8, see getVulkanVertexAttributeFormat().
-			out.Attributes.push_back(makeAttribute(EVVL_COLOR, 0, VK_FORMAT_B8G8R8A8_UNORM, 24));
+			// The D3D11 colour order, see getVulkanVertexAttributeFormat().
+			out.Attributes.push_back(makeAttribute(EVVL_COLOR, 0, VK_FORMAT_R8G8B8A8_UNORM, 24));
 			out.Attributes.push_back(makeAttribute(EVVL_TEXCOORD0, 0, VK_FORMAT_R32G32_SFLOAT, 28));
 
 			out.finalize();
@@ -274,13 +269,144 @@ namespace irr
 			if (buildVulkanVertexInputState(descriptor, out, d3dColorOrder))
 				return;
 			getS3DVertexInputState(out);
-			if (d3dColorOrder)
+			if (!d3dColorOrder)
 			{
 				for (size_t i = 0; i < out.Attributes.size(); ++i)
 					if (out.Attributes[i].location == EVVL_COLOR)
-						out.Attributes[i].format = VK_FORMAT_R8G8B8A8_UNORM;
+						out.Attributes[i].format = VK_FORMAT_B8G8R8A8_UNORM;
 				out.finalize();
 			}
+		}
+
+		namespace
+		{
+			struct SSemanticSource
+			{
+				E_VERTEX_ATTRIBUTE_SEMANTIC Semantic;
+				VkFormat Format;
+				u32 Buffer;
+				u32 Offset;
+				u32 Stride;
+				VkVertexInputRate Rate;
+			};
+
+			//! CD3D11VertexDescriptor::getSemanticName(), the names a D3D11 input layout matches on.
+			const c8* d3dSemanticName(E_VERTEX_ATTRIBUTE_SEMANTIC semantic)
+			{
+				switch (semantic)
+				{
+				case EVAS_POSITION: return "POSITION";
+				case EVAS_NORMAL: return "NORMAL";
+				case EVAS_COLOR: return "COLOR";
+				case EVAS_TANGENT: return "TANGENT";
+				case EVAS_BINORMAL: return "BINORMAL";
+				case EVAS_BLEND_WEIGHTS: return "BLENDWEIGHT";
+				case EVAS_BLEND_INDICES: return "BLENDINDICES";
+				case EVAS_CUSTOM: return "CUSTOM";
+				default:
+					return (semantic >= EVAS_TEXCOORD0 && semantic <= EVAS_TEXCOORD15) ? "TEXCOORD" : "POSITION";
+				}
+			}
+
+			void collectSemanticSources(IVertexDescriptor* descriptor, std::vector<SSemanticSource>& out)
+			{
+				out.clear();
+				if (!descriptor)
+				{
+					const SSemanticSource standard[4] =
+					{
+						{ EVAS_POSITION, VK_FORMAT_R32G32B32_SFLOAT, 0, 0, kS3DVertexStride, VK_VERTEX_INPUT_RATE_VERTEX },
+						{ EVAS_NORMAL, VK_FORMAT_R32G32B32_SFLOAT, 0, 12, kS3DVertexStride, VK_VERTEX_INPUT_RATE_VERTEX },
+						{ EVAS_COLOR, VK_FORMAT_R8G8B8A8_UNORM, 0, 24, kS3DVertexStride, VK_VERTEX_INPUT_RATE_VERTEX },
+						{ EVAS_TEXCOORD0, VK_FORMAT_R32G32_SFLOAT, 0, 28, kS3DVertexStride, VK_VERTEX_INPUT_RATE_VERTEX },
+					};
+					out.assign(standard, standard + 4);
+					return;
+				}
+
+				for (u32 i = 0; i < descriptor->getAttributeCount(); ++i)
+				{
+					IVertexAttribute* attr = descriptor->getAttribute(i);
+					if (!attr)
+						continue;
+					SSemanticSource source;
+					source.Semantic = attr->getSemantic();
+					source.Format = getVulkanVertexAttributeFormat(attr->getType(), attr->getElementCount(),
+						attr->getSemantic(), true);
+					source.Buffer = attr->getBufferID();
+					source.Offset = attr->getOffset();
+					source.Stride = descriptor->getVertexSize(source.Buffer);
+					source.Rate = (descriptor->getInstanceDataStepRate(source.Buffer) == EIDSR_PER_VERTEX) ?
+						VK_VERTEX_INPUT_RATE_VERTEX : VK_VERTEX_INPUT_RATE_INSTANCE;
+					// Kept even when untranslatable: it still takes its semantic index, as on D3D11.
+					out.push_back(source);
+				}
+			}
+		}
+
+		bool buildVulkanVertexInputStateBySemantic(IVertexDescriptor* descriptor,
+			const std::vector<SVulkanVertexSemanticInput>& inputs, SVulkanVertexInputState& out, u32* outUnfed)
+		{
+			out.Bindings.clear();
+			out.Attributes.clear();
+			if (outUnfed)
+				*outUnfed = 0;
+
+			std::vector<SSemanticSource> sources;
+			collectSemanticSources(descriptor, sources);
+
+			std::vector<bool> fed(inputs.size(), false);
+			u32 counters[EVAS_COUNT] = {};
+			const SSemanticSource* firstUsable = nullptr;
+			for (size_t a = 0; a < sources.size(); ++a)
+			{
+				const SSemanticSource& source = sources[a];
+				const bool texcoord = source.Semantic >= EVAS_TEXCOORD0 && source.Semantic <= EVAS_TEXCOORD15;
+				const u32 family = texcoord ? (u32)EVAS_TEXCOORD0 : (u32)source.Semantic;
+				const u32 index = (family < (u32)EVAS_COUNT) ? counters[family]++ : 0;
+				if (source.Format == VK_FORMAT_UNDEFINED)
+					continue;
+				if (!firstUsable)
+					firstUsable = &source;
+
+				const c8* name = d3dSemanticName(source.Semantic);
+				for (size_t i = 0; i < inputs.size(); ++i)
+				{
+					if (fed[i] || inputs[i].Index != index || inputs[i].Name != name)
+						continue;
+					out.Attributes.push_back(makeAttribute(inputs[i].Location, source.Buffer, source.Format, source.Offset));
+					addBinding(out.Bindings, source.Buffer, source.Stride, source.Rate);
+					fed[i] = true;
+					break;
+				}
+			}
+
+			if (!firstUsable)
+			{
+				out.finalize();
+				return false;
+			}
+
+			for (size_t i = 0; i < inputs.size(); ++i)
+			{
+				if (fed[i])
+					continue;
+				const VkFormat alias = inputs[i].NumericClass == 1 ? VK_FORMAT_R32_SINT :
+					(inputs[i].NumericClass == 2 ? VK_FORMAT_R32_UINT : VK_FORMAT_R32_SFLOAT);
+				out.Attributes.push_back(makeAttribute(inputs[i].Location, firstUsable->Buffer, alias, 0));
+				addBinding(out.Bindings, firstUsable->Buffer, firstUsable->Stride, firstUsable->Rate);
+				if (outUnfed)
+					++*outUnfed;
+			}
+
+			std::sort(out.Bindings.begin(), out.Bindings.end(),
+				[](const VkVertexInputBindingDescription& a, const VkVertexInputBindingDescription& b)
+				{ return a.binding < b.binding; });
+			std::sort(out.Attributes.begin(), out.Attributes.end(),
+				[](const VkVertexInputAttributeDescription& a, const VkVertexInputAttributeDescription& b)
+				{ return (a.binding != b.binding) ? (a.binding < b.binding) : (a.location < b.location); });
+			out.finalize();
+			return true;
 		}
 
 	} // end namespace video

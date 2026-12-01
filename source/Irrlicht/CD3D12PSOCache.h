@@ -46,9 +46,9 @@ namespace irr
 			//! CD3D12Driver::buildPSOKeyFromMaterial().
 			enum class EBlendMode { None, AlphaBlend, AddColor, Custom };
 			EBlendMode BlendMode = EBlendMode::None;
-			//! Only meaningful when BlendMode == Custom. Separate RGB/alpha fields because D3D12
-			//! validation rejects the "_COLOR" D3D12_BLEND values on SrcBlendAlpha/DestBlendAlpha,
-			//! see CD3D12Driver::getD3D12BlendFactor().
+			//! RGB factors are read for Custom only; the alpha factors for every blend mode. Separate RGB/alpha
+			//! fields because D3D12 validation rejects the "_COLOR" D3D12_BLEND values on
+			//! SrcBlendAlpha/DestBlendAlpha, see CD3D12Driver::getD3D12BlendFactor().
 			D3D12_BLEND CustomSrcBlend = D3D12_BLEND_ONE;
 			D3D12_BLEND CustomDestBlend = D3D12_BLEND_ZERO;
 			D3D12_BLEND CustomSrcBlendAlpha = D3D12_BLEND_ONE;
@@ -91,6 +91,10 @@ namespace irr
 
 			//! SMaterial::AntiAliasing & EAAM_ALPHA_TO_COVERAGE, as CD3D11Driver::setBasicRenderStates().
 			bool AlphaToCoverage = false;
+			//! Rasterizer MultisampleEnable: -1 follows SampleCount > 1, 0/1 force it. Same as D3D11.
+			INT8 MultisampleEnable = -1;
+			//! Rasterizer AntialiasedLineEnable (SMaterial::AntiAliasing & EAAM_LINE_SMOOTH).
+			bool AntialiasedLine = false;
 
 			//! SMaterial::LogicOp: replaces blending on every target when enabled.
 			bool LogicOpEnable = false;
@@ -128,6 +132,7 @@ namespace irr
 				}
 				return VSHash == other.VSHash && PSHash == other.PSHash &&
 					AlphaToCoverage == other.AlphaToCoverage &&
+					MultisampleEnable == other.MultisampleEnable && AntialiasedLine == other.AntialiasedLine &&
 					LogicOpEnable == other.LogicOpEnable && LogicOp == other.LogicOp &&
 					ConservativeRaster == other.ConservativeRaster && SampleMask == other.SampleMask &&
 					GSHash == other.GSHash && StreamOutputHash == other.StreamOutputHash &&
@@ -203,6 +208,8 @@ namespace irr
 				// static_cast<size_t> on a negative FLOAT is UB - go through a same-width signed int.
 				combine(static_cast<size_t>(*reinterpret_cast<const INT32*>(&SlopeScaledDepthBias)));
 				combine(static_cast<size_t>(AlphaToCoverage));
+				combine(static_cast<size_t>(MultisampleEnable + 1));
+				combine(static_cast<size_t>(AntialiasedLine));
 				combine(static_cast<size_t>(LogicOpEnable));
 				combine(static_cast<size_t>(LogicOp));
 				combine(static_cast<size_t>(ConservativeRaster));

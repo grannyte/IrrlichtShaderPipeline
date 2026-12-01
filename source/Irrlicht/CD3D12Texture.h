@@ -17,7 +17,7 @@
 //   (CD3D12Driver::createMipGenPipeline()/getOrCreateMipGenPSO(), not a compute shader).
 //   lock()/unlock() accept a mipmapLevel != 0. regenerateMipMapLevels() reruns the same
 //   blit chain from the current mip 0. The empty/render-target texture constructor
-//   (size-based) always stays at 1 mip level.
+//   (size-based) stays at 1 mip level unless a single-sample colour target asks for mipLevels != 1.
 // - ECOLOR_FORMAT -> DXGI_FORMAT mapping covers ECF_A8R8G8B8, ECF_R8G8B8 (promoted to
 //   DXGI_FORMAT_R8G8B8A8_UNORM, alpha forced to 0xFF since there is no 24-bit DXGI
 //   equivalent; ColorFormat becomes ECF_A8R8G8B8 after creation, cf.
@@ -45,9 +45,8 @@
 // - 2D array / cube / cube array / 3D textures are supported via the
 //   core::array<IImage*>& constructor, built from N already-loaded 2D images (one per
 //   slice/face/Z-layer) rather than from already-uploaded ITexture* the way
-//   CD3D11Texture(array<ITexture*>*, ...) does - this driver has no own file-loading path
-//   (createImageFromFile is stubbed, see CD3D12Driver.h), so there is no existing
-//   ITexture* source to recombine; CPU pixels are used directly. ETT_3D_ARRAY has no
+//   CD3D11Texture(array<ITexture*>*, ...) does - CPU pixels are used directly rather than
+//   recombining ITexture* sources (file loading itself is CNullDriver's). ETT_3D_ARRAY has no
 //   hardware equivalent (no D3D API supports an array of 3D textures) and is treated as
 //   ETT_3D (same behavior as CD3D11Texture::createTexture(), which uses
 //   NumberOfArraySlices as depth in both cases). No mip chain for this path
@@ -67,9 +66,8 @@
 //   either). The auto-managed depth/stencil (checkRTTDepthBuffer()) stays single-slice:
 //   setRenderTarget() does not bind a DSV for an ETT_2D_ARRAY target (parity with
 //   CD3D11Driver::setRenderTarget(), which makes the same choice for the same reason).
-// - No depth/stencil support (ITexture::IsDepthStencil is always false here). The depth
-//   buffer needed by beginScene()/zBuffer is managed separately by the driver, not
-//   through this class.
+// - Depth formats are supported (IsDepth, typeless resource + DSV, see createDepthStencilView());
+//   the back buffer's depth and the pooled single-slice RTT depth stay driver-managed.
 
 #ifndef __C_DIRECTX12_TEXTURE_H_INCLUDED__
 #define __C_DIRECTX12_TEXTURE_H_INCLUDED__
@@ -91,6 +89,7 @@ namespace irr
 		using Microsoft::WRL::ComPtr;
 
 		class CD3D12Driver;
+		struct SDDSTexture12Result;
 
 		//! Converts an Irrlicht color format to a DXGI format. Returns DXGI_FORMAT_UNKNOWN
 		//! (and logs an error) for formats not currently supported.
@@ -122,15 +121,17 @@ namespace irr
 			//! needs it here. Same non-RT/non-depth CurrentState (COPY_DEST) as the plain
 			//! empty-texture case - transitionTo() moves it to UNORDERED_ACCESS on first
 			//! compute write.
+			//! mipLevels != 1 (0 = full chain) gives a single-sample colour render target a mip
+			//! chain, filled by regenerateMipMapLevels(); ignored otherwise.
 			CD3D12Texture(CD3D12Driver* driver, const core::dimension2d<u32>& size,
 				const io::path& name, ECOLOR_FORMAT format, bool renderTarget,
 				u32 sampleCount = 1, u32 sampleQuality = 0, u32 arraySlices = 1,
-				bool unorderedAccess = false, E_TEXTURE_TYPE type = ETT_2D);
+				bool unorderedAccess = false, E_TEXTURE_TYPE type = ETT_2D, u32 mipLevels = 1);
 
 			//! 2D array / cube / cube array / 3D texture (depth = images.size() for
 			//! ETT_3D), built from N already-loaded 2D images (one per slice/face/Z-layer).
 			//! See the file header comment for details (ETT_3D_ARRAY treated as ETT_3D, no
-			//! mipmaps, no RTV).
+			//! mipmaps, no RTV). Raw .dds slices of an ETT_2D_ARRAY keep their own mip chains.
 			CD3D12Texture(const core::array<IImage*>& images, CD3D12Driver* driver,
 				E_TEXTURE_TYPE type, const io::path& name);
 
@@ -148,11 +149,17 @@ namespace irr
 			CD3D12Texture(const core::array<ITexture*>& surfaces, CD3D12Driver* driver,
 				E_TEXTURE_TYPE type, const io::path& name);
 
+			//! Compute-writable ETT_3D texture with mipLevels mips and a UAV per mip.
+			CD3D12Texture(CD3D12Driver* driver, const core::vector3d<u32>& size,
+				const io::path& name, ECOLOR_FORMAT format, u32 mipLevels);
+
 			virtual ~CD3D12Texture();
 
 			virtual void* lock(E_TEXTURE_LOCK_MODE mode = ETLM_READ_WRITE, u32 mipmapLevel = 0) _IRR_OVERRIDE_;
 			virtual void unlock() _IRR_OVERRIDE_;
 			virtual void regenerateMipMapLevels(void* mipmapData = 0) _IRR_OVERRIDE_;
+			//! Mips of slices [firstSlice, firstSlice + sliceCount) only; no-op without a mip chain.
+			virtual void regenerateMipMapLevels(u32 firstSlice, u32 sliceCount) _IRR_OVERRIDE_;
 
 			ID3D12Resource* getResource() const { return Resource.Get(); }
 			UINT getMipLevelCount() const { return MipLevelCount; }
@@ -200,6 +207,11 @@ namespace irr
 			//! constructor) - a compute shader can write it via dispatchComputeShaderToTexture.
 			bool hasUnorderedAccessView() const { return HasUAV; }
 			D3D12_CPU_DESCRIPTOR_HANDLE getUnorderedAccessView() const { return UAVHandle; }
+			//! UAV of one mip of a 3D compute texture; mip 0 / any other texture = the plain UAV.
+			D3D12_CPU_DESCRIPTOR_HANDLE getUnorderedAccessView(u32 mipSlice) const
+			{
+				return (mipSlice < MipUAVHandles.size()) ? MipUAVHandles[mipSlice] : UAVHandle;
+			}
 
 			//! Sample count of the RTV resource (1 = no MSAA). Read by
 			//! CD3D12Driver::setRenderTarget() to propagate SPSOKey::SampleCount and by
@@ -223,6 +235,8 @@ namespace irr
 				return type == ETT_2D_ARRAY || type == ETT_CUBE || type == ETT_CUBE_ARRAY;
 			}
 			bool createResource(bool asRenderTarget);
+			//! Takes over a resource DDSTextureLoader12 built and uploaded, then creates its SRV.
+			void adoptDDSResource(const SDDSTexture12Result& ddsResult, ECOLOR_FORMAT loaded);
 			bool createShaderResourceView();
 			bool createRenderTargetView();
 			//! Creates the UAV (same heap as SRV/CBV, see CD3D12Driver::getSRVHeap()) for a
@@ -250,13 +264,14 @@ namespace irr
 			//! D3D11_RESOURCE_MISC_GENERATE_MIPS: floor(log2(max(width,height))) + 1.
 			static UINT computeMipLevels(UINT width, UINT height);
 
-			//! Fills MipLevelCount-1 mip levels via successive pixel-shader blits from the
-			//! previous mip (see CD3D12Driver::createMipGenPipeline()/getOrCreateMipGenPSO()).
+			//! Fills MipLevelCount-1 mip levels of slices [firstSlice, firstSlice + sliceCount) via
+			//! successive pixel-shader blits from the previous mip (see
+			//! CD3D12Driver::createMipGenPipeline()/getOrCreateMipGenPSO()).
 			//! No-op (with a warning) if MipLevelCount <= 1 or if the driver's dedicated
-			//! pipeline could not be created. Precondition: mip 0 is already uploaded and the
-			//! resource is in its resting state (CurrentState, uniform across all
-			//! subresources).
-			void generateMips();
+			//! pipeline could not be created. Precondition: mip 0 is already uploaded or drawn and
+			//! the resource is in its resting state (CurrentState, uniform across all
+			//! subresources); a resting state no shader can read moves to one first.
+			void generateMips(UINT firstSlice, UINT sliceCount);
 
 			CD3D12Driver* Driver;
 			ComPtr<ID3D12Resource> Resource;
@@ -280,6 +295,8 @@ namespace irr
 			bool HasUAV = false;
 			D3D12_CPU_DESCRIPTOR_HANDLE UAVHandle = {};
 			UINT UAVHeapIndex = 0;
+			std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> MipUAVHandles;
+			std::vector<UINT> MipUAVHeapIndices;
 
 			bool HasRTV = false;
 			D3D12_CPU_DESCRIPTOR_HANDLE RTVHandle = {};

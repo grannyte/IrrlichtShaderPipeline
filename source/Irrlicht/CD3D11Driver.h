@@ -200,7 +200,7 @@ namespace irr
 			//! Multi-slot compute binding - see IVideoDriver for the contract.
 			virtual void bindComputeBuffer(u32 slot, scene::IComputeBuffer* buffer, E_HARDWARE_BUFFER_TYPE binding) override;
 
-			virtual void bindComputeTexture(u32 slot, ITexture* texture, bool asUAV) override;
+			virtual void bindComputeTexture(u32 slot, ITexture* texture, bool asUAV, u32 mipSlice = 0) override;
 
 			virtual void dispatchComputeShaderBound(const core::vector3d<u32>& groupCount) override;
 
@@ -282,6 +282,15 @@ namespace irr
 
 			//! Return timer result, in milliseconds of GPU time.
 			virtual f32 getGpuTimerResult(const core::stringc& name) const _IRR_OVERRIDE_;
+
+			//! Open a capture-tool event group (ID3DUserDefinedAnnotation) on the immediate context.
+			virtual void beginDebugEvent(const core::stringc& name) _IRR_OVERRIDE_;
+
+			//! Close the innermost capture-tool event group.
+			virtual void endDebugEvent() _IRR_OVERRIDE_;
+
+			//! True while a capture tool reports itself through the annotation interface.
+			virtual bool areDebugEventsActive() const _IRR_OVERRIDE_;
 
 			//! sets a render target
 			virtual bool setRenderTarget(video::ITexture* texture, bool clearBackBuffer,
@@ -521,6 +530,15 @@ namespace irr
 				u32 sampleCount = 1, u32 sampleQuality = 0, u32 arraySlices = 1,
 				E_TEXTURE_TYPE type = ETT_2D) _IRR_OVERRIDE_;
 
+			//! mipLevels != 1 (0 = full chain) gives a single-sample colour target an autogen mip chain where the format allows it.
+			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
+				const io::path& name, const ECOLOR_FORMAT format,
+				u32 sampleCount, u32 sampleQuality, u32 arraySlices,
+				E_TEXTURE_TYPE type, u32 mipLevels) _IRR_OVERRIDE_;
+
+			virtual ITexture* addUAVTexture3D(const core::vector3d<u32>& size,
+				const io::path& name = "uav3d", const ECOLOR_FORMAT format = ECF_A8R8G8B8, u32 mipLevels = 1) override;
+
 			//! Creates a texture a compute shader can write to via dispatchComputeShaderToTexture.
 			virtual ITexture* addUAVTexture(const core::dimension2d<u32>& size,
 				const io::path& name = "uav", const ECOLOR_FORMAT format = ECF_A32B32G32R32F) override;
@@ -638,6 +656,13 @@ namespace irr
 			IDXGIAdapter* Adapter;
 			IDXGIOutput* Output;
 			IDXGIFactory6* DXGIFactory;
+			//! Creation flags; ResizeBuffers() must repeat them.
+			UINT SwapChainFlags = 0;
+			bool TearingSupported = false;
+			//! beginScene()..endScene(); a resize arriving inside waits for endScene().
+			bool SceneOpen = false;
+			bool ResizePending = false;
+			core::dimension2d<u32> PendingResize;
 
 			// D3D 11 Device objects
 			D3D_DRIVER_TYPE DriverType;
@@ -765,6 +790,11 @@ namespace irr
 			void drainGpuTimerSlot(u32 slot, bool block);
 			//! Drops slot's in-flight samples (disjoint + every timer's pair) instead of waiting on them.
 			void invalidateGpuTimerSlot(u32 slot);
+
+			//! Immediate context's annotation interface, queried on the first beginScene().
+			ID3DUserDefinedAnnotation* Annotation = nullptr;
+			//! Sampled once per beginScene() from Annotation->GetStatus().
+			bool DebugEventsActive = false;
 
 		public:
 			virtual IVideoDriver* createDeferredContext() override;
@@ -898,6 +928,9 @@ namespace irr
 			//! returns a texture array from textures
 			virtual video::ITexture* createDeviceDependentTexture(const core::array<ITexture*>& surfaces, const E_TEXTURE_TYPE Type, const io::path& name, void* mipmapData);
 
+			//! returns a texture array from images; raw .dds slices go straight in, others through the base class
+			virtual video::ITexture* createDeviceDependentTexture(const core::array<IImage*>& images, const E_TEXTURE_TYPE Type, const io::path& name);
+
 			//! Check if a proper depth buffer for the RTT is available, otherwise create it.
 			CD3D11Texture* checkDepthBuffer(ITexture* tex);
 
@@ -977,6 +1010,10 @@ namespace irr
 
 			//! handle screen resize
 			void reset();
+
+			/** @brief Resizes the swap chain and its default targets to size.
+			 *  @param size New client size. */
+			void applyResize(const core::dimension2d<u32>& size);
 
 			bool disableTextures(u32 fromStage = 0);
 

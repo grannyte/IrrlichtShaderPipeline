@@ -18,21 +18,8 @@ namespace irr
 		class IVideoDriver;
 		class ITexture;
 
-		// Control surface for a deferred recording context. Deliberately
-		// does NOT inherit IVideoDriver -- an earlier version of this design
-		// did, which forced IVideoDriver to become a virtual base wherever
-		// this interface was combined with a concrete driver base
-		// (CNullDriverCommon). That broke every existing
-		// static_cast<ConcreteDriver*>(IVideoDriver*) downcast across every
-		// material renderer in every backend (D3D9/D3D11/D3D12/OpenGL),
-		// since a virtual base can't be the source of a static_cast.
-		//
-		// Instead: a deferred context is still an ordinary IVideoDriver
-		// (via CNullDriverCommon, non-virtually, same as any other driver).
-		// This interface is obtained separately, via
-		// IVideoDriver::getDeferredContextControl(), which returns nullptr
-		// on every ordinary driver and `this` on an actual deferred context.
-		// No diamond, no virtual base, no dynamic_cast anywhere.
+		// Control surface for a deferred recording context; does not inherit IVideoDriver (a virtual base breaks static_cast downcasts).
+		// Obtained via IVideoDriver::getDeferredContextControl(): nullptr on ordinary drivers, `this` on a deferred context.
 		class IDeferredContext
 		{
 		public:

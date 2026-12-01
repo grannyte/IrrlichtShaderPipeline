@@ -842,6 +842,12 @@ namespace irr
 			}
 
 #endif
+			// IEEE_STRICT in the top-level pixel/compute source: no fused mad, in Debug too, so a CPU twin can match it bit for bit.
+			if ((pixelShaderProgram && strstr(pixelShaderProgram, "IEEE_STRICT") != NULL) ||
+				(computeShaderProgram && strstr(computeShaderProgram, "IEEE_STRICT") != NULL))
+			{
+				flags |= D3DCOMPILE_IEEE_STRICTNESS;
+			}
 
 			if (!createShader(vertexShaderProgram, vertexShaderEntryPointName, VERTEX_SHADER_TYPE_NAMES[vsCompileTarget], flags, EST_VERTEX_SHADER))
 				return false;

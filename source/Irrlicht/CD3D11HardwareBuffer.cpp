@@ -8,6 +8,8 @@
 #include "CD3D11Driver.h"
 #include "CD3D11HardwareBuffer.h"
 #include "os.h"
+#include "CD3DAllocTrace.h"
+#include "CDriverProfile.h"
 #include <iostream>
 
 namespace irr
@@ -307,7 +309,10 @@ namespace irr
 			if (Mapping == scene::EHM_STAGING) {
 				// Otherwise, map this buffer
 				D3D11_MAPPED_SUBRESOURCE mappedData;
+				const u64 mapStart = profile::on() ? profile::nowNs() : 0;
 				HRESULT hr = Context->Map(Buffer, 0, LastMapDirection, 0, &mappedData);
+				if (mapStart)
+					profile::syncWait(EDSS_BUFFER_READBACK, profile::nowNs() - mapStart);
 				if (FAILED(hr))
 					return 0;
 				mappedDimension.X = mappedData.RowPitch;
@@ -370,8 +375,11 @@ namespace irr
 
 			// DO_NOT_WAIT turns the usual readback stall into WAS_STILL_DRAWING, which is the poll.
 			D3D11_MAPPED_SUBRESOURCE mappedData;
+			const u64 mapStart = (wait && profile::on()) ? profile::nowNs() : 0;
 			HRESULT hr = Context->Map(AsyncStaging[slot]->getBuffer(), 0, D3D11_MAP_READ,
 				wait ? 0 : D3D11_MAP_FLAG_DO_NOT_WAIT, &mappedData);
+			if (mapStart)
+				profile::syncWait(EDSS_ASYNC_WAIT, profile::nowNs() - mapStart);
 			if (FAILED(hr))
 				return false;
 
@@ -637,6 +645,7 @@ namespace irr
 				os::Printer::log(core::stringw(removereason).c_str(), ELL_ERROR);
 				return false;
 			}
+			d3dAllocTrace("hwbuffer", "", desc);
 
 			switch (Type)
 			{

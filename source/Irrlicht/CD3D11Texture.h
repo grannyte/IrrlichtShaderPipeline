@@ -31,10 +31,15 @@ namespace irr
 			CD3D11Texture(CD3D11Driver* driver, const core::dimension2d<u32>& size, const io::path& name,
 				const ECOLOR_FORMAT format = ECF_UNKNOWN, u32 arraySlices = 1,
 				u32 sampleCount = 1, u32 sampleQuality = 0, bool unorderedAccess = false,
-				E_TEXTURE_TYPE type = ETT_2D);
+				E_TEXTURE_TYPE type = ETT_2D, u32 mipLevels = 1);
+			//! compute-writable 3D texture constructor
+			CD3D11Texture(CD3D11Driver* driver, const core::vector3d<u32>& size, const io::path& name,
+				const ECOLOR_FORMAT format, u32 mipLevels);
 			//! Array constructor
 			CD3D11Texture(const core::array<ITexture*>* surfaces, CD3D11Driver* driver,
 				u32 flags, const io::path& name, E_TEXTURE_TYPE Type, u32 arraySlices, void* mipmapData);
+			//! Array constructor from raw .dds images, one per slice, each with its own mip chain
+			CD3D11Texture(const core::array<IImage*>& images, CD3D11Driver* driver, const io::path& name);
 			//! destructor
 			virtual ~CD3D11Texture();
 
@@ -51,6 +56,9 @@ namespace irr
 			//! Regenerates the mip map levels of the texture. Useful after locking and
 			//! modifying the texture
 			virtual void regenerateMipMapLevels(void* mipmapData = 0);
+
+			//! Mips of slices [firstSlice, firstSlice + sliceCount) only; no-op without hardware mips.
+			virtual void regenerateMipMapLevels(u32 firstSlice, u32 sliceCount);
 
 			virtual u32 getNumberOfArraySlices() const;
 
@@ -74,7 +82,11 @@ namespace irr
 			//! return unordered access view (compute-writable textures only, see IsUnorderedAccess)
 			ID3D11UnorderedAccessView* getUnorderedAccessView() const;
 
+			//! UAV of one mip of a 3D compute texture (mip 0 = getUnorderedAccessView())
+			ID3D11UnorderedAccessView* getUnorderedAccessView(u32 mipSlice) const;
+
 		private:
+			core::array<ID3D11UnorderedAccessView*> MipUAViews;
 			friend class CD3D11Driver;
 
 			ID3D11Device* Device;
@@ -109,8 +121,8 @@ namespace irr
 			ID3D11ShaderResourceView* ResolvedSRView = 0;
 			DXGI_FORMAT ResolveFormat = DXGI_FORMAT_UNKNOWN;
 
-			//! creates hardware render target
-			void createRenderTarget(const ECOLOR_FORMAT format);
+			//! creates hardware render target; mipLevels != 1 (0 = full chain) asks for an autogen mip chain
+			void createRenderTarget(const ECOLOR_FORMAT format, u32 mipLevels = 1);
 
 			//! creates the hardware texture
 			bool createTexture(u32 flags, IImage* image);
@@ -123,6 +135,9 @@ namespace irr
 
 			//! set Pitch based on the d3d format
 			void setPitch(DXGI_FORMAT d3dformat);
+
+			//! fills size, mips, slices, type and format from a Texture DDSTextureLoader created
+			void adoptDDSTexture(ECOLOR_FORMAT loaded);
 
 			//! create texture buffer needed for lock/unlock
 			bool createTextureBuffer();

@@ -43,6 +43,14 @@ namespace irr
 				BufferFlags = flags;
 			}
 
+			//! Mark elements [first, first + count) changed; the next bind uploads only them.
+			void setDirtyRange(u32 first, u32 count)
+			{
+				if (HardwareBuffer)
+					HardwareBuffer->requestUpdateRange(first * getStructureStride(), count * getStructureStride());
+				++ChangedID;
+			}
+
 		protected:
 			u32 BufferFlags = 0;
 		};

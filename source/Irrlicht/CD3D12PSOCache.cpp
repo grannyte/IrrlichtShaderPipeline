@@ -6,6 +6,7 @@
 #ifdef _IRR_COMPILE_WITH_DIRECT3D_12_
 #include "os.h"
 #include "CD3D12Helpers.h"
+#include "CDriverProfile.h"
 
 namespace irr
 {
@@ -88,8 +89,8 @@ namespace irr
 			desc.RasterizerState.DepthBias = key.DepthBias;
 			desc.RasterizerState.DepthBiasClamp = 0.0f;
 			desc.RasterizerState.SlopeScaledDepthBias = key.SlopeScaledDepthBias;
-			desc.RasterizerState.MultisampleEnable = key.SampleCount > 1;
-			desc.RasterizerState.AntialiasedLineEnable = FALSE;
+			desc.RasterizerState.MultisampleEnable = key.MultisampleEnable < 0 ? key.SampleCount > 1 : key.MultisampleEnable != 0;
+			desc.RasterizerState.AntialiasedLineEnable = key.AntialiasedLine;
 			desc.RasterizerState.ConservativeRaster = key.ConservativeRaster ?
 				D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON : D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
 
@@ -126,8 +127,9 @@ namespace irr
 				rtBlend.SrcBlend = D3D12_BLEND_SRC_ALPHA;
 				rtBlend.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
 				rtBlend.BlendOp = D3D12_BLEND_OP_ADD;
-				rtBlend.SrcBlendAlpha = D3D12_BLEND_ONE;
-				rtBlend.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+				// Alpha factors come from the renderer, as D3D11's per-type OnSetMaterial leaves them.
+				rtBlend.SrcBlendAlpha = key.CustomSrcBlendAlpha;
+				rtBlend.DestBlendAlpha = key.CustomDestBlendAlpha;
 				rtBlend.BlendOpAlpha = D3D12_BLEND_OP_ADD;
 				break;
 			case SPSOKey::EBlendMode::AddColor:
@@ -137,8 +139,8 @@ namespace irr
 				rtBlend.SrcBlend = D3D12_BLEND_ONE;
 				rtBlend.DestBlend = D3D12_BLEND_ONE;
 				rtBlend.BlendOp = D3D12_BLEND_OP_ADD;
-				rtBlend.SrcBlendAlpha = D3D12_BLEND_ONE;
-				rtBlend.DestBlendAlpha = D3D12_BLEND_ONE;
+				rtBlend.SrcBlendAlpha = key.CustomSrcBlendAlpha;
+				rtBlend.DestBlendAlpha = key.CustomDestBlendAlpha;
 				rtBlend.BlendOpAlpha = D3D12_BLEND_OP_ADD;
 				break;
 			case SPSOKey::EBlendMode::Custom:
@@ -214,7 +216,15 @@ namespace irr
 			}
 
 			ComPtr<ID3D12PipelineState> pso;
+			const u64 t0 = profile::on() ? profile::nowNs() : 0;
 			HRESULT hr = device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pso));
+			if (t0)
+			{
+				const u64 dt = profile::nowNs() - t0;
+				profile::add(profile::Counters.PsoMisses, 1);
+				profile::add(profile::Counters.PsoCreateNs, dt);
+				profile::raiseMax(profile::Counters.PsoCreateMaxNs, dt);
+			}
 			if (FAILED(hr))
 			{
 				logD3D12Failure("CD3D12PSOCache::getOrCreate: CreateGraphicsPipelineState", hr, device);

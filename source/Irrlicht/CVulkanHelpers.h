@@ -295,6 +295,11 @@ namespace irr
 			//! VK_NULL_HANDLE if no command buffer could be obtained (already logged).
 			virtual VkCommandBuffer beginUpload() = 0;
 			virtual void endUploadAndWait(VkCommandBuffer commandBuffer) = 0;
+			//! Takes ownership of a buffer the GPU may still read; it is freed once the frame it was
+			//! last recorded in has completed, the same list the uniform rings retire into.
+			virtual void retireBuffer(VkBuffer buffer, VkDeviceMemory memory) = 0;
+			//! Submits the open frame's recorded commands and waits, so a CPU readback sees them; recording resumes after.
+			virtual void flushOpenFrame() {}
 		};
 
 		//! Allocates a VkBuffer plus its backing memory in one step, the pattern every caller here

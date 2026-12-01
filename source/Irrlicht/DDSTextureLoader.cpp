@@ -19,9 +19,11 @@
 #include <assert.h>
 #include <memory>
 #include <algorithm>
+#include <vector>
 #include "DDSTextureLoader.h"
 #include "irrlicht.h"
 #include "os.h"
+#include "CD3DAllocTrace.h"
 
 typedef irr::u32 uint32;
 
@@ -830,6 +832,7 @@ static HRESULT CreateD3DResources(
 
                 if (SUCCEEDED(hr) && tex != 0)
                 {
+                    irr::video::d3dAllocTrace("dds", "", desc);
                     if (textureView != 0)
                     {
                         D3D11_SHADER_RESOURCE_VIEW_DESC SRVDesc;
@@ -1207,4 +1210,130 @@ void CreateDDSTextureFromMemory(
     ptrdiff_t offset = sizeof(uint32) + sizeof(DDS_HEADER) + (bDXT10Header ? sizeof(DDS_HEADER_DXT10) : 0);
 
     CreateTextureFromDDS(d3dDevice, header, ddsData + offset, ddsDataSize - offset, texture, textureView, maxsize);
+}
+
+//--------------------------------------------------------------------------------------
+// Layout of one plain 2D DDS: no array, cube or volume.
+static bool GetPlain2DDDSInfo(
+    _In_reads_bytes_(ddsDataSize) const byte* ddsData,
+    _In_ size_t ddsDataSize,
+    _Out_ size_t& width,
+    _Out_ size_t& height,
+    _Out_ size_t& mipCount,
+    _Out_ DXGI_FORMAT& format,
+    _Out_ const byte*& bitData,
+    _Out_ size_t& bitSize
+    )
+{
+    if (!ddsData || ddsDataSize < sizeof(uint32) + sizeof(DDS_HEADER) || *(const uint32*)ddsData != DDS_MAGIC)
+        return false;
+
+    const DDS_HEADER* header = reinterpret_cast<const DDS_HEADER*>(ddsData + sizeof(uint32));
+    if (header->size != sizeof(DDS_HEADER) || header->ddspf.size != sizeof(DDS_PIXELFORMAT))
+        return false;
+
+    size_t offset = sizeof(uint32) + sizeof(DDS_HEADER);
+    if ((header->ddspf.flags & DDS_FOURCC) && (MAKEFOURCC('D', 'X', '1', '0') == header->ddspf.fourCC))
+    {
+        if (ddsDataSize < offset + sizeof(DDS_HEADER_DXT10))
+            return false;
+        const DDS_HEADER_DXT10* d3d10ext = reinterpret_cast<const DDS_HEADER_DXT10*>(ddsData + offset);
+        if (d3d10ext->resourceDimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D || d3d10ext->arraySize != 1 ||
+            (d3d10ext->miscFlag & D3D11_RESOURCE_MISC_TEXTURECUBE))
+            return false;
+        format = d3d10ext->dxgiFormat;
+        offset += sizeof(DDS_HEADER_DXT10);
+    }
+    else
+    {
+        if ((header->flags & DDS_HEADER_FLAGS_VOLUME) || (header->caps2 & DDS_CUBEMAP))
+            return false;
+        format = GetDXGIFormat(header->ddspf);
+    }
+
+    width = header->width;
+    height = header->height;
+    mipCount = header->mipMapCount ? header->mipMapCount : 1;
+    if (BitsPerPixel(format) == 0 || mipCount > D3D11_REQ_MIP_LEVELS ||
+        width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)
+        return false;
+
+    bitData = ddsData + offset;
+    bitSize = ddsDataSize - offset;
+    return true;
+}
+
+//--------------------------------------------------------------------------------------
+void CreateDDSTextureArrayFromMemory(
+    _In_ ID3D11Device* d3dDevice,
+    _In_ size_t count,
+    _In_reads_(count) const byte* const* ddsData,
+    _In_reads_(count) const size_t* ddsDataSize,
+    _Out_opt_ ID3D11Resource** texture,
+    _Out_opt_ ID3D11ShaderResourceView** textureView
+    )
+{
+    if (!d3dDevice || !count || !ddsData || !ddsDataSize || (!texture && !textureView))
+    {
+        DDS_FAIL("null device or data");
+    }
+
+    if (count > D3D11_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION)
+    {
+        DDS_FAIL("array has more slices than D3D11 allows");
+    }
+
+    size_t width = 0;
+    size_t height = 0;
+    size_t mipCount = 0;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    std::vector<D3D11_SUBRESOURCE_DATA> initData;
+
+    for (size_t i = 0; i < count; ++i)
+    {
+        size_t w = 0, h = 0, mips = 0, bitSize = 0;
+        DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+        const byte* bits = nullptr;
+        if (!GetPlain2DDDSInfo(ddsData[i], ddsDataSize[i], w, h, mips, fmt, bits, bitSize))
+        {
+            DDS_FAIL("array slice is not a plain 2D DDS");
+        }
+
+        if (i == 0)
+        {
+            width = w;
+            height = h;
+            mipCount = mips;
+            format = fmt;
+            initData.resize(count * mipCount);
+        }
+        else if (w != width || h != height || mips != mipCount || fmt != format)
+        {
+            DDS_FAIL("array slices differ in size, format or mip count");
+        }
+
+        const byte* end = bits + bitSize;
+        for (size_t m = 0; m < mipCount; ++m)
+        {
+            size_t numBytes = 0, rowBytes = 0, numRows = 0;
+            GetSurfaceInfo(std::max<size_t>(1, width >> m), std::max<size_t>(1, height >> m), format, &numBytes, &rowBytes, &numRows);
+            if (bits + numBytes > end)
+            {
+                DDS_FAIL("mip data runs past end of file");
+            }
+
+            D3D11_SUBRESOURCE_DATA& sub = initData[i * mipCount + m];
+            sub.pSysMem = bits;
+            sub.SysMemPitch = static_cast<UINT>(rowBytes);
+            sub.SysMemSlicePitch = static_cast<UINT>(numBytes);
+            bits += numBytes;
+        }
+    }
+
+    HRESULT hr = CreateD3DResources(d3dDevice, D3D11_RESOURCE_DIMENSION_TEXTURE2D, width, height, 1, mipCount, count,
+        format, false, initData.data(), texture, textureView);
+    if (FAILED(hr))
+    {
+        DDS_FAIL("could not create the array texture");
+    }
 }

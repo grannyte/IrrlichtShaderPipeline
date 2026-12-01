@@ -182,6 +182,9 @@ public:
 	level. At least one pixel will be always kept.*/
 	virtual void regenerateMipMapLevels(void* mipmapData = 0) = 0;
 
+	//! Regenerates the mip levels of array slices [firstSlice, firstSlice + sliceCount) only.
+	virtual void regenerateMipMapLevels(u32 firstSlice, u32 sliceCount) { regenerateMipMapLevels(); }
+
 	//! Get original size of the texture.
 	/** The texture is usually scaled, if it was created with an unoptimal
 	size. For example if the size was not a power of two. This method

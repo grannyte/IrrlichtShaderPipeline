@@ -26,3 +26,13 @@ void CreateDDSTextureFromMemory(
     _Out_opt_ ID3D11ShaderResourceView** textureView,
     _In_ size_t maxsize = 0
 );
+
+// One 2D texture array, slice i from DDS file i; every file a plain 2D DDS of one size, format and mip count.
+void CreateDDSTextureArrayFromMemory(
+    _In_ ID3D11Device* d3dDevice,
+    _In_ size_t count,
+    _In_reads_(count) const byte* const* ddsData,
+    _In_reads_(count) const size_t* ddsDataSize,
+    _Out_opt_ ID3D11Resource** texture,
+    _Out_opt_ ID3D11ShaderResourceView** textureView
+);

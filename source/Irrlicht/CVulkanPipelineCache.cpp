@@ -174,7 +174,7 @@ namespace irr
 			const SVulkanPipelineKey& key, VkShaderModule vertexShader, VkShaderModule fragmentShader,
 			const VkPipelineVertexInputStateCreateInfo& vertexInput, VkPipelineLayout pipelineLayout,
 			VkShaderModule geometryShader, VkShaderModule tessControlShader, VkShaderModule tessEvalShader,
-			u32 patchControlPoints, const SVulkanStageEntryPoints* entryPoints)
+			const SVulkanStageEntryPoints* entryPoints)
 		{
 			const SVulkanStageEntryPoints defaultEntryPoints;
 			if (!entryPoints)
@@ -225,13 +225,15 @@ namespace irr
 			VkPipelineInputAssemblyStateCreateInfo inputAssembly = {};
 			inputAssembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
 			inputAssembly.topology = key.Topology;
-			// Strips are cut by the 0xFFFF/0xFFFFFFFF index the same way D3D12 cuts them, and a list
-			// topology ignores the flag entirely, so it can stay on unconditionally.
-			inputAssembly.primitiveRestartEnable = VK_TRUE;
+			// Restart on a list or patch topology is a validation error without VK_EXT_primitive_topology_list_restart.
+			inputAssembly.primitiveRestartEnable =
+				(key.Topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
+				key.Topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
+				key.Topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) ? VK_TRUE : VK_FALSE;
 
 			VkPipelineTessellationStateCreateInfo tessellation = {};
 			tessellation.sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO;
-			tessellation.patchControlPoints = patchControlPoints;
+			tessellation.patchControlPoints = key.PatchControlPoints;
 
 			// Viewport and scissor are dynamic (vkCmdSetViewport/vkCmdSetScissor), so the pipeline only
 			// declares their count: one each, or the setViewPorts() count when the multiViewport

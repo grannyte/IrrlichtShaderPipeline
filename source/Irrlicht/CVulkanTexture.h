@@ -41,6 +41,13 @@ namespace irr
 				bool renderTarget, const io::path& name, u32 arrayLayers = 1, bool storage = false,
 				u32 sampleCount = 1);
 
+			//! As above with the texture type asked for: ETT_CUBE (6 layers) and ETT_CUBE_ARRAY (a
+			//! multiple of 6) are honoured, anything else with layers falls back to ETT_2D_ARRAY.
+			CVulkanTexture(const SVulkanContext& context, IVulkanUploadContext& upload,
+				const core::dimension2d<u32>& size, ECOLOR_FORMAT format,
+				bool renderTarget, const io::path& name, u32 arrayLayers, bool storage,
+				u32 sampleCount, E_TEXTURE_TYPE type);
+
 			//! Cube map / 2D array / cube array built from already-uploaded Vulkan textures of one
 			//! size and format: every slice's mip chain is copied on the GPU into one layer. `type`
 			//! is ETT_CUBE (6 slices), ETT_CUBE_ARRAY (a multiple of 6) or ETT_2D_ARRAY.
@@ -171,6 +178,7 @@ namespace irr
 			VkDeviceSize StagingSize = 0;
 			E_TEXTURE_LOCK_MODE LastLockMode = ETLM_READ_WRITE;
 			u32 LastLockMipLevel = 0;
+			u32 LastLockLayer = 0;
 		};
 
 	}

@@ -555,6 +555,17 @@ namespace irr
 			information. */
 			virtual ITexture* addTexture(const io::path& name, IImage* image, void* mipmapData = 0) = 0;
 
+			//! Creates an array, cube or volume texture from images, one per slice, face or layer.
+			/** All images must share size and format. Compressed (.dds) images keep their own mip
+			chains and go straight into the array, with no per-slice texture.
+			\param images The slices, in order. Not dropped; the caller may drop them afterwards.
+			\param type ETT_2D_ARRAY, ETT_CUBE (6 images), ETT_CUBE_ARRAY (a multiple of 6) or ETT_3D.
+			\param name A name for the texture.
+			\return Pointer to the created texture or 0 on failure. This pointer
+			should not be dropped. See IReferenceCounted::drop() for more
+			information. */
+			virtual ITexture* addTextureArray(const core::array<IImage*>& images, E_TEXTURE_TYPE type, const io::path& name) = 0;
+
 			//! Adds a new render target texture to the texture cache.
 			/** \param size Size of the texture, in pixels. Width and
 			height should be a power of two (e.g. 64, 128, 256, 512, ...)
@@ -576,6 +587,13 @@ namespace irr
 				return nullptr;
 			};
 
+			//! \param mipLevels Mip chain length, 0 for the full chain; ignored where a driver cannot generate mips for the target.
+			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
+				const io::path& name, const ECOLOR_FORMAT format,
+				u32 sampleCount, u32 sampleQuality, u32 arraySlices, E_TEXTURE_TYPE type, u32 mipLevels) {
+				return addRenderTargetTexture(size, name, format, sampleCount, sampleQuality, arraySlices, type);
+			};
+
 			//! Copies a whole texture into another of identical size and format, optionally into one
 			//! array slice of the destination.
 			/** Works for depth textures, which cannot be copied by rendering.
@@ -584,6 +602,12 @@ namespace irr
 			\return True on success, false if unsupported or the two do not match. */
 			virtual bool copyTexture(ITexture* dest, ITexture* source, u32 destSlice = 0) {
 				return false;
+			};
+
+			//! Creates an ETT_3D texture with mipLevels mips, writable per mip through bindComputeTexture(..., true, mip) and sampleable afterward; 0 if unsupported.
+			virtual ITexture* addUAVTexture3D(const core::vector3d<u32>& size,
+				const io::path& name = "uav3d", const ECOLOR_FORMAT format = ECF_A8R8G8B8, u32 mipLevels = 1) {
+				return nullptr;
 			};
 
 			//! Creates a texture a compute shader can write to via dispatchComputeShaderToTexture,
@@ -687,6 +711,15 @@ namespace irr
 			/** Value is for the most recently completed frame, lagging the way
 			getOcclusionQueryResult() does. */
 			virtual f32 getGpuTimerResult(const core::stringc& name) const = 0;
+
+			//! Open a named event group shown by GPU capture tools. Must be matched by endDebugEvent().
+			virtual void beginDebugEvent(const core::stringc& name) = 0;
+
+			//! Close the innermost event group opened by beginDebugEvent().
+			virtual void endDebugEvent() = 0;
+
+			//! True while a capture tool is attached, so callers can skip building labels.
+			virtual bool areDebugEventsActive() const = 0;
 
 			//! Sets a boolean alpha channel on the texture based on a color key.
 			/** This makes the texture fully transparent at the texels where
@@ -1159,8 +1192,8 @@ namespace irr
 			virtual void bindComputeBuffer(u32 slot, scene::IComputeBuffer* buffer,
 				E_HARDWARE_BUFFER_TYPE binding) {};
 
-			//! Bind a texture to a compute shader slot. asUAV requires an addUAVTexture() texture.
-			virtual void bindComputeTexture(u32 slot, ITexture* texture, bool asUAV) {};
+			//! Bind a texture to a compute shader slot. asUAV requires an addUAVTexture()/addUAVTexture3D() texture; mipSlice picks the UAV mip of a 3D one.
+			virtual void bindComputeTexture(u32 slot, ITexture* texture, bool asUAV, u32 mipSlice = 0) {};
 
 			//! Dispatch using whatever bindComputeBuffer()/bindComputeTexture() last bound.
 			virtual void dispatchComputeShaderBound(const core::vector3d<u32>& groupCount) {};

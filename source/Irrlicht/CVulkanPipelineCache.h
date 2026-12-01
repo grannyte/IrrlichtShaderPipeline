@@ -84,6 +84,8 @@ namespace irr
 			VkPolygonMode PolygonMode = VK_POLYGON_MODE_FILL;
 			//! The full topology, not a class of them: unlike D3D12, Vulkan bakes list/strip/fan in.
 			VkPrimitiveTopology Topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+			//! VkPipelineTessellationStateCreateInfo::patchControlPoints; read only with a PATCH_LIST topology.
+			u32 PatchControlPoints = 3;
 			//! Up to 8 colour attachments; single-target callers only need ColorFormats[0].
 			u32 ColorAttachmentCount = 1;
 			VkFormat ColorFormats[8] = { VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED,
@@ -176,6 +178,7 @@ namespace irr
 					CullMode == other.CullMode && FrontFace == other.FrontFace &&
 					PolygonMode == other.PolygonMode &&
 					Topology == other.Topology &&
+					PatchControlPoints == other.PatchControlPoints &&
 					ColorAttachmentCount == other.ColorAttachmentCount &&
 					std::equal(std::begin(ColorFormats), std::end(ColorFormats), std::begin(other.ColorFormats)) &&
 					DepthFormat == other.DepthFormat &&
@@ -217,6 +220,7 @@ namespace irr
 				combine(static_cast<size_t>(FrontFace));
 				combine(static_cast<size_t>(PolygonMode));
 				combine(static_cast<size_t>(Topology));
+				combine(static_cast<size_t>(PatchControlPoints));
 				combine(static_cast<size_t>(ColorAttachmentCount));
 				for (u32 i = 0; i < 8; ++i)
 					combine(static_cast<size_t>(ColorFormats[i]));
@@ -318,7 +322,7 @@ namespace irr
 		public:
 			//! Returns the existing pipeline for this key, or creates one (blocking - can take several
 			//! milliseconds). VK_NULL_HANDLE on failure (already logged). Geometry and tessellation
-			//! modules are optional; `patchControlPoints` is read only when the tessellation pair is set.
+			//! modules are optional; key.PatchControlPoints is read only when the tessellation pair is set.
 			//! A null `entryPoints` means "main" everywhere.
 			VkPipeline getOrCreate(const SVulkanContext& context, const SVulkanPipelineKey& key,
 				VkShaderModule vertexShader, VkShaderModule fragmentShader,
@@ -327,7 +331,6 @@ namespace irr
 				VkShaderModule geometryShader = VK_NULL_HANDLE,
 				VkShaderModule tessControlShader = VK_NULL_HANDLE,
 				VkShaderModule tessEvalShader = VK_NULL_HANDLE,
-				u32 patchControlPoints = 3,
 				const SVulkanStageEntryPoints* entryPoints = nullptr);
 
 			//! Destroys every cached pipeline and the driver-side VkPipelineCache; device must be idle.

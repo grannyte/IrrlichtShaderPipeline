@@ -65,7 +65,7 @@ namespace core
 #undef PI64
 #endif
 	//! Constant for 64bit PI.
-	const f64 PI64 = 3.1415926535897932384626433832795028841971693993751;
+	constexpr f64 PI64 = 3.1415926535897932384626433832795028841971693993751;
 
 	//! Constant for 64bit reciprocal of PI.
 	const f64 RECIPROCAL_PI64 = 1.0/PI64;

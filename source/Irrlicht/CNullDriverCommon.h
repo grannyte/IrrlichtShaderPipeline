@@ -89,6 +89,15 @@ namespace irr
 
 				//! Return timer result, in milliseconds of GPU time. Always 0 here.
 				virtual f32 getGpuTimerResult(const core::stringc& name) const override { return 0.f; }
+
+				//! Open a capture-tool event group. No-op here.
+				virtual void beginDebugEvent(const core::stringc& name) override {}
+
+				//! Close a capture-tool event group. No-op here.
+				virtual void endDebugEvent() override {}
+
+				//! No capture tool can attach to this driver.
+				virtual bool areDebugEventsActive() const override { return false; }
 		protected:
 			core::rect<s32> ViewPort;
 			core::matrix4 TransformationMatrix;

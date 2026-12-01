@@ -41,6 +41,24 @@ namespace irr
 		//! Smallest module possible, in bytes: the five-word SPIR-V header and nothing else.
 		static const u32 SpirvHeaderSize = 20;
 
+		//! First binding of each stage's b# registers in a graphics compile: per stage, as D3D11 binds constant
+		//! buffers per stage, so a VS b0 and a PS b0 stay two descriptors. Textures and samplers are shared.
+		static const u32 VulkanGraphicsCbvBindingBase = 64;
+		static const u32 VulkanGraphicsCbvBindingsPerStage = 16;
+
+		//! What a graphics stage needs from DXC beyond its profile; ignored by every other front end.
+		struct SVulkanHlslStageOptions
+		{
+			//! -fvk-invert-y: set on the last stage before rasterization only, D3D's y-up clip space.
+			bool InvertY = false;
+			//! Release: -Gfp instead of -Gfa, decided for the whole material as CD3D11MaterialRenderer::init() does.
+			bool PreferFlowControl = false;
+			//! -Gis in every configuration, decided for the whole material as CD3D11MaterialRenderer::init() does.
+			bool IeeeStrict = false;
+			//! Diagnostics name of an in-memory source; 0 for none.
+			const c8* SourceName = 0;
+		};
+
 		//! Translates shader source into SPIR-V. All static: the two optional back ends are
 		//! process-wide, and there is no per-instance state worth keeping.
 		class CVulkanShaderCompiler
@@ -61,12 +79,32 @@ namespace irr
 			\param includeDirectory Directory of the source file, or 0 for an in-memory source.
 			\param reflectSemantics HLSL only: keep the semantic names of the stage variables in the
 			module (DXC's -fspv-reflect), which the stream-output patch matches a vertexTypeOut
-			against. The extensions this adds are stripped again by that patch. */
+			against. The extensions this adds are stripped again by that patch.
+			\param hlslOptions Graphics-stage DXC switches; 0 means none of them. */
 			static bool compileToSpirv(const c8* source, u32 sourceLength, const c8* entryPoint,
 				E_SHADER_TYPE stage, E_GPU_SHADING_LANGUAGE lang,
 				std::vector<u32>& outSpirv, core::stringc& outError,
 				io::IFileSystem* includeFileSystem = 0, const c8* includeDirectory = 0,
-				bool reflectSemantics = false);
+				bool reflectSemantics = false, const SVulkanHlslStageOptions* hlslOptions = 0);
+
+			//! Compiles a trivial HLSL pixel shader once, so a missing or SPIR-V-less dxcompiler.dll shows
+			//! at start-up rather than on the first material.
+			/** \param outError why HLSL cannot be compiled, when it cannot.
+			\return true when HLSL compiles to SPIR-V; always false without _IRR_COMPILE_WITH_VULKAN_DXC_. */
+			static bool probeHlsl(core::stringc& outError);
+
+			//! The flow-control choice CD3D11MaterialRenderer::init() makes for a material.
+			/** \param pixelSource top-level pixel source, includes unresolved; may be 0.
+			\param pixelSourceLength bytes in pixelSource, 0 for null-terminated.
+			\param pixelEntry pixel entry point name; may be 0.
+			\return true for -Gfp, false for -Gfa. */
+			static bool prefersFlowControl(const c8* pixelSource, u32 pixelSourceLength, const c8* pixelEntry);
+
+			//! The IEEE-strictness choice CD3D11MaterialRenderer::init() makes for a material.
+			/** \param pixelSource top-level pixel source, includes unresolved; may be 0.
+			\param pixelSourceLength bytes in pixelSource, 0 for null-terminated.
+			\return true when the source carries the IEEE_STRICT marker. */
+			static bool requiresIeeeStrictness(const c8* pixelSource, u32 pixelSourceLength);
 
 			//! Whether this build handles that language at all, so a caller can refuse a material up
 			//! front instead of compiling every stage only to find out on the first one.

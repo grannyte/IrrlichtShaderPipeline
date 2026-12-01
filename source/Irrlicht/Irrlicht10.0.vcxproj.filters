@@ -1439,6 +1439,9 @@
     <ClInclude Include="CVulkanShaderCompiler.h">
       <Filter>Irrlicht\video\Vulkan</Filter>
     </ClInclude>
+    <ClInclude Include="CVulkanHlslLegacy.h">
+      <Filter>Irrlicht\video\Vulkan</Filter>
+    </ClInclude>
     <ClInclude Include="CVulkanUserMaterial.h">
       <Filter>Irrlicht\video\Vulkan</Filter>
     </ClInclude>
@@ -2519,6 +2522,9 @@
       <Filter>Irrlicht\video\Vulkan</Filter>
     </ClCompile>
     <ClCompile Include="CVulkanShaderCompiler.cpp">
+      <Filter>Irrlicht\video\Vulkan</Filter>
+    </ClCompile>
+    <ClCompile Include="CVulkanHlslLegacy.cpp">
       <Filter>Irrlicht\video\Vulkan</Filter>
     </ClCompile>
     <ClCompile Include="CVulkanUserMaterial.cpp">

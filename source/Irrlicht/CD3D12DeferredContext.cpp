@@ -70,6 +70,14 @@ namespace irr
 			// cache (CD3D12Driver::createNullTexture()): ~CNullDriver() on THIS context therefore
 			// drops nothing and cannot destroy a texture still used elsewhere.
 
+			// The registry's fence, not a private one: dynamic buffer versions stamp draws by slot.
+			RecorderSlot = MaxRecorderSlots;
+			if (!ResourceOwner->acquireRecorderSlot(RecorderSlot, Fence, FenceValue))
+			{
+				os::Printer::log("CD3D12DeferredContext: no free recorder fence slot (too many live deferred contexts)", ELL_ERROR);
+				return;
+			}
+
 			// One allocator per ring slot: beginRecording() rotates through them so it never resets
 			// one the GPU may still be executing, which is the only way to avoid blocking on the
 			// previous submission (the caller cannot wait -- see beginRecording).
@@ -130,14 +138,6 @@ namespace irr
 				os::Printer::log("CD3D12DeferredContext: createDepthStencilBuffer failed"
 					" (no depth/stencil on this context's target)", ELL_WARNING);
 
-			// Completion fence owned by this context -- NOT the immediate driver's, which tracks
-			// its own swapchain frames on a potentially different thread (concurrent draws are
-			// allowed, see CD3D12Driver.h). Distinct from UploadFence (shared with `immediate`,
-			// see the base constructor above): endUploadAndWait() never touches this Fence.
-			hr = Device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&Fence));
-			if (FAILED(hr))
-				os::Printer::log("CD3D12DeferredContext: CreateFence failed"
-					" (waitForCompletion() will not be able to wait on the GPU)", ELL_ERROR);
 			FenceEvent = ::CreateEvent(nullptr, FALSE, FALSE, nullptr);
 
 			prepareRecordingState();
@@ -241,7 +241,7 @@ namespace irr
 			}
 			if (dsvPtr && clearDepth)
 				CommandList->ClearDepthStencilView(*dsvPtr,
-					D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 1.0f, 0, 0, nullptr);
+					D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0.0f, 0, 0, nullptr); // reversed-Z: far = 0
 			CommandList->OMSetRenderTargets(1, &rtv, FALSE, dsvPtr);
 			CurrentRTVHandles[0] = rtv;
 

@@ -94,6 +94,48 @@ public:
 	inline void requestUpdate()
 	{
 		RequiredUpdate = true;
+		RangedUpdate = false;
+	}
+
+	//! Request an update of bytes [offset, offset + length) only; never narrows a pending full update.
+	inline void requestUpdateRange(const u32 offset, const u32 length)
+	{
+		if (RequiredUpdate && !RangedUpdate)
+			return;
+		if (RequiredUpdate)
+		{
+			RangeBegin = core::min_(RangeBegin, offset);
+			RangeEnd = core::max_(RangeEnd, offset + length);
+		}
+		else
+		{
+			RangeBegin = offset;
+			RangeEnd = offset + length;
+		}
+		RequiredUpdate = true;
+		RangedUpdate = true;
+	}
+
+	//! Whether the pending update covers only [getUpdateRangeBegin(), getUpdateRangeEnd()).
+	inline bool isRangedUpdate() const
+	{
+		return RequiredUpdate && RangedUpdate;
+	}
+
+	inline u32 getUpdateRangeBegin() const
+	{
+		return RangeBegin;
+	}
+
+	inline u32 getUpdateRangeEnd() const
+	{
+		return RangeEnd;
+	}
+
+	//! Upload only the pending range; data/size describe the whole buffer. Default: a full update().
+	virtual bool updateRange(const scene::E_HARDWARE_MAPPING mapping, const u32 size, const void* data)
+	{
+		return update(mapping, size, data);
 	}
 
 	//! Get mapping for buffer.
@@ -139,6 +181,10 @@ protected:
 	irr::core::vector2di mappedDimension;
 
 	bool RequiredUpdate;
+
+	bool RangedUpdate = false;
+	u32 RangeBegin = 0;
+	u32 RangeEnd = 0;
 };
 
 }

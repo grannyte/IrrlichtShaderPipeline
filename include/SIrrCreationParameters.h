@@ -28,6 +28,17 @@ namespace irr
 		ESCS_HDR10_ST2084
 	};
 
+	//! How the device window covers the screen, SIrrlichtCreationParameters::WindowMode.
+	enum E_WINDOW_MODE
+	{
+		//! Bordered, user-resizable window with a WindowSize client area.
+		EWM_WINDOWED = 0,
+		//! Undecorated window covering its monitor at the desktop resolution.
+		EWM_BORDERLESS_FULLSCREEN,
+		//! Monitor switched to the WindowSize display mode, undecorated window covering it.
+		EWM_FULLSCREEN
+	};
+
 	//! Structure for holding Irrlicht Device creation parameters.
 	/** This structure is used in the createDeviceEx() function. */
 	struct SIrrlichtCreationParameters
@@ -64,6 +75,7 @@ namespace irr
 			UsePerformanceTimer(true),
 			ColorSpace(ESCS_SRGB_NONLINEAR),
 			PreferShaderModel6(false),
+			WindowMode(EWM_WINDOWED),
 			SDK_version_do_not_use(IRRLICHT_SDK_VERSION)
 		{
 		}
@@ -100,6 +112,7 @@ namespace irr
 			UsePerformanceTimer = other.UsePerformanceTimer;
 			ColorSpace = other.ColorSpace;
 			PreferShaderModel6 = other.PreferShaderModel6;
+			WindowMode = other.WindowMode;
 			return *this;
 		}
 
@@ -329,6 +342,10 @@ namespace irr
 		//! (and dxil.dll) sit next to the executable; FXC / SM 5.1 otherwise.
 		/** Off = FXC always, today's behaviour. EVDF_SHADER_MODEL_6 reports whether it took. */
 		bool PreferShaderModel6;
+
+		//! Window mode at creation; IrrlichtDevice::setWindowMode() changes it at run time.
+		/** Fullscreen == true is read as EWM_FULLSCREEN. Default: EWM_WINDOWED. */
+		E_WINDOW_MODE WindowMode;
 
 		//! Don't use or change this parameter.
 		/** Always set it to IRRLICHT_SDK_VERSION, which is done by default.
