@@ -81,6 +81,7 @@ marked "probed", fails when the answer differs from what the driver does.
 | `BLEND_STATE` | yes | yes | yes | by the `state` run |
 | `DEPTH_CLAMP` | level 10.0 | yes | device | by the `state` run |
 | `SCISSOR` | yes | yes | yes | by the `state` run |
+| `TEXTURE_REGIONS` | yes | yes | yes | yes, and by the `transfers` run |
 
 ## Why a flag is "no"
 
@@ -111,3 +112,7 @@ marked "probed", fails when the answer differs from what the driver does.
   `BlendFactor`; `LogicOp` wins over it.
 - `DEPTH_CLAMP`: `SMaterial::DepthClamp`.
 - `SCISSOR`: `setScissorRects()` and `setViewPortRanges()`. Both last until the next viewport or render target.
+- `TEXTURE_REGIONS`: `updateTextureRegion()`, `copyTextureRegion()`, `beginTextureReadback()` and `tryReadTexture()`.
+  Not for depth and multisampled textures. A copy needs the same format on both sides, and an `ECF_A8R8G8B8`
+  render target or UAV texture holds its bytes as RGBA where a plain texture has BGRA, so there is no copy between them.
+  Deferred contexts do all but `tryReadTexture()`.

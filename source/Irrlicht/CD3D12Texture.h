@@ -83,6 +83,7 @@
 #include "ITexture.h"
 #include "CD3D12Helpers.h"
 #include "CTiledResourceHelpers.h"
+#include "CTextureRegionHelpers.h"
 #include "IImage.h"
 
 namespace irr
@@ -166,11 +167,31 @@ namespace irr
 			//! Shape and tile mappings of a tiled texture; null for every other one.
 			STiledTextureRecord* getTiledRecord() const { return Tiled.get(); }
 
-			virtual void* lock(E_TEXTURE_LOCK_MODE mode = ETLM_READ_WRITE, u32 mipmapLevel = 0) _IRR_OVERRIDE_;
+			virtual void* lock(E_TEXTURE_LOCK_MODE mode = ETLM_READ_WRITE, u32 mipmapLevel = 0, u32 layer = 0,
+				E_TEXTURE_LOCK_FLAGS lockFlags = ETLF_FLIP_Y_UP_RTT) _IRR_OVERRIDE_;
 			virtual void unlock() _IRR_OVERRIDE_;
 			virtual void regenerateMipMapLevels(void* mipmapData = 0) _IRR_OVERRIDE_;
 			//! Mips of slices [firstSlice, firstSlice + sliceCount) only; no-op without a mip chain.
 			virtual void regenerateMipMapLevels(u32 firstSlice, u32 sliceCount) _IRR_OVERRIDE_;
+
+			//! The real sizes of the resource, for the region calls.
+			STextureShape getShape() const;
+
+			//! CD3D12Driver::beginTextureReadback()
+			struct SReadbackSlot
+			{
+				ComPtr<ID3D12Resource> Buffer;	//!< kept for the next copy that fits
+				UINT64 Capacity = 0;
+				UINT RowPitch = 0;
+				STextureRegionLayout Layout;
+				bool Started = false;
+				//! The copy has run once `Fence` reaches `Value`: that of the uploads, or of the recorder.
+				ComPtr<ID3D12Fence> Fence;
+				UINT64 Value = 0;
+				bool OnUploadFence = false;
+				SRecordingToken Recording;		//!< from a deferred context: holds the value instead
+			};
+			SReadbackSlot Readbacks[4];
 
 			ID3D12Resource* getResource() const { return Resource.Get(); }
 			UINT getMipLevelCount() const { return MipLevelCount; }
@@ -360,9 +381,8 @@ namespace irr
 			E_TEXTURE_LOCK_MODE LastLockMode = ETLM_READ_WRITE;
 			void* MappedStagingData = nullptr;
 			UINT StagingRowPitch = 0;
-			//! Mip level requested by the last lock(), reused by unlock() to target the
-			//! right subresource (GetCopyableFootprints/D3D12_TEXTURE_COPY_LOCATION).
-			UINT LastLockMipLevel = 0;
+			//! What the last lock() took, for unlock().
+			UINT LastLockSubresource = 0;
 		};
 
 	}

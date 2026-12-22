@@ -24,7 +24,8 @@ every "no" are in `driver-capabilities.md`.
 Stencil state, separate blend equations with a constant, free depth bias, depth clamp, scissors, depth ranges, the
 W address mode and the highest mip of a sampler have been added since: `SMaterial::Stencil`, `Blend`,
 `BlendConstant`, `PolygonOffsetDepthBias` and its companions, `DepthClamp`, `SMaterialLayer::TextureWrapW` and
-`MaxLod`, `setScissorRects()` and `setViewPortRanges()`. They are no longer listed below.
+`MaxLod`, `setScissorRects()` and `setViewPortRanges()`. So have updates, copies and readbacks of a part of a texture
+and `ITexture::lock()` of a given slice. They are no longer listed below.
 
 One gap remains behind the flags:
 
@@ -77,9 +78,6 @@ Partly exposed, or different from one driver to the next:
 | Rendering into a 3D texture | yes | yes | yes | 3D textures are load or compute-write only |
 | Views of a mip or slice range, or in another format | yes | yes | yes | A texture has one view |
 | Reading single samples of a multisampled target (`Texture2DMS`) | yes | yes | yes | Only the resolved copy can be sampled |
-| Updating or copying a rectangle | yes | yes | yes | `lock()` maps a whole level, `copyTexture()` copies a whole texture |
-| Locking a given array slice | yes | yes | yes | `lock()` has no slice parameter |
-| Texture readback without a stall | yes | yes | yes | Compute buffers only (`beginComputeReadback`) |
 | 1D textures | yes | yes | yes | `ETT_1D` exists, no driver creates one |
 | More than 16 textures per material | yes | yes | yes | `_IRR_MATERIAL_MAX_TEXTURES_` |
 | Typed buffers | yes | yes | yes | Raw and structured only |
@@ -143,6 +141,6 @@ Video decode/encode and protected content exist in all three families and are no
 3. Stencil state, scissor, read-only depth and free depth bias: small, on every API, and common in
    ordinary rendering code.
 4. UINT/SINT and packed formats, starting with `R32_UINT`.
-5. Mip and slice targets, Vulkan layered rendering, partial texture updates and async texture readback.
+5. Mip and slice targets, Vulkan layered rendering.
 6. Draw ranges and multi-draw indirect, then async compute.
 7. Bindless, mesh shaders, ray tracing and variable rate shading: large, and they need a use first.

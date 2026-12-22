@@ -623,6 +623,8 @@ namespace irr
 			}
 			StagingBuffers.clear();
 			Staging = SStagingBuffer();
+			for (SReadbackSlot& readback : Readbacks)
+				releaseReadback(readback);
 
 			// A draw recorded this frame or still in flight may reference any of these, so nothing is
 			// destroyed here. Views are retired before the image they were created over.
@@ -1242,6 +1244,31 @@ namespace irr
 			}
 		}
 
+		STextureShape CVulkanTexture::getShape() const
+		{
+			STextureShape shape;
+			shape.Width = Size.Width;
+			shape.Height = Size.Height;
+			shape.Depth = Depth;
+			shape.MipLevels = MipLevelCount;
+			shape.Slices = LayerCount;
+			shape.Samples = SampleCount;
+			shape.BlockSize = IImage::isCompressedFormat(ColorFormat) ? 4 : 1;
+			shape.BlockBytes = shape.BlockSize > 1 ? IImage::getBlockBytes(ColorFormat) : getBytesPerPixel();
+			shape.NativeFormat = Format;
+			shape.IsDepth = isDepthFormat(Format);
+			shape.IsVolume = TextureType == ETT_3D;
+			return shape;
+		}
+
+		void CVulkanTexture::releaseReadback(SReadbackSlot& readback)
+		{
+			if (readback.Mapped)
+				vk::UnmapMemory(Context.Device, readback.Memory);
+			Upload.retireBuffer(readback.Buffer, readback.Memory);
+			readback = SReadbackSlot();
+		}
+
 		bool CVulkanTexture::acquireStaging(VkDeviceSize size)
 		{
 			// The levels of a chain need different sizes; anything large enough will do.
@@ -1296,7 +1323,7 @@ namespace irr
 			Staging = SStagingBuffer();
 		}
 
-		void* CVulkanTexture::lock(E_TEXTURE_LOCK_MODE mode, u32 mipmapLevel)
+		void* CVulkanTexture::lock(E_TEXTURE_LOCK_MODE mode, u32 mipmapLevel, u32 layer, E_TEXTURE_LOCK_FLAGS lockFlags)
 		{
 			if (Image == VK_NULL_HANDLE)
 			{
@@ -1310,13 +1337,15 @@ namespace irr
 					getName().getPath(), ELL_WARNING);
 				return nullptr;
 			}
-			// Read as CD3D12Texture::lock() reads it, a subresource index (mip + layer * mips), so a layer is reachable.
+			// `layer` only moves the pointer in a volume.
 			const u32 mipCount = MipLevelCount ? MipLevelCount : 1;
-			const u32 layer = mipmapLevel / mipCount;
+			const u32 slice = TextureType == ETT_3D ? layer : 0;
+			layer = TextureType == ETT_3D ? 0 : layer;
+			layer += mipmapLevel / mipCount;
 			mipmapLevel %= mipCount;
-			if (layer >= LayerCount)
+			if (layer >= LayerCount || slice >= core::max_(Depth >> mipmapLevel, 1u))
 			{
-				os::Printer::log("CVulkanTexture::lock: mipmapLevel out of range", ELL_WARNING);
+				os::Printer::log("CVulkanTexture::lock: no such level or slice", getName().getPath(), ELL_WARNING);
 				return nullptr;
 			}
 
@@ -1413,7 +1442,7 @@ namespace irr
 			}
 
 			MappedData = Staging.Mapped;
-			return MappedData;
+			return Staging.Mapped + Lock.ColorBytes / Lock.Depth * slice;
 		}
 
 		void CVulkanTexture::unlock()

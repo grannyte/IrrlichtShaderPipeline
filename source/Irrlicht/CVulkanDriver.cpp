@@ -2761,6 +2761,7 @@ namespace irr
 			case EVDF_STENCIL_STATE:
 			case EVDF_BLEND_STATE:
 			case EVDF_SCISSOR:
+			case EVDF_TEXTURE_REGIONS:
 			// alphaToCoverageEnable is core pipeline state; multisampled render targets resolve
 			// into their sampled image at the end of the pass (see CVulkanTexture).
 			case EVDF_ALPHA_TO_COVERAGE:
@@ -7429,6 +7430,251 @@ namespace irr
 				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : destPrevious);
 
 			endOrdered(cmd);
+			return true;
+		}
+
+		CVulkanTexture* CVulkanDriver::checkRegionTexture(ITexture* texture, const c8* caller)
+		{
+			if (texture && texture->getDriverType() == EDT_VULKAN && static_cast<CVulkanTexture*>(texture)->hasDeviceResource())
+				return static_cast<CVulkanTexture*>(texture);
+			os::Printer::log(caller, "not a texture of this driver", ELL_ERROR);
+			return nullptr;
+		}
+
+		namespace
+		{
+			VkOffset3D regionOffset(const STextureRegion& region)
+			{
+				const VkOffset3D offset = { static_cast<s32>(region.X), static_cast<s32>(region.Y), static_cast<s32>(region.Z) };
+				return offset;
+			}
+
+			VkExtent3D regionExtent(const STextureRegion& region)
+			{
+				const VkExtent3D extent = { region.Width, region.Height, region.Depth };
+				return extent;
+			}
+
+			VkImageSubresourceLayers regionLayers(const STextureRegion& region)
+			{
+				const VkImageSubresourceLayers layers = { VK_IMAGE_ASPECT_COLOR_BIT, region.MipLevel, region.ArraySlice, 1 };
+				return layers;
+			}
+
+			//! A region of an image on one side, its texels without gaps in a buffer on the other.
+			VkBufferImageCopy regionBufferCopy(const STextureRegion& region, VkDeviceSize offset)
+			{
+				VkBufferImageCopy copy = {};
+				copy.bufferOffset = offset;
+				copy.imageSubresource = regionLayers(region);
+				copy.imageOffset = regionOffset(region);
+				copy.imageExtent = regionExtent(region);
+				return copy;
+			}
+
+			void bufferBarrier(VkCommandBuffer cmd, VkBuffer buffer, VkAccessFlags access, VkPipelineStageFlags stage)
+			{
+				VkBufferMemoryBarrier barrier = {};
+				barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+				barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+				barrier.dstAccessMask = access;
+				barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				barrier.buffer = buffer;
+				barrier.size = VK_WHOLE_SIZE;
+				vk::CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, stage, 0, 0, nullptr, 1, &barrier, 0, nullptr);
+			}
+
+			//! The layout a texture returns to after a copy; nothing may go back to UNDEFINED.
+			VkImageLayout layoutAfterCopy(const CVulkanTexture* texture)
+			{
+				const VkImageLayout layout = texture->getImageLayout();
+				return layout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : layout;
+			}
+		}
+
+		bool CVulkanDriver::updateTextureRegion(ITexture* texture, const STextureRegion& where, const void* data,
+			u32 rowPitch, u32 slicePitch)
+		{
+			const c8* const caller = "CVulkanDriver::updateTextureRegion";
+			CVulkanTexture* const target = checkRegionTexture(texture, caller);
+			if (!target || !data)
+				return false;
+			const STextureShape shape = target->getShape();
+			STextureRegion region = where;
+			if (!shape.resolve(region, caller))
+				return false;
+			const STextureRegionLayout layout = shape.getLayout(region);
+			if (!rowPitch)
+				rowPitch = layout.RowBytes;
+			if (!slicePitch)
+				slicePitch = rowPitch * layout.Rows;
+			const VkDeviceSize bytes = layout.getTotalBytes();
+
+			// Small ones go through the ring of the frame. Offsets have to be a multiple of the texel size.
+			SVulkanTransientRange range;
+			SVulkanStaging staging;
+			void* mapped = nullptr;
+			if (canRecordIntoFrame() && bytes <= (1 << 20) && !(shape.BlockBytes & (shape.BlockBytes - 1)))
+				mapped = Frames[CurrentFrameIndex].Immediate->reserve(bytes, 16, range);
+			if (!mapped)
+			{
+				if (!createVulkanStaging(Context, bytes, staging, mapped))
+					return false;
+				range.Buffer = staging.Buffer;
+				range.Offset = 0;
+			}
+			layout.copy(mapped, layout.RowBytes, static_cast<size_t>(layout.RowBytes) * layout.Rows, data, rowPitch, slicePitch);
+			if (staging.Memory)
+				vk::UnmapMemory(Context.Device, staging.Memory);
+
+			VkCommandBuffer cmd = beginOrdered();
+			if (cmd == VK_NULL_HANDLE)
+			{
+				if (staging.Buffer)
+					retireBuffer(staging.Buffer, staging.Memory);
+				return false;
+			}
+			const VkImageLayout after = layoutAfterCopy(target);
+			target->transitionTo(cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+			const VkBufferImageCopy copy = regionBufferCopy(region, range.Offset);
+			vk::CmdCopyBufferToImage(cmd, range.Buffer, target->getImage(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+			target->transitionTo(cmd, after);
+			endOrdered(cmd, staging.Buffer ? &staging : nullptr);
+			return true;
+		}
+
+		bool CVulkanDriver::copyTextureRegion(ITexture* dst, const STextureRegion& dstWhere, ITexture* src,
+			const STextureRegion& srcWhere)
+		{
+			const c8* const caller = "CVulkanDriver::copyTextureRegion";
+			CVulkanTexture* const target = checkRegionTexture(dst, caller);
+			CVulkanTexture* const source = checkRegionTexture(src, caller);
+			if (!target || !source)
+				return false;
+			const STextureShape srcShape = source->getShape();
+			STextureRegion dstRegion = dstWhere, srcRegion = srcWhere;
+			if (!resolveTextureCopy(target->getShape(), dstRegion, srcShape, srcRegion, caller))
+				return false;
+
+			// The whole texture is in one layout, so it can't be read and written at once.
+			SVulkanStaging between;
+			if (target == source)
+			{
+				between.Size = srcShape.getLayout(srcRegion).getTotalBytes();
+				if (!createVulkanBuffer(Context, between.Size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+					VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, between.Buffer, between.Memory))
+					return false;
+			}
+			VkCommandBuffer cmd = beginOrdered();
+			if (cmd == VK_NULL_HANDLE)
+			{
+				if (between.Buffer)
+					retireBuffer(between.Buffer, between.Memory);
+				return false;
+			}
+
+			const VkImageLayout srcAfter = layoutAfterCopy(source), dstAfter = layoutAfterCopy(target);
+			source->transitionTo(cmd, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+			if (between.Buffer)
+			{
+				const VkBufferImageCopy out = regionBufferCopy(srcRegion, 0), in = regionBufferCopy(dstRegion, 0);
+				vk::CmdCopyImageToBuffer(cmd, source->getImage(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, between.Buffer, 1, &out);
+				bufferBarrier(cmd, between.Buffer, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+				target->transitionTo(cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+				vk::CmdCopyBufferToImage(cmd, between.Buffer, target->getImage(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &in);
+			}
+			else
+			{
+				target->transitionTo(cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+				VkImageCopy copy = {};
+				copy.srcSubresource = regionLayers(srcRegion);
+				copy.srcOffset = regionOffset(srcRegion);
+				copy.dstSubresource = regionLayers(dstRegion);
+				copy.dstOffset = regionOffset(dstRegion);
+				copy.extent = regionExtent(srcRegion);
+				vk::CmdCopyImage(cmd, source->getImage(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+					target->getImage(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+				source->transitionTo(cmd, srcAfter);
+			}
+			target->transitionTo(cmd, dstAfter);
+			endOrdered(cmd, between.Buffer ? &between : nullptr);
+			return true;
+		}
+
+		bool CVulkanDriver::beginTextureReadback(ITexture* texture, const STextureRegion& where, u32 slot)
+		{
+			const c8* const caller = "CVulkanDriver::beginTextureReadback";
+			CVulkanTexture* const source = checkRegionTexture(texture, caller);
+			if (!source)
+				return false;
+			const STextureShape shape = source->getShape();
+			STextureRegion region = where;
+			if (slot >= EMCS_MAX_READBACK_SLOTS || !shape.resolve(region, caller))
+				return false;
+
+			CVulkanTexture::SReadbackSlot& readback = source->Readbacks[slot];
+			readback.Started = false;
+			readback.Layout = shape.getLayout(region);
+			const VkDeviceSize bytes = readback.Layout.getTotalBytes();
+			if (readback.Capacity < bytes)
+			{
+				const STextureRegionLayout layout = readback.Layout;
+				source->releaseReadback(readback);
+				readback.Layout = layout;
+				void* mapped = nullptr;
+				if (!createVulkanBuffer(Context, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+					VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, readback.Buffer, readback.Memory))
+					return false;
+				if (vulkanFailed(caller, vk::MapMemory(Context.Device, readback.Memory, 0, VK_WHOLE_SIZE, 0, &mapped)))
+				{
+					source->releaseReadback(readback);
+					return false;
+				}
+				readback.Mapped = static_cast<const u8*>(mapped);
+				readback.Capacity = bytes;
+			}
+
+			VkCommandBuffer cmd = beginOrdered();
+			if (cmd == VK_NULL_HANDLE)
+				return false;
+			const VkImageLayout after = layoutAfterCopy(source);
+			source->transitionTo(cmd, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+			const VkBufferImageCopy copy = regionBufferCopy(region, 0);
+			vk::CmdCopyImageToBuffer(cmd, source->getImage(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback.Buffer, 1, &copy);
+			source->transitionTo(cmd, after);
+			bufferBarrier(cmd, readback.Buffer, VK_ACCESS_HOST_READ_BIT, VK_PIPELINE_STAGE_HOST_BIT);
+			endOrdered(cmd, nullptr, &readback.Ticket);
+			readback.Recording = readback.Ticket.Record ? Recording : nullptr;
+			readback.Started = true;
+			return true;
+		}
+
+		bool CVulkanDriver::tryReadTexture(ITexture* texture, u32 slot, void* dst, u32 bytes, bool wait)
+		{
+			const c8* const caller = "CVulkanDriver::tryReadTexture";
+			CVulkanTexture* const source = checkRegionTexture(texture, caller);
+			if (!source || slot >= EMCS_MAX_READBACK_SLOTS || !dst)
+				return false;
+			CVulkanTexture::SReadbackSlot& readback = source->Readbacks[slot];
+			if (!readback.Started)
+				return false;
+			const STextureRegionLayout& layout = readback.Layout;
+			if (bytes < layout.getTotalBytes())
+			{
+				os::Printer::log(caller, "the destination is smaller than the region", ELL_ERROR);
+				return false;
+			}
+			if (readback.Recording)
+			{
+				readback.Ticket = SVulkanTicket();
+				readback.Ticket.Upload = readback.Recording->load();
+				if (!readback.Ticket.Upload)
+					return false; // the recording has not been executed
+			}
+			if (!isComplete(readback.Ticket, wait))
+				return false;
+			memcpy(dst, readback.Mapped, static_cast<size_t>(layout.getTotalBytes()));
 			return true;
 		}
 

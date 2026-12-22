@@ -1417,6 +1417,7 @@ namespace irr
 			case EVDF_BLEND_OPERATIONS:
 			case EVDF_BLEND_SEPARATE:
 			case EVDF_SCISSOR:
+			case EVDF_TEXTURE_REGIONS:
 			// Vertex and pixel targets below 4.0 are compiled as 5.0.
 			case EVDF_VERTEX_SHADER_1_1:
 			case EVDF_VERTEX_SHADER_2_0:
@@ -4340,6 +4341,193 @@ namespace irr
 				const UINT subresource = D3D11CalcSubresource(0, destSlice, mipLevels);
 				Context->CopySubresourceRegion(d, subresource, 0, 0, 0, s, 0, NULL);
 			}
+			return true;
+		}
+
+		CD3D11Texture* CD3D11Driver::checkRegionTexture(ITexture* texture, const c8* caller)
+		{
+			if (texture && texture->getDriverType() == EDT_DIRECT3D11 && static_cast<CD3D11Texture*>(texture)->getTextureResource())
+				return static_cast<CD3D11Texture*>(texture);
+			os::Printer::log(caller, "not a texture of this driver", ELL_ERROR);
+			return NULL;
+		}
+
+		ID3D11Resource* CD3D11Driver::createRegionTexture(const STextureShape& shape, const STextureRegion& region,
+			bool staging, const D3D11_SUBRESOURCE_DATA* data)
+		{
+			ID3D11Resource* texture = NULL;
+			HRESULT hr;
+			if (shape.IsVolume)
+			{
+				CD3D11_TEXTURE3D_DESC desc((DXGI_FORMAT)shape.NativeFormat, shape.alignToBlocks(region.Width),
+					shape.alignToBlocks(region.Height), region.Depth, 1, staging ? 0 : D3D11_BIND_SHADER_RESOURCE,
+					staging ? D3D11_USAGE_STAGING : D3D11_USAGE_DEFAULT, staging ? D3D11_CPU_ACCESS_READ : 0);
+				hr = Device->CreateTexture3D(&desc, data, reinterpret_cast<ID3D11Texture3D**>(&texture));
+			}
+			else
+			{
+				CD3D11_TEXTURE2D_DESC desc((DXGI_FORMAT)shape.NativeFormat, shape.alignToBlocks(region.Width),
+					shape.alignToBlocks(region.Height), 1, 1, staging ? 0 : D3D11_BIND_SHADER_RESOURCE,
+					staging ? D3D11_USAGE_STAGING : D3D11_USAGE_DEFAULT, staging ? D3D11_CPU_ACCESS_READ : 0);
+				hr = Device->CreateTexture2D(&desc, data, reinterpret_cast<ID3D11Texture2D**>(&texture));
+			}
+			if (FAILED(hr))
+			{
+				logFormatError(hr, "Could not create a texture for a region");
+				return NULL;
+			}
+			return texture;
+		}
+
+		//! The box of a region that resolve() accepted.
+		static D3D11_BOX getRegionBox(const STextureShape& shape, const STextureRegion& region)
+		{
+			return CD3D11_BOX(region.X, region.Y, region.Z, region.X + shape.alignToBlocks(region.Width),
+				region.Y + shape.alignToBlocks(region.Height), region.Z + region.Depth);
+		}
+
+		bool CD3D11Driver::updateTextureRegion(ITexture* texture, const STextureRegion& where, const void* data,
+			u32 rowPitch, u32 slicePitch)
+		{
+			const c8* const caller = "CD3D11Driver::updateTextureRegion";
+			CD3D11Texture* const target = checkRegionTexture(texture, caller);
+			if (!target || !data)
+				return false;
+			const STextureShape shape = target->getShape();
+			STextureRegion region = where;
+			if (!shape.resolve(region, caller))
+				return false;
+			const STextureRegionLayout layout = shape.getLayout(region);
+			D3D11_SUBRESOURCE_DATA source;
+			source.pSysMem = data;
+			source.SysMemPitch = rowPitch ? rowPitch : layout.RowBytes;
+			source.SysMemSlicePitch = slicePitch ? slicePitch : source.SysMemPitch * layout.Rows;
+
+			const UINT subresource = D3D11CalcSubresource(region.MipLevel, region.ArraySlice, shape.MipLevels);
+			if (Context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE)
+			{
+				const D3D11_BOX box = getRegionBox(shape, region);
+				Context->UpdateSubresource(target->getTextureResource(), subresource, &box, source.pSysMem,
+					source.SysMemPitch, source.SysMemSlicePitch);
+			}
+			else
+			{
+				// UpdateSubresource() with a box reads from the wrong address in a deferred context, on
+				// drivers that leave command lists to the runtime.
+				ID3D11Resource* const upload = createRegionTexture(shape, region, false, &source);
+				if (!upload)
+					return false;
+				Context->CopySubresourceRegion(target->getTextureResource(), subresource, region.X, region.Y, region.Z,
+					upload, 0, NULL);
+				upload->Release();
+			}
+			if (!region.MipLevel)
+				target->LevelZeroWritten = true;
+			return true;
+		}
+
+		bool CD3D11Driver::copyTextureRegion(ITexture* dst, const STextureRegion& dstWhere, ITexture* src,
+			const STextureRegion& srcWhere)
+		{
+			const c8* const caller = "CD3D11Driver::copyTextureRegion";
+			CD3D11Texture* const target = checkRegionTexture(dst, caller);
+			CD3D11Texture* const source = checkRegionTexture(src, caller);
+			if (!target || !source)
+				return false;
+			const STextureShape dstShape = target->getShape(), srcShape = source->getShape();
+			STextureRegion dstRegion = dstWhere, srcRegion = srcWhere;
+			if (!resolveTextureCopy(dstShape, dstRegion, srcShape, srcRegion, caller))
+				return false;
+
+			const UINT dstSubresource = D3D11CalcSubresource(dstRegion.MipLevel, dstRegion.ArraySlice, dstShape.MipLevels);
+			UINT srcSubresource = D3D11CalcSubresource(srcRegion.MipLevel, srcRegion.ArraySlice, srcShape.MipLevels);
+			ID3D11Resource* from = source->getTextureResource();
+			D3D11_BOX box = getRegionBox(srcShape, srcRegion);
+			ID3D11Resource* between = NULL;
+			if (target == source)
+			{
+				// Not allowed within one subresource, and between two of them AMD's driver loses the order
+				// against the copies before and after.
+				between = createRegionTexture(srcShape, srcRegion, false, NULL);
+				if (!between)
+					return false;
+				Context->CopySubresourceRegion(between, 0, 0, 0, 0, from, srcSubresource, &box);
+				from = between;
+				srcSubresource = 0;
+				box = CD3D11_BOX(0, 0, 0, box.right - box.left, box.bottom - box.top, box.back - box.front);
+			}
+			Context->CopySubresourceRegion(target->getTextureResource(), dstSubresource, dstRegion.X, dstRegion.Y, dstRegion.Z,
+				from, srcSubresource, &box);
+			if (between)
+				between->Release();
+			if (!dstRegion.MipLevel)
+				target->LevelZeroWritten = true;
+			return true;
+		}
+
+		bool CD3D11Driver::beginTextureReadback(ITexture* texture, const STextureRegion& where, u32 slot)
+		{
+			const c8* const caller = "CD3D11Driver::beginTextureReadback";
+			CD3D11Texture* const source = checkRegionTexture(texture, caller);
+			if (!source)
+				return false;
+			const STextureShape shape = source->getShape();
+			STextureRegion region = where;
+			if (slot >= EMCS_MAX_READBACK_SLOTS || !shape.resolve(region, caller))
+				return false;
+
+			CD3D11Texture::SReadbackSlot& readback = source->Readbacks[slot];
+			readback.Started = false;
+			if (readback.Staging && (readback.Width != region.Width || readback.Height != region.Height || readback.Depth != region.Depth))
+			{
+				readback.Staging->Release();
+				readback.Staging = NULL;
+			}
+			if (!readback.Staging)
+				readback.Staging = createRegionTexture(shape, region, true, NULL);
+			if (!readback.Staging)
+				return false;
+			readback.Width = region.Width;
+			readback.Height = region.Height;
+			readback.Depth = region.Depth;
+			readback.Layout = shape.getLayout(region);
+
+			const D3D11_BOX box = getRegionBox(shape, region);
+			Context->CopySubresourceRegion(readback.Staging, 0, 0, 0, 0, source->getTextureResource(),
+				D3D11CalcSubresource(region.MipLevel, region.ArraySlice, shape.MipLevels), &box);
+			readback.Recording = Recording;
+			readback.Started = true;
+			if (profile::on())
+				profile::add(profile::Counters.AsyncReadbacks, 1);
+			return true;
+		}
+
+		bool CD3D11Driver::tryReadTexture(ITexture* texture, u32 slot, void* dst, u32 bytes, bool wait)
+		{
+			const c8* const caller = "CD3D11Driver::tryReadTexture";
+			CD3D11Texture* const source = checkRegionTexture(texture, caller);
+			if (!source || slot >= EMCS_MAX_READBACK_SLOTS || !dst)
+				return false;
+			CD3D11Texture::SReadbackSlot& readback = source->Readbacks[slot];
+			if (!readback.Started || (readback.Recording && !readback.Recording->load()))
+				return false;
+			if (bytes < readback.Layout.getTotalBytes())
+			{
+				os::Printer::log(caller, "the destination is smaller than the region", ELL_ERROR);
+				return false;
+			}
+
+			D3D11_MAPPED_SUBRESOURCE mapped;
+			const u64 start = (wait && profile::on()) ? profile::nowNs() : 0;
+			const HRESULT hr = Context->Map(readback.Staging, 0, D3D11_MAP_READ, wait ? 0 : D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+			if (start)
+				profile::syncWait(EDSS_ASYNC_WAIT, profile::nowNs() - start);
+			if (FAILED(hr))
+				return false;
+			const STextureRegionLayout& layout = readback.Layout;
+			layout.copy(dst, layout.RowBytes, static_cast<size_t>(layout.RowBytes) * layout.Rows,
+				mapped.pData, mapped.RowPitch, mapped.DepthPitch);
+			Context->Unmap(readback.Staging, 0);
 			return true;
 		}
 

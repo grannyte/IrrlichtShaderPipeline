@@ -15,6 +15,7 @@
 #endif
 
 #include "CNullDriver.h"
+#include "CTextureRegionHelpers.h"
 #include "SIrrCreationParameters.h"
 #include "CDisplayHDRInfo.h"
 #include "IMaterialRendererServices.h"
@@ -338,6 +339,14 @@ namespace irr
 			virtual bool updateTileMappings(ITexture* texture, const STileRegion* regions, u32 regionCount,
 				ITilePool* pool, const u32* poolTileIndices) _IRR_OVERRIDE_;
 			virtual bool updateTiles(ITexture* texture, const STileRegion& region, const void* data) _IRR_OVERRIDE_;
+
+			// Regions of textures
+			virtual bool updateTextureRegion(ITexture* texture, const STextureRegion& region, const void* data,
+				u32 rowPitch = 0, u32 slicePitch = 0) _IRR_OVERRIDE_;
+			virtual bool copyTextureRegion(ITexture* dst, const STextureRegion& dstRegion,
+				ITexture* src, const STextureRegion& srcRegion) _IRR_OVERRIDE_;
+			virtual bool beginTextureReadback(ITexture* texture, const STextureRegion& region, u32 slot) _IRR_OVERRIDE_;
+			virtual bool tryReadTexture(ITexture* texture, u32 slot, void* dst, u32 bytes, bool wait = false) _IRR_OVERRIDE_;
 
 			//! gets the area of the current viewport
 			virtual const core::rect<s32>& getViewPort() const;
@@ -701,6 +710,14 @@ namespace irr
 			void resizeBackBuffers(const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space);
 			//! Creates DefaultBackBuffer on the swapchain's buffer 0.
 			bool createBackBufferView(D3D11_TEXTURE2D_DESC* outDesc = NULL);
+			//! A texture of this driver, or null (logged).
+			static CD3D11Texture* checkRegionTexture(ITexture* texture, const c8* caller);
+			//! A texture of the size of `region`, without mip levels, to read back from or to copy from and to.
+			//! Null on failure (logged).
+			ID3D11Resource* createRegionTexture(const STextureShape& shape, const STextureRegion& region,
+				bool staging, const D3D11_SUBRESOURCE_DATA* data);
+			//! Set in a deferred context: whether what is being recorded has been executed.
+			SRecordingToken Recording;
 			//! beginScene()..endScene(); a resize or colour space change arriving inside waits for endScene().
 			bool SceneOpen = false;
 			bool ResizePending = false;

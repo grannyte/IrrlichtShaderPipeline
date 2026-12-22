@@ -1908,6 +1908,42 @@ namespace irr
 			render target change.
 			\return false when nothing was changed. */
 			virtual bool setScissorRects(const core::array<core::rect<s32> >& rects) { return false; }
+
+			//! Uploads texels into a box of one mip level and slice. EVDF_TEXTURE_REGIONS.
+			/** Takes its place among the draws around it and waits for nothing; `data` is copied before the call
+			returns. Any texture and render target will do, except depth and multisampled ones. The other mip
+			levels stay as they are, see ITexture::regenerateMipMapLevels(). In a deferred context the upload is
+			recorded.
+			\param data Texels as ITexture::lock() hands them out; rows of 4x4 blocks for a block-compressed format.
+			\param rowPitch Bytes from one row to the next, 0 when nothing is between them.
+			\param slicePitch Bytes from one depth slice of a volume to the next, 0 when nothing is between them.
+			\return false (logged) when nothing was changed, as for a box outside the texture. */
+			virtual bool updateTextureRegion(ITexture* texture, const STextureRegion& region, const void* data,
+				u32 rowPitch = 0, u32 slicePitch = 0) { return false; }
+
+			//! Copies a box of one texture into another, or to another place in the same one. EVDF_TEXTURE_REGIONS.
+			/** On the GPU, in order with the draws around it. The size is that of `srcRegion`, the one in
+			`dstRegion` is not used. Nothing is converted: both textures need the same format in memory, and
+			ECF_A8R8G8B8 is another one in a render target or UAV texture than in a loaded texture. No depth or
+			multisampled textures. The boxes may overlap in one texture.
+			\return false (logged) when nothing was changed. */
+			virtual bool copyTextureRegion(ITexture* dst, const STextureRegion& dstRegion,
+				ITexture* src, const STextureRegion& srcRegion) { return false; }
+
+			//! Queues a copy of a box into readback `slot` (below EMCS_MAX_READBACK_SLOTS) of the texture and
+			//! returns without waiting. EVDF_TEXTURE_REGIONS.
+			/** The texels are those after the draws issued so far. Fetch them with tryReadTexture(), usually a frame
+			or two later. A slot holds one copy: starting another drops the previous one. In a deferred context the
+			copy belongs to the recording and arrives once that has been executed.
+			\return false (logged) when nothing was queued. */
+			virtual bool beginTextureReadback(ITexture* texture, const STextureRegion& region, u32 slot) { return false; }
+
+			//! Copies a finished readback into `dst`, not from a deferred context.
+			/** The rows of the box follow each other without a gap, in the layout of updateTextureRegion().
+			\param bytes Size of `dst`, at least that of the box.
+			\param wait Wait for the GPU instead of returning false while the copy is in flight.
+			\return True when `dst` was filled. Otherwise it is untouched. */
+			virtual bool tryReadTexture(ITexture* texture, u32 slot, void* dst, u32 bytes, bool wait = false) { return false; }
 		};
 
 	} // end namespace video

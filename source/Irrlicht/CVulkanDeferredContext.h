@@ -48,6 +48,9 @@ namespace irr
 			virtual bool setVsync(bool) _IRR_OVERRIDE_ { return false; }
 			virtual bool getVsync() const _IRR_OVERRIDE_ { return ImmediateDriver->getVsync(); }
 
+			//! Refused: readbacks are fetched on the immediate driver, the recording has to be executed first.
+			virtual bool tryReadTexture(ITexture* texture, u32 slot, void* dst, u32 bytes, bool wait = false) _IRR_OVERRIDE_;
+
 			//! A null texture (ERT_FRAME_BUFFER) means this context's own target, not the owner's
 			//! swapchain; any other texture binds as on the immediate driver.
 			virtual bool setRenderTarget(video::ITexture* texture, bool clearBackBuffer = true,
@@ -156,6 +159,7 @@ namespace irr
 			ITexture* NextTarget = nullptr; //!< From OnResize(), taken by the next beginRecording().
 			//! Replaced targets, removed from the owner's cache by the next execute().
 			std::vector<ITexture*> OldTargets;
+			bool WarnedReadInRecording = false;
 			bool Ready = false;
 			//! Whether execute() submitted the slot and nobody has waited for it since.
 			bool Submitted[FrameCount] = {};

@@ -2,7 +2,9 @@
 
 #include "IImageLoader.h"
 #include "IImageWriter.h"
+#include "CTextureRegionHelpers.h"
 #include <array>
+#include <vector>
 
 
 using namespace irr;
@@ -396,6 +398,80 @@ bool CCommandBufferDriver::setScissorRects(const core::array<core::rect<s32> >& 
 		driver->setScissorRects(rects);
 		});
 	return true;
+}
+
+bool CCommandBufferDriver::updateTextureRegion(ITexture* texture, const STextureRegion& where, const void* data,
+	u32 rowPitch, u32 slicePitch)
+{
+	if (!texture || !data || !Driver->queryFeature(EVDF_TEXTURE_REGIONS))
+		return false;
+	// What an ITexture tells about itself has to do for the copy of the texels, replaying checks the rest.
+	const ECOLOR_FORMAT format = texture->getColorFormat();
+	STextureShape shape;
+	shape.Width = texture->getSize().Width;
+	shape.Height = texture->getSize().Height;
+	shape.Depth = ~0u;
+	shape.MipLevels = 32;
+	shape.Slices = ~0u;
+	shape.IsDepth = IImage::isDepthFormat(format);
+	shape.BlockBytes = IImage::getBlockBytes(format);
+	if (shape.BlockBytes)
+		shape.BlockSize = 4;
+	else
+		shape.BlockBytes = IImage::getBitsPerPixelFromFormat(format) / 8;
+	STextureRegion region = where;
+	if (!region.Depth || !shape.resolve(region, "CCommandBufferDriver::updateTextureRegion"))
+		return false;
+
+	const STextureRegionLayout layout = shape.getLayout(region);
+	if (!rowPitch)
+		rowPitch = layout.RowBytes;
+	if (!slicePitch)
+		slicePitch = rowPitch * layout.Rows;
+	std::shared_ptr<std::vector<u8>> texels = std::make_shared<std::vector<u8>>(static_cast<size_t>(layout.getTotalBytes()));
+	layout.copy(texels->data(), layout.RowBytes, static_cast<size_t>(layout.RowBytes) * layout.Rows, data, rowPitch, slicePitch);
+
+	texture->grab();
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([texture, region, texels](IVideoDriver* driver) {
+		driver->updateTextureRegion(texture, region, texels->data());
+		texture->drop();
+		});
+	return true;
+}
+
+bool CCommandBufferDriver::copyTextureRegion(ITexture* dst, const STextureRegion& dstRegion, ITexture* src,
+	const STextureRegion& srcRegion)
+{
+	if (!dst || !src || !Driver->queryFeature(EVDF_TEXTURE_REGIONS))
+		return false;
+	dst->grab();
+	src->grab();
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([dst, dstRegion, src, srcRegion](IVideoDriver* driver) {
+		driver->copyTextureRegion(dst, dstRegion, src, srcRegion);
+		dst->drop();
+		src->drop();
+		});
+	return true;
+}
+
+bool CCommandBufferDriver::beginTextureReadback(ITexture* texture, const STextureRegion& region, u32 slot)
+{
+	if (!texture || slot >= EMCS_MAX_READBACK_SLOTS || !Driver->queryFeature(EVDF_TEXTURE_REGIONS))
+		return false;
+	texture->grab();
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([texture, region, slot](IVideoDriver* driver) {
+		driver->beginTextureReadback(texture, region, slot);
+		texture->drop();
+		});
+	return true;
+}
+
+bool CCommandBufferDriver::tryReadTexture(ITexture*, u32, void*, u32, bool)
+{
+	return false; // on the immediate driver, as with the native contexts
 }
 
 const core::rect<s32>& CCommandBufferDriver::getViewPort() const

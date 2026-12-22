@@ -175,6 +175,14 @@ namespace irr
 			return activateRenderTarget(clearBackBuffer, clearZBuffer, color);
 		}
 
+		bool CVulkanDeferredContext::tryReadTexture(ITexture*, u32, void*, u32, bool)
+		{
+			if (!WarnedReadInRecording)
+				os::Printer::log("CVulkanDeferredContext::tryReadTexture: a readback is fetched on the immediate driver", ELL_WARNING);
+			WarnedReadInRecording = true;
+			return false;
+		}
+
 		IVideoDriver* CVulkanDeferredContext::createDeferredContext()
 		{
 			os::Printer::log("CVulkanDeferredContext::createDeferredContext: nesting deferred contexts "
@@ -237,6 +245,7 @@ namespace irr
 				return;
 
 			SceneOpen = true;
+			Recording = std::make_shared<std::atomic<u64>>(0);
 			RenderingActive = false;
 			if (!prepareRecordingState())
 			{
@@ -295,6 +304,15 @@ namespace irr
 			}
 			closeRecording(this);
 			SceneOpen = false;
+			if (Submitted[CurrentFrameIndex] && Recording.use_count() > 1)
+			{
+				// A readback waits for this recording. The fence of an upload submitted now covers it, and
+				// unlike the one of the slot it may be asked for from another thread.
+				SVulkanTicket ticket;
+				if (VkCommandBuffer after = ImmediateDriver->beginUpload())
+					ImmediateDriver->endUpload(after, nullptr, &ticket);
+				*Recording = ticket.Upload;
+			}
 			if (!Submitted[CurrentFrameIndex] && Occlusion)
 				Occlusion->cancelPending(frame.RecordSerial);
 

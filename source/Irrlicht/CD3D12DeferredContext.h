@@ -170,6 +170,9 @@ namespace irr
 			virtual bool setVsync(bool enabled) _IRR_OVERRIDE_ { return false; }
 			virtual bool getVsync() const _IRR_OVERRIDE_ { return ImmediateDriver->getVsync(); }
 
+			//! Refused: readbacks are fetched on the immediate driver, the recording has to be executed first.
+			virtual bool tryReadTexture(ITexture* texture, u32 slot, void* dst, u32 bytes, bool wait = false) _IRR_OVERRIDE_;
+
 			// --- Material renderer registry: delegated to the immediate driver, same reason ---
 			//! Not a copy: a material registered on the immediate driver AFTER this context was
 			//! constructed (e.g. a user shader via addHighLevelShaderMaterial()) must still be
@@ -197,6 +200,7 @@ namespace irr
 			ITexture* NextTarget = nullptr; //!< From OnResize(), taken by the next beginRecording().
 			//! Replaced targets, removed from the owner's cache by the next execute().
 			std::vector<ITexture*> OldTargets;
+			bool WarnedReadInRecording = false;
 
 			//! Resets the ring cursors (constants/vertex/shader-visible SRV) of the current frame
 			//! slot, (re)binds its shader-visible SRV heap on CommandList, and targets this

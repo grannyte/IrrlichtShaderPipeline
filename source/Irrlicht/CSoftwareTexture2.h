@@ -36,8 +36,11 @@ public:
 	virtual ~CSoftwareTexture2();
 
 	//! lock function
-	virtual void* lock(E_TEXTURE_LOCK_MODE mode=ETLM_READ_WRITE, u32 mipmapLevel=0) _IRR_OVERRIDE_
+	virtual void* lock(E_TEXTURE_LOCK_MODE mode=ETLM_READ_WRITE, u32 mipmapLevel=0, u32 layer=0,
+		E_TEXTURE_LOCK_FLAGS lockFlags=ETLF_FLIP_Y_UP_RTT) _IRR_OVERRIDE_
 	{
+		if (layer)
+			return 0;
 		if (Flags & GEN_MIPMAP)
 		{
 			MipMapLOD = mipmapLevel;

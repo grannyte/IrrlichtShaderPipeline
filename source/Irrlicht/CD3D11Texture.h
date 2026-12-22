@@ -11,6 +11,7 @@
 #include "ITexture.h"
 #include "IImage.h"
 #include "CTiledResourceHelpers.h"
+#include "CTextureRegionHelpers.h"
 #include <memory>
 #include <d3d11.h>
 
@@ -50,11 +51,8 @@ namespace irr
 			virtual ~CD3D11Texture();
 
 			//! lock function
-			virtual void* lock(E_TEXTURE_LOCK_MODE mode = ETLM_READ_WRITE, u32 mipmapLevel = 0);
-
-			virtual void* lock(bool readOnly, u32 mipmapLevel = 0, u32 arraySlice = 0);
-
-			void MapArraySlice(HRESULT& hr, const irr::u32& mipmapLevel, const irr::u32& arraySlice, D3D11_MAPPED_SUBRESOURCE& mappedData, D3D11_MAP MapDirection, ID3D11Resource* LocalTextureBuffer);
+			virtual void* lock(E_TEXTURE_LOCK_MODE mode = ETLM_READ_WRITE, u32 mipmapLevel = 0, u32 layer = 0,
+				E_TEXTURE_LOCK_FLAGS lockFlags = ETLF_FLIP_Y_UP_RTT);
 
 			//! unlock function
 			virtual void unlock();
@@ -94,6 +92,9 @@ namespace irr
 			//! Shape and tile mappings of a tiled texture; null for every other one.
 			STiledTextureRecord* getTiledRecord() const { return Tiled.get(); }
 
+			//! The real sizes of the resource, for the region calls.
+			STextureShape getShape() const;
+
 		private:
 			std::unique_ptr<STiledTextureRecord> Tiled;
 			core::array<ID3D11UnorderedAccessView*> MipUAViews;
@@ -118,12 +119,23 @@ namespace irr
 			u32 SampleQuality;
 
 			ID3D11Resource* TextureBuffer;		// staging texture used for lock/unlock
-			u32 MipLevelLocked;
-			u32 ArraySliceLocked;
+			u32 SubresourceLocked = 0;
+			u32 LevelsLocked = 1;
 
 			bool HardwareMipMaps;
 			//! lock() wrote level 0 since the smaller levels were last built.
 			bool LevelZeroWritten = false;
+
+			//! CD3D11Driver::beginTextureReadback()
+			struct SReadbackSlot
+			{
+				ID3D11Resource* Staging = 0;	//!< the size of the box, kept for the next one of that size
+				u32 Width = 0, Height = 0, Depth = 0;
+				STextureRegionLayout Layout;
+				SRecordingToken Recording;		//!< null unless a deferred context recorded the copy
+				bool Started = false;
+			};
+			SReadbackSlot Readbacks[4];
 			//! Builds the smaller levels of a texture GenerateMips() refuses, through a temporary one.
 			void rebuildMipLevels();
 			//! Pixels went to CreateTexture2D as initial data, so copyTexture() has nothing to do.
@@ -153,7 +165,7 @@ namespace irr
 			//! fills size, mips, slices, type and format from a Texture DDSTextureLoader created
 			void adoptDDSTexture(ECOLOR_FORMAT loaded);
 
-			//! create texture buffer needed for lock/unlock
+			//! create texture buffer needed for lock/unlock, without content
 			bool createTextureBuffer();
 
 			//! create views to bound texture to pipeline

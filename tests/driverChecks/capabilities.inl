@@ -72,6 +72,7 @@ static const char* const kFeatureNames[] =
 	"BLEND_STATE",
 	"DEPTH_CLAMP",
 	"SCISSOR",
+	"TEXTURE_REGIONS",
 };
 static_assert(sizeof(kFeatureNames) / sizeof(kFeatureNames[0]) == video::EVDF_COUNT, "a name for every EVDF_* flag");
 
@@ -83,6 +84,9 @@ static const char* kPassGeometry = VS_FLAT
 static const char* kSecondSlice = VS_FLAT
 	"Texture2DArray slices : register(t0);\n"
 	"float4 psMain(VSOut i) : SV_Target { return slices.Load(int4(0, 0, 1, 0)); }\n";
+static const char* kFirstTexel = VS_FLAT
+	"Texture2D tex : register(t0);\n"
+	"float4 psMain(VSOut i) : SV_Target { return tex.Load(int3(0, 0, 0)); }\n";
 static const char* kThirdMip = VS_FLAT
 	"Texture2D tex : register(t0);\n"
 	"float4 psMain(VSOut i) : SV_Target { return tex.Load(int3(0, 0, 2)); }\n";
@@ -285,6 +289,10 @@ static void capabilityChecks(video::E_DRIVER_TYPE type)
 	check(close(mip, 240), "and after another", mip, 240);
 	mip = sampled(textured, mipped);
 	check(close(mip, 240), "level 0 stays as written", mip, 240);
+
+	const u32 regionTexel = 0xFF6E6E6E;
+	works[video::EVDF_TEXTURE_REGIONS] = d->updateTextureRegion(odd, video::STextureRegion(0, 0, 1, 1), &regionTexel) &&
+		close(sampled(material(kFirstTexel, video::EVST_VS_4_0, video::EPST_PS_4_0), odd), 110);
 
 	// Blending by SMaterial::BlendOperation and BlendFactor.
 	video::SMaterial blend = flat(flatMat);

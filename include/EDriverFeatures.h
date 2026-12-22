@@ -230,6 +230,9 @@ namespace video
 		//! setScissorRects() and setViewPortRanges().
 		EVDF_SCISSOR,
 
+		//! updateTextureRegion(), copyTextureRegion(), beginTextureReadback() and tryReadTexture().
+		EVDF_TEXTURE_REGIONS,
+
 		//! Only used for counting the elements of this enum
 		EVDF_COUNT
 	};

@@ -77,8 +77,11 @@ CSoftwareTexture::~CSoftwareTexture()
 
 
 //! lock function
-void* CSoftwareTexture::lock(E_TEXTURE_LOCK_MODE mode, u32 mipmapLevel)
+void* CSoftwareTexture::lock(E_TEXTURE_LOCK_MODE mode, u32 mipmapLevel, u32 layer,
+	E_TEXTURE_LOCK_FLAGS lockFlags)
 {
+	if (layer)
+		return 0;
 	return Image->lock();
 }
 

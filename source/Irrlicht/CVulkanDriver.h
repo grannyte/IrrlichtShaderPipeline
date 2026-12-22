@@ -25,6 +25,7 @@
 
 #include "CNullDriver.h"
 #include "CVulkanHelpers.h"
+#include "CTextureRegionHelpers.h"
 #include "CVulkanPipelineCache.h"
 #include "CPipelineCacheFile.h"
 #include "CVulkanMaterialRenderer.h"
@@ -305,6 +306,14 @@ namespace irr
 			virtual bool updateTileMappings(ITexture* texture, const STileRegion* regions, u32 regionCount,
 				ITilePool* pool, const u32* poolTileIndices) _IRR_OVERRIDE_;
 			virtual bool updateTiles(ITexture* texture, const STileRegion& region, const void* data) _IRR_OVERRIDE_;
+
+			// Regions of textures
+			virtual bool updateTextureRegion(ITexture* texture, const STextureRegion& region, const void* data,
+				u32 rowPitch = 0, u32 slicePitch = 0) _IRR_OVERRIDE_;
+			virtual bool copyTextureRegion(ITexture* dst, const STextureRegion& dstRegion,
+				ITexture* src, const STextureRegion& srcRegion) _IRR_OVERRIDE_;
+			virtual bool beginTextureReadback(ITexture* texture, const STextureRegion& region, u32 slot) _IRR_OVERRIDE_;
+			virtual bool tryReadTexture(ITexture* texture, u32 slot, void* dst, u32 bytes, bool wait = false) _IRR_OVERRIDE_;
 
 			//! Cube maps, 2D arrays and volumes: every slice is copied on the GPU into one layer of a new
 			//! image, so the slices only have to be Vulkan textures of one size and format.
@@ -686,6 +695,11 @@ namespace irr
 			void closeRecording(const void* key);
 			//! Moves out what the submission about to be made by `key` is the last possible user of.
 			void drainRetired(const void* key, std::vector<SVulkanRetired>& out);
+
+			//! A texture of this driver, or null (logged).
+			static CVulkanTexture* checkRegionTexture(ITexture* texture, const c8* caller);
+			//! Set in a deferred context, to be filled with an upload serial once the recording is submitted.
+			SRecordingToken Recording;
 
 			// --- the frame's position on the GPU timeline, per driver object ---
 			u64 RecordSerial = 1;			//!< Of the commands being recorded now.

@@ -228,7 +228,7 @@ struct STextureRegion
 	u32 Width = 0, Height = 0, Depth = 1;	// 0: to the edge of the mip
 };
 virtual bool updateTextureRegion(ITexture* dst, const STextureRegion& region,
-	const void* data, u32 rowPitch, u32 slicePitch = 0) { return false; }
+	const void* data, u32 rowPitch = 0, u32 slicePitch = 0) { return false; }	// 0: no gaps
 virtual bool copyTextureRegion(ITexture* dst, const STextureRegion& dstRegion,
 	ITexture* src, const STextureRegion& srcRegion) { return false; }
 
@@ -236,15 +236,18 @@ virtual bool copyTextureRegion(ITexture* dst, const STextureRegion& dstRegion,
 virtual void* lock(E_TEXTURE_LOCK_MODE mode = ETLM_READ_WRITE, u32 mipmapLevel = 0, u32 layer = 0,
 	E_TEXTURE_LOCK_FLAGS lockFlags = ETLF_FLIP_Y_UP_RTT) = 0;
 
-//! Same scheme as beginComputeReadback() / tryReadComputeBuffer().
+//! Same scheme as beginComputeReadback() / tryReadComputeBuffer(): four slots per texture, rows without gaps.
 virtual bool beginTextureReadback(ITexture* src, const STextureRegion& region, u32 slot) { return false; }
-virtual bool tryReadTexture(ITexture* src, u32 slot, void* dst, u32 bytes, bool wait) { return false; }
+virtual bool tryReadTexture(ITexture* src, u32 slot, void* dst, u32 bytes, bool wait = false) { return false; }
 
 enum E_FORMAT_USAGE { EFU_SAMPLE = 1, EFU_FILTER = 2, EFU_RENDER_TARGET = 4, EFU_BLEND = 8,
 	EFU_UNORDERED_ACCESS = 16, EFU_VERTEX = 32 };
 virtual bool queryTextureFormat(ECOLOR_FORMAT format, u32 usage = EFU_SAMPLE) const { return false; }
 ```
 
+- The region calls, the readbacks and `lock()` with a layer are done. A region is refused, not clipped, when it leaves
+  the mip level or cuts through 4x4 blocks. A copy takes its size from the source region, and the format of both textures
+  has to be the same one on the GPU. Depth and multisampled textures have no regions.
 - One format query replaces a capability flag per format.
 - **Multisampled textures read sample by sample** are a second kind of render target, with the API upstream
   has for OpenGL:

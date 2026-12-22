@@ -183,6 +183,10 @@ namespace irr
 			//! CD3D12Driver::growVertexRing()); initialized to VertexRingSizePerFrame in
 			//! createFrameDrawResources().
 			UINT64 VertexRingCapacity = 0;
+
+			//! Named by the frame's commands, released when its allocator is reset. Also right for a
+			//! deferred context's recording, which may run many of the owner's fence values later.
+			std::vector<ComPtr<ID3D12DeviceChild>> Keep;
 		};
 
 		//! Depth/stencil buffer dedicated to a render-target-texture (see
@@ -513,6 +517,14 @@ namespace irr
 			virtual bool updateTileMappings(ITexture* texture, const STileRegion* regions, u32 regionCount,
 				ITilePool* pool, const u32* poolTileIndices) _IRR_OVERRIDE_;
 			virtual bool updateTiles(ITexture* texture, const STileRegion& region, const void* data) _IRR_OVERRIDE_;
+
+			// Regions of textures
+			virtual bool updateTextureRegion(ITexture* texture, const STextureRegion& region, const void* data,
+				u32 rowPitch = 0, u32 slicePitch = 0) _IRR_OVERRIDE_;
+			virtual bool copyTextureRegion(ITexture* dst, const STextureRegion& dstRegion,
+				ITexture* src, const STextureRegion& srcRegion) _IRR_OVERRIDE_;
+			virtual bool beginTextureReadback(ITexture* texture, const STextureRegion& region, u32 slot) _IRR_OVERRIDE_;
+			virtual bool tryReadTexture(ITexture* texture, u32 slot, void* dst, u32 bytes, bool wait = false) _IRR_OVERRIDE_;
 
 			//! Open a capture-tool event group (PIX/RenderDoc) on the frame's command list.
 			virtual void beginDebugEvent(const core::stringc& name) _IRR_OVERRIDE_;
@@ -845,7 +857,15 @@ namespace irr
 				//! nullptr if no list could be opened: record nothing.
 				ID3D12GraphicsCommandList* commandList() const { return List; }
 
+				//! Keeps a resource alive until the GPU has run what is recorded here.
+				void keep(ComPtr<ID3D12Resource> resource);
+				//! Memory to copy a texture from, valid for this list. False on failure (logged).
+				bool allocateUpload(UINT64 bytes, ID3D12Resource*& resource, UINT64& offset, u8*& mapped);
+				//! Notes when what is recorded here will have run.
+				void stamp(CD3D12Texture::SReadbackSlot& readback) const;
+
 			private:
+				CD3D12Driver* Driver;
 				std::unique_ptr<PendingComputeScope> Scope;
 				ID3D12GraphicsCommandList* List;
 			};
@@ -898,6 +918,8 @@ namespace irr
 			//! Textures and buffers register here, see CLiveDeviceObjects.
 			const std::shared_ptr<CLiveDeviceObjects>& getLiveObjects() const { return LiveObjects; }
 			CD3D12DescriptorHeapAllocator& getRTVHeap() { return RTVHeap; }
+			//! A texture of this driver, or null (logged).
+			static CD3D12Texture* checkRegionTexture(ITexture* texture, const c8* caller);
 			CD3D12DescriptorHeapAllocator& getSRVHeap() { return CBVSRVUAVHeap; }
 			//! Needed by CD3D12Texture for the DSV of a depth render-target-texture
 			//! (addRenderTargetTexture(ECF_D32/D24S8/...)).
@@ -1913,6 +1935,8 @@ namespace irr
 			//! beginScene(), must be rejected here rather than taking down the whole device -- see
 			//! endScene().
 			bool SceneOpen = false;
+			//! Set in a deferred context, to be filled with the fence value of the recording.
+			SRecordingToken Recording;
 
 			//! Id of the part of the scene being recorded: a new one each time the list is submitted.
 			UINT64 SceneSegment = 1;

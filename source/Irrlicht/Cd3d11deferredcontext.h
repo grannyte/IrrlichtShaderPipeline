@@ -88,6 +88,9 @@ namespace irr
 			virtual bool setVsync(bool enabled) override { return false; }
 			virtual bool getVsync() const override { return ImmediateDriver->getVsync(); }
 
+			//! Refused: readbacks are fetched on the immediate driver, the recording has to be executed first.
+			virtual bool tryReadTexture(ITexture* texture, u32 slot, void* dst, u32 bytes, bool wait = false) override;
+
 			// Same table as getRendererFor() below -- this object's own count is always 0.
 			virtual u32 getMaterialRendererCount() const override
 			{
@@ -128,6 +131,7 @@ namespace irr
 		private:
 			CD3D11Driver* ImmediateDriver;
 			ID3D11Query* CompletionQuery;
+			bool WarnedReadInRecording = false;
 			void createCompletionQuery();
 		};
 	}
