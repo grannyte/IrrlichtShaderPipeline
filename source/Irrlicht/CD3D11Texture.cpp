@@ -663,6 +663,8 @@ namespace irr
 			if (LastMapDirection & D3D11_MAP_WRITE)
 			{
 				Context->CopyResource(Texture, TextureBuffer);
+				if (MipLevelLocked == 0)
+					LevelZeroWritten = true;
 			}
 			TextureBuffer->Release();
 			TextureBuffer = NULL;
@@ -683,10 +685,69 @@ namespace irr
 			ID3D11DeviceContext* mipContext = Driver ? Driver->getContext() : Context;
 			if (SRView && HardwareMipMaps && mipContext)
 				mipContext->GenerateMips(SRView);
+			else if (LevelZeroWritten && NumberOfMipLevels > 1)
+				rebuildMipLevels();
+			LevelZeroWritten = false;
+		}
+
+		void CD3D11Texture::rebuildMipLevels()
+		{
+			if (!Texture || !Context || !Device || TextureType == ETT_3D || TextureType == ETT_3D_ARRAY)
+				return;
+
+			D3D11_TEXTURE2D_DESC desc;
+			static_cast<ID3D11Texture2D*>(Texture)->GetDesc(&desc);
+			if (desc.MiscFlags & D3D11_RESOURCE_MISC_TILED)
+				return; // its mips are the caller's, any of their tiles may be unmapped
+			if (!Driver->querySupportForColorFormat(desc.Format, D3D11_FORMAT_SUPPORT_MIP_AUTOGEN))
+			{
+				os::Printer::log("CD3D11Texture::regenerateMipMapLevels: not possible for this format, the smaller levels keep "
+					"their content", getName().getPath(), ELL_WARNING);
+				return;
+			}
+
+			desc.Usage = D3D11_USAGE_DEFAULT;
+			desc.CPUAccessFlags = 0;
+			desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+			desc.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+			ID3D11Texture2D* chain = 0;
+			ID3D11ShaderResourceView* chainView = 0;
+			HRESULT hr = Device->CreateTexture2D(&desc, NULL, &chain);
+			if (SUCCEEDED(hr))
+				hr = Device->CreateShaderResourceView(chain, NULL, &chainView);
+			if (SUCCEEDED(hr))
+			{
+				// The immediate context, as unlock(): the levels follow the texels it uploaded.
+				for (u32 slice = 0; slice < desc.ArraySize; ++slice)
+				{
+					const UINT level0 = D3D11CalcSubresource(0, slice, desc.MipLevels);
+					Context->CopySubresourceRegion(chain, level0, 0, 0, 0, Texture, level0, NULL);
+				}
+				Context->GenerateMips(chainView);
+				for (u32 slice = 0; slice < desc.ArraySize; ++slice)
+					for (u32 level = 1; level < desc.MipLevels; ++level)
+					{
+						const UINT subresource = D3D11CalcSubresource(level, slice, desc.MipLevels);
+						Context->CopySubresourceRegion(Texture, subresource, 0, 0, 0, chain, subresource, NULL);
+					}
+			}
+			else
+				logFormatError(hr, "Could not create the temporary texture for mip generation");
+
+			if (chainView)
+				chainView->Release();
+			if (chain)
+				chain->Release();
 		}
 
 		void CD3D11Texture::regenerateMipMapLevels(u32 firstSlice, u32 sliceCount)
 		{
+			if (!HardwareMipMaps)
+			{
+				regenerateMipMapLevels();
+				return;
+			}
+
 			// Same context as the whole-texture overload above.
 			ID3D11DeviceContext* mipContext = Driver ? Driver->getContext() : Context;
 			if (!SRView || !HardwareMipMaps || !mipContext || !Device || TextureType == ETT_3D || TextureType == ETT_3D_ARRAY)

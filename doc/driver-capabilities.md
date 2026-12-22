@@ -92,8 +92,8 @@ marked "probed", fails when the answer differs from what the driver does.
 
 - Shader models below 4.0 are compiled as 5.0 by the D3D drivers. Compute 4.0 and 4.1 are compiled as 5.0 by
   D3D12. Vulkan compiles all HLSL the same way whatever the target says.
-- `MIP_MAP_AUTO_UPDATE`: `regenerateMipMapLevels()` builds the levels of a render target on the GPU. On D3D11 it
-  does nothing for a 32-bit color texture that was changed through `lock()`.
+- `MIP_MAP_AUTO_UPDATE`: `regenerateMipMapLevels()` builds the levels on the GPU, of a render target or of a
+  texture changed through `lock()`. Not for compressed formats.
 - `TEXTURE_COMPRESSED_DXT`: from `.dds` files. D3D11 can't make a compressed texture from an `IImage` that holds
   bare blocks.
 - `POLYGON_OFFSET`: `EPO_FRONT` pulls towards the viewer and `EPO_BACK` pushes away, for reversed depth

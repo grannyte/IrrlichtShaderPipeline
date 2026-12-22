@@ -252,7 +252,14 @@ static void capabilityChecks(video::E_DRIVER_TYPE type)
 	works[video::EVDF_MIP_MAP_AUTO_UPDATE] = close(sampled(thirdMip, mippedTarget), 90);
 	setTexture(mipped, 40);
 	mipped->regenerateMipMapLevels();
-	printf("INFO: regenerateMipMapLevels() after a lock: mip 2 reads %ld, level 0 holds 40\n", sampled(thirdMip, mipped));
+	long mip = sampled(thirdMip, mipped);
+	check(close(mip, 40), "regenerateMipMapLevels() after a lock", mip, 40);
+	setTexture(mipped, 240);
+	mipped->regenerateMipMapLevels();
+	mip = sampled(thirdMip, mipped);
+	check(close(mip, 240), "and after another", mip, 240);
+	mip = sampled(textured, mipped);
+	check(close(mip, 240), "level 0 stays as written", mip, 240);
 
 	// Blending by SMaterial::BlendOperation and BlendFactor.
 	video::SMaterial blend = flat(flatMat);

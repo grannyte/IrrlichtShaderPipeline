@@ -122,6 +122,10 @@ namespace irr
 			u32 ArraySliceLocked;
 
 			bool HardwareMipMaps;
+			//! lock() wrote level 0 since the smaller levels were last built.
+			bool LevelZeroWritten = false;
+			//! Builds the smaller levels of a texture GenerateMips() refuses, through a temporary one.
+			void rebuildMipLevels();
 			//! Pixels went to CreateTexture2D as initial data, so copyTexture() has nothing to do.
 			bool UploadedAtCreation = false;
 

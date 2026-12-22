@@ -34,7 +34,6 @@ Partly exposed, or different from one driver to the next:
 | Structured/raw buffers read by a graphics shader | Vulkan only, through `bindComputeBuffer(slot, buffer, EHBT_SHADER_RESOURCE)`. On D3D11 and D3D12 the graphics `t#` slots take textures only |
 | Layered rendering (`SV_RenderTargetArrayIndex`) | D3D11 and D3D12 bind every slice. Vulkan renders with `layerCount = 1` |
 | Instance step rate | `setInstanceDataStepRate()` takes a rate, but the D3D drivers always use 1 and Vulkan has no divisor extension enabled |
-| `regenerateMipMapLevels()` after a lock | Does nothing on D3D11 for a 32-bit color texture that is not a render target: its mips were built on the CPU at creation. D3D12 and Vulkan rebuild them |
 | Deferred context drawing into the current frame | D3D11 only |
 | Multisampled render target arrays | D3D12 and Vulkan warn and create a single-sample array. D3D11 creates a multisampled one that only a `Texture2DMSArray` can read |
 
