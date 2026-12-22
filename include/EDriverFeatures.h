@@ -218,6 +218,18 @@ namespace video
 		//! addGpuTimer()/beginGpuTimer()/endGpuTimer()/getGpuTimerResult() on IVideoDriver.
 		EVDF_GPU_TIMER,
 
+		//! SMaterial::Stencil. Whether the frame buffer has a stencil plane is EVDF_STENCIL_BUFFER.
+		EVDF_STENCIL_STATE,
+
+		//! SMaterial::Blend and SMaterial::BlendConstant.
+		EVDF_BLEND_STATE,
+
+		//! SMaterial::DepthClamp.
+		EVDF_DEPTH_CLAMP,
+
+		//! setScissorRects() and setViewPortRanges().
+		EVDF_SCISSOR,
+
 		//! Only used for counting the elements of this enum
 		EVDF_COUNT
 	};

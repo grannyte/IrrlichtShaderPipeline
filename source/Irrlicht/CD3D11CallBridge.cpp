@@ -107,8 +107,8 @@ namespace irr
 			memset(&BlendDesc, 0xFF, sizeof(BlendDesc));
 			memset(&RasterizerDesc, 0xFF, sizeof(RasterizerDesc));
 
-			setDepthStencilState(depthStencil);
-			setBlendState(blend);
+			setDepthStencilState(depthStencil, 0);
+			setBlendState(blend, SColorf());
 			setRasterizerState(rasterizer);
 		}
 
@@ -397,11 +397,12 @@ namespace irr
 				bindResources(EST_COMPUTE_SHADER, shader->texturesUsed, shader->samplersUsed);
 		}
 
-		void CD3D11CallBridge::setDepthStencilState(const SD3D11_DEPTH_STENCIL_DESC& depthStencilDesc)
+		void CD3D11CallBridge::setDepthStencilState(const SD3D11_DEPTH_STENCIL_DESC& depthStencilDesc, u8 stencilRef)
 		{
-			if (DepthStencilDesc != depthStencilDesc)
+			if (DepthStencilDesc != depthStencilDesc || StencilRef != stencilRef)
 			{
 				DepthStencilDesc = depthStencilDesc;
+				StencilRef = stencilRef;
 				ID3D11DepthStencilState* state = NULL;
 				core::map<SD3D11_DEPTH_STENCIL_DESC, ID3D11DepthStencilState*>::Node* dsIt = DepthStencilMap.find(DepthStencilDesc);
 
@@ -423,15 +424,17 @@ namespace irr
 						return;
 					}
 				}
-				Context->OMSetDepthStencilState(state, 1);
+				Context->OMSetDepthStencilState(state, StencilRef);
 			}
 		}
 
 		void CD3D11CallBridge::setRasterizerState(const SD3D11_RASTERIZER_DESC& rasterizerDesc)
 		{
-			if (RasterizerDesc != rasterizerDesc)
+			SD3D11_RASTERIZER_DESC wanted = rasterizerDesc;
+			wanted.ScissorEnable = ScissorCount != 0;
+			if (RasterizerDesc != wanted)
 			{
-				RasterizerDesc = rasterizerDesc;
+				RasterizerDesc = wanted;
 
 				// Rasterizer state
 				ID3D11RasterizerState* state = 0;
@@ -482,11 +485,12 @@ namespace irr
 			}
 		}
 
-		void CD3D11CallBridge::setBlendState(const SD3D11_BLEND_DESC& blendDesc)
+		void CD3D11CallBridge::setBlendState(const SD3D11_BLEND_DESC& blendDesc, const SColorf& constant)
 		{
-			if (BlendDesc != blendDesc)
+			if (BlendDesc != blendDesc || !(BlendConstant == constant))
 			{
 				BlendDesc = blendDesc;
+				BlendConstant = constant;
 
 				ID3D11BlendState* state = 0;
 				core::map<SD3D11_BLEND_DESC, ID3D11BlendState*>::Node* bldIt = BlendMap.find(BlendDesc);
@@ -538,7 +542,8 @@ namespace irr
 					}
 				}
 
-				Context->OMSetBlendState(state, 0, BlendDesc.SampleMask);
+				const FLOAT factor[4] = { constant.r, constant.g, constant.b, constant.a };
+				Context->OMSetBlendState(state, factor, BlendDesc.SampleMask);
 			}
 		}
 
@@ -681,21 +686,24 @@ namespace irr
 			return state;
 		}
 
-		void CD3D11CallBridge::setViewPort(const core::rect<s32>& vp)
+		void CD3D11CallBridge::setViewPorts(const D3D11_VIEWPORT* viewports, u32 count)
 		{
-			if (ViewPort != vp)
+			if (ViewportCount != count || memcmp(Viewports, viewports, count * sizeof(*viewports)) != 0)
 			{
-				D3D11_VIEWPORT viewPort;
-				viewPort.TopLeftX = (FLOAT)vp.UpperLeftCorner.X;
-				viewPort.TopLeftY = (FLOAT)vp.UpperLeftCorner.Y;
-				viewPort.Width = (FLOAT)vp.getWidth();
-				viewPort.Height = (FLOAT)vp.getHeight();
-				viewPort.MinDepth = 0.0f;
-				viewPort.MaxDepth = 1.0f;
-
-				Context->RSSetViewports(1, &viewPort);
-				ViewPort = vp;
+				Context->RSSetViewports(count, viewports);
+				memcpy(Viewports, viewports, count * sizeof(*viewports));
+				ViewportCount = count;
 			}
+		}
+
+		void CD3D11CallBridge::setScissors(const D3D11_RECT* scissors, u32 count)
+		{
+			if (count)
+			{
+				Context->RSSetScissorRects(count, scissors);
+				memcpy(Scissors, scissors, count * sizeof(*scissors));
+			}
+			ScissorCount = count;
 		}
 
 		void CD3D11CallBridge::invalidateCache()
@@ -722,7 +730,8 @@ namespace irr
 			ShaderByteCode = NULL;
 			ShaderByteCodeSize = 0;
 			Topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
-			ViewPort = core::rect<s32>(0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF);
+			ViewportCount = 0;
+			ScissorCount = 0;
 		}
 
 		void CD3D11CallBridge::forceReapplyAll()
@@ -740,17 +749,15 @@ namespace irr
 				memset(&BlendDesc, 0xFF, sizeof(BlendDesc));
 				memset(&RasterizerDesc, 0xFF, sizeof(RasterizerDesc));
 
-				setDepthStencilState(depthStencil);
-				setBlendState(blend);
+				setDepthStencilState(depthStencil, StencilRef);
+				setBlendState(blend, SColorf(BlendConstant));
 				setRasterizerState(rasterizer);
 			}
 
-			// Same trick via an out-of-range sentinel -- ViewPort has no bit pattern guaranteed invalid.
-			{
-				const core::rect<s32> vp = ViewPort;
-				ViewPort = core::rect<s32>(0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF);
-				setViewPort(vp);
-			}
+			if (ViewportCount)
+				Context->RSSetViewports(ViewportCount, Viewports);
+			if (ScissorCount)
+				Context->RSSetScissorRects(ScissorCount, Scissors);
 
 			// Topology -- unconditional, no cached device call to skip re-issuing.
 			Context->IASetPrimitiveTopology(Topology);

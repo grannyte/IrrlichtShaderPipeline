@@ -73,7 +73,8 @@ namespace irr
 			VkBlendFactor CustomDstColorFactor = VK_BLEND_FACTOR_ZERO;
 			VkBlendFactor CustomSrcAlphaFactor = VK_BLEND_FACTOR_ONE;
 			VkBlendFactor CustomDstAlphaFactor = VK_BLEND_FACTOR_ZERO;
-			VkBlendOp CustomBlendOp = VK_BLEND_OP_ADD; //!< Applied to the colour and the alpha slot alike.
+			VkBlendOp CustomBlendOp = VK_BLEND_OP_ADD;
+			VkBlendOp CustomAlphaBlendOp = VK_BLEND_OP_ADD;
 			bool DepthTestEnable = true;
 			bool DepthWriteEnable = true;
 			//! Defaults to GREATER to match SMaterial's ECFN_GREATER and this fork's inverted depth
@@ -101,7 +102,7 @@ namespace irr
 			VkColorComponentFlags ColorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
 				VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
 
-			// Stencil shadow volumes. The defaults leave normal material pipelines unaffected.
+			// Stencil shadow volumes and SMaterial::Stencil. The reference is set per draw.
 			bool StencilTestEnable = false;
 			u32 StencilReadMask = 0xFF;
 			u32 StencilWriteMask = 0xFF;
@@ -109,10 +110,17 @@ namespace irr
 			VkStencilOp StencilDepthFailOp = VK_STENCIL_OP_KEEP;
 			VkStencilOp StencilPassOp = VK_STENCIL_OP_KEEP;
 			VkCompareOp StencilCompareOp = VK_COMPARE_OP_ALWAYS;
+			VkStencilOp StencilBackFailOp = VK_STENCIL_OP_KEEP;
+			VkStencilOp StencilBackDepthFailOp = VK_STENCIL_OP_KEEP;
+			VkStencilOp StencilBackPassOp = VK_STENCIL_OP_KEEP;
+			VkCompareOp StencilBackCompareOp = VK_COMPARE_OP_ALWAYS;
 
-			//! SMaterial::PolygonOffsetFactor/PolygonOffsetDirection. Both zero disables depth bias.
+			//! CNullDriver::getPolygonOffset(). Constant and slope zero disables depth bias.
 			f32 DepthBiasConstant = 0.0f;
 			f32 DepthBiasSlope = 0.0f;
+			f32 DepthBiasClamp = 0.0f;
+			//! SMaterial::DepthClamp (depthClamp feature).
+			bool DepthClamp = false;
 
 			//! SMaterial::AntiAliasing & EAAM_ALPHA_TO_COVERAGE: the fragment's alpha becomes its
 			//! sample coverage mask. Meaningful on a multisampled target, harmless on a single-sample one.
@@ -144,6 +152,17 @@ namespace irr
 				VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ZERO };
 			VkColorComponentFlags TargetWriteMask[8] = {};
 
+			//! Whether vkCmdSetBlendConstants() has to precede a draw.
+			bool usesBlendConstants() const
+			{
+				auto constant = [](VkBlendFactor factor)
+				{
+					return factor >= VK_BLEND_FACTOR_CONSTANT_COLOR && factor <= VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+				};
+				return BlendMode == EBlendMode::Custom && (constant(CustomSrcColorFactor) || constant(CustomDstColorFactor) ||
+					constant(CustomSrcAlphaFactor) || constant(CustomDstAlphaFactor));
+			}
+
 			bool operator==(const SVulkanPipelineKey& other) const
 			{
 				if (TargetOverrideMask != other.TargetOverrideMask)
@@ -173,6 +192,7 @@ namespace irr
 					CustomSrcAlphaFactor == other.CustomSrcAlphaFactor &&
 					CustomDstAlphaFactor == other.CustomDstAlphaFactor &&
 					CustomBlendOp == other.CustomBlendOp &&
+					CustomAlphaBlendOp == other.CustomAlphaBlendOp &&
 					DepthTestEnable == other.DepthTestEnable &&
 					DepthWriteEnable == other.DepthWriteEnable &&
 					DepthCompareOp == other.DepthCompareOp &&
@@ -193,6 +213,12 @@ namespace irr
 					StencilDepthFailOp == other.StencilDepthFailOp &&
 					StencilPassOp == other.StencilPassOp &&
 					StencilCompareOp == other.StencilCompareOp &&
+					StencilBackFailOp == other.StencilBackFailOp &&
+					StencilBackDepthFailOp == other.StencilBackDepthFailOp &&
+					StencilBackPassOp == other.StencilBackPassOp &&
+					StencilBackCompareOp == other.StencilBackCompareOp &&
+					DepthClamp == other.DepthClamp &&
+					DepthBiasClamp == other.DepthBiasClamp &&
 					DepthBiasConstant == other.DepthBiasConstant &&
 					DepthBiasSlope == other.DepthBiasSlope;
 			}
@@ -213,6 +239,7 @@ namespace irr
 				combine(static_cast<size_t>(CustomSrcAlphaFactor));
 				combine(static_cast<size_t>(CustomDstAlphaFactor));
 				combine(static_cast<size_t>(CustomBlendOp));
+				combine(static_cast<size_t>(CustomAlphaBlendOp));
 				combine(static_cast<size_t>(DepthTestEnable));
 				combine(static_cast<size_t>(DepthWriteEnable));
 				combine(static_cast<size_t>(DepthCompareOp));
@@ -235,9 +262,15 @@ namespace irr
 				combine(static_cast<size_t>(StencilDepthFailOp));
 				combine(static_cast<size_t>(StencilPassOp));
 				combine(static_cast<size_t>(StencilCompareOp));
+				combine(static_cast<size_t>(StencilBackFailOp));
+				combine(static_cast<size_t>(StencilBackDepthFailOp));
+				combine(static_cast<size_t>(StencilBackPassOp));
+				combine(static_cast<size_t>(StencilBackCompareOp));
+				combine(static_cast<size_t>(DepthClamp));
 				// static_cast<size_t> on a negative f32 is UB - go through a same-width signed int.
 				combine(static_cast<size_t>(*reinterpret_cast<const s32*>(&DepthBiasConstant)));
 				combine(static_cast<size_t>(*reinterpret_cast<const s32*>(&DepthBiasSlope)));
+				combine(static_cast<size_t>(*reinterpret_cast<const s32*>(&DepthBiasClamp)));
 				combine(static_cast<size_t>(AlphaToCoverage));
 				combine(static_cast<size_t>(RasterizerDiscard));
 				combine(static_cast<size_t>(LogicOpEnable));

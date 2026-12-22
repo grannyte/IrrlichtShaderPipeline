@@ -222,8 +222,9 @@ namespace irr
 			void setDomainShader(SShader* shader);
 			void setComputeShader(SShader* shader);
 
-			void setBlendState(const SD3D11_BLEND_DESC& BlendDesc);
-			void setDepthStencilState(const SD3D11_DEPTH_STENCIL_DESC& depthStencilDesc);
+			void setBlendState(const SD3D11_BLEND_DESC& BlendDesc, const SColorf& constant);
+			void setDepthStencilState(const SD3D11_DEPTH_STENCIL_DESC& depthStencilDesc, u8 stencilRef);
+			//! ScissorEnable follows setScissors().
 			void setRasterizerState(const SD3D11_RASTERIZER_DESC& rasterizerDesc);
 
 			void setShaderResources(SD3D11_SAMPLER_DESC SamplerDesc[MATERIAL_MAX_TEXTURES], ITexture* shaderViews[MATERIAL_MAX_TEXTURES]);
@@ -251,7 +252,9 @@ namespace irr
 			//! compute material binds its own again.
 			void forgetComputeTextures(u32 count);
 
-			void setViewPort(const core::rect<s32>& vp);
+			void setViewPorts(const D3D11_VIEWPORT* viewports, u32 count);
+			//! One per viewport; none switches the scissor test off.
+			void setScissors(const D3D11_RECT* scissors, u32 count);
 
 			//! Drop every cached binding so the next setter re-issues its D3D call. Use after
 			//! FinishCommandList/ExecuteCommandList, which reset real state behind this cache's back.
@@ -285,9 +288,11 @@ namespace irr
 			ID3D11SamplerState* StageSamplers[EST_COUNT][MATERIAL_MAX_TEXTURES];
 
 			SD3D11_DEPTH_STENCIL_DESC DepthStencilDesc;
+			u8 StencilRef = 0;
 			core::map<SD3D11_DEPTH_STENCIL_DESC, ID3D11DepthStencilState*> DepthStencilMap;
 
 			SD3D11_BLEND_DESC BlendDesc;
+			SColorf BlendConstant;
 			core::map<SD3D11_BLEND_DESC, ID3D11BlendState*> BlendMap;
 
 			ITexture* CurrentTextures[MATERIAL_MAX_TEXTURES];
@@ -308,7 +313,11 @@ namespace irr
 			void* ShaderByteCode;
 			size_t ShaderByteCodeSize;
 
-			core::rect<s32> ViewPort;
+			//! 0: unknown, the next setViewPorts() goes through.
+			u32 ViewportCount = 0;
+			D3D11_VIEWPORT Viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+			u32 ScissorCount = 0;
+			D3D11_RECT Scissors[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
 		};
 
 	}

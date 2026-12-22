@@ -2232,6 +2232,24 @@ namespace irr
 			MaterialRenderers[idx].Name = name;
 		}
 
+		namespace
+		{
+			s32 packStencilFace(const SStencilFace& face)
+			{
+				return face.Func | face.FailOp << 8 | face.DepthFailOp << 16 | face.PassOp << 24;
+			}
+
+			SStencilFace unpackStencilFace(s32 packed)
+			{
+				SStencilFace face;
+				face.Func = packed & 0xff;
+				face.FailOp = (packed >> 8) & 0xff;
+				face.DepthFailOp = (packed >> 16) & 0xff;
+				face.PassOp = (packed >> 24) & 0xff;
+				return face;
+			}
+		}
+
 		//! Creates material attributes list from a material, usable for serialization and more.
 		io::IAttributes* CNullDriver::createAttributesFromMaterial(const video::SMaterial& material,
 			io::SAttributeReadWriteOptions* options)
@@ -2281,6 +2299,23 @@ namespace irr
 			attr->addInt("LogicOp", material.LogicOp);
 			attr->addBool("ConservativeRaster", material.ConservativeRaster);
 			attr->addInt("SampleMask", (s32)material.SampleMask);
+			attr->addFloat("PolygonOffsetDepthBias", material.PolygonOffsetDepthBias);
+			attr->addFloat("PolygonOffsetSlopeScale", material.PolygonOffsetSlopeScale);
+			attr->addFloat("PolygonOffsetClamp", material.PolygonOffsetClamp);
+			attr->addFloat("DepthBoundsMin", material.DepthBoundsMin);
+			attr->addFloat("DepthBoundsMax", material.DepthBoundsMax);
+			attr->addBool("DepthClamp", material.DepthClamp);
+			attr->addInt("ShadingRate", material.ShadingRate);
+			attr->addBool("Stencil", material.Stencil.Enable);
+			attr->addInt("StencilRef", material.Stencil.Ref);
+			attr->addInt("StencilReadMask", material.Stencil.ReadMask);
+			attr->addInt("StencilWriteMask", material.Stencil.WriteMask);
+			attr->addInt("StencilFront", packStencilFace(material.Stencil.Front));
+			attr->addInt("StencilBack", packStencilFace(material.Stencil.Back));
+			attr->addBool("Blend", material.Blend.Enable);
+			attr->addInt("BlendColor", material.Blend.SrcColor | material.Blend.DstColor << 8 | material.Blend.ColorOp << 16);
+			attr->addInt("BlendAlpha", material.Blend.SrcAlpha | material.Blend.DstAlpha << 8 | material.Blend.AlphaOp << 16);
+			attr->addColorf("BlendConstant", material.BlendConstant);
 
 			prefix = "BilinearFilter";
 			for (i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
@@ -2297,6 +2332,9 @@ namespace irr
 			prefix = "TextureWrapV";
 			for (i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
 				attr->addEnum((prefix + core::stringc(i + 1)).c_str(), material.TextureLayer[i].TextureWrapV, aTextureClampNames);
+			prefix = "TextureWrapW";
+			for (i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
+				attr->addEnum((prefix + core::stringc(i + 1)).c_str(), material.TextureLayer[i].TextureWrapW, aTextureClampNames);
 			prefix = "LODBias";
 			for (i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
 				attr->addInt((prefix + core::stringc(i + 1)).c_str(), material.TextureLayer[i].LODBias);
@@ -2306,6 +2344,9 @@ namespace irr
 			prefix = "MinLod";
 			for (i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
 				attr->addFloat((prefix + core::stringc(i + 1)).c_str(), material.TextureLayer[i].MinLod);
+			prefix = "MaxLod";
+			for (i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
+				attr->addFloat((prefix + core::stringc(i + 1)).c_str(), material.TextureLayer[i].MaxLod);
 			prefix = "CompareFunc";
 			for (i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
 				attr->addInt((prefix + core::stringc(i + 1)).c_str(), material.TextureLayer[i].CompareFunc);
@@ -2378,6 +2419,42 @@ namespace irr
 				outMaterial.ConservativeRaster = attr->getAttributeAsBool("ConservativeRaster");
 			if (attr->existsAttribute("SampleMask"))
 				outMaterial.SampleMask = (u32)attr->getAttributeAsInt("SampleMask");
+			if (attr->existsAttribute("PolygonOffsetDepthBias"))
+				outMaterial.PolygonOffsetDepthBias = attr->getAttributeAsFloat("PolygonOffsetDepthBias");
+			if (attr->existsAttribute("PolygonOffsetSlopeScale"))
+				outMaterial.PolygonOffsetSlopeScale = attr->getAttributeAsFloat("PolygonOffsetSlopeScale");
+			if (attr->existsAttribute("PolygonOffsetClamp"))
+				outMaterial.PolygonOffsetClamp = attr->getAttributeAsFloat("PolygonOffsetClamp");
+			if (attr->existsAttribute("DepthBoundsMin"))
+				outMaterial.DepthBoundsMin = attr->getAttributeAsFloat("DepthBoundsMin");
+			if (attr->existsAttribute("DepthBoundsMax"))
+				outMaterial.DepthBoundsMax = attr->getAttributeAsFloat("DepthBoundsMax");
+			if (attr->existsAttribute("DepthClamp"))
+				outMaterial.DepthClamp = attr->getAttributeAsBool("DepthClamp");
+			if (attr->existsAttribute("ShadingRate"))
+				outMaterial.ShadingRate = (u8)attr->getAttributeAsInt("ShadingRate");
+			if (attr->existsAttribute("Stencil"))
+			{
+				outMaterial.Stencil.Enable = attr->getAttributeAsBool("Stencil");
+				outMaterial.Stencil.Ref = (u8)attr->getAttributeAsInt("StencilRef");
+				outMaterial.Stencil.ReadMask = (u8)attr->getAttributeAsInt("StencilReadMask");
+				outMaterial.Stencil.WriteMask = (u8)attr->getAttributeAsInt("StencilWriteMask");
+				outMaterial.Stencil.Front = unpackStencilFace(attr->getAttributeAsInt("StencilFront"));
+				outMaterial.Stencil.Back = unpackStencilFace(attr->getAttributeAsInt("StencilBack"));
+			}
+			if (attr->existsAttribute("Blend"))
+			{
+				outMaterial.Blend.Enable = attr->getAttributeAsBool("Blend");
+				const s32 color = attr->getAttributeAsInt("BlendColor");
+				outMaterial.Blend.SrcColor = color & 0xff;
+				outMaterial.Blend.DstColor = (color >> 8) & 0xff;
+				outMaterial.Blend.ColorOp = (color >> 16) & 0xff;
+				const s32 alpha = attr->getAttributeAsInt("BlendAlpha");
+				outMaterial.Blend.SrcAlpha = alpha & 0xff;
+				outMaterial.Blend.DstAlpha = (alpha >> 8) & 0xff;
+				outMaterial.Blend.AlphaOp = (alpha >> 16) & 0xff;
+				outMaterial.BlendConstant = attr->getAttributeAsColorf("BlendConstant");
+			}
 			prefix = "BilinearFilter";
 			if (attr->existsAttribute(prefix.c_str())) // legacy
 				outMaterial.setFlag(EMF_BILINEAR_FILTER, attr->getAttributeAsBool(prefix.c_str()));
@@ -2417,6 +2494,11 @@ namespace irr
 				}
 			}
 
+			prefix = "TextureWrapW";
+			for (i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
+				if (attr->existsAttribute((prefix + core::stringc(i + 1)).c_str()))
+					outMaterial.TextureLayer[i].TextureWrapW = (E_TEXTURE_CLAMP)attr->getAttributeAsEnumeration((prefix + core::stringc(i + 1)).c_str(), aTextureClampNames);
+
 			// default 0 is ok
 			prefix = "LODBias";
 			for (i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
@@ -2429,6 +2511,10 @@ namespace irr
 			for (i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
 				if (attr->existsAttribute((prefix + core::stringc(i + 1)).c_str()))
 					outMaterial.TextureLayer[i].MinLod = attr->getAttributeAsFloat((prefix + core::stringc(i + 1)).c_str());
+			prefix = "MaxLod";
+			for (i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
+				if (attr->existsAttribute((prefix + core::stringc(i + 1)).c_str()))
+					outMaterial.TextureLayer[i].MaxLod = attr->getAttributeAsFloat((prefix + core::stringc(i + 1)).c_str());
 			prefix = "CompareFunc";
 			for (i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
 				if (attr->existsAttribute((prefix + core::stringc(i + 1)).c_str()))

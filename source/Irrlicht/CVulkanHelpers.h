@@ -175,6 +175,8 @@ namespace irr
 			extern PFN_vkCmdDispatchIndirect CmdDispatchIndirect;
 			extern PFN_vkCmdSetViewport CmdSetViewport;
 			extern PFN_vkCmdSetScissor CmdSetScissor;
+			extern PFN_vkCmdSetStencilReference CmdSetStencilReference;
+			extern PFN_vkCmdSetBlendConstants CmdSetBlendConstants;
 			extern PFN_vkCmdPushConstants CmdPushConstants;
 			extern PFN_vkCmdPipelineBarrier CmdPipelineBarrier;
 			extern PFN_vkCmdCopyBuffer CmdCopyBuffer;
@@ -286,6 +288,8 @@ namespace irr
 			bool HasFragmentShaderInterlock = false;	//!< VK_EXT_fragment_shader_interlock (ROV capability)
 			bool HasStencilExport = false;		//!< VK_EXT_shader_stencil_export (SV_StencilRef capability)
 			bool HasMultiViewport = false;		//!< multiViewport feature: setViewPorts()
+			bool HasDepthClamp = false;			//!< depthClamp feature: SMaterial::DepthClamp
+			bool HasDepthBiasClamp = false;		//!< depthBiasClamp feature: SMaterial::PolygonOffsetClamp
 			bool HasSamplerFilterMinmax = false;	//!< samplerFilterMinmax (1.2 core feature / EXT)
 			bool HasConditionalRendering = false;	//!< VK_EXT_conditional_rendering: predication
 			bool HasPipelineStatistics = false;	//!< pipelineStatisticsQuery feature

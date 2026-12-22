@@ -232,6 +232,9 @@ namespace irr
 					VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA : VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR;
 				case EBF_SRC1_ALPHA: return VK_BLEND_FACTOR_SRC1_ALPHA;
 				case EBF_ONE_MINUS_SRC1_ALPHA: return VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
+				case EBF_CONSTANT: return forAlphaChannel ? VK_BLEND_FACTOR_CONSTANT_ALPHA : VK_BLEND_FACTOR_CONSTANT_COLOR;
+				case EBF_ONE_MINUS_CONSTANT: return forAlphaChannel ?
+					VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA : VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR;
 				default: return VK_BLEND_FACTOR_ONE;
 				}
 			}
@@ -305,7 +308,7 @@ namespace irr
 #ifdef _DEBUG
 			setDebugName("CVulkanDriver");
 #endif
-			ViewPort = core::rect<s32>(0, 0, params.WindowSize.Width, params.WindowSize.Height);
+			resetViewPorts(params.WindowSize);
 			CurrentRenderTargetSize = params.WindowSize;
 			ResourceOwner = this;
 			for (u32 i = 0; i < ETS_COUNT; ++i)
@@ -513,7 +516,7 @@ namespace irr
 				addGpuTimer(GPU_TIMER_WHOLE_FRAME);
 
 			CurrentRenderTargetSize = core::dimension2d<u32>(SwapchainExtent.width, SwapchainExtent.height);
-			ViewPort = core::rect<s32>(0, 0, (s32)SwapchainExtent.width, (s32)SwapchainExtent.height);
+			resetViewPorts(core::dimension2d<u32>(SwapchainExtent.width, SwapchainExtent.height));
 
 			// The D3D11.x additions, see doc/d3d11-feature-api.md. Vulkan applies a logic op to any
 			// integer or normalized attachment, so UNORM qualifies wherever the feature exists.
@@ -1071,6 +1074,9 @@ namespace irr
 				os::Printer::log("CVulkanDriver: the device has no BC texture compression, compressed "
 					".dds textures will not load", ELL_WARNING);
 			features.depthBiasClamp = supported.depthBiasClamp;
+			Context.HasDepthBiasClamp = supported.depthBiasClamp == VK_TRUE;
+			features.depthClamp = supported.depthClamp;
+			Context.HasDepthClamp = supported.depthClamp == VK_TRUE;
 			// Both are user-shader territory: no built-in material declares either stage.
 			features.geometryShader = supported.geometryShader;
 			features.tessellationShader = supported.tessellationShader;
@@ -1983,12 +1989,10 @@ namespace irr
 			return true;
 		}
 
-		void CVulkanDriver::beginRendering(u32 clearColorMask, bool clearDepth, SColor color)
+		void CVulkanDriver::beginRendering(u32 clearColorMask, bool clearDepth, SColor color, bool resume)
 		{
 			SVulkanFrameContext& frame = Frames[CurrentFrameIndex];
 			RenderingSuspended = false;
-			// A new rendering instance starts with one viewport, whatever setViewPorts() had set.
-			ViewportCount = 1;
 
 			// Two instances on the same attachments are not ordered by themselves: this one may load
 			// what an earlier one wrote, and the depth buffers are shared by the frames in flight.
@@ -2010,20 +2014,9 @@ namespace irr
 				vk::CmdBeginRendering(frame.CommandBuffer, &targetInfo);
 				RenderingActive = true;
 
-				VkViewport targetViewport = {};
-				targetViewport.width = static_cast<float>(RenderTarget->getSize().Width);
-				targetViewport.height = static_cast<float>(RenderTarget->getSize().Height);
-				targetViewport.maxDepth = 1.0f;
-				vk::CmdSetViewport(frame.CommandBuffer, 0, 1, &targetViewport);
-
-				VkRect2D targetScissor = {};
-				targetScissor.extent.width = RenderTarget->getSize().Width;
-				targetScissor.extent.height = RenderTarget->getSize().Height;
-				vk::CmdSetScissor(frame.CommandBuffer, 0, 1, &targetScissor);
-				// Kept in step with what was just recorded: setScissorFromClip() bounds every later
-				// scissor by ViewPort, so a stale one would clip the whole target away.
-				ViewPort = core::rect<s32>(0, 0, (s32)RenderTarget->getSize().Width,
-					(s32)RenderTarget->getSize().Height);
+				if (!resume)
+					resetViewPorts(RenderTarget->getSize());
+				recordViewPorts();
 				beginConditionalBlock();
 				return;
 			}
@@ -2072,24 +2065,9 @@ namespace irr
 			vk::CmdBeginRendering(frame.CommandBuffer, &info);
 			RenderingActive = true;
 
-			// Positive height: the y flip is done in the vertex shaders (see the GLSL sources under
-			// vulkan/shaders), so flipping the viewport too would cancel it out and render upside
-			// down. Depth needs nothing here -- the reversed-Z mapping is already in the projection
-			// matrix, and Vulkan's [0,1] clip z matches D3D's.
-			VkViewport viewport = {};
-			viewport.x = 0.0f;
-			viewport.y = 0.0f;
-			viewport.width = static_cast<float>(SwapchainExtent.width);
-			viewport.height = static_cast<float>(SwapchainExtent.height);
-			viewport.minDepth = 0.0f;
-			viewport.maxDepth = 1.0f;
-			vk::CmdSetViewport(frame.CommandBuffer, 0, 1, &viewport);
-
-			VkRect2D scissor = {};
-			scissor.extent = SwapchainExtent;
-			vk::CmdSetScissor(frame.CommandBuffer, 0, 1, &scissor);
-			// Same reason as the render-target branch above.
-			ViewPort = core::rect<s32>(0, 0, (s32)SwapchainExtent.width, (s32)SwapchainExtent.height);
+			if (!resume)
+				resetViewPorts(core::dimension2d<u32>(SwapchainExtent.width, SwapchainExtent.height));
+			recordViewPorts();
 			beginConditionalBlock();
 		}
 
@@ -2657,7 +2635,7 @@ namespace irr
 			if (Swapchain && size.Width == SwapchainExtent.width && size.Height == SwapchainExtent.height)
 				return;
 			if (recreateSwapchain(size))
-				ViewPort = core::rect<s32>(0, 0, (s32)SwapchainExtent.width, (s32)SwapchainExtent.height);
+				resetViewPorts(core::dimension2d<u32>(SwapchainExtent.width, SwapchainExtent.height));
 		}
 
 		core::dimension2du CVulkanDriver::getMaxTextureSize() const
@@ -2737,6 +2715,9 @@ namespace irr
 			case EVDF_FRAMEBUFFER_OBJECT:
 			case EVDF_MULTIPLE_RENDER_TARGETS:
 			case EVDF_POLYGON_OFFSET:
+			case EVDF_STENCIL_STATE:
+			case EVDF_BLEND_STATE:
+			case EVDF_SCISSOR:
 			// alphaToCoverageEnable is core pipeline state; multisampled render targets resolve
 			// into their sampled image at the end of the pass (see CVulkanTexture).
 			case EVDF_ALPHA_TO_COVERAGE:
@@ -2799,6 +2780,8 @@ namespace irr
 				return Context.HasFragmentStores;
 			case EVDF_RASTERIZER_ORDERED_VIEWS:
 				return Context.HasFragmentShaderInterlock && queryFeature(EVDF_PIXEL_SHADER_UAV);
+			case EVDF_DEPTH_CLAMP:
+				return Context.HasDepthClamp;
 			case EVDF_MULTIPLE_VIEWPORTS:
 				return Context.HasMultiViewport;
 			case EVDF_MINMAX_FILTER:
@@ -2829,98 +2812,98 @@ namespace irr
 
 		void CVulkanDriver::setViewPort(const core::rect<s32>& area)
 		{
-			// Clipped against the current target, and remembered: getViewPort() feeding back an
-			// empty rect makes GUI hit-testing collapse.
-			core::rect<s32> vp = area;
-			vp.clipAgainst(core::rect<s32>(0, 0, (s32)CurrentRenderTargetSize.Width,
-				(s32)CurrentRenderTargetSize.Height));
-			if (vp.getWidth() <= 0 || vp.getHeight() <= 0)
-				return;
-
-			ViewPort = vp;
-			// The one-viewport case: the pipelines drawn from here declare a single viewport again.
-			ViewportCount = 1;
-			if (!SceneOpen)
-				return;
-
-			// Positive height, same reason as beginRendering().
-			VkViewport viewport = {};
-			viewport.x = static_cast<float>(vp.UpperLeftCorner.X);
-			viewport.y = static_cast<float>(vp.UpperLeftCorner.Y);
-			viewport.width = static_cast<float>(vp.getWidth());
-			viewport.height = static_cast<float>(vp.getHeight());
-			viewport.minDepth = 0.0f;
-			viewport.maxDepth = 1.0f;
-			vk::CmdSetViewport(Frames[CurrentFrameIndex].CommandBuffer, 0, 1, &viewport);
-			// D3D clips to the viewport on its own; Vulkan does not, it clips to the scissor. Both
-			// have to move together or a smaller viewport would only rescale, not confine.
-			setScissorFromClip(nullptr);
+			SViewport viewport;
+			viewport.Area = area;
+			applyViewPorts(&viewport, 1);
 		}
 
 		void CVulkanDriver::setViewPorts(const core::array<core::rect<s32> >& areas)
 		{
-			if (areas.empty())
-				return;
-			// The first entry goes through the ordinary path (getViewPort(), scissor 0); the full
-			// array then replaces it. The count becomes pipeline state (SVulkanPipelineKey::
-			// ViewportCount) until the next setViewPort() or render target change, both of which
-			// go back to one, as the D3D drivers do.
-			setViewPort(areas[0]);
-			if (areas.size() < 2 || !Context.HasMultiViewport || !SceneOpen)
-				return;
-
-			const u32 maxViewports = Context.DeviceProperties.limits.maxViewports;
-			const core::rect<s32> bounds(0, 0, (s32)CurrentRenderTargetSize.Width, (s32)CurrentRenderTargetSize.Height);
-			VkViewport* const viewports = MultiViewports;
-			VkRect2D* const scissors = MultiScissors;
-			u32 count = 0;
-			for (u32 i = 0; i < areas.size() && count < 16 && count < maxViewports; ++i)
+			core::array<SViewport> viewports;
+			for (u32 i = 0; i < areas.size(); ++i)
 			{
-				core::rect<s32> vp = areas[i];
+				viewports.push_back(SViewport());
+				viewports[i].Area = areas[i];
+			}
+			applyViewPorts(viewports.const_pointer(), viewports.size());
+		}
+
+		bool CVulkanDriver::setViewPortRanges(const core::array<SViewport>& viewports)
+		{
+			return areViewPortRangesValid(viewports) && applyViewPorts(viewports.const_pointer(), viewports.size());
+		}
+
+		bool CVulkanDriver::setScissorRects(const core::array<core::rect<s32> >& rects)
+		{
+			if (rects.size() > 16)
+				return false;
+			ScissorRects = rects;
+			setScissorFromClip(nullptr);
+			return true;
+		}
+
+		bool CVulkanDriver::applyViewPorts(const SViewport* viewports, u32 count)
+		{
+			const u32 limit = Context.HasMultiViewport ? core::min_(16u, Context.DeviceProperties.limits.maxViewports) : 1u;
+			const core::rect<s32> bounds(0, 0, (s32)CurrentRenderTargetSize.Width, (s32)CurrentRenderTargetSize.Height);
+			u32 used = 0;
+			for (u32 i = 0; i < count && used < limit; ++i)
+			{
+				core::rect<s32> vp = viewports[i].Area;
 				vp.clipAgainst(bounds);
+				// getViewPort() feeding back an empty rect makes GUI hit-testing collapse.
 				if (vp.getWidth() <= 0 || vp.getHeight() <= 0)
 					continue;
-				VkViewport& v = viewports[count];
-				v.x = static_cast<float>(vp.UpperLeftCorner.X);
-				v.y = static_cast<float>(vp.UpperLeftCorner.Y);
-				v.width = static_cast<float>(vp.getWidth());
-				v.height = static_cast<float>(vp.getHeight());
-				v.minDepth = 0.0f;
-				v.maxDepth = 1.0f;
-				VkRect2D& s = scissors[count];
-				s.offset.x = vp.UpperLeftCorner.X;
-				s.offset.y = vp.UpperLeftCorner.Y;
-				s.extent.width = (u32)vp.getWidth();
-				s.extent.height = (u32)vp.getHeight();
-				++count;
+				ViewportAreas[used] = vp;
+				// Positive height: the y flip is done in the vertex shaders (see the GLSL sources under
+				// vulkan/shaders), so flipping the viewport too would cancel it out.
+				Viewports[used++] = { (float)vp.UpperLeftCorner.X, (float)vp.UpperLeftCorner.Y,
+					(float)vp.getWidth(), (float)vp.getHeight(), viewports[i].MinDepth, viewports[i].MaxDepth };
 			}
-			if (count < 2)
-				return;
-			ViewportCount = count;
-			vk::CmdSetViewport(Frames[CurrentFrameIndex].CommandBuffer, 0, count, viewports);
-			vk::CmdSetScissor(Frames[CurrentFrameIndex].CommandBuffer, 0, count, scissors);
+			if (!used)
+				return false;
+			ViewPort = ViewportAreas[0];
+			ViewportCount = used;
+			ScissorRects.clear();
+			if (SceneOpen)
+				recordViewPorts();
+			return true;
+		}
+
+		void CVulkanDriver::resetViewPorts(const core::dimension2d<u32>& size)
+		{
+			ViewPort = ViewportAreas[0] = core::rect<s32>(0, 0, (s32)size.Width, (s32)size.Height);
+			Viewports[0] = { 0.0f, 0.0f, (float)size.Width, (float)size.Height, 0.0f, 1.0f };
+			ViewportCount = 1;
+			ScissorRects.clear();
+		}
+
+		void CVulkanDriver::recordViewPorts()
+		{
+			vk::CmdSetViewport(Frames[CurrentFrameIndex].CommandBuffer, 0, ViewportCount, Viewports);
+			recordScissors(nullptr);
 		}
 
 		void CVulkanDriver::setScissorFromClip(const core::rect<s32>* clip)
 		{
-			if (!SceneOpen)
-				return;
+			if (SceneOpen)
+				recordScissors(clip);
+		}
 
-			// Always bounded by the current viewport, for the reason in setViewPort().
-			core::rect<s32> area = ViewPort;
-			if (clip)
-				area.clipAgainst(*clip);
-			area.clipAgainst(core::rect<s32>(0, 0, (s32)CurrentRenderTargetSize.Width,
-				(s32)CurrentRenderTargetSize.Height));
-
-			// Vulkan rejects a negative offset or an extent past the framebuffer, so an empty
-			// intersection becomes a zero-sized rect rather than a wrapped-around one.
-			VkRect2D scissor = {};
-			scissor.offset.x = area.UpperLeftCorner.X > 0 ? area.UpperLeftCorner.X : 0;
-			scissor.offset.y = area.UpperLeftCorner.Y > 0 ? area.UpperLeftCorner.Y : 0;
-			scissor.extent.width = area.getWidth() > 0 ? (u32)area.getWidth() : 0;
-			scissor.extent.height = area.getHeight() > 0 ? (u32)area.getHeight() : 0;
-			vk::CmdSetScissor(Frames[CurrentFrameIndex].CommandBuffer, 0, 1, &scissor);
+		void CVulkanDriver::recordScissors(const core::rect<s32>* clip)
+		{
+			VkRect2D scissors[16];
+			for (u32 i = 0; i < ViewportCount; ++i)
+			{
+				// Always bounded by the viewport: D3D clips to it on its own, Vulkan clips to the scissor.
+				core::rect<s32> area = getScissor(ScissorRects, i, ViewportAreas[i]);
+				if (clip)
+					area.clipAgainst(*clip);
+				// Vulkan rejects a negative offset or extent.
+				scissors[i].offset = { core::max_(area.UpperLeftCorner.X, 0), core::max_(area.UpperLeftCorner.Y, 0) };
+				scissors[i].extent = { (u32)core::max_(area.getWidth(), 0), (u32)core::max_(area.getHeight(), 0) };
+			}
+			vk::CmdSetScissor(Frames[CurrentFrameIndex].CommandBuffer, 0, ViewportCount, scissors);
 		}
 
 		void CVulkanDriver::clearZBuffer()
@@ -3001,7 +2984,7 @@ namespace irr
 				key.CustomDstColorFactor = renderer->CustomDstColorFactor;
 				key.CustomSrcAlphaFactor = renderer->CustomSrcAlphaFactor;
 				key.CustomDstAlphaFactor = renderer->CustomDstAlphaFactor;
-				key.CustomBlendOp = renderer->CustomBlendOp;
+				key.CustomBlendOp = key.CustomAlphaBlendOp = renderer->CustomBlendOp;
 				baseType = renderer->BaseMaterialType;
 			}
 			else if (user)
@@ -3011,7 +2994,7 @@ namespace irr
 				key.CustomDstColorFactor = user->CustomDstColorFactor;
 				key.CustomSrcAlphaFactor = user->CustomSrcAlphaFactor;
 				key.CustomDstAlphaFactor = user->CustomDstAlphaFactor;
-				key.CustomBlendOp = user->CustomBlendOp;
+				key.CustomBlendOp = key.CustomAlphaBlendOp = user->CustomBlendOp;
 				baseType = user->BaseMaterialType;
 			}
 
@@ -3050,11 +3033,23 @@ namespace irr
 				unpack_textureBlendFuncSeparate(srcRGB, dstRGB, srcAlpha, dstAlpha, modulate,
 					alphaSource, material.BlendFactor);
 				key.BlendMode = SVulkanPipelineKey::EBlendMode::Custom;
-				key.CustomBlendOp = getVulkanBlendOp(material.BlendOperation);
+				key.CustomBlendOp = key.CustomAlphaBlendOp = getVulkanBlendOp((E_BLEND_OPERATION)(material.BlendOperation & 0xf));
 				key.CustomSrcColorFactor = getVulkanBlendFactor(srcRGB, false);
 				key.CustomDstColorFactor = getVulkanBlendFactor(dstRGB, false);
 				key.CustomSrcAlphaFactor = getVulkanBlendFactor(srcAlpha, true);
 				key.CustomDstAlphaFactor = getVulkanBlendFactor(dstAlpha, true);
+			}
+
+			if (material.Blend.Enable)
+			{
+				const SBlendState& blend = material.Blend;
+				key.BlendMode = SVulkanPipelineKey::EBlendMode::Custom;
+				key.CustomBlendOp = getVulkanBlendOp((E_BLEND_OPERATION)blend.ColorOp);
+				key.CustomAlphaBlendOp = getVulkanBlendOp((E_BLEND_OPERATION)blend.AlphaOp);
+				key.CustomSrcColorFactor = getVulkanBlendFactor((E_BLEND_FACTOR)blend.SrcColor, false);
+				key.CustomDstColorFactor = getVulkanBlendFactor((E_BLEND_FACTOR)blend.DstColor, false);
+				key.CustomSrcAlphaFactor = getVulkanBlendFactor((E_BLEND_FACTOR)blend.SrcAlpha, true);
+				key.CustomDstAlphaFactor = getVulkanBlendFactor((E_BLEND_FACTOR)blend.DstAlpha, true);
 			}
 
 			// Attachment formats of what is bound right now: a pipeline whose formats disagree with
@@ -3160,24 +3155,42 @@ namespace irr
 			}
 
 			// Baked into the pipeline -- depth bias is not among the dynamic states.
-			key.DepthBiasConstant = 0.0f;
-			key.DepthBiasSlope = 0.0f;
-			if (material.PolygonOffsetFactor && queryFeature(EVDF_POLYGON_OFFSET))
-			{
-				const s32 sign = getPolygonOffsetSign(material);
-				key.DepthBiasSlope = static_cast<f32>(sign);
-				key.DepthBiasConstant = static_cast<f32>(sign * material.PolygonOffsetFactor);
-			}
+			const SPolygonOffset offset = getPolygonOffset(material);
+			key.DepthBiasConstant = offset.Bias;
+			key.DepthBiasSlope = offset.Slope;
+			key.DepthBiasClamp = Context.HasDepthBiasClamp ? offset.Clamp : 0.0f;
+			key.DepthClamp = material.DepthClamp && Context.HasDepthClamp;
 
-			// The shadow passes only. A stencil state against a depth-only attachment is refused by
-			// the pipeline, so it is dropped rather than baked when the target carries none.
-			if (stencil && hasDepth && depthFormatHasStencil(key.DepthFormat))
+			// A stencil state against a depth-only attachment is refused by the pipeline, so it is
+			// dropped rather than baked when the target carries none.
+			if (hasDepth && depthFormatHasStencil(key.DepthFormat))
 			{
-				key.StencilTestEnable = true;
-				key.StencilCompareOp = stencil->CompareOp;
-				key.StencilFailOp = stencil->FailOp;
-				key.StencilDepthFailOp = stencil->DepthFailOp;
-				key.StencilPassOp = stencil->PassOp;
+				// The shadow passes bring their own.
+				if (stencil)
+				{
+					key.StencilTestEnable = true;
+					key.StencilCompareOp = key.StencilBackCompareOp = stencil->CompareOp;
+					key.StencilFailOp = key.StencilBackFailOp = stencil->FailOp;
+					key.StencilDepthFailOp = key.StencilBackDepthFailOp = stencil->DepthFailOp;
+					key.StencilPassOp = key.StencilBackPassOp = stencil->PassOp;
+				}
+				else if (material.Stencil.Enable)
+				{
+					const SStencilState& state = material.Stencil;
+					static_assert(ESO_DECR == (u32)VK_STENCIL_OP_DECREMENT_AND_WRAP && ESO_REPLACE == (u32)VK_STENCIL_OP_REPLACE,
+						"E_STENCIL_OP has the values of VkStencilOp");
+					key.StencilTestEnable = true;
+					key.StencilReadMask = state.ReadMask;
+					key.StencilWriteMask = state.WriteMask;
+					key.StencilCompareOp = getVulkanCompareOp(state.Front.Func);
+					key.StencilFailOp = (VkStencilOp)state.Front.FailOp;
+					key.StencilDepthFailOp = (VkStencilOp)state.Front.DepthFailOp;
+					key.StencilPassOp = (VkStencilOp)state.Front.PassOp;
+					key.StencilBackCompareOp = getVulkanCompareOp(state.Back.Func);
+					key.StencilBackFailOp = (VkStencilOp)state.Back.FailOp;
+					key.StencilBackDepthFailOp = (VkStencilOp)state.Back.DepthFailOp;
+					key.StencilBackPassOp = (VkStencilOp)state.Back.PassOp;
+				}
 			}
 
 			return key;
@@ -3841,6 +3854,15 @@ namespace irr
 			if (!ensureRendering())
 				return false;
 			vk::CmdBindPipeline(Frames[CurrentFrameIndex].CommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+			if (key.StencilTestEnable)
+				vk::CmdSetStencilReference(Frames[CurrentFrameIndex].CommandBuffer, VK_STENCIL_FACE_FRONT_AND_BACK,
+					stencil ? 0 : material.Stencil.Ref);
+			if (key.usesBlendConstants())
+			{
+				const float constants[4] = { material.BlendConstant.r, material.BlendConstant.g,
+					material.BlendConstant.b, material.BlendConstant.a };
+				vk::CmdSetBlendConstants(Frames[CurrentFrameIndex].CommandBuffer, constants);
+			}
 
 			if (!bindDriverUniforms(material, world, view, proj, program.Layout))
 				return false;
@@ -4563,8 +4585,7 @@ namespace irr
 			}
 
 			// A different target resets the viewport to the full surface, as on every other backend.
-			ViewPort = core::rect<s32>(0, 0, (s32)CurrentRenderTargetSize.Width,
-				(s32)CurrentRenderTargetSize.Height);
+			resetViewPorts(CurrentRenderTargetSize);
 			beginRendering(clearColorMask, clearDepth, color);
 			return true;
 		}
@@ -5527,18 +5548,7 @@ namespace irr
 				RenderTarget->bind(commandBuffer);
 
 			// Same attachments, nothing cleared: the pass simply continues where it left off.
-			const core::rect<s32> viewport = ViewPort;
-			const u32 viewportCount = ViewportCount;
-			beginRendering(false, false, SColor(0, 0, 0, 0));
-			// beginRendering() resets the viewport to the whole target; put the caller's back.
-			if (viewport != ViewPort)
-				setViewPort(viewport);
-			if (viewportCount > 1)
-			{
-				ViewportCount = viewportCount;
-				vk::CmdSetViewport(commandBuffer, 0, viewportCount, MultiViewports);
-				vk::CmdSetScissor(commandBuffer, 0, viewportCount, MultiScissors);
-			}
+			beginRendering(false, false, SColor(0, 0, 0, 0), true);
 			return RenderingActive;
 		}
 
@@ -5555,7 +5565,7 @@ namespace irr
 		// with zfail the depth-FAILING back faces increment and the depth-failing front faces
 		// decrement (Carmack's reverse); with zpass the depth-passing front faces increment and the
 		// back faces decrement. Depth is tested with GREATER, this fork's reversed-Z convention, and
-		// never written; colour is masked off. The stencil reference is 0 in every pipeline.
+		// never written; colour is masked off. The stencil reference is 0.
 		void CVulkanDriver::drawStencilShadowVolume(const core::array<core::vector3df>& triangles,
 			bool zfail, u32 debugDataVisible)
 		{
@@ -5624,7 +5634,7 @@ namespace irr
 				leftDownEdge, rightDownEdge, nullptr);
 
 			SVulkanStencilOverride test;
-			test.CompareOp = VK_COMPARE_OP_NOT_EQUAL; // against the baked reference of 0
+			test.CompareOp = VK_COMPARE_OP_NOT_EQUAL; // against a reference of 0
 
 			setScissorFromClip(nullptr);
 			drawImmediate(ImmediateVertices.pointer(), ImmediateVertices.size(),

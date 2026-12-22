@@ -296,6 +296,7 @@ namespace irr
 							case EMF_TEXTURE_WRAP:
 								material.TextureLayer[0].TextureWrapU = Material.TextureLayer[0].TextureWrapU;
 								material.TextureLayer[0].TextureWrapV = Material.TextureLayer[0].TextureWrapV;
+								material.TextureLayer[0].TextureWrapW = Material.TextureLayer[0].TextureWrapW;
 								break;
 							case EMF_ANTI_ALIASING: material.AntiAliasing = Material.AntiAliasing; break;
 							case EMF_COLOR_MASK: material.ColorMask = Material.ColorMask; break;
@@ -305,8 +306,16 @@ namespace irr
 							case EMF_BLEND_FACTOR: material.BlendFactor = Material.BlendFactor; break;
 							case EMF_POLYGON_OFFSET:
 								material.PolygonOffsetDirection = Material.PolygonOffsetDirection;
-								material.PolygonOffsetFactor = Material.PolygonOffsetFactor; break;
+								material.PolygonOffsetFactor = Material.PolygonOffsetFactor;
+								material.PolygonOffsetDepthBias = Material.PolygonOffsetDepthBias;
+								material.PolygonOffsetSlopeScale = Material.PolygonOffsetSlopeScale;
+								material.PolygonOffsetClamp = Material.PolygonOffsetClamp; break;
 							case EMF_CONSERVATIVE_RASTER: material.ConservativeRaster = Material.ConservativeRaster; break;
+							case EMF_STENCIL: material.Stencil = Material.Stencil; break;
+							case EMF_BLEND_STATE:
+								material.Blend = Material.Blend;
+								material.BlendConstant = Material.BlendConstant; break;
+							case EMF_DEPTH_CLAMP: material.DepthClamp = Material.DepthClamp; break;
 							}
 						}
 					}
@@ -1878,6 +1887,27 @@ namespace irr
 			/** \return false when the driver can not change it after creation. */
 			virtual bool setVsync(bool enabled) { return false; }
 			virtual bool getVsync() const { return false; }
+
+			//! A viewport and the range its depth is mapped to.
+			struct SViewport
+			{
+				core::rect<s32> Area;
+				f32 MinDepth = 0.f;
+				f32 MaxDepth = 1.f; //!< not below MinDepth
+			};
+
+			//! setViewPorts() with a depth range each. EVDF_SCISSOR, more than one also EVDF_MULTIPLE_VIEWPORTS.
+			/** Inside a scene. Lasts until the next viewport or render target change, which go back to 0 to 1.
+			\return false when nothing was changed. */
+			virtual bool setViewPortRanges(const core::array<SViewport>& viewports) { return false; }
+
+			//! Confine every draw to a rectangle in pixels of the render target. EVDF_SCISSOR.
+			/** A single rectangle is for all viewports, otherwise the n-th is for the n-th viewport and the
+			viewports without one are not confined. An empty array takes the scissor away. 2D draws are confined as
+			well, on top of their clip rectangle; clearing is not. Inside a scene. Lasts until the next viewport or
+			render target change.
+			\return false when nothing was changed. */
+			virtual bool setScissorRects(const core::array<core::rect<s32> >& rects) { return false; }
 		};
 
 	} // end namespace video

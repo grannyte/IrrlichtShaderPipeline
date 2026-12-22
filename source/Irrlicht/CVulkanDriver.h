@@ -159,6 +159,8 @@ namespace irr
 			//! Up to 16 viewports (D3D11.x feature set, multiViewport feature); the shader picks one
 			//! with SV_ViewportArrayIndex / gl_ViewportIndex.
 			virtual void setViewPorts(const core::array<core::rect<s32> >& areas) _IRR_OVERRIDE_;
+			virtual bool setViewPortRanges(const core::array<SViewport>& viewports) _IRR_OVERRIDE_;
+			virtual bool setScissorRects(const core::array<core::rect<s32> >& rects) _IRR_OVERRIDE_;
 			//! The area setViewPort() last accepted, not an empty rect: GUI code divides by it.
 			virtual const core::rect<s32>& getViewPort() const _IRR_OVERRIDE_ { return ViewPort; }
 			virtual void clearZBuffer() _IRR_OVERRIDE_;
@@ -760,7 +762,7 @@ namespace irr
 			//! Begins dynamic rendering on the bound render target, or on the current swapchain
 			//! image when none is set, with the clear values the caller asked for.
 			//! Bit i of `clearColorMask` clears colour attachment i; a bool addresses the first one.
-			void beginRendering(u32 clearColorMask, bool clearDepth, SColor color);
+			void beginRendering(u32 clearColorMask, bool clearDepth, SColor color, bool resume = false);
 			void endRendering();
 			//! Puts the swapchain back in play after a render target pass, without clearing.
 			void unbindRenderTarget();
@@ -935,8 +937,14 @@ namespace irr
 				const core::rect<s32>* clip);
 			//! The unlit, depth-test-free material every 2D primitive draws with.
 			SMaterial build2DMaterial(bool alphaBlend, video::ITexture* texture) const;
-			//! `clip` == 0 restores the whole render target.
+			//! `clip` == 0 restores what setScissorRects() asked for, or the viewports.
 			void setScissorFromClip(const core::rect<s32>* clip);
+			//! The state behind the setViewPort() family; false when no area is left to draw into.
+			bool applyViewPorts(const SViewport* viewports, u32 count);
+			//! One viewport over the whole target and no scissor. Records nothing.
+			void resetViewPorts(const core::dimension2d<u32>& size);
+			void recordViewPorts();
+			void recordScissors(const core::rect<s32>* clip);
 
 			//! Common tail of both setRenderTarget() overloads: binds `RenderTarget`, updates the
 			//! current size/viewport and reopens dynamic rendering.
@@ -1136,9 +1144,10 @@ namespace irr
 			bool WarnedSrc1OnMrtSlot = false;
 			//! setViewPorts(): the count baked into the pipeline key (1 without multiViewport).
 			u32 ViewportCount = 1;
-			//! The set behind a ViewportCount above one, put back when a suspended pass resumes.
-			VkViewport MultiViewports[16] = {};
-			VkRect2D MultiScissors[16] = {};
+			VkViewport Viewports[16] = {};
+			core::rect<s32> ViewportAreas[16];
+			//! setScissorRects()
+			core::array<core::rect<s32> > ScissorRects;
 
 			//! Whether createLogicalDevice() enabled VK_EXT_transform_feedback; Context.HasTransformFeedback
 			//! is that plus the resolved entry points.

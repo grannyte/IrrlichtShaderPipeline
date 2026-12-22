@@ -68,6 +68,10 @@ static const char* const kFeatureNames[] =
 	"TILED_RESOURCES",
 	"NATIVE_DEFERRED_CONTEXT",
 	"GPU_TIMER",
+	"STENCIL_STATE",
+	"BLEND_STATE",
+	"DEPTH_CLAMP",
+	"SCISSOR",
 };
 static_assert(sizeof(kFeatureNames) / sizeof(kFeatureNames[0]) == video::EVDF_COUNT, "a name for every EVDF_* flag");
 

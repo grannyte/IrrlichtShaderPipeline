@@ -264,10 +264,8 @@ namespace irr
 			CurrentRTVHandles[0] = rtv;
 			setOutputs({ target });
 
-			D3D12_VIEWPORT viewport = { 0.0f, 0.0f, static_cast<float>(size.Width),
-				static_cast<float>(size.Height), 0.0f, 1.0f };
-			CommandList->RSSetViewports(1, &viewport);
-			ViewPort = core::rect<s32>(0, 0, static_cast<s32>(size.Width), static_cast<s32>(size.Height));
+			resetViewports(size);
+			recordViewports();
 			setScissorFromClip(nullptr);
 		}
 

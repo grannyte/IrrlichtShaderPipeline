@@ -1316,6 +1316,9 @@ namespace irr
 			//! rather than decoding unpack_textureBlendFuncSeparate() (distinct RGB/alpha factors, not
 			//! done here).
 			static D3D12_BLEND getD3D12BlendFactor(E_BLEND_FACTOR factor, bool forAlphaChannel);
+			//! E_BLEND_OPERATION to D3D12_BLEND_OP.
+			static D3D12_BLEND_OP getD3D12BlendOp(u32 operation);
+			static D3D12_DEPTH_STENCILOP_DESC getD3D12StencilFace(const SStencilFace& face);
 
 			//! Translates an E_COMPARISON_FUNC (SMaterial::ZBuffer) to the equivalent
 			//! D3D12_COMPARISON_FUNC, a direct mapping with no inversion -- same approach as
@@ -1590,8 +1593,8 @@ namespace irr
 			SMaterial build2DMaterial(bool alphaBlend, video::ITexture* texture) const;
 
 			//! Restricts the rasterizer (RSSetScissorRects) to the clip rectangle (screen coordinates,
-			//! top-left origin) if non-null, otherwise to the whole current render target. Call before
-			//! each clipped 2D draw.
+			//! top-left origin) if non-null, otherwise to the whole current render target, and to
+			//! setScissorRects() in both cases. Call before each clipped 2D draw.
 			void setScissorFromClip(const core::rect<s32>* clip);
 
 		public:
@@ -1607,8 +1610,24 @@ namespace irr
 			//! Up to 16 viewports (D3D11.x feature set); the shader picks one with SV_ViewportArrayIndex.
 			virtual void setViewPorts(const core::array<core::rect<s32> >& areas) _IRR_OVERRIDE_;
 			virtual const core::rect<s32>& getViewPort() const _IRR_OVERRIDE_;
+			virtual bool setViewPortRanges(const core::array<SViewport>& viewports) _IRR_OVERRIDE_;
+			virtual bool setScissorRects(const core::array<core::rect<s32> >& rects) _IRR_OVERRIDE_;
+
+		protected:
+			//! The state behind the setViewPort() family. Takes the scissor away; false when no area is on the target.
+			bool applyViewPorts(const SViewport* viewports, u32 count);
+			//! One viewport over the whole target, no scissor. Records nothing.
+			void resetViewports(const core::dimension2du& size);
+			//! Puts the viewports in force on the open command list, which starts without any.
+			void recordViewports();
+			//! Same for the scissors, within `clip` if there is one.
+			void recordScissors(const core::rect<s32>* clip);
 
 		private:
+			D3D12_VIEWPORT Viewports[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+			UINT ViewportCount = 1;
+			//! As given to setScissorRects(), empty for none.
+			core::array<core::rect<s32> > ScissorRects;
 
 			//! Auxiliary PSOs (shadow volumes) that don't go through buildPSOKeyFromMaterial() -- same
 			//! default shader/root signature/input layout (see CD3D12PSOCache.h), but with stencil/
@@ -1636,6 +1655,7 @@ namespace irr
 			mutable bool WarnedNoLogicOp = false;
 			mutable bool WarnedLogicOpFormat = false;
 			mutable bool WarnedNoConservativeRaster = false;
+			mutable bool WarnedNoStencilPlane = false;
 			bool WarnedSrc1OnMrtSlot = false;
 			//! D3D12_FORMAT_SUPPORT2_OUTPUT_MERGER_LOGIC_OP per format, asked once each: a PSO with a
 			//! logic op on a format without it is refused by the runtime, so the key builder drops it.
@@ -1701,7 +1721,7 @@ namespace irr
 			//! allocateSamplerTableSlot()), value = index of the first of the 9 contiguous slots (s0) in
 			//! ShaderVisibleSamplerHeap (s1..s8 are always slot+1..slot+8). Since the table covers
 			//! s0..s8 together, all 9 slots must be reserved/created as a single unit, not independently.
-			std::map<std::array<std::pair<UINT64, u32>, MaxUserShaderTextureSlots>, UINT> SamplerCombinationCache;
+			std::map<std::array<std::pair<UINT64, UINT64>, MaxUserShaderTextureSlots>, UINT> SamplerCombinationCache;
 
 			// Depth/stencil: a single resource shared across frames (unlike the back buffers). Unlike
 			// the back buffer, it doesn't need to be distinct per frame-in-flight: it's fully replayed

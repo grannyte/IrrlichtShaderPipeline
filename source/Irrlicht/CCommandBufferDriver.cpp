@@ -364,6 +364,40 @@ void CCommandBufferDriver::setViewPort(const core::rect<s32>& area)
 		});
 }
 
+void CCommandBufferDriver::setViewPorts(const core::array<core::rect<s32> >& areas)
+{
+	if (areas.empty())
+		return;
+	ViewPortCache = areas[0];
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([areas](IVideoDriver* driver) {
+		driver->setViewPorts(areas);
+		});
+}
+
+bool CCommandBufferDriver::setViewPortRanges(const core::array<SViewport>& viewports)
+{
+	if (!Driver->queryFeature(EVDF_SCISSOR) || !areViewPortRangesValid(viewports))
+		return false;
+	ViewPortCache = viewports[0].Area;
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([viewports](IVideoDriver* driver) {
+		driver->setViewPortRanges(viewports);
+		});
+	return true;
+}
+
+bool CCommandBufferDriver::setScissorRects(const core::array<core::rect<s32> >& rects)
+{
+	if (!Driver->queryFeature(EVDF_SCISSOR) || rects.size() > 16)
+		return false;
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([rects](IVideoDriver* driver) {
+		driver->setScissorRects(rects);
+		});
+	return true;
+}
+
 const core::rect<s32>& CCommandBufferDriver::getViewPort() const
 {
 	return ViewPortCache;

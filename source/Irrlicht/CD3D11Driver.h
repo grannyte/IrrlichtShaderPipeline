@@ -311,6 +311,8 @@ namespace irr
 
 			//! Up to 16 viewports (D3D11.x feature set); the shader picks one with SV_ViewportArrayIndex.
 			virtual void setViewPorts(const core::array<core::rect<s32> >& areas) _IRR_OVERRIDE_;
+			virtual bool setViewPortRanges(const core::array<SViewport>& viewports) _IRR_OVERRIDE_;
+			virtual bool setScissorRects(const core::array<core::rect<s32> >& rects) _IRR_OVERRIDE_;
 
 			//! GPU timers by id and per-frame pipeline statistics, in the ring of the named timers.
 			virtual void beginTimer(u32 id) _IRR_OVERRIDE_;
@@ -777,6 +779,13 @@ namespace irr
 			SD3D11_SAMPLER_DESC SamplerDesc[MATERIAL_MAX_TEXTURES];
 
 			SD3D11_RASTERIZER_DESC RasterizerDesc;
+
+			//! The state behind the setViewPort() family. Takes the scissor away.
+			void applyViewPorts(const SViewport* viewports, u32 count);
+			//! SMaterial::Blend, over what the renderer of the material type has set.
+			void applyBlendState(const SMaterial& material);
+			//! Takes out what the last material put into the descriptions and the shadow passes do not set themselves.
+			void dropMaterialState();
 
 			core::dimension2d<u32> CurrentRendertargetSize;
 

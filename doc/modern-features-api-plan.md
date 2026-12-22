@@ -1,6 +1,7 @@
 # API plan for the features the engine does not expose
 
-Proposal of 2026-12-22, nothing here is implemented. It says how the public headers would grow to cover
+Proposal of 2026-12-22. Phases 0 and 1 are implemented, with two fields nobody honors yet: the depth bounds and the
+shading rate. The rest is not. It says how the public headers would grow to cover
 the gaps listed in `unexposed-features.md`. The conventions of `d3d11-feature-api.md` stay in force; the
 signatures below are drafts to be settled when each phase starts.
 
@@ -354,8 +355,8 @@ Appended before `EVDF_COUNT`:
 
 | Phase | Content | Needs |
 |---|---|---|
-| 0 | Correct capability flags, and the test that checks them | nothing |
-| 1 | All new material and layer fields in one header change; stencil, blend, bias, clamp, scissor, W address | 0 |
+| 0 (done) | Correct capability flags, and the test that checks them | nothing |
+| 1 (done) | All new material and layer fields in one header change; stencil, blend, bias, clamp, scissor, W address | 0 |
 | 2 | Integer and packed formats, buffers in graphics shaders, draw ranges, texture updates and readback | 1 |
 | 3 | Render passes, texture views, multisampled textures, layered rendering on Vulkan, read-only depth | 1 |
 | 4 | Vulkan shader model 6, tickets and async compute, multi-draw indirect, bindless | 2 |
@@ -370,8 +371,8 @@ Each phase ends with:
 - no message from the D3D debug layers or the Vulkan validation layers
 - the software recorder and the native deferred contexts covered by one check each
 
-The test machine runs Vulkan on a software device. Async compute gains, frame latency and most of phase 5
-have to be measured on real hardware.
+Vulkan runs on a software device and on a real one, which do not behave alike: run both. Async compute gains,
+frame latency and most of phase 5 have to be measured on the real one.
 
 ## 10. Risks
 

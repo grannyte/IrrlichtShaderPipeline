@@ -47,6 +47,15 @@ namespace irr
 								ViewPort = area;
 			}
 
+			//! Whether setViewPortRanges() can take these: at least one, and depth ranges the APIs accept.
+			static bool areViewPortRangesValid(const core::array<SViewport>& viewports)
+			{
+				for (u32 i = 0; i < viewports.size(); ++i)
+					if (!(viewports[i].MinDepth >= 0.f && viewports[i].MinDepth <= viewports[i].MaxDepth && viewports[i].MaxDepth <= 1.f))
+						return false;
+				return viewports.size() > 0;
+			}
+
 			//! gets the area of the current viewport
 			const core::rect<s32>& getViewPort() const
 			{

@@ -15,12 +15,18 @@ extension, **no** = the API does not have it.
 
 Pixel-stage UAVs, predication, timers by id, pipeline statistics and tiled resources were declared but
 missing in one or more drivers when this inventory was made. They have since been ported to all three, see
-`d3d11-feature-api.md`. Tiled resources on Vulkan have only run over an emulation of sparse images, not
-on a real driver that has them.
+`d3d11-feature-api.md`.
 
 Several capability flags did not match the drivers either. They have been corrected, and
 `tests/driverChecks` compares them with what each driver does. The current values and the reason behind
-every "no" are in `driver-capabilities.md`. Two gaps remain behind them:
+every "no" are in `driver-capabilities.md`.
+
+Stencil state, separate blend equations with a constant, free depth bias, depth clamp, scissors, depth ranges, the
+W address mode and the highest mip of a sampler have been added since: `SMaterial::Stencil`, `Blend`,
+`BlendConstant`, `PolygonOffsetDepthBias` and its companions, `DepthClamp`, `SMaterialLayer::TextureWrapW` and
+`MaxLod`, `setScissorRects()` and `setViewPortRanges()`. They are no longer listed below.
+
+Two gaps remain behind the flags:
 
 | Where | Problem |
 |---|---|
@@ -43,9 +49,6 @@ Partly exposed, or different from one driver to the next:
 
 | Feature | D3D11 | D3D12 | Vulkan | Today |
 |---|---|---|---|---|
-| Stencil test: function, operations, masks, reference | yes | yes | yes | Only used internally for shadow volumes |
-| Blend constant (`BLEND_FACTOR`) | yes | yes | yes | No such `EBF_*` value |
-| Separate blend operation for alpha | yes | yes | yes | One operation for both; the factors can differ |
 | Read-only depth (test and sample the same buffer) | yes | yes | yes | Depth views are always writable |
 | Dual-source blend, logic op, sample mask, alpha to coverage | yes | yes | yes | Exposed |
 
@@ -53,10 +56,6 @@ Partly exposed, or different from one driver to the next:
 
 | Feature | D3D11 | D3D12 | Vulkan | Today |
 |---|---|---|---|---|
-| Free depth bias, slope and clamp values | yes | yes | yes | 0 to 7, slope fixed at 1 or -1, no clamp |
-| Depth clip off / depth clamp | yes | yes | opt | Always clips |
-| Scissor rectangle independent of the viewport | yes | yes | yes | Always equal to the viewport |
-| Viewport depth range | yes | yes | yes | Always 0 to 1 |
 | Rasterizing with more samples than the target has | yes | yes | opt | `ForcedSampleCount` is always 0 |
 
 ### Geometry and draws
@@ -83,8 +82,6 @@ Partly exposed, or different from one driver to the next:
 | Locking a given array slice | yes | yes | yes | `lock()` has no slice parameter |
 | Texture readback without a stall | yes | yes | yes | Compute buffers only (`beginComputeReadback`) |
 | 1D textures | yes | yes | yes | `ETT_1D` exists, no driver creates one |
-| Address mode for W | yes | yes | yes | Always wraps |
-| Highest mip the sampler may use (`MaxLOD`) | yes | yes | yes | Only `MinLod` |
 | More than 16 textures per material | yes | yes | yes | `_IRR_MATERIAL_MAX_TEXTURES_` |
 | Typed buffers | yes | yes | yes | Raw and structured only |
 

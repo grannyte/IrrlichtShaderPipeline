@@ -1610,8 +1610,30 @@ namespace irr
 			case EBF_ONE_MINUS_SRC1_COLOR: return forAlphaChannel ? D3D12_BLEND_INV_SRC1_ALPHA : D3D12_BLEND_INV_SRC1_COLOR;
 			case EBF_SRC1_ALPHA: return D3D12_BLEND_SRC1_ALPHA;
 			case EBF_ONE_MINUS_SRC1_ALPHA: return D3D12_BLEND_INV_SRC1_ALPHA;
+			case EBF_CONSTANT: return D3D12_BLEND_BLEND_FACTOR;
+			case EBF_ONE_MINUS_CONSTANT: return D3D12_BLEND_INV_BLEND_FACTOR;
 			default: return D3D12_BLEND_ONE;
 			}
+		}
+
+		D3D12_BLEND_OP CD3D12Driver::getD3D12BlendOp(u32 operation)
+		{
+			switch (operation)
+			{
+			case EBO_SUBTRACT: return D3D12_BLEND_OP_SUBTRACT;
+			case EBO_REVSUBTRACT: return D3D12_BLEND_OP_REV_SUBTRACT;
+			// The _FACTOR and _ALPHA variants have no equivalent, the plain ones are the closest.
+			case EBO_MIN: case EBO_MIN_FACTOR: case EBO_MIN_ALPHA: return D3D12_BLEND_OP_MIN;
+			case EBO_MAX: case EBO_MAX_FACTOR: case EBO_MAX_ALPHA: return D3D12_BLEND_OP_MAX;
+			default: return D3D12_BLEND_OP_ADD;
+			}
+		}
+
+		D3D12_DEPTH_STENCILOP_DESC CD3D12Driver::getD3D12StencilFace(const SStencilFace& face)
+		{
+			// D3D12_STENCIL_OP lists the E_STENCIL_OP values in the same order, from 1.
+			return { static_cast<D3D12_STENCIL_OP>(face.FailOp + 1), static_cast<D3D12_STENCIL_OP>(face.DepthFailOp + 1),
+				static_cast<D3D12_STENCIL_OP>(face.PassOp + 1), getD3D12DepthFunc(static_cast<E_COMPARISON_FUNC>(face.Func)) };
 		}
 
 		bool CD3D12Driver::formatSupportsLogicOp(DXGI_FORMAT format) const
@@ -1672,7 +1694,7 @@ namespace irr
 				key.CustomDestBlend = renderer->CustomDestBlend;
 				key.CustomSrcBlendAlpha = renderer->CustomSrcBlendAlpha;
 				key.CustomDestBlendAlpha = renderer->CustomDestBlendAlpha;
-				key.CustomBlendOp = renderer->CustomBlendOp;
+				key.CustomBlendOp = key.CustomBlendOpAlpha = renderer->CustomBlendOp;
 				// Milestone B: two materials can only share a PSO if they have the same
 				// GS (or none) AND the same stream-output mode (see SPSOKey::GSHash/StreamOutputHash).
 				if (renderer->GS)
@@ -1773,34 +1795,31 @@ namespace irr
 				unpack_textureBlendFuncSeparate(srcRGBFact, dstRGBFact, srcAlphaFact, dstAlphaFact,
 					modulate, alphaSource, material.BlendFactor);
 
-				// E_BLEND_OPERATION -> D3D12_BLEND_OP. EBO_MIN_FACTOR/MAX_FACTOR/MIN_ALPHA/MAX_ALPHA
-				// have no direct D3D12 equivalent (D3D12_BLEND_OP only has ADD/SUBTRACT/
-				// REV_SUBTRACT/MIN/MAX, "not widely supported" even per SMaterial.h) -- approximated
-				// as MIN/MAX the same way this file already does elsewhere for other edge cases
-				// (see the comment on simultaneous BackfaceCulling+FrontfaceCulling further below).
-				static const D3D12_BLEND_OP kBlendOpMap[] =
-				{
-					D3D12_BLEND_OP_ADD,          // EBO_NONE (never reached, kept here for indexing)
-					D3D12_BLEND_OP_ADD,          // EBO_ADD
-					D3D12_BLEND_OP_SUBTRACT,     // EBO_SUBTRACT
-					D3D12_BLEND_OP_REV_SUBTRACT, // EBO_REVSUBTRACT
-					D3D12_BLEND_OP_MIN,          // EBO_MIN
-					D3D12_BLEND_OP_MAX,          // EBO_MAX
-					D3D12_BLEND_OP_MIN,          // EBO_MIN_FACTOR (approx.)
-					D3D12_BLEND_OP_MAX,          // EBO_MAX_FACTOR (approx.)
-					D3D12_BLEND_OP_MIN,          // EBO_MIN_ALPHA (approx.)
-					D3D12_BLEND_OP_MAX,          // EBO_MAX_ALPHA (approx.)
-				};
-
 				key.BlendMode = SPSOKey::EBlendMode::Custom;
-				key.CustomBlendOp = (material.BlendOperation >= 0 &&
-					material.BlendOperation < static_cast<s32>(_countof(kBlendOpMap))) ?
-					kBlendOpMap[material.BlendOperation] : D3D12_BLEND_OP_ADD;
+				// The field is 4 bits of a signed enum: without the mask the last two operations are negative.
+				key.CustomBlendOp = key.CustomBlendOpAlpha = getD3D12BlendOp(material.BlendOperation & 0xf);
 				key.CustomSrcBlend = getD3D12BlendFactor(srcRGBFact, false);
 				key.CustomDestBlend = getD3D12BlendFactor(dstRGBFact, false);
 				key.CustomSrcBlendAlpha = getD3D12BlendFactor(srcAlphaFact, true);
 				key.CustomDestBlendAlpha = getD3D12BlendFactor(dstAlphaFact, true);
 			}
+
+			if (material.Blend.Enable && queryFeature(EVDF_BLEND_STATE))
+			{
+				const SBlendState& blend = material.Blend;
+				key.BlendMode = SPSOKey::EBlendMode::Custom;
+				key.CustomBlendOp = getD3D12BlendOp(blend.ColorOp);
+				key.CustomBlendOpAlpha = getD3D12BlendOp(blend.AlphaOp);
+				key.CustomSrcBlend = getD3D12BlendFactor((E_BLEND_FACTOR)blend.SrcColor, false);
+				key.CustomDestBlend = getD3D12BlendFactor((E_BLEND_FACTOR)blend.DstColor, false);
+				key.CustomSrcBlendAlpha = getD3D12BlendFactor((E_BLEND_FACTOR)blend.SrcAlpha, true);
+				key.CustomDestBlendAlpha = getD3D12BlendFactor((E_BLEND_FACTOR)blend.DstAlpha, true);
+			}
+			// Minimum and maximum ignore the factors; the debug layer warns about any other than ONE.
+			if (key.CustomBlendOp >= D3D12_BLEND_OP_MIN)
+				key.CustomSrcBlend = key.CustomDestBlend = D3D12_BLEND_ONE;
+			if (key.CustomBlendOpAlpha >= D3D12_BLEND_OP_MIN)
+				key.CustomSrcBlendAlpha = key.CustomDestBlendAlpha = D3D12_BLEND_ONE;
 
 			// DepthEnable/StencilEnable set to TRUE with DSVFormat==UNKNOWN (see below) is
 			// rejected by D3D12 (CreateGraphicsPipelineState) -- a material that requests the depth
@@ -1828,14 +1847,14 @@ namespace irr
 				((material.ColorMask & ECP_BLUE)  ? D3D12_COLOR_WRITE_ENABLE_BLUE  : 0) |
 				((material.ColorMask & ECP_ALPHA) ? D3D12_COLOR_WRITE_ENABLE_ALPHA : 0);
 
-			key.DepthBias = 0;
-			key.SlopeScaledDepthBias = 0.0f;
-			if (material.PolygonOffsetFactor && queryFeature(EVDF_POLYGON_OFFSET))
+			if (queryFeature(EVDF_POLYGON_OFFSET))
 			{
-				const s32 sign = getPolygonOffsetSign(material);
-				key.SlopeScaledDepthBias = static_cast<FLOAT>(sign);
-				key.DepthBias = sign * material.PolygonOffsetFactor;
+				const SPolygonOffset offset = getPolygonOffset(material);
+				key.DepthBias = core::round32(offset.Bias);
+				key.SlopeScaledDepthBias = offset.Slope;
+				key.DepthBiasClamp = offset.Clamp;
 			}
+			key.DepthClamp = material.DepthClamp && queryFeature(EVDF_DEPTH_CLAMP);
 			// Milestone C: don't overwrite the PATCH set above when renderer->HS is present -- a
 			// PSO with HS/DS bound only accepts PATCH regardless of the caller's native
 			// topology (drawMeshBuffer() then converts each triangle to a 3-point patch, see
@@ -1894,6 +1913,24 @@ namespace irr
 			// CurrentDSVFormat, not DepthStencilFormat: the bound depth target isn't
 			// necessarily the driver's depth buffer (see CurrentDSVFormat).
 			key.DSVFormat = CurrentSceneHasDepthStencil ? CurrentDSVFormat : DXGI_FORMAT_UNKNOWN;
+
+			// Without a stencil plane the pipeline would be refused.
+			if (material.Stencil.Enable && queryFeature(EVDF_STENCIL_STATE))
+			{
+				if (key.DSVFormat == DXGI_FORMAT_D24_UNORM_S8_UINT || key.DSVFormat == DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
+				{
+					key.StencilEnable = true;
+					key.StencilReadMask = material.Stencil.ReadMask;
+					key.StencilWriteMask = material.Stencil.WriteMask;
+					key.StencilFront = getD3D12StencilFace(material.Stencil.Front);
+					key.StencilBack = getD3D12StencilFace(material.Stencil.Back);
+				}
+				else if (!WarnedNoStencilPlane)
+				{
+					os::Printer::log("CD3D12Driver: the bound depth buffer has no stencil plane, SMaterial::Stencil ignored", ELL_WARNING);
+					WarnedNoStencilPlane = true;
+				}
+			}
 			// See the CurrentRTVSampleCount comment -- same reasoning as
 			// NumRenderTargets/RTVFormats just above, D3D12 requires the PSO's SampleDesc.Count
 			// to exactly match that of the actually bound target(s).
@@ -3159,21 +3196,19 @@ namespace irr
 		//! hardware, same semantics as D3DTEXF_NONE on D3D8/D3D9 (D3D11 doesn't read it either,
 		//! same debt this driver had before this change).
 		static D3D12_SAMPLER_DESC buildD3D12SamplerDesc(const SMaterialLayer& layer, D3D12_TEXTURE_ADDRESS_MODE wrapU,
-			D3D12_TEXTURE_ADDRESS_MODE wrapV, bool useMipMaps, u8 anisotropyLimit, D3D12_COMPARISON_FUNC compareFunc,
-			std::pair<UINT64, u32>& outKey)
+			D3D12_TEXTURE_ADDRESS_MODE wrapV, D3D12_TEXTURE_ADDRESS_MODE wrapW, bool useMipMaps, u8 anisotropyLimit, D3D12_COMPARISON_FUNC compareFunc,
+			std::pair<UINT64, UINT64>& outKey)
 		{
 			D3D12_SAMPLER_DESC desc = {};
 			desc.AddressU = wrapU;
 			desc.AddressV = wrapV;
-			desc.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP; // SMaterialLayer has no W wrap; CD3D11 leaves W at WRAP.
+			desc.AddressW = wrapW;
 			desc.ComparisonFunc = compareFunc;
 			const SColorf border(layer.BorderColor);
 			desc.BorderColor[0] = border.r;
 			desc.BorderColor[1] = border.g;
 			desc.BorderColor[2] = border.b;
 			desc.BorderColor[3] = border.a;
-			desc.MinLOD = 0.0f;
-			desc.MaxLOD = useMipMaps ? D3D12_FLOAT32_MAX : 0.0f;
 			desc.MipLODBias = layer.LODBias * 0.125f; // same factor as CD3D11Driver::setBasicRenderStates()
 
 			// Same priority order as CD3D11Driver::setBasicRenderStates() (CD3D11CallBridge.h):
@@ -3210,18 +3245,22 @@ namespace irr
 				desc.Filter = static_cast<D3D12_FILTER>(desc.Filter | (D3D12_FILTER_REDUCTION_TYPE_MAXIMUM << D3D12_FILTER_REDUCTION_TYPE_SHIFT));
 			// SMaterialLayer::MinLod: the finest mip the sampler may reach.
 			desc.MinLOD = layer.MinLod > 0.f ? layer.MinLod : 0.f;
+			// SMaterialLayer::MaxLod in eighths, as in the key; never below MinLOD, which is invalid.
+			const UINT64 maxLodEighths = static_cast<UINT64>(core::clamp(core::max_(layer.MaxLod, desc.MinLOD) * 8.f, 0.f, 8000.f));
+			desc.MaxLOD = maxLodEighths >= 8000 ? D3D12_FLOAT32_MAX : core::max_(maxLodEighths * 0.125f, desc.MinLOD);
 			if (!useMipMaps)
-				desc.MinLOD = 0.f;
+				desc.MinLOD = desc.MaxLOD = 0.f;
 
 			// Dedup key: the only fields that vary here (Filter/AddressU/AddressV/
 			// MaxAnisotropy/truncated MipLODBias/useMipMaps) fit in 64 bits -- no need to hash
 			// the whole struct like CD3D11's SamplerMap (core::map<SD3D11_SAMPLER_DESC, ...>). Bit
 			// 48 (beyond Filter's range, which occupies bit 32 and above) for useMipMaps, bits 49..55
 			// for MinLOD in eighths of a level (the reduction type is part of Filter already), 56 and up
-			// for the comparison. The border colour takes the second half.
+			// for the comparison, 44..46 for AddressW. The second half has the border colour and MaxLOD.
 			const UINT64 minLodEighths = static_cast<UINT64>(core::min_(desc.MinLOD * 8.f, 127.f));
-			outKey.second = layer.BorderColor.color;
+			outKey.second = layer.BorderColor.color | (useMipMaps ? maxLodEighths << 32 : 0);
 			outKey.first = (static_cast<UINT64>(desc.Filter) << 32) |
+				(static_cast<UINT64>(desc.AddressW) << 44) |
 				(static_cast<UINT64>(desc.AddressU) << 24) |
 				(static_cast<UINT64>(desc.AddressV) << 16) |
 				(static_cast<UINT64>(desc.MaxAnisotropy) << 8) |
@@ -3235,12 +3274,13 @@ namespace irr
 		D3D12_GPU_DESCRIPTOR_HANDLE CD3D12Driver::allocateSamplerTableSlot(const std::array<SMaterialLayer, MaxUserShaderTextureSlots>& layers, bool useMipMaps)
 		{
 			std::array<D3D12_SAMPLER_DESC, MaxUserShaderTextureSlots> descs;
-			std::array<std::pair<UINT64, u32>, MaxUserShaderTextureSlots> keys;
+			std::array<std::pair<UINT64, UINT64>, MaxUserShaderTextureSlots> keys;
 			const u8 anisotropyLimit = getAnisotropyLimit();
 			for (UINT i = 0; i < MaxUserShaderTextureSlots; ++i)
 			{
 				descs[i] = buildD3D12SamplerDesc(layers[i],
-					getD3D12TextureWrapMode(layers[i].TextureWrapU), getD3D12TextureWrapMode(layers[i].TextureWrapV), useMipMaps, anisotropyLimit,
+					getD3D12TextureWrapMode(layers[i].TextureWrapU), getD3D12TextureWrapMode(layers[i].TextureWrapV),
+					getD3D12TextureWrapMode(layers[i].TextureWrapW), useMipMaps, anisotropyLimit,
 					layers[i].CompareFunc ? getD3D12DepthFunc((E_COMPARISON_FUNC)layers[i].CompareFunc) : D3D12_COMPARISON_FUNC_NEVER, keys[i]);
 			}
 
@@ -3637,6 +3677,14 @@ namespace irr
 			// the shared rootSignatureForRenderer() rather than a third copy of the same choice.
 			CommandList->SetGraphicsRootSignature(rootSignatureForRenderer(activeRenderer));
 			CommandList->SetPipelineState(pso);
+			if (material.Stencil.Enable)
+				CommandList->OMSetStencilRef(material.Stencil.Ref);
+			if (material.Blend.usesConstant())
+			{
+				const FLOAT constant[4] = { material.BlendConstant.r, material.BlendConstant.g,
+					material.BlendConstant.b, material.BlendConstant.a };
+				CommandList->OMSetBlendFactor(constant);
+			}
 
 			if (activeRenderer && activeRenderer->CallBack)
 			{
@@ -3737,12 +3785,11 @@ namespace irr
 			key.SampleCount = CurrentRTVSampleCount; // see buildPSOKeyFromMaterial()
 			key.DSVFormat = CurrentDSVFormat; // same reason as buildPSOKeyFromMaterial(), see CurrentDSVFormat
 			key.StencilEnable = true;
-			key.StencilFunc = D3D12_COMPARISON_FUNC_ALWAYS;
-			key.StencilFailOp = D3D12_STENCIL_OP_KEEP;
 			// zpass fires op on depth-test success (StencilPassOp); zfail fires it on depth-test
-			// failure (StencilDepthFailOp) -- the field not selected stays KEEP.
-			key.StencilDepthFailOp = useDepthFailOp ? op : D3D12_STENCIL_OP_KEEP;
-			key.StencilPassOp = useDepthFailOp ? D3D12_STENCIL_OP_KEEP : op;
+			// failure (StencilDepthFailOp) -- the field not selected stays KEEP. Both faces alike,
+			// one of them is culled.
+			(useDepthFailOp ? key.StencilFront.StencilDepthFailOp : key.StencilFront.StencilPassOp) = op;
+			key.StencilBack = key.StencilFront;
 			key.RenderTargetWriteMask = 0; // stencil marking only, no color writes
 			return key;
 		}
@@ -3812,31 +3859,11 @@ namespace irr
 			return m;
 		}
 
-		// Same body as CD3D11Driver::setViewPort(): clips the requested area against the current
-		// render target, pushes it to the rasterizer, and -- this is the critical part -- remembers the
-		// result in ViewPort so getViewPort() returns something other than an empty rect. See the
-		// declaration in CD3D12Driver.h (RmlUI's UI is invisible without this).
 		void CD3D12Driver::setViewPort(const core::rect<s32>& area)
 		{
-			const core::dimension2du size = getCurrentRenderTargetSize();
-
-			core::rect<s32> vp = area;
-			const core::rect<s32> rendert(0, 0, static_cast<s32>(size.Width), static_cast<s32>(size.Height));
-			vp.clipAgainst(rendert);
-
-			if (vp.getWidth() <= 0 || vp.getHeight() <= 0)
-				return; // an empty viewport is rejected by D3D12, and would leave ViewPort unusable
-
-			// Outside a scene the list is closed (see SceneOpen): keep the rect, record nothing.
-			if (SceneOpen)
-			{
-				D3D12_VIEWPORT viewport = {
-					static_cast<float>(vp.UpperLeftCorner.X), static_cast<float>(vp.UpperLeftCorner.Y),
-					static_cast<float>(vp.getWidth()), static_cast<float>(vp.getHeight()), 0.0f, 1.0f };
-				CommandList->RSSetViewports(1, &viewport);
-			}
-
-			ViewPort = vp;
+			SViewport viewport;
+			viewport.Area = area;
+			applyViewPorts(&viewport, 1);
 		}
 
 		const core::rect<s32>& CD3D12Driver::getViewPort() const
@@ -3846,58 +3873,91 @@ namespace irr
 
 		void CD3D12Driver::setViewPorts(const core::array<core::rect<s32> >& areas)
 		{
-			if (areas.empty())
-				return;
-			// The first entry goes through the ordinary path (getViewPort()); the full array then
-			// replaces it, each viewport with a scissor of its own extent. setRenderTarget() puts a
-			// single viewport back.
-			setViewPort(areas[0]);
-			if (areas.size() < 2 || !SceneOpen)
-				return;
+			core::array<SViewport> viewports;
+			for (u32 i = 0; i < areas.size(); ++i)
+			{
+				viewports.push_back(SViewport());
+				viewports[i].Area = areas[i];
+			}
+			applyViewPorts(viewports.const_pointer(), viewports.size());
+		}
 
+		bool CD3D12Driver::setViewPortRanges(const core::array<SViewport>& viewports)
+		{
+			return queryFeature(EVDF_SCISSOR) && areViewPortRangesValid(viewports) &&
+				applyViewPorts(viewports.const_pointer(), viewports.size());
+		}
+
+		bool CD3D12Driver::setScissorRects(const core::array<core::rect<s32> >& rects)
+		{
+			if (!queryFeature(EVDF_SCISSOR) || rects.size() > _countof(Viewports))
+				return false;
+			ScissorRects = rects;
+			setScissorFromClip(nullptr);
+			return true;
+		}
+
+		bool CD3D12Driver::applyViewPorts(const SViewport* viewports, u32 count)
+		{
 			const core::dimension2du size = getCurrentRenderTargetSize();
 			const core::rect<s32> bounds(0, 0, static_cast<s32>(size.Width), static_cast<s32>(size.Height));
-			D3D12_VIEWPORT viewports[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
-			D3D12_RECT scissors[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
-			UINT count = 0;
-			for (u32 i = 0; i < areas.size() && count < D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE; ++i)
+			UINT used = 0;
+			for (u32 i = 0; i < count && used < _countof(Viewports); ++i)
 			{
-				core::rect<s32> vp = areas[i];
+				core::rect<s32> vp = viewports[i].Area;
 				vp.clipAgainst(bounds);
 				if (vp.getWidth() <= 0 || vp.getHeight() <= 0)
-					continue;
-				viewports[count] = { static_cast<float>(vp.UpperLeftCorner.X), static_cast<float>(vp.UpperLeftCorner.Y),
-					static_cast<float>(vp.getWidth()), static_cast<float>(vp.getHeight()), 0.0f, 1.0f };
-				scissors[count] = { vp.UpperLeftCorner.X, vp.UpperLeftCorner.Y, vp.LowerRightCorner.X, vp.LowerRightCorner.Y };
-				++count;
+					continue; // D3D12 draws nothing with it, and ViewPort would be left unusable
+				if (!used)
+					ViewPort = vp;
+				Viewports[used++] = { static_cast<float>(vp.UpperLeftCorner.X), static_cast<float>(vp.UpperLeftCorner.Y),
+					static_cast<float>(vp.getWidth()), static_cast<float>(vp.getHeight()), viewports[i].MinDepth, viewports[i].MaxDepth };
 			}
-			if (count)
-			{
-				CommandList->RSSetViewports(count, viewports);
-				CommandList->RSSetScissorRects(count, scissors);
-			}
+			if (!used)
+				return false;
+			ViewportCount = used;
+			ScissorRects.clear();
+			// Outside a scene the list is closed (see SceneOpen): keep the state, record nothing.
+			if (SceneOpen)
+				recordViewports();
+			setScissorFromClip(nullptr);
+			return true;
+		}
+
+		void CD3D12Driver::resetViewports(const core::dimension2du& size)
+		{
+			ViewPort = core::rect<s32>(0, 0, static_cast<s32>(size.Width), static_cast<s32>(size.Height));
+			Viewports[0] = { 0.0f, 0.0f, static_cast<float>(size.Width), static_cast<float>(size.Height), 0.0f, 1.0f };
+			ViewportCount = 1;
+			ScissorRects.clear();
+		}
+
+		void CD3D12Driver::recordViewports()
+		{
+			CommandList->RSSetViewports(ViewportCount, Viewports);
 		}
 
 		void CD3D12Driver::setScissorFromClip(const core::rect<s32>* clip)
 		{
-			if (!SceneOpen)
-				return; // closed list; beginScene() resets the scissor to full frame
-			D3D12_RECT rect;
-			if (clip)
+			if (SceneOpen) // else the list is closed; beginScene() resets the scissor to full frame
+				recordScissors(clip);
+		}
+
+		void CD3D12Driver::recordScissors(const core::rect<s32>* clip)
+		{
+			D3D12_RECT rects[_countof(Viewports)];
+			for (UINT i = 0; i < ViewportCount; ++i)
 			{
-				rect.left = clip->UpperLeftCorner.X;
-				rect.top = clip->UpperLeftCorner.Y;
-				rect.right = clip->LowerRightCorner.X;
-				rect.bottom = clip->LowerRightCorner.Y;
+				core::rect<s32> area(0, 0, static_cast<s32>(CurrentRenderTargetSize.Width), static_cast<s32>(CurrentRenderTargetSize.Height));
+				if (ViewportCount > 1)
+					area = core::rect<s32>(static_cast<s32>(Viewports[i].TopLeftX), static_cast<s32>(Viewports[i].TopLeftY),
+						static_cast<s32>(Viewports[i].TopLeftX + Viewports[i].Width), static_cast<s32>(Viewports[i].TopLeftY + Viewports[i].Height));
+				area = getScissor(ScissorRects, i, area);
+				if (clip)
+					area.clipAgainst(*clip);
+				rects[i] = { area.UpperLeftCorner.X, area.UpperLeftCorner.Y, area.LowerRightCorner.X, area.LowerRightCorner.Y };
 			}
-			else
-			{
-				rect.left = 0;
-				rect.top = 0;
-				rect.right = static_cast<LONG>(CurrentRenderTargetSize.Width);
-				rect.bottom = static_cast<LONG>(CurrentRenderTargetSize.Height);
-			}
-			CommandList->RSSetScissorRects(1, &rect);
+			CommandList->RSSetScissorRects(ViewportCount, rects);
 		}
 
 		ID3D12PipelineState* CD3D12Driver::getOrCreateAuxPSO(const SPSOKey& key)
@@ -4451,14 +4511,12 @@ namespace irr
 			if (SceneOpen)
 			{
 				cmd->OMSetRenderTargets(1, &rtv, FALSE, dsvPtr);
-				D3D12_VIEWPORT viewport = { 0.0f, 0.0f, static_cast<float>(CurrentRenderTargetSize.Width),
-					static_cast<float>(CurrentRenderTargetSize.Height), 0.0f, 1.0f };
-				cmd->RSSetViewports(1, &viewport);
 			}
 			// Keeps getViewPort() consistent with what's actually set on the rasterizer -- a
 			// different render target resets the viewport to full frame (see setViewPort()).
-			ViewPort = core::rect<s32>(0, 0, static_cast<s32>(CurrentRenderTargetSize.Width),
-				static_cast<s32>(CurrentRenderTargetSize.Height));
+			resetViewports(CurrentRenderTargetSize);
+			if (SceneOpen)
+				recordViewports();
 			setScissorFromClip(nullptr);
 
 			return true;
@@ -4519,12 +4577,10 @@ namespace irr
 			if (SceneOpen)
 			{
 				cmd->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-				D3D12_VIEWPORT viewport = { 0.0f, 0.0f, static_cast<float>(CurrentRenderTargetSize.Width),
-					static_cast<float>(CurrentRenderTargetSize.Height), 0.0f, 1.0f };
-				cmd->RSSetViewports(1, &viewport);
 			}
-			ViewPort = core::rect<s32>(0, 0, static_cast<s32>(CurrentRenderTargetSize.Width),
-				static_cast<s32>(CurrentRenderTargetSize.Height));
+			resetViewports(CurrentRenderTargetSize);
+			if (SceneOpen)
+				recordViewports();
 			setScissorFromClip(nullptr);
 			return true;
 		}
@@ -4719,14 +4775,12 @@ namespace irr
 			if (SceneOpen)
 			{
 				cmd->OMSetRenderTargets(count, rtvs, FALSE, dsvPtr);
-				D3D12_VIEWPORT viewport = { 0.0f, 0.0f, static_cast<float>(CurrentRenderTargetSize.Width),
-					static_cast<float>(CurrentRenderTargetSize.Height), 0.0f, 1.0f };
-				cmd->RSSetViewports(1, &viewport);
 			}
 			// Keeps getViewPort() consistent with what's actually set on the rasterizer -- a
 			// different render target resets the viewport to full frame (see setViewPort()).
-			ViewPort = core::rect<s32>(0, 0, static_cast<s32>(CurrentRenderTargetSize.Width),
-				static_cast<s32>(CurrentRenderTargetSize.Height));
+			resetViewports(CurrentRenderTargetSize);
+			if (SceneOpen)
+				recordViewports();
 			setScissorFromClip(nullptr);
 
 			return true;
@@ -5116,10 +5170,8 @@ namespace irr
 				key.SampleCount = CurrentRTVSampleCount; // same
 				key.DSVFormat = CurrentDSVFormat; // same reason as buildPSOKeyFromMaterial(), see CurrentDSVFormat
 				key.StencilEnable = true;
-				key.StencilFunc = D3D12_COMPARISON_FUNC_NOT_EQUAL; // only where the volume has marked the stencil (!= 0)
-				key.StencilFailOp = D3D12_STENCIL_OP_KEEP;
-				key.StencilDepthFailOp = D3D12_STENCIL_OP_KEEP;
-				key.StencilPassOp = D3D12_STENCIL_OP_KEEP; // this pass doesn't modify the stencil, only the color
+				// Only where the volume has marked the stencil (!= 0), which this pass leaves as it is.
+				key.StencilFront.StencilFunc = key.StencilBack.StencilFunc = D3D12_COMPARISON_FUNC_NOT_EQUAL;
 				key.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
 
 				ID3D12PipelineState* pso = getOrCreateAuxPSO(key);
@@ -6468,12 +6520,8 @@ namespace irr
 			D3D12_CPU_DESCRIPTOR_HANDLE* dsvPtr = CurrentSceneHasDepthStencil ? &CurrentDSVHandle : nullptr;
 			CommandList->OMSetRenderTargets(CurrentRTVCount, CurrentRTVHandles, FALSE, dsvPtr);
 
-			// Viewport : celui en vigueur (ViewPort, tenu a jour par setViewPort()/setRenderTarget()/
-			// beginScene()), pas forcement le plein cadre -- RmlUI s'en sert pour son scissor.
-			D3D12_VIEWPORT viewport = {
-				static_cast<float>(ViewPort.UpperLeftCorner.X), static_cast<float>(ViewPort.UpperLeftCorner.Y),
-				static_cast<float>(ViewPort.getWidth()), static_cast<float>(ViewPort.getHeight()), 0.0f, 1.0f };
-			CommandList->RSSetViewports(1, &viewport);
+			// The viewports and scissors in force, not the full frame.
+			recordViewports();
 			setScissorFromClip(nullptr);
 
 			// Meme raison qu'apres le Reset() de beginScene() : SOSetTargets ne survit pas au reset.
@@ -6559,14 +6607,9 @@ namespace irr
 			// D3D12 ne rasterise rien (contrairement a D3D11, pas de valeur par defaut
 			// derivee du render target). Scissor plein cadre par defaut ; setScissorFromClip()
 			// le retrecit ponctuellement pour le dessin 2D avec clipRect.
-			const core::dimension2d<u32>& rtSize = CurrentRenderTargetSize;
-			D3D12_VIEWPORT viewport = { 0.0f, 0.0f, static_cast<float>(rtSize.Width), static_cast<float>(rtSize.Height), 0.0f, 1.0f };
-			CommandList->RSSetViewports(1, &viewport);
-			// Une nouvelle frame repart en plein cadre -- getViewPort() doit le refleter (voir
-			// setViewPort()), sinon il rendrait encore le viewport reduit du dernier scissor RmlUI.
-			ViewPort = core::rect<s32>(0, 0, static_cast<s32>(rtSize.Width), static_cast<s32>(rtSize.Height));
-			D3D12_RECT fullScissor = { 0, 0, static_cast<LONG>(rtSize.Width), static_cast<LONG>(rtSize.Height) };
-			CommandList->RSSetScissorRects(1, &fullScissor);
+			resetViewports(CurrentRenderTargetSize);
+			recordViewports();
+			recordScissors(nullptr);
 
 			D3D12_CPU_DESCRIPTOR_HANDLE* dsvPtr = nullptr;
 			CurrentSceneHasDepthStencil = zBuffer && HasDepthStencilBuffer;
@@ -6768,7 +6811,11 @@ namespace irr
 			case EVDF_MIP_MAP:
 				return true; // generated via a pixel-shader blit, see createMipGenPipeline()
 			case EVDF_POLYGON_OFFSET:
-				return true; // D3D12_RASTERIZER_DESC::DepthBias/SlopeScaledDepthBias, always available
+			case EVDF_STENCIL_STATE:
+			case EVDF_BLEND_STATE:
+			case EVDF_DEPTH_CLAMP:
+			case EVDF_SCISSOR:
+				return true;
 			// Always there on a feature level 11 device: setRenderTarget(array) with per-target
 			// IRenderTarget blend/mask (IndependentBlendEnable), AlphaToCoverageEnable, multisampled
 			// render target textures with an explicit resolve, geometry shaders.

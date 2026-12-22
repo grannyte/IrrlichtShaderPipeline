@@ -54,6 +54,7 @@ namespace irr
 			D3D12_BLEND CustomSrcBlendAlpha = D3D12_BLEND_ONE;
 			D3D12_BLEND CustomDestBlendAlpha = D3D12_BLEND_ZERO;
 			D3D12_BLEND_OP CustomBlendOp = D3D12_BLEND_OP_ADD;
+			D3D12_BLEND_OP CustomBlendOpAlpha = D3D12_BLEND_OP_ADD;
 			bool DepthTestEnable = true;
 			bool DepthWriteEnable = true;
 			//! Defaults to GREATER to match SMaterial's ECFN_GREATER and this fork's inverted depth
@@ -72,22 +73,21 @@ namespace irr
 			UINT SampleCount = 1;
 			size_t InputLayoutHash = 0;
 
-			// Stencil shadow volumes. The defaults leave normal material PSOs unaffected; only
-			// CD3D12Driver::getOrCreateAuxPSO() sets these away from them.
+			//! SMaterial::Stencil, or the shadow volume passes. The reference value is set per draw.
 			bool StencilEnable = false;
 			UINT8 StencilReadMask = 0xFF;
 			UINT8 StencilWriteMask = 0xFF;
-			D3D12_STENCIL_OP StencilFailOp = D3D12_STENCIL_OP_KEEP;
-			D3D12_STENCIL_OP StencilDepthFailOp = D3D12_STENCIL_OP_KEEP;
-			D3D12_STENCIL_OP StencilPassOp = D3D12_STENCIL_OP_KEEP;
-			D3D12_COMPARISON_FUNC StencilFunc = D3D12_COMPARISON_FUNC_ALWAYS;
-			//! Applied to FrontFace and BackFace alike: PSOs needing this already cull one face.
+			D3D12_DEPTH_STENCILOP_DESC StencilFront = { D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
+				D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS };
+			D3D12_DEPTH_STENCILOP_DESC StencilBack = StencilFront;
 			UINT8 RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
 
-			//! SMaterial::PolygonOffsetFactor/PolygonOffsetDirection, same mapping as
-			//! CD3D11Driver::setBasicRenderStates().
+			//! CNullDriver::getPolygonOffset().
 			INT DepthBias = 0;
 			FLOAT SlopeScaledDepthBias = 0.0f;
+			FLOAT DepthBiasClamp = 0.0f;
+			//! SMaterial::DepthClamp.
+			bool DepthClamp = false;
 
 			//! SMaterial::AntiAliasing & EAAM_ALPHA_TO_COVERAGE, as CD3D11Driver::setBasicRenderStates().
 			bool AlphaToCoverage = false;
@@ -144,6 +144,7 @@ namespace irr
 					CustomSrcBlendAlpha == other.CustomSrcBlendAlpha &&
 					CustomDestBlendAlpha == other.CustomDestBlendAlpha &&
 					CustomBlendOp == other.CustomBlendOp &&
+					CustomBlendOpAlpha == other.CustomBlendOpAlpha &&
 					DepthTestEnable == other.DepthTestEnable &&
 					DepthWriteEnable == other.DepthWriteEnable &&
 					DepthFunc == other.DepthFunc &&
@@ -157,13 +158,12 @@ namespace irr
 					StencilEnable == other.StencilEnable &&
 					StencilReadMask == other.StencilReadMask &&
 					StencilWriteMask == other.StencilWriteMask &&
-					StencilFailOp == other.StencilFailOp &&
-					StencilDepthFailOp == other.StencilDepthFailOp &&
-					StencilPassOp == other.StencilPassOp &&
-					StencilFunc == other.StencilFunc &&
+					memcmp(&StencilFront, &other.StencilFront, sizeof(StencilFront)) == 0 &&
+					memcmp(&StencilBack, &other.StencilBack, sizeof(StencilBack)) == 0 &&
 					RenderTargetWriteMask == other.RenderTargetWriteMask &&
 					DepthBias == other.DepthBias &&
-					SlopeScaledDepthBias == other.SlopeScaledDepthBias;
+					SlopeScaledDepthBias == other.SlopeScaledDepthBias &&
+					DepthBiasClamp == other.DepthBiasClamp && DepthClamp == other.DepthClamp;
 			}
 
 			//! Combines all fields; equal keys have equal hashes, the caches compare the keys themselves.
@@ -183,6 +183,7 @@ namespace irr
 				combine(static_cast<size_t>(CustomSrcBlendAlpha));
 				combine(static_cast<size_t>(CustomDestBlendAlpha));
 				combine(static_cast<size_t>(CustomBlendOp));
+				combine(static_cast<size_t>(CustomBlendOpAlpha));
 				combine(static_cast<size_t>(DepthTestEnable));
 				combine(static_cast<size_t>(DepthWriteEnable));
 				combine(static_cast<size_t>(DepthFunc));
@@ -198,14 +199,19 @@ namespace irr
 				combine(static_cast<size_t>(StencilEnable));
 				combine(static_cast<size_t>(StencilReadMask));
 				combine(static_cast<size_t>(StencilWriteMask));
-				combine(static_cast<size_t>(StencilFailOp));
-				combine(static_cast<size_t>(StencilDepthFailOp));
-				combine(static_cast<size_t>(StencilPassOp));
-				combine(static_cast<size_t>(StencilFunc));
+				for (const D3D12_DEPTH_STENCILOP_DESC* face : { &StencilFront, &StencilBack })
+				{
+					combine(static_cast<size_t>(face->StencilFailOp));
+					combine(static_cast<size_t>(face->StencilDepthFailOp));
+					combine(static_cast<size_t>(face->StencilPassOp));
+					combine(static_cast<size_t>(face->StencilFunc));
+				}
 				combine(static_cast<size_t>(RenderTargetWriteMask));
 				combine(static_cast<size_t>(DepthBias));
 				// static_cast<size_t> on a negative FLOAT is UB - go through a same-width signed int.
 				combine(static_cast<size_t>(*reinterpret_cast<const INT32*>(&SlopeScaledDepthBias)));
+				combine(static_cast<size_t>(*reinterpret_cast<const INT32*>(&DepthBiasClamp)));
+				combine(static_cast<size_t>(DepthClamp));
 				combine(static_cast<size_t>(AlphaToCoverage));
 				combine(static_cast<size_t>(MultisampleEnable + 1));
 				combine(static_cast<size_t>(AntialiasedLine));

@@ -123,18 +123,15 @@ namespace irr
 			desc.RasterizerState.FillMode = key.FillMode;
 			desc.RasterizerState.CullMode = key.CullMode;
 			desc.RasterizerState.FrontCounterClockwise = FALSE; // Irrlicht convention: clockwise = front face
-			desc.RasterizerState.DepthClipEnable = TRUE;
+			desc.RasterizerState.DepthClipEnable = key.DepthClamp ? FALSE : TRUE;
 			desc.RasterizerState.DepthBias = key.DepthBias;
-			desc.RasterizerState.DepthBiasClamp = 0.0f;
+			desc.RasterizerState.DepthBiasClamp = key.DepthBiasClamp;
 			desc.RasterizerState.SlopeScaledDepthBias = key.SlopeScaledDepthBias;
 			desc.RasterizerState.MultisampleEnable = key.MultisampleEnable < 0 ? key.SampleCount > 1 : key.MultisampleEnable != 0;
 			desc.RasterizerState.AntialiasedLineEnable = key.AntialiasedLine;
 			desc.RasterizerState.ConservativeRaster = key.ConservativeRaster ?
 				D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON : D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
 
-			// Depth/stencil state. StencilEnable/ops support shadow volumes (see
-			// CD3D12PSOCache.h); FrontFace==BackFace, see the RenderTargetWriteMask comment
-			// in SPSOKey.
 			desc.DepthStencilState.DepthEnable = key.DepthTestEnable;
 			desc.DepthStencilState.DepthWriteMask = key.DepthWriteEnable ?
 				D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
@@ -142,11 +139,8 @@ namespace irr
 			desc.DepthStencilState.StencilEnable = key.StencilEnable;
 			desc.DepthStencilState.StencilReadMask = key.StencilReadMask;
 			desc.DepthStencilState.StencilWriteMask = key.StencilWriteMask;
-			desc.DepthStencilState.FrontFace.StencilFailOp = key.StencilFailOp;
-			desc.DepthStencilState.FrontFace.StencilDepthFailOp = key.StencilDepthFailOp;
-			desc.DepthStencilState.FrontFace.StencilPassOp = key.StencilPassOp;
-			desc.DepthStencilState.FrontFace.StencilFunc = key.StencilFunc;
-			desc.DepthStencilState.BackFace = desc.DepthStencilState.FrontFace;
+			desc.DepthStencilState.FrontFace = key.StencilFront;
+			desc.DepthStencilState.BackFace = key.StencilBack;
 
 			// Blend state - a single set of parameters, written to RenderTarget[0]. Four modes
 			// are covered (see the SPSOKey::EBlendMode comment); the rest of the
@@ -193,7 +187,7 @@ namespace irr
 				rtBlend.BlendOp = key.CustomBlendOp;
 				rtBlend.SrcBlendAlpha = key.CustomSrcBlendAlpha;
 				rtBlend.DestBlendAlpha = key.CustomDestBlendAlpha;
-				rtBlend.BlendOpAlpha = key.CustomBlendOp;
+				rtBlend.BlendOpAlpha = key.CustomBlendOpAlpha;
 				break;
 			case SPSOKey::EBlendMode::None:
 			default:

@@ -40,7 +40,11 @@ namespace video
 		EBF_SRC1_COLOR,			//!< src & dest	(src1R, src1G, src1B, src1A)
 		EBF_ONE_MINUS_SRC1_COLOR,	//!< src & dest	(1-src1R, 1-src1G, 1-src1B, 1-src1A)
 		EBF_SRC1_ALPHA,			//!< src & dest	(src1A, src1A, src1A, src1A)
-		EBF_ONE_MINUS_SRC1_ALPHA	//!< src & dest	(1-src1A, 1-src1A, 1-src1A, 1-src1A)
+		EBF_ONE_MINUS_SRC1_ALPHA,	//!< src & dest	(1-src1A, 1-src1A, 1-src1A, 1-src1A)
+
+		// SBlendState only: the packed factors of pack_textureBlendFunc() and IRenderTarget have no room left.
+		EBF_CONSTANT,			//!< src & dest	SMaterial::BlendConstant
+		EBF_ONE_MINUS_CONSTANT		//!< src & dest	1 - SMaterial::BlendConstant
 	};
 
 	//! Logic operation applied in place of blending (SMaterial::LogicOp, EVDF_LOGIC_OP).
@@ -150,6 +154,7 @@ namespace video
 	inline f32 pack_textureBlendFunc(const E_BLEND_FACTOR srcFact, const E_BLEND_FACTOR dstFact,
 			const E_MODULATE_FUNC modulate=EMFN_MODULATE_1X, const u32 alphaSource=EAS_TEXTURE)
 	{
+		_IRR_DEBUG_BREAK_IF(srcFact >= EBF_CONSTANT || dstFact >= EBF_CONSTANT)
 		const u32 tmp = (alphaSource << 20) | (modulate << 16) | (srcFact << 12) | (dstFact << 8) | (srcFact << 4) | dstFact;
 		return FR(tmp);
 	}
@@ -160,6 +165,8 @@ namespace video
 			const E_BLEND_FACTOR srcAlphaFact, const E_BLEND_FACTOR dstAlphaFact,
 			const E_MODULATE_FUNC modulate=EMFN_MODULATE_1X, const u32 alphaSource=EAS_TEXTURE)
 	{
+		_IRR_DEBUG_BREAK_IF(srcRGBFact >= EBF_CONSTANT || dstRGBFact >= EBF_CONSTANT ||
+			srcAlphaFact >= EBF_CONSTANT || dstAlphaFact >= EBF_CONSTANT)
 		const u32 tmp = (alphaSource << 20) | (modulate << 16) | (srcAlphaFact << 12) | (dstAlphaFact << 8) | (srcRGBFact << 4) | dstRGBFact;
 		return FR(tmp);
 	}
@@ -279,6 +286,112 @@ namespace video
 	};
 
 
+	//! What happens to the stencil value of a sample
+	enum E_STENCIL_OP
+	{
+		ESO_KEEP = 0,	//!< Unchanged
+		ESO_ZERO,	//!< Set to 0
+		ESO_REPLACE,	//!< Set to SStencilState::Ref
+		ESO_INCR_SAT,	//!< Plus 1, stops at 255
+		ESO_DECR_SAT,	//!< Minus 1, stops at 0
+		ESO_INVERT,	//!< All bits inverted
+		ESO_INCR,	//!< Plus 1, 255 becomes 0
+		ESO_DECR	//!< Minus 1, 0 becomes 255
+	};
+
+	//! Stencil test and operations for one side of the polygons
+	struct SStencilFace
+	{
+		//! Passes when "reference Func stored value" holds, both masked with ReadMask. E_COMPARISON_FUNC
+		/** ECFN_DISABLED is ECFN_ALWAYS. */
+		u8 Func = ECFN_ALWAYS;
+		//! E_STENCIL_OP when the stencil test fails
+		u8 FailOp = ESO_KEEP;
+		//! E_STENCIL_OP when the stencil test passes and the depth test fails
+		u8 DepthFailOp = ESO_KEEP;
+		//! E_STENCIL_OP when both pass
+		u8 PassOp = ESO_KEEP;
+
+		bool operator==(const SStencilFace& b) const
+		{
+			return Func == b.Func && FailOp == b.FailOp && DepthFailOp == b.DepthFailOp && PassOp == b.PassOp;
+		}
+		bool operator!=(const SStencilFace& b) const { return !(*this == b); }
+	};
+
+	//! Stencil state of a material (SMaterial::Stencil, EVDF_STENCIL_STATE)
+	/** Ignored on a target whose depth buffer has no stencil plane. The stencil shadows of the scene
+	manager keep their own state and share the plane. */
+	struct SStencilState
+	{
+		bool Enable = false;
+		//! Reference value. Cheap to change between draws, unlike everything else here.
+		u8 Ref = 0;
+		u8 ReadMask = 0xff;
+		//! Bits the operations may change
+		u8 WriteMask = 0xff;
+		//! Front faces are the ones backface culling keeps
+		SStencilFace Front;
+		SStencilFace Back;
+
+		bool operator==(const SStencilState& b) const
+		{
+			return Enable == b.Enable && Ref == b.Ref && ReadMask == b.ReadMask && WriteMask == b.WriteMask &&
+				Front == b.Front && Back == b.Back;
+		}
+		bool operator!=(const SStencilState& b) const { return !(*this == b); }
+	};
+
+	//! Blending with separate color and alpha equations (SMaterial::Blend, EVDF_BLEND_STATE)
+	/** result = source * Src OP target * Dst, in the target's color space. Factors are from E_BLEND_FACTOR; one of
+	the color factors in an alpha slot means its alpha counterpart. Operations are from E_BLEND_OPERATION:
+	EBO_NONE counts as EBO_ADD, EBO_MIN and EBO_MAX ignore the factors, and so do their _FACTOR and _ALPHA variants. */
+	struct SBlendState
+	{
+		//! false: the material type, BlendOperation and BlendFactor decide
+		bool Enable = false;
+		u8 SrcColor = EBF_ONE;
+		u8 DstColor = EBF_ZERO;
+		u8 ColorOp = EBO_ADD;
+		u8 SrcAlpha = EBF_ONE;
+		u8 DstAlpha = EBF_ZERO;
+		u8 AlphaOp = EBO_ADD;
+
+		//! Whether a factor takes SMaterial::BlendConstant
+		bool usesConstant() const
+		{
+			return Enable && (SrcColor >= EBF_CONSTANT || DstColor >= EBF_CONSTANT ||
+				SrcAlpha >= EBF_CONSTANT || DstAlpha >= EBF_CONSTANT);
+		}
+
+		//! Whether the color drawn depends on the color already there
+		bool readsTargetColor() const
+		{
+			return Enable && (DstColor != EBF_ZERO || ColorOp >= EBO_MIN || SrcColor == EBF_DST_COLOR ||
+				SrcColor == EBF_ONE_MINUS_DST_COLOR || SrcColor == EBF_DST_ALPHA ||
+				SrcColor == EBF_ONE_MINUS_DST_ALPHA || SrcColor == EBF_SRC_ALPHA_SATURATE);
+		}
+
+		bool operator==(const SBlendState& b) const
+		{
+			return Enable == b.Enable && SrcColor == b.SrcColor && DstColor == b.DstColor && ColorOp == b.ColorOp &&
+				SrcAlpha == b.SrcAlpha && DstAlpha == b.DstAlpha && AlphaOp == b.AlphaOp;
+		}
+		bool operator!=(const SBlendState& b) const { return !(*this == b); }
+	};
+
+	//! Pixels shaded together, width x height (SMaterial::ShadingRate)
+	enum E_SHADING_RATE
+	{
+		ESR_1X1 = 0,
+		ESR_1X2,
+		ESR_2X1,
+		ESR_2X2,
+		ESR_2X4,
+		ESR_4X2,
+		ESR_4X4
+	};
+
 	//! Maximum number of texture an SMaterial can have.
 	const u32 MATERIAL_MAX_TEXTURES = _IRR_MATERIAL_MAX_TEXTURES_;
 
@@ -297,7 +410,9 @@ namespace video
 			Wireframe(false), PointCloud(false), GouraudShading(true),
 			Lighting(true), ZWriteEnable(true), BackfaceCulling(true), FrontfaceCulling(false),
 			FogEnable(false), NormalizeNormals(false), UseMipMaps(true),
-			LogicOp(ELO_NONE), ConservativeRaster(false), SampleMask(0xffffffffu)
+			LogicOp(ELO_NONE), ConservativeRaster(false), SampleMask(0xffffffffu),
+			PolygonOffsetDepthBias(0.f), PolygonOffsetSlopeScale(0.f), PolygonOffsetClamp(0.f),
+			DepthBoundsMin(0.f), DepthBoundsMax(1.f), DepthClamp(false), ShadingRate(ESR_1X1)
 		{ }
 
 		//! Copy constructor
@@ -355,6 +470,16 @@ namespace video
 			LogicOp = other.LogicOp;
 			ConservativeRaster = other.ConservativeRaster;
 			SampleMask = other.SampleMask;
+			Stencil = other.Stencil;
+			Blend = other.Blend;
+			BlendConstant = other.BlendConstant;
+			PolygonOffsetDepthBias = other.PolygonOffsetDepthBias;
+			PolygonOffsetSlopeScale = other.PolygonOffsetSlopeScale;
+			PolygonOffsetClamp = other.PolygonOffsetClamp;
+			DepthBoundsMin = other.DepthBoundsMin;
+			DepthBoundsMax = other.DepthBoundsMax;
+			DepthClamp = other.DepthClamp;
+			ShadingRate = other.ShadingRate;
 
 			return *this;
 		}
@@ -528,6 +653,43 @@ namespace video
 		/** No effect on a single-sample target unless bit 0 is clear, which discards everything. */
 		u32 SampleMask;
 
+		//! Stencil test and operations. Default: off
+		SStencilState Stencil;
+
+		//! Blending in place of that of the material type. Default: off
+		/** The first render target; per-target settings of setRenderTarget(array) stay in force on the others. */
+		SBlendState Blend;
+
+		//! The color EBF_CONSTANT stands for, in the channels the pixel shader writes. Cheap to change between draws.
+		SColorf BlendConstant;
+
+		//! Constant depth offset, in the smallest steps of the depth buffer: positive is away from the viewer
+		/** With this or PolygonOffsetSlopeScale set, PolygonOffsetFactor and PolygonOffsetDirection are ignored.
+		The sign means the same for normal and reversed depth, which the driver tells apart by ZBuffer: ECFN_LESS and
+		ECFN_LESSEQUAL are normal, everything else counts as reversed, the engine's default. D3D rounds the value to
+		an integer. EVDF_POLYGON_OFFSET; D3D11, D3D12 and Vulkan. */
+		f32 PolygonOffsetDepthBias;
+
+		//! Depth offset per unit of depth slope: positive is away from the viewer
+		f32 PolygonOffsetSlopeScale;
+
+		//! Limit of the whole offset as a depth, 0 for none
+		/** Positive limits an offset away from the viewer, negative one towards the viewer. */
+		f32 PolygonOffsetClamp;
+
+		//! Draw only where the depth already stored is in this range. Default: 0 to 1, off
+		/** Not honoured by any driver yet. */
+		f32 DepthBoundsMin;
+		f32 DepthBoundsMax;
+
+		//! Clamp the depth to that of the viewport instead of clipping at the near and far plane. Default: false
+		/** Needs EVDF_DEPTH_CLAMP, ignored elsewhere. */
+		bool DepthClamp;
+
+		//! Pixels shaded together, values from E_SHADING_RATE. Default: ESR_1X1
+		/** Not honoured by any driver yet. */
+		u8 ShadingRate;
+
 		//! Gets the texture transformation matrix for level i
 		/** \param i The desired level. Must not be larger than MATERIAL_MAX_TEXTURES.
 		\return Texture matrix for texture level i. */
@@ -631,6 +793,7 @@ namespace video
 					{
 						TextureLayer[i].TextureWrapU = (E_TEXTURE_CLAMP)value;
 						TextureLayer[i].TextureWrapV = (E_TEXTURE_CLAMP)value;
+						TextureLayer[i].TextureWrapW = (E_TEXTURE_CLAMP)value;
 					}
 				}
 				break;
@@ -649,9 +812,17 @@ namespace video
 				case EMF_POLYGON_OFFSET:
 					PolygonOffsetFactor = value?1:0;
 					PolygonOffsetDirection = EPO_BACK;
+					if (!value)
+						PolygonOffsetDepthBias = PolygonOffsetSlopeScale = PolygonOffsetClamp = 0.f;
 					break;
 				case EMF_CONSERVATIVE_RASTER:
 					ConservativeRaster = value; break;
+				case EMF_STENCIL:
+					Stencil.Enable = value; break;
+				case EMF_BLEND_STATE:
+					Blend.Enable = value; break;
+				case EMF_DEPTH_CLAMP:
+					DepthClamp = value; break;
 				default:
 					break;
 			}
@@ -693,12 +864,16 @@ namespace video
 				case EMF_TEXTURE_WRAP:
 					return !(TextureLayer[0].TextureWrapU ||
 							TextureLayer[0].TextureWrapV ||
+							TextureLayer[0].TextureWrapW ||
 							TextureLayer[1].TextureWrapU ||
 							TextureLayer[1].TextureWrapV ||
+							TextureLayer[1].TextureWrapW ||
 							TextureLayer[2].TextureWrapU ||
 							TextureLayer[2].TextureWrapV ||
+							TextureLayer[2].TextureWrapW ||
 							TextureLayer[3].TextureWrapU ||
-							TextureLayer[3].TextureWrapV);
+							TextureLayer[3].TextureWrapV ||
+							TextureLayer[3].TextureWrapW);
 				case EMF_ANTI_ALIASING:
 					return (AntiAliasing==1);
 				case EMF_COLOR_MASK:
@@ -712,9 +887,15 @@ namespace video
 				case EMF_BLEND_FACTOR:
 					return BlendFactor != 0.f;
 				case EMF_POLYGON_OFFSET:
-					return PolygonOffsetFactor != 0;
+					return PolygonOffsetFactor != 0 || PolygonOffsetDepthBias != 0.f || PolygonOffsetSlopeScale != 0.f;
 				case EMF_CONSERVATIVE_RASTER:
 					return ConservativeRaster;
+				case EMF_STENCIL:
+					return Stencil.Enable;
+				case EMF_BLEND_STATE:
+					return Blend.Enable;
+				case EMF_DEPTH_CLAMP:
+					return DepthClamp;
 			}
 
 			return false;
@@ -756,7 +937,17 @@ namespace video
 				UseMipMaps != b.UseMipMaps ||
 				LogicOp != b.LogicOp ||
 				ConservativeRaster != b.ConservativeRaster ||
-				SampleMask != b.SampleMask;
+				SampleMask != b.SampleMask ||
+				Stencil != b.Stencil ||
+				Blend != b.Blend ||
+				!(BlendConstant == b.BlendConstant) ||
+				PolygonOffsetDepthBias != b.PolygonOffsetDepthBias ||
+				PolygonOffsetSlopeScale != b.PolygonOffsetSlopeScale ||
+				PolygonOffsetClamp != b.PolygonOffsetClamp ||
+				DepthBoundsMin != b.DepthBoundsMin ||
+				DepthBoundsMax != b.DepthBoundsMax ||
+				DepthClamp != b.DepthClamp ||
+				ShadingRate != b.ShadingRate;
 			for (u32 i=0; (i<MATERIAL_MAX_TEXTURES) && !different; ++i)
 			{
 				different |= (TextureLayer[i] != b.TextureLayer[i]);
@@ -772,6 +963,9 @@ namespace video
 
 		bool isTransparent() const
 		{
+			if (Blend.Enable)
+				return Blend.readsTargetColor();
+
 			bool status = false;
 
 			if (BlendOperation != EBO_NONE && BlendFactor != 0.f)

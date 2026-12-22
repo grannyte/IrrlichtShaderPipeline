@@ -77,13 +77,18 @@ marked "probed", fails when the answer differs from what the driver does.
 | `TILED_RESOURCES` | device | device | device | yes |
 | `NATIVE_DEFERRED_CONTEXT` | if `DriverMultithreaded` was asked for | yes | yes |  |
 | `GPU_TIMER` | yes | device | device |  |
+| `STENCIL_STATE` | yes | yes | yes | by the `state` run |
+| `BLEND_STATE` | yes | yes | yes | by the `state` run |
+| `DEPTH_CLAMP` | level 10.0 | yes | device | by the `state` run |
+| `SCISSOR` | yes | yes | yes | by the `state` run |
 
 ## Why a flag is "no"
 
 - `ARB_VERTEX_PROGRAM_1`, `ARB_FRAGMENT_PROGRAM_1`: OpenGL assembly programs.
 - `ARB_GLSL`: the D3D drivers have no GLSL compiler.
 - `BLEND_OPERATIONS`, `BLEND_SEPARATE` on D3D11: no renderer there reads `SMaterial::BlendOperation` or
-  `BlendFactor`. Blending per render target is a different feature, see `MRT_BLEND`.
+  `BlendFactor`. `SMaterial::Blend` works there (`BLEND_STATE`). Blending per render target is a different
+  feature, see `MRT_BLEND`.
 - `TEXTURE_MATRIX`: none of the built-in shaders applies the texture matrix of a material.
 - `SHADER_MODEL_6` on D3D11: the API stops at 5.0. On Vulkan, HLSL is compiled for `vulkan1.0`, which has no
   wave intrinsics.
@@ -98,3 +103,12 @@ marked "probed", fails when the answer differs from what the driver does.
   bare blocks.
 - `POLYGON_OFFSET`: `EPO_FRONT` pulls towards the viewer and `EPO_BACK` pushes away, for reversed depth
   (`ECFN_GREATER`, the engine's default) and for normal depth (`ECFN_LESS`, `ECFN_LESSEQUAL`).
+  `PolygonOffsetDepthBias` and `PolygonOffsetSlopeScale` take any value and replace the two older fields when
+  one of them is set: positive is away from the viewer in both cases. `PolygonOffsetClamp` needs a device
+  feature on Vulkan and is ignored without it.
+- `STENCIL_STATE`: `SMaterial::Stencil`, on a target whose depth buffer has a stencil plane. The scene manager's
+  stencil shadows use the same plane.
+- `BLEND_STATE`: `SMaterial::Blend` and `BlendConstant`. It wins over the material type, `BlendOperation` and
+  `BlendFactor`; `LogicOp` wins over it.
+- `DEPTH_CLAMP`: `SMaterial::DepthClamp`.
+- `SCISSOR`: `setScissorRects()` and `setViewPortRanges()`. Both last until the next viewport or render target.

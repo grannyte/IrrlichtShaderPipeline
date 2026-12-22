@@ -782,13 +782,45 @@ namespace irr
 			virtual bool checkDriverReset() _IRR_OVERRIDE_ { return false; }
 		protected:
 
-			//! Sign of the depth bias that offsets a material's polygons as SMaterial::PolygonOffsetDirection says.
-			/** The APIs add the bias to the stored depth, and EPO_FRONT is towards the viewer: a larger depth
-			when depth is reversed, as the engine's is, a smaller one otherwise. The depth test says which. */
-			static s32 getPolygonOffsetSign(const SMaterial& material)
+			//! The depth bias of a material as the APIs take it: they add it to the stored depth.
+			/** Away from the viewer is towards a smaller depth when depth is reversed, as the engine's is, and
+			towards a larger one otherwise. The depth test says which. */
+			struct SPolygonOffset
+			{
+				f32 Bias = 0.f;
+				f32 Slope = 0.f;
+				f32 Clamp = 0.f;
+			};
+			static SPolygonOffset getPolygonOffset(const SMaterial& material)
 			{
 				const bool nearIsSmall = material.ZBuffer == ECFN_LESS || material.ZBuffer == ECFN_LESSEQUAL;
-				return (material.PolygonOffsetDirection == EPO_BACK) == nearIsSmall ? 1 : -1;
+				const f32 away = nearIsSmall ? 1.f : -1.f;
+				SPolygonOffset offset;
+				if (material.PolygonOffsetDepthBias != 0.f || material.PolygonOffsetSlopeScale != 0.f)
+				{
+					offset.Bias = away * material.PolygonOffsetDepthBias;
+					offset.Slope = away * material.PolygonOffsetSlopeScale;
+				}
+				else if (material.PolygonOffsetFactor)
+				{
+					offset.Slope = material.PolygonOffsetDirection == EPO_BACK ? away : -away;
+					offset.Bias = offset.Slope * material.PolygonOffsetFactor;
+				}
+				else
+					return offset;
+				offset.Clamp = away * material.PolygonOffsetClamp;
+				return offset;
+			}
+
+			//! The scissor of one viewport as IVideoDriver::setScissorRects() defines it, within `bounds`.
+			static core::rect<s32> getScissor(const core::array<core::rect<s32> >& rects, u32 viewport,
+				const core::rect<s32>& bounds)
+			{
+				if (rects.empty() || (rects.size() > 1 && viewport >= rects.size()))
+					return bounds;
+				core::rect<s32> scissor = rects[rects.size() == 1 ? 0 : viewport];
+				scissor.clipAgainst(bounds);
+				return scissor;
 			}
 
 			//! deletes all textures

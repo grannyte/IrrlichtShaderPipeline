@@ -62,12 +62,14 @@ namespace video
 			: Texture(0),
 				TextureWrapU(ETC_REPEAT),
 				TextureWrapV(ETC_REPEAT),
+				TextureWrapW(ETC_REPEAT),
 				BilinearFilter(false),
 				TrilinearFilter(false),
 				MinMaxFilter(ETMINF_AVERAGE),
 				AnisotropicFilter(16),
 				LODBias(0),
 				MinLod(0.f),
+				MaxLod(1000.f),
 				CompareFunc(0),
 				BorderColor(0),
 				TextureMatrix(0)
@@ -86,12 +88,14 @@ namespace video
 			: Texture(other.Texture),
 			TextureWrapU(other.TextureWrapU),
 			TextureWrapV(other.TextureWrapV),
+			TextureWrapW(other.TextureWrapW),
 			BilinearFilter(other.BilinearFilter),
 			TrilinearFilter(other.TrilinearFilter),
 			MinMaxFilter(other.MinMaxFilter),
 			AnisotropicFilter(other.AnisotropicFilter),
 			LODBias(other.LODBias),
 			MinLod(other.MinLod),
+			MaxLod(other.MaxLod),
 			CompareFunc(other.CompareFunc),
 			BorderColor(other.BorderColor),
 			TextureMatrix(other.TextureMatrix)
@@ -139,12 +143,14 @@ namespace video
 			}
 			TextureWrapU = other.TextureWrapU;
 			TextureWrapV = other.TextureWrapV;
+			TextureWrapW = other.TextureWrapW;
 			BilinearFilter = other.BilinearFilter;
 			TrilinearFilter = other.TrilinearFilter;
 			MinMaxFilter = other.MinMaxFilter;
 			AnisotropicFilter = other.AnisotropicFilter;
 			LODBias = other.LODBias;
 			MinLod = other.MinLod;
+			MaxLod = other.MaxLod;
 			CompareFunc = other.CompareFunc;
 			BorderColor = other.BorderColor;
 
@@ -165,12 +171,14 @@ namespace video
 
 			TextureWrapU = other.TextureWrapU;
 			TextureWrapV = other.TextureWrapV;
+			TextureWrapW = other.TextureWrapW;
 			BilinearFilter = other.BilinearFilter;
 			TrilinearFilter = other.TrilinearFilter;
 			MinMaxFilter = other.MinMaxFilter;
 			AnisotropicFilter = other.AnisotropicFilter;
 			LODBias = other.LODBias;
 			MinLod = other.MinLod;
+			MaxLod = other.MaxLod;
 			CompareFunc = other.CompareFunc;
 			BorderColor = other.BorderColor;
 
@@ -227,12 +235,14 @@ namespace video
 				Texture != b.Texture ||
 				TextureWrapU != b.TextureWrapU ||
 				TextureWrapV != b.TextureWrapV ||
+				TextureWrapW != b.TextureWrapW ||
 				BilinearFilter != b.BilinearFilter ||
 				TrilinearFilter != b.TrilinearFilter ||
 				MinMaxFilter != b.MinMaxFilter ||
 				AnisotropicFilter != b.AnisotropicFilter ||
 				LODBias != b.LODBias ||
 				MinLod != b.MinLod ||
+				MaxLod != b.MaxLod ||
 				CompareFunc != b.CompareFunc ||
 				BorderColor != b.BorderColor;
 			if (different)
@@ -254,9 +264,11 @@ namespace video
 		ITexture* Texture;
 
 		//! Texture Clamp Mode
-		/** Values are taken from E_TEXTURE_CLAMP. */
+		/** Values are taken from E_TEXTURE_CLAMP. W is the depth of a volume texture; the D3D11, D3D12
+		and Vulkan drivers honour it. */
 		u8 TextureWrapU:4;
 		u8 TextureWrapV:4;
+		u8 TextureWrapW:4;
 
 		//! Is bilinear filtering enabled? Default: true
 		bool BilinearFilter:1;
@@ -291,6 +303,10 @@ namespace video
 		mips that are. Fractional values are honoured. Needs EVDF_MINMAX_FILTER (the same
 		sampler generation), ignored elsewhere. */
 		f32 MinLod;
+
+		//! Highest mip level the sampler may touch. Default: 1000, no limit
+		/** Fractional values are honoured, in steps of 1/8 on some drivers. D3D11, D3D12 and Vulkan. */
+		f32 MaxLod;
 
 		//! Turns the layer into a comparison sampler, values from E_COMPARISON_FUNC. Default: 0, off
 		/** For a SamplerComparisonState (SampleCmp): the result is the filtered share of texels that

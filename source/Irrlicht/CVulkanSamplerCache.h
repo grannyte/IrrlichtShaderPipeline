@@ -30,10 +30,10 @@ namespace irr
 			bool TrilinearFilter = false;
 			//! Maximum anisotropy degree, 0 disabled. Unclamped, so the key stays device-independent.
 			u8 AnisotropicFilter = 0;
-			//! E_TEXTURE_CLAMP values, u8 as SMaterialLayer stores them. W has no field there and
-			//! always repeats, as on the D3D drivers.
+			//! E_TEXTURE_CLAMP values, u8 as SMaterialLayer stores them.
 			u8 TextureWrapU = ETC_REPEAT;
 			u8 TextureWrapV = ETC_REPEAT;
+			u8 TextureWrapW = ETC_REPEAT;
 			//! Raw eighths-of-a-mip-level units; the scaling to mipLodBias belongs to creation.
 			s8 LODBias = 0;
 			//! SMaterial::UseMipMaps, not a layer field: it caps maxLod to 0, so it is part of the key.
@@ -42,6 +42,9 @@ namespace irr
 			u8 MinMaxFilter = ETMINF_AVERAGE;
 			//! SMaterialLayer::MinLod, in eighths of a level like LODBias, so the key stays integral.
 			u16 MinLodEighths = 0;
+			//! SMaterialLayer::MaxLod the same way, NoMaxLod without a limit.
+			u16 MaxLodEighths = NoMaxLod;
+			static const u16 NoMaxLod = 0xffff;
 			//! SMaterialLayer::CompareFunc, 0 for an ordinary sampler.
 			u8 CompareFunc = 0;
 			//! SMaterialLayer::BorderColor when an axis clamps to it, 0 otherwise.
@@ -54,10 +57,12 @@ namespace irr
 					AnisotropicFilter == other.AnisotropicFilter &&
 					TextureWrapU == other.TextureWrapU &&
 					TextureWrapV == other.TextureWrapV &&
+					TextureWrapW == other.TextureWrapW &&
 					LODBias == other.LODBias &&
 					UseMipMaps == other.UseMipMaps &&
 					MinMaxFilter == other.MinMaxFilter &&
 					MinLodEighths == other.MinLodEighths &&
+					MaxLodEighths == other.MaxLodEighths &&
 					CompareFunc == other.CompareFunc &&
 					BorderColor == other.BorderColor;
 			}
@@ -70,11 +75,13 @@ namespace irr
 				combine(static_cast<size_t>(AnisotropicFilter));
 				combine(static_cast<size_t>(TextureWrapU));
 				combine(static_cast<size_t>(TextureWrapV));
+				combine(static_cast<size_t>(TextureWrapW));
 				// s8 -> size_t sign-extends; through u8 keeps both bias directions distinct.
 				combine(static_cast<size_t>(static_cast<u8>(LODBias)));
 				combine(static_cast<size_t>(UseMipMaps));
 				combine(static_cast<size_t>(MinMaxFilter));
 				combine(static_cast<size_t>(MinLodEighths));
+				combine(static_cast<size_t>(MaxLodEighths));
 				combine(static_cast<size_t>(CompareFunc));
 				combine(static_cast<size_t>(BorderColor));
 				return h;

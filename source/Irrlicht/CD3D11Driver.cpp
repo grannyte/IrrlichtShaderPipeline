@@ -1412,6 +1412,9 @@ namespace irr
 			case EVDF_FRAMEBUFFER_OBJECT:
 			case EVDF_HARDWARE_TL:
 			case EVDF_POLYGON_OFFSET:
+			case EVDF_STENCIL_STATE:
+			case EVDF_BLEND_STATE:
+			case EVDF_SCISSOR:
 			// Vertex and pixel targets below 4.0 are compiled as 5.0.
 			case EVDF_VERTEX_SHADER_1_1:
 			case EVDF_VERTEX_SHADER_2_0:
@@ -1468,6 +1471,7 @@ namespace irr
 				return true;
 
 			// --- The D3D11.x additions, see doc/d3d11-feature-api.md ---
+			case EVDF_DEPTH_CLAMP: // below, DepthClipEnable has to be TRUE
 			case EVDF_DUAL_SOURCE_BLEND:
 				return FeatureLevel >= D3D_FEATURE_LEVEL_10_0;
 			case EVDF_LOGIC_OP:
@@ -1666,10 +1670,10 @@ namespace irr
 			BridgeCalls->setShaderResources(SamplerDesc, CurrentTexture);
 
 			// Bind depth-stencil view
-			BridgeCalls->setDepthStencilState(DepthStencilDesc);
+			BridgeCalls->setDepthStencilState(DepthStencilDesc, Material.Stencil.Ref);
 
 			// Bind blend state
-			BridgeCalls->setBlendState(BlendDesc);
+			BridgeCalls->setBlendState(BlendDesc, Material.BlendConstant);
 
 			// Bind rasterizer state
 			BridgeCalls->setRasterizerState(RasterizerDesc);
@@ -2206,8 +2210,8 @@ namespace irr
 				return;
 
 			BridgeCalls->setInputLayout(mb->getVertexDescriptor(), getRendererFor(Material.MaterialType));
-			BridgeCalls->setDepthStencilState(DepthStencilDesc);
-			BridgeCalls->setBlendState(BlendDesc);
+			BridgeCalls->setDepthStencilState(DepthStencilDesc, Material.Stencil.Ref);
+			BridgeCalls->setBlendState(BlendDesc, Material.BlendConstant);
 			BridgeCalls->setRasterizerState(RasterizerDesc);
 			// Same patch-topology override as renderArray -- see there.
 			BridgeCalls->setPrimitiveTopology(BridgeCalls->hasTessellationStages()
@@ -2336,7 +2340,7 @@ namespace irr
 			}
 
 			// Not invalidateCache(): the context keeps its shaders, and a cache claiming none never unbinds them.
-			BridgeCalls->setViewPort(core::rect<s32>(0, 0, (s32)texture->getSize().Width, (s32)texture->getSize().Height));
+			setViewPort(core::rect<s32>(0, 0, (s32)texture->getSize().Width, (s32)texture->getSize().Height));
 			return true;
 		}
 
@@ -2608,15 +2612,56 @@ namespace irr
 
 		void CD3D11Driver::setViewPort(const core::rect<s32>& area)
 		{
-			core::dimension2du size = getCurrentRenderTargetSize();
+			SViewport viewport;
+			viewport.Area = area;
+			applyViewPorts(&viewport, 1);
+		}
 
-			core::rect<s32> vp = area;
-			core::rect<s32> rendert(0, 0, size.Width, size.Height);
-			vp.clipAgainst(rendert);
+		void CD3D11Driver::applyViewPorts(const SViewport* viewports, u32 count)
+		{
+			const core::dimension2du size = getCurrentRenderTargetSize();
+			const core::rect<s32> bounds(0, 0, (s32)size.Width, (s32)size.Height);
+			if (count > 1 && !queryFeature(EVDF_MULTIPLE_VIEWPORTS))
+				count = 1;
+			D3D11_VIEWPORT applied[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+			u32 used = 0;
+			for (u32 i = 0; i < count && used < D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE; ++i)
+			{
+				core::rect<s32> vp = viewports[i].Area;
+				vp.clipAgainst(bounds);
+				if (!i)
+					ViewPort = vp;
+				else if (vp.getWidth() <= 0 || vp.getHeight() <= 0)
+					continue;
+				applied[used++] = { (FLOAT)vp.UpperLeftCorner.X, (FLOAT)vp.UpperLeftCorner.Y, (FLOAT)vp.getWidth(),
+					(FLOAT)vp.getHeight(), viewports[i].MinDepth, viewports[i].MaxDepth };
+			}
+			BridgeCalls->setViewPorts(applied, used);
+			BridgeCalls->setScissors(0, 0);
+		}
 
-			BridgeCalls->setViewPort(vp);
+		bool CD3D11Driver::setViewPortRanges(const core::array<SViewport>& viewports)
+		{
+			if (!queryFeature(EVDF_SCISSOR) || !areViewPortRangesValid(viewports))
+				return false;
+			applyViewPorts(viewports.const_pointer(), viewports.size());
+			return true;
+		}
 
-			this->ViewPort = vp;
+		bool CD3D11Driver::setScissorRects(const core::array<core::rect<s32> >& rects)
+		{
+			D3D11_RECT scissors[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+			if (!queryFeature(EVDF_SCISSOR) || rects.size() > D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE)
+				return false;
+			const core::dimension2du size = getCurrentRenderTargetSize();
+			// All of them: a viewport without a scissor draws nothing.
+			for (u32 i = 0; i < D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE; ++i)
+			{
+				const core::rect<s32> area = getScissor(rects, i, core::rect<s32>(0, 0, (s32)size.Width, (s32)size.Height));
+				scissors[i] = { area.UpperLeftCorner.X, area.UpperLeftCorner.Y, area.LowerRightCorner.X, area.LowerRightCorner.Y };
+			}
+			BridgeCalls->setScissors(scissors, rects.empty() ? 0 : D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE);
+			return true;
 		}
 
 		const core::rect<s32>& CD3D11Driver::getViewPort() const
@@ -2646,10 +2691,10 @@ namespace irr
 		void CD3D11Driver::renderArray(u32 vertexCount, u32 indexCount, scene::E_PRIMITIVE_TYPE pType, u32 numInstances, bool streamOutput)
 		{
 			// Bind depth-stencil view
-			BridgeCalls->setDepthStencilState(DepthStencilDesc);
+			BridgeCalls->setDepthStencilState(DepthStencilDesc, Material.Stencil.Ref);
 
 			// Bind blend state
-			BridgeCalls->setBlendState(BlendDesc);
+			BridgeCalls->setBlendState(BlendDesc, Material.BlendConstant);
 
 			// Bind rasterizer state
 			BridgeCalls->setRasterizerState(RasterizerDesc);
@@ -3315,6 +3360,9 @@ namespace irr
 				CurrentRenderMode != ERM_SHADOW_VOLUME_ZPASS) ||
 				Transformation3DChanged)
 			{
+				if (CurrentRenderMode == ERM_3D)
+					dropMaterialState();
+
 				// unset last 3d material
 				if (CurrentRenderMode == ERM_3D &&
 					static_cast<u32>(Material.MaterialType) < getMaterialRendererCount())
@@ -3370,6 +3418,9 @@ namespace irr
 		{
 			if (CurrentRenderMode != ERM_STENCIL_FILL || Transformation3DChanged)
 			{
+				if (CurrentRenderMode == ERM_3D)
+					dropMaterialState();
+
 				Material = SMaterial();
 
 				//DepthStencilDesc.DepthEnable = false;
@@ -3523,6 +3574,7 @@ namespace irr
 				if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
 					getRendererFor(Material.MaterialType)->OnSetMaterial(
 						Material, LastMaterial, ResetRenderStates, this);
+				applyBlendState(Material);
 				LastMaterial = Material;
 			}
 
@@ -3537,6 +3589,67 @@ namespace irr
 			CurrentRenderMode = ERM_3D;
 
 			return shaderOK;
+		}
+
+		void CD3D11Driver::applyBlendState(const SMaterial& material)
+		{
+			if (!material.Blend.Enable || !queryFeature(EVDF_BLEND_STATE))
+				return;
+			auto factor = [](u8 factor, bool alpha) -> D3D11_BLEND
+			{
+				switch (factor)
+				{
+				case EBF_ZERO: return D3D11_BLEND_ZERO;
+				// A color factor is refused in an alpha slot.
+				case EBF_DST_COLOR: return alpha ? D3D11_BLEND_DEST_ALPHA : D3D11_BLEND_DEST_COLOR;
+				case EBF_ONE_MINUS_DST_COLOR: return alpha ? D3D11_BLEND_INV_DEST_ALPHA : D3D11_BLEND_INV_DEST_COLOR;
+				case EBF_SRC_COLOR: return alpha ? D3D11_BLEND_SRC_ALPHA : D3D11_BLEND_SRC_COLOR;
+				case EBF_ONE_MINUS_SRC_COLOR: return alpha ? D3D11_BLEND_INV_SRC_ALPHA : D3D11_BLEND_INV_SRC_COLOR;
+				case EBF_SRC_ALPHA: return D3D11_BLEND_SRC_ALPHA;
+				case EBF_ONE_MINUS_SRC_ALPHA: return D3D11_BLEND_INV_SRC_ALPHA;
+				case EBF_DST_ALPHA: return D3D11_BLEND_DEST_ALPHA;
+				case EBF_ONE_MINUS_DST_ALPHA: return D3D11_BLEND_INV_DEST_ALPHA;
+				case EBF_SRC_ALPHA_SATURATE: return D3D11_BLEND_SRC_ALPHA_SAT;
+				case EBF_SRC1_COLOR: return alpha ? D3D11_BLEND_SRC1_ALPHA : D3D11_BLEND_SRC1_COLOR;
+				case EBF_ONE_MINUS_SRC1_COLOR: return alpha ? D3D11_BLEND_INV_SRC1_ALPHA : D3D11_BLEND_INV_SRC1_COLOR;
+				case EBF_SRC1_ALPHA: return D3D11_BLEND_SRC1_ALPHA;
+				case EBF_ONE_MINUS_SRC1_ALPHA: return D3D11_BLEND_INV_SRC1_ALPHA;
+				case EBF_CONSTANT: return D3D11_BLEND_BLEND_FACTOR;
+				case EBF_ONE_MINUS_CONSTANT: return D3D11_BLEND_INV_BLEND_FACTOR;
+				default: return D3D11_BLEND_ONE;
+				}
+			};
+			auto operation = [](u8 operation) -> D3D11_BLEND_OP
+			{
+				switch (operation)
+				{
+				case EBO_SUBTRACT: return D3D11_BLEND_OP_SUBTRACT;
+				case EBO_REVSUBTRACT: return D3D11_BLEND_OP_REV_SUBTRACT;
+				case EBO_MIN: case EBO_MIN_FACTOR: case EBO_MIN_ALPHA: return D3D11_BLEND_OP_MIN;
+				case EBO_MAX: case EBO_MAX_FACTOR: case EBO_MAX_ALPHA: return D3D11_BLEND_OP_MAX;
+				default: return D3D11_BLEND_OP_ADD;
+				}
+			};
+			const SBlendState& blend = material.Blend;
+			D3D11_RENDER_TARGET_BLEND_DESC& target = BlendDesc.RenderTarget[0];
+			target.BlendEnable = TRUE;
+			target.SrcBlend = factor(blend.SrcColor, false);
+			target.DestBlend = factor(blend.DstColor, false);
+			target.BlendOp = operation(blend.ColorOp);
+			target.SrcBlendAlpha = factor(blend.SrcAlpha, true);
+			target.DestBlendAlpha = factor(blend.DstAlpha, true);
+			target.BlendOpAlpha = operation(blend.AlphaOp);
+			// Some material types write every channel whatever ColorMask says.
+			target.RenderTargetWriteMask = getColorWriteEnable((E_COLOR_PLANE)material.ColorMask);
+		}
+
+		void CD3D11Driver::dropMaterialState()
+		{
+			if (LastMaterial.Stencil.Enable)
+				DepthStencilDesc.reset();
+			if (LastMaterial.Blend.Enable)
+				BlendDesc.RenderTarget[0] = SD3D11_BLEND_DESC().RenderTarget[0];
+			RasterizerDesc.DepthClipEnable = TRUE;
 		}
 
 		void CD3D11Driver::setRenderStates2DMode(bool alpha, bool texture, bool alphaChannel)
@@ -3715,11 +3828,29 @@ namespace irr
 				((material.ColorMask & ECP_ALPHA) ? D3D11_COLOR_WRITE_ENABLE_ALPHA : 0);
 
 			// Polygon offset
-			if (material.PolygonOffsetFactor && queryFeature(EVDF_POLYGON_OFFSET))
+			if (queryFeature(EVDF_POLYGON_OFFSET))
 			{
-				const s32 sign = getPolygonOffsetSign(material);
-				RasterizerDesc.SlopeScaledDepthBias = static_cast<FLOAT>(sign);
-				RasterizerDesc.DepthBias = sign * material.PolygonOffsetFactor;
+				const SPolygonOffset offset = getPolygonOffset(material);
+				RasterizerDesc.SlopeScaledDepthBias = offset.Slope;
+				RasterizerDesc.DepthBias = core::round32(offset.Bias);
+				RasterizerDesc.DepthBiasClamp = offset.Clamp;
+			}
+			RasterizerDesc.DepthClipEnable = !(material.DepthClamp && queryFeature(EVDF_DEPTH_CLAMP));
+
+			if (material.Stencil.Enable && queryFeature(EVDF_STENCIL_STATE))
+			{
+				auto face = [this](const SStencilFace& from) -> D3D11_DEPTH_STENCILOP_DESC
+				{
+					// D3D11_STENCIL_OP lists the E_STENCIL_OP values in the same order, from 1.
+					return { static_cast<D3D11_STENCIL_OP>(from.FailOp + 1), static_cast<D3D11_STENCIL_OP>(from.DepthFailOp + 1),
+						static_cast<D3D11_STENCIL_OP>(from.PassOp + 1),
+						from.Func == ECFN_DISABLED ? D3D11_COMPARISON_ALWAYS : getDepthFunction((E_COMPARISON_FUNC)from.Func) };
+				};
+				DepthStencilDesc.StencilEnable = TRUE;
+				DepthStencilDesc.StencilReadMask = material.Stencil.ReadMask;
+				DepthStencilDesc.StencilWriteMask = material.Stencil.WriteMask;
+				DepthStencilDesc.FrontFace = face(material.Stencil.Front);
+				DepthStencilDesc.BackFace = face(material.Stencil.Back);
 			}
 
 			// Anti Aliasing
@@ -3795,6 +3926,8 @@ namespace irr
 				if (resetAllRenderstates || lastMaterial.TextureLayer[st].TextureWrapV != material.TextureLayer[st].TextureWrapV)
 					SamplerDesc[st].AddressV = getTextureWrapMode(material.TextureLayer[st].TextureWrapV);
 
+				SamplerDesc[st].AddressW = getTextureWrapMode(material.TextureLayer[st].TextureWrapW);
+
 				// Bilinear, trilinear, and anisotropic filter
 				if (material.TextureLayer[st].BilinearFilter)
 				{
@@ -3831,6 +3964,7 @@ namespace irr
 				}
 				// SMaterialLayer::MinLod: the finest mip the sampler may reach.
 				SamplerDesc[st].MinLOD = material.TextureLayer[st].MinLod;
+				SamplerDesc[st].MaxLOD = core::max_(material.TextureLayer[st].MaxLod, material.TextureLayer[st].MinLod);
 
 				const SColorf border(material.TextureLayer[st].BorderColor);
 				SamplerDesc[st].BorderColor[0] = border.r;
@@ -3844,33 +3978,13 @@ namespace irr
 		{
 			if (areas.empty())
 				return;
-			// The first entry goes through the ordinary path (cache, getViewPort()); the full array
-			// then replaces it on the context. setRenderTarget() puts a single viewport back, as on
-			// the other drivers.
-			setViewPort(areas[0]);
-			if (areas.size() < 2 || !queryFeature(EVDF_MULTIPLE_VIEWPORTS))
-				return;
-
-			const core::dimension2du size = getCurrentRenderTargetSize();
-			const core::rect<s32> bounds(0, 0, (s32)size.Width, (s32)size.Height);
-			D3D11_VIEWPORT viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
-			u32 count = 0;
-			for (u32 i = 0; i < areas.size() && count < D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE; ++i)
+			core::array<SViewport> viewports;
+			for (u32 i = 0; i < areas.size(); ++i)
 			{
-				core::rect<s32> vp = areas[i];
-				vp.clipAgainst(bounds);
-				if (vp.getWidth() <= 0 || vp.getHeight() <= 0)
-					continue;
-				D3D11_VIEWPORT& d = viewports[count++];
-				d.TopLeftX = (FLOAT)vp.UpperLeftCorner.X;
-				d.TopLeftY = (FLOAT)vp.UpperLeftCorner.Y;
-				d.Width = (FLOAT)vp.getWidth();
-				d.Height = (FLOAT)vp.getHeight();
-				d.MinDepth = 0.f;
-				d.MaxDepth = 1.f;
+				viewports.push_back(SViewport());
+				viewports[i].Area = areas[i];
 			}
-			if (count)
-				Context->RSSetViewports(count, viewports);
+			applyViewPorts(viewports.const_pointer(), viewports.size());
 		}
 
 		// ---------------- Tiled resources (D3D11.2) ----------------

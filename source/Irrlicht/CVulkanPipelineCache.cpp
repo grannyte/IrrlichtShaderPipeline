@@ -260,15 +260,21 @@ namespace irr
 			viewportState.viewportCount = key.ViewportCount ? key.ViewportCount : 1;
 			viewportState.scissorCount = viewportState.viewportCount;
 
-			const VkDynamicState dynamicStates[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+			VkDynamicState dynamicStates[4] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+			u32 dynamicStateCount = 2;
+			// Only where they are read, since a draw has to set every state its pipeline declares.
+			if (key.StencilTestEnable)
+				dynamicStates[dynamicStateCount++] = VK_DYNAMIC_STATE_STENCIL_REFERENCE;
+			if (key.usesBlendConstants())
+				dynamicStates[dynamicStateCount++] = VK_DYNAMIC_STATE_BLEND_CONSTANTS;
 			VkPipelineDynamicStateCreateInfo dynamicState = {};
 			dynamicState.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
-			dynamicState.dynamicStateCount = 2;
+			dynamicState.dynamicStateCount = dynamicStateCount;
 			dynamicState.pDynamicStates = dynamicStates;
 
 			VkPipelineRasterizationStateCreateInfo rasterization = {};
 			rasterization.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
-			rasterization.depthClampEnable = VK_FALSE;
+			rasterization.depthClampEnable = key.DepthClamp ? VK_TRUE : VK_FALSE;
 			// A stream-output material captures its primitives and rasterizes nothing.
 			rasterization.rasterizerDiscardEnable = key.RasterizerDiscard ? VK_TRUE : VK_FALSE;
 			rasterization.polygonMode = key.PolygonMode;
@@ -277,7 +283,7 @@ namespace irr
 			rasterization.depthBiasEnable = (key.DepthBiasConstant != 0.0f || key.DepthBiasSlope != 0.0f) ?
 				VK_TRUE : VK_FALSE;
 			rasterization.depthBiasConstantFactor = key.DepthBiasConstant;
-			rasterization.depthBiasClamp = 0.0f;
+			rasterization.depthBiasClamp = key.DepthBiasClamp;
 			rasterization.depthBiasSlopeFactor = key.DepthBiasSlope;
 			rasterization.lineWidth = 1.0f;
 
@@ -301,8 +307,6 @@ namespace irr
 			const VkSampleMask sampleMask = key.SampleMask;
 			multisample.pSampleMask = &sampleMask;
 
-			// Depth/stencil. The stencil ops support shadow volumes; front and back faces get the same
-			// ops, since a pipeline needing them already culls one face.
 			VkPipelineDepthStencilStateCreateInfo depthStencil = {};
 			depthStencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
 			depthStencil.depthTestEnable = key.DepthTestEnable ? VK_TRUE : VK_FALSE;
@@ -316,10 +320,11 @@ namespace irr
 			depthStencil.front.compareOp = key.StencilCompareOp;
 			depthStencil.front.compareMask = key.StencilReadMask;
 			depthStencil.front.writeMask = key.StencilWriteMask;
-			// Baked into the pipeline rather than set per draw: VK_DYNAMIC_STATE_STENCIL_REFERENCE is
-			// deliberately not among the dynamic states above.
-			depthStencil.front.reference = 0;
 			depthStencil.back = depthStencil.front;
+			depthStencil.back.failOp = key.StencilBackFailOp;
+			depthStencil.back.passOp = key.StencilBackPassOp;
+			depthStencil.back.depthFailOp = key.StencilBackDepthFailOp;
+			depthStencil.back.compareOp = key.StencilBackCompareOp;
 
 			// Blend - one set of parameters from the material, replicated to every active attachment
 			// unless an IRenderTarget override (TargetOverrideMask) replaces it on that slot, the
@@ -349,15 +354,14 @@ namespace irr
 				blendAttachment.alphaBlendOp = VK_BLEND_OP_ADD;
 				break;
 			case SVulkanPipelineKey::EBlendMode::Custom:
-				// EMT_ONETEXTURE_BLEND: source * sourceFactor + dest * destFactor, factors decoded
-				// from SMaterial::MaterialTypeParam by the caller.
+				// EMT_ONETEXTURE_BLEND, SMaterial::BlendFactor or SMaterial::Blend, decoded by the caller.
 				blendAttachment.blendEnable = VK_TRUE;
 				blendAttachment.srcColorBlendFactor = key.CustomSrcColorFactor;
 				blendAttachment.dstColorBlendFactor = key.CustomDstColorFactor;
 				blendAttachment.colorBlendOp = key.CustomBlendOp;
 				blendAttachment.srcAlphaBlendFactor = key.CustomSrcAlphaFactor;
 				blendAttachment.dstAlphaBlendFactor = key.CustomDstAlphaFactor;
-				blendAttachment.alphaBlendOp = key.CustomBlendOp;
+				blendAttachment.alphaBlendOp = key.CustomAlphaBlendOp;
 				break;
 			case SVulkanPipelineKey::EBlendMode::None:
 			default:

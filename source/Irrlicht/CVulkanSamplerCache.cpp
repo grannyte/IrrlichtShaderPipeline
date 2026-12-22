@@ -59,15 +59,20 @@ namespace irr
 				core::min_(layer.AnisotropicFilter, anisotropyLimit);
 			key.TextureWrapU = layer.TextureWrapU;
 			key.TextureWrapV = layer.TextureWrapV;
+			key.TextureWrapW = layer.TextureWrapW;
 			key.LODBias = layer.LODBias;
 			key.UseMipMaps = useMipMaps;
 			// The reduction mode only when the device offers it; a layer asking without it samples
 			// the ordinary average (warned by the driver's queryFeature() contract, not here).
 			key.MinMaxFilter = (context.HasSamplerFilterMinmax && !layer.CompareFunc) ? layer.MinMaxFilter : (u8)ETMINF_AVERAGE;
 			key.CompareFunc = layer.CompareFunc;
-			if (layer.TextureWrapU == ETC_CLAMP_TO_BORDER || layer.TextureWrapV == ETC_CLAMP_TO_BORDER)
+			if (layer.TextureWrapU == ETC_CLAMP_TO_BORDER || layer.TextureWrapV == ETC_CLAMP_TO_BORDER ||
+				layer.TextureWrapW == ETC_CLAMP_TO_BORDER)
 				key.BorderColor = layer.BorderColor.color;
 			key.MinLodEighths = static_cast<u16>(core::clamp(layer.MinLod * 8.f, 0.f, 8.f * 15.f));
+			// No texture has a level past 15.
+			if (layer.MaxLod < 16.f)
+				key.MaxLodEighths = core::max_(static_cast<u16>(core::max_(layer.MaxLod * 8.f, 0.f)), key.MinLodEighths);
 
 			auto cached = Cache.find(key);
 			if (cached != Cache.end())
@@ -103,7 +108,7 @@ namespace irr
 				VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
 			info.addressModeU = getVulkanAddressMode(context, key.TextureWrapU);
 			info.addressModeV = getVulkanAddressMode(context, key.TextureWrapV);
-			info.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+			info.addressModeW = getVulkanAddressMode(context, key.TextureWrapW);
 			info.compareEnable = key.CompareFunc ? VK_TRUE : VK_FALSE;
 			info.compareOp = key.CompareFunc ? getVulkanCompareOp(key.CompareFunc) : VK_COMPARE_OP_ALWAYS;
 
@@ -135,7 +140,8 @@ namespace irr
 			// finer mips are not resident yet). Meaningless with mip maps off.
 			info.minLod = key.UseMipMaps ? static_cast<f32>(key.MinLodEighths) * 0.125f : 0.0f;
 			// Mip maps off means mip 0 only, whatever LOD the hardware computes.
-			info.maxLod = key.UseMipMaps ? VK_LOD_CLAMP_NONE : 0.0f;
+			info.maxLod = !key.UseMipMaps ? 0.0f : (key.MaxLodEighths == SVulkanSamplerKey::NoMaxLod ?
+				VK_LOD_CLAMP_NONE : static_cast<f32>(key.MaxLodEighths) * 0.125f);
 
 			// SMaterialLayer::MinMaxFilter: min/max reduction over the footprint (1.2 core structure,
 			// the EXT alias has the same layout). Only keyed when the device offers it.

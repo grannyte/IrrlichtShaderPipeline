@@ -90,7 +90,16 @@ namespace video
 		EMF_CONSERVATIVE_RASTER = 0x200000,
 
 		//! Flag for blend factor
-		EMF_BLEND_FACTOR = 0x400000
+		EMF_BLEND_FACTOR = 0x400000,
+
+		//! Stencil test and writes (SMaterial::Stencil). Default: false
+		EMF_STENCIL = 0x800000,
+
+		//! Blending by SMaterial::Blend instead of the material type. Default: false
+		EMF_BLEND_STATE = 0x1000000,
+
+		//! Clamp the depth instead of clipping at the near and far plane (SMaterial::DepthClamp). Default: false
+		EMF_DEPTH_CLAMP = 0x2000000
 	};
 
 } // end namespace video
