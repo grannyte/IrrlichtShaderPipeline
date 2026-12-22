@@ -25,6 +25,23 @@ namespace irr
 				if (!height)
 					height = 1;
 			}
+
+			//! The bits of a 32 bit float depth as 24 bit UNORM.
+			u32 depthToUnorm24(u32 bits)
+			{
+				f32 depth;
+				memcpy(&depth, &bits, sizeof(depth));
+				return static_cast<u32>(core::clamp(static_cast<f64>(depth), 0.0, 1.0) * 0xFFFFFF + 0.5);
+			}
+
+			//! The way back; the top byte is ignored.
+			u32 depthFromUnorm24(u32 texel)
+			{
+				const f32 depth = static_cast<f32>(static_cast<f64>(texel & 0xFFFFFFu) / 0xFFFFFF);
+				u32 bits;
+				memcpy(&bits, &depth, sizeof(bits));
+				return bits;
+			}
 		}
 
 		VkFormat CVulkanTexture::getVulkanFormat(ECOLOR_FORMAT format)
@@ -203,6 +220,14 @@ namespace irr
 			Format = getVulkanFormat(ColorFormat);
 			if (Format == VK_FORMAT_UNDEFINED)
 				return;
+			// AMD has no 24 bit depth. lock() still hands out D24S8 texels.
+			if (Format == VK_FORMAT_D24_UNORM_S8_UINT)
+			{
+				VkFormatProperties properties = {};
+				vk::GetPhysicalDeviceFormatProperties(Context.PhysicalDevice, Format, &properties);
+				if (!(properties.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT))
+					Format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+			}
 			// D3D11 keeps what the GPU writes R8G8B8A8 and plain textures B8G8R8A8; lock() bytes and
 			// shader channels follow. Few devices can store to B8G8R8A8 either.
 			if ((renderTarget || storage) && ColorFormat == ECF_A8R8G8B8)
@@ -1326,7 +1351,7 @@ namespace irr
 			region.imageExtent.width = Lock.Width;
 			region.imageExtent.height = Lock.Height;
 			region.imageExtent.depth = Lock.Depth;
-			if (Format == VK_FORMAT_D24_UNORM_S8_UINT)
+			if (ColorFormat == ECF_D24S8)
 			{
 				Lock.Regions[1] = region;
 				Lock.Regions[1].imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
@@ -1380,8 +1405,10 @@ namespace irr
 				{
 					u32* texels = reinterpret_cast<u32*>(Staging.Mapped);
 					const u8* stencil = Staging.Mapped + Lock.ColorBytes;
+					const bool floatDepth = Format == VK_FORMAT_D32_SFLOAT_S8_UINT;
 					for (u32 i = 0; i < Lock.Width * Lock.Height; ++i)
-						texels[i] = (texels[i] & 0xFFFFFFu) | (static_cast<u32>(stencil[i]) << 24);
+						texels[i] = (floatDepth ? depthToUnorm24(texels[i]) : texels[i] & 0xFFFFFFu) |
+							(static_cast<u32>(stencil[i]) << 24);
 				}
 			}
 
@@ -1399,10 +1426,15 @@ namespace irr
 			{
 				if (Lock.RegionCount == 2)
 				{
-					const u32* texels = reinterpret_cast<const u32*>(Staging.Mapped);
+					u32* texels = reinterpret_cast<u32*>(Staging.Mapped);
 					u8* stencil = Staging.Mapped + Lock.ColorBytes;
+					const bool floatDepth = Format == VK_FORMAT_D32_SFLOAT_S8_UINT;
 					for (u32 i = 0; i < Lock.Width * Lock.Height; ++i)
+					{
 						stencil[i] = static_cast<u8>(texels[i] >> 24);
+						if (floatDepth)
+							texels[i] = depthFromUnorm24(texels[i]);
+					}
 				}
 
 				VkCommandBuffer commandBuffer = Upload.beginOrdered();

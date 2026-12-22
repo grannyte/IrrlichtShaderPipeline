@@ -93,6 +93,10 @@ Environment variables:
 - `IRR_D3D12_NO_BREAK=1` (read by the D3D12 driver in Debug builds) stops the debug layer from
   breaking into the debugger on an error, so the message reaches the log and the run continues.
 
+A Hyper-V guest with a shared GPU has the host's Vulkan driver in
+`C:\Windows\System32\HostDriverStore\FileRepository`, but nothing registers it. Set `VK_DRIVER_FILES` to
+the driver's `.json` there (`amd-vulkan64.json` for AMD).
+
 On a machine without a Vulkan-capable GPU driver, Mesa's lavapipe software implementation
 works: extract a `mesa3d-*-release-msvc` build and set `VK_DRIVER_FILES` to its
 `x64\lvp_icd.x86_64.json` before running. Do not start the window minimised: a 0x0 surface

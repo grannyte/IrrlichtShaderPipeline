@@ -386,6 +386,21 @@ static void checkDefaultTarget(const SIrrlichtCreationParameters& base)
 		}
 		else
 			check(driver->getDriverType() != video::EDT_VULKAN, "lock() of a D24S8 texture");
+		if (driver->getDriverType() == video::EDT_VULKAN)
+		{
+			const u32 written[4] = { 0x00000000, 0xff000001, 0x5a800000, 0x01ffffff };
+			if (u32* target = static_cast<u32*>(depth->lock(video::ETLM_WRITE_ONLY)))
+			{
+				for (u32 i = 0; i < depth->getPitch() / 4 * 32; ++i)
+					target[i] = written[i % 4];
+				depth->unlock();
+			}
+			const u32* back = static_cast<const u32*>(depth->lock(video::ETLM_READ_ONLY));
+			check(back && !memcmp(back + 16 * depth->getPitch() / 4, written, sizeof(written)),
+				"a D24S8 texture reads back what lock() wrote");
+			if (back)
+				depth->unlock();
+		}
 	}
 
 	// The same texture rewritten many times inside one scene: each draw sees its own version.

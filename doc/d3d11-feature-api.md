@@ -3,7 +3,7 @@
 Companion to `d3d11-feature-plan.md`: that document says what each feature needs per driver, this
 one says what the application calls. Everything below is implemented on the D3D11, D3D12 and
 Vulkan drivers as of 2026-09-05 and exercised by `tests/vulkanParity`; the plan's section 0.1
-lists what each check verifies and what the VM could not run (Vulkan sparse images on lavapipe).
+lists what each check verifies and what lavapipe cannot run (sparse images, checked on AMD instead).
 Where an implementation limits what the declaration promises, the limit is stated next to it.
 
 ## Conventions, so the additions look like the engine

@@ -62,7 +62,8 @@ Three D3D11-side observations came out of the same test and are left as they are
 Every section below except 9.2/9.3 (the deferred-context splice and the parallel frame) is now
 implemented on the three drivers, behind the interface of `d3d11-feature-api.md`, each entry
 point guarded by its `queryFeature()` value. `tests/vulkanParity` checks them on D3D11, D3D12 and
-Vulkan (lavapipe); the table says what the check renders and where the VM stops short.
+Vulkan (lavapipe, and the AMD driver since 2026-12-22); the table says what the check renders and
+where a driver stops short. All of them pass on Vulkan (AMD).
 
 | Feature | Check | D3D11 (AMD) | D3D12 (AMD) | Vulkan (lavapipe) |
 |---|---|---|---|---|
@@ -77,7 +78,7 @@ Vulkan (lavapipe); the table says what the check renders and where the VM stops 
 | Multiple viewports (6) | GS routes a quad to viewport 1 | yes | yes | yes |
 | Min/max filter, MinLod (6) | checkerboard min/max, mip clamp | yes | yes | yes |
 | sRGB / scRGB swapchain (7) | second device: clear 128 reads back 188; scRGB obtained or fallen back | yes / obtained | yes / obtained | yes / falls back |
-| Tiled resources (8) | 2x2-tile texture: mapped tile shows its upload, unmapped reads zero, remap + unmap | yes, tier 2 | yes, tier 3 | not run on a driver with sparse images: this lavapipe build reports none. Checked over an emulation of them |
+| Tiled resources (8) | 2x2-tile texture: mapped tile shows its upload, unmapped reads zero, remap + unmap | yes, tier 2 | yes, tier 3 | yes on AMD; this lavapipe build reports no sparse images |
 | Native deferred context (9.1) | worker-thread recording into a user RTT and the default target | spliced | yes | yes |
 
 Two things learned on the way that the code now accounts for: the AMD D3D11 driver drops every
