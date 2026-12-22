@@ -70,6 +70,9 @@ namespace irr
 				return ImmediateDriver->addVertexDescriptor(pName);
 			}
 
+			virtual void setAnisotropyLimit(u8 limit) override { ImmediateDriver->setAnisotropyLimit(limit); }
+			virtual u8 getAnisotropyLimit() const override { return ImmediateDriver->getAnisotropyLimit(); }
+
 			// Same table as getRendererFor() below -- this object's own count is always 0.
 			virtual u32 getMaterialRendererCount() const override
 			{

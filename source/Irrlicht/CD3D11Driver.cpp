@@ -170,6 +170,10 @@ namespace irr
 			if (DefaultDepthBuffer)
 				DefaultDepthBuffer->drop();
 
+			for (u32 i = 0; i < DepthBuffers.size(); ++i)
+				DepthBuffers[i]->drop();
+			DepthBuffers.clear();
+
 			if (DefaultBackBuffer)
 				DefaultBackBuffer->Release();
 
@@ -4363,54 +4367,37 @@ namespace irr
 			const CD3D11Texture* target = static_cast<const CD3D11Texture*>(tex);
 			const u32 sampleCount = target->SampleCount ? target->SampleCount : 1;
 			const u32 sampleQuality = target->SampleQuality;
-			CD3D11Texture* depth = 0;
-			core::dimension2du destSize(0x7fffffff, 0x7fffffff);
+			// The pool owns each buffer's creation reference; callers borrow it.
 			for (u32 i = 0; i < DepthBuffers.size(); ++i)
 			{
 				const u32 depthSamples = DepthBuffers[i]->SampleCount ? DepthBuffers[i]->SampleCount : 1;
 				if (tex->getSize() == DepthBuffers[i]->Size && depthSamples == sampleCount)
-				{
-					DepthBuffers[i]->grab();
-					depth = DepthBuffers[i];
-					destSize = DepthBuffers[i]->Size;
-				}
+					return DepthBuffers[i];
 			}
 
-			// Create a depth buffer for this texture
+			CD3D11Texture* depth = createDepthStencilView(optSize, getColorFormatFromD3DFormat(DepthStencilFormat),
+				sampleCount, sampleQuality);
+
 			if (!depth)
 			{
-				// create depth buffer
-				depth = createDepthStencilView(optSize, getColorFormatFromD3DFormat(DepthStencilFormat),
-					sampleCount, sampleQuality);
-
-				// A depth texture whose view failed would be bound as a null DSV and crash the next
-				// clear; render without depth instead, as the D3D12 driver does when its pool fails.
-				if (depth && !depth->dsView)
-				{
-					os::Printer::log("CD3D11Driver: the pooled depth buffer has no depth stencil view, "
-						"rendering this target without depth", ELL_WARNING);
-					depth->drop();
-					depth = 0;
-					return 0;
-				}
-
-				if (depth)
-				{
-					depth->Size.set(optSize.Width, optSize.Height);
-					DepthBuffers.push_back(depth);
-				}
-				else
-				{
-					char buffer[128];
-					sprintf(buffer, "Could not create DepthBuffer of %ix%i", optSize.Width, optSize.Height);
-					os::Printer::log(buffer, ELL_ERROR);
-
-					depth->drop();
-					return 0;
-				}
+				char buffer[128];
+				sprintf(buffer, "Could not create DepthBuffer of %ix%i", optSize.Width, optSize.Height);
+				os::Printer::log(buffer, ELL_ERROR);
+				return 0;
 			}
-			else
-				depth->grab();
+
+			// A depth texture whose view failed would be bound as a null DSV and crash the next
+			// clear; render without depth instead, as the D3D12 driver does when its pool fails.
+			if (!depth->dsView)
+			{
+				os::Printer::log("CD3D11Driver: the pooled depth buffer has no depth stencil view, "
+					"rendering this target without depth", ELL_WARNING);
+				depth->drop();
+				return 0;
+			}
+
+			depth->Size.set(optSize.Width, optSize.Height);
+			DepthBuffers.push_back(depth);
 			return depth;
 		}
 

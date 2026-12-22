@@ -198,7 +198,7 @@ namespace irr
 					if (size != 0)
 					{
 						shader->RealocateBufferPointers();
-						Context->VSSetConstantBuffers(0, size, &shader->buffs[0]);
+						Context->VSSetConstantBuffers(0, (UINT)shader->buffs.size(), &shader->buffs[0]);
 					}
 				}
 				else
@@ -260,7 +260,7 @@ namespace irr
 					if (size != 0)
 					{
 						shader->RealocateBufferPointers();
-						Context->PSSetConstantBuffers(0, size, &shader->buffs[0]);
+						Context->PSSetConstantBuffers(0, (UINT)shader->buffs.size(), &shader->buffs[0]);
 					}
 				}
 				else {
@@ -324,7 +324,7 @@ namespace irr
 					{
 						shader->RealocateBufferPointers();
 
-						Context->GSSetConstantBuffers(0, size, &shader->buffs[0]);
+						Context->GSSetConstantBuffers(0, (UINT)shader->buffs.size(), &shader->buffs[0]);
 					}
 				}
 				else
@@ -378,7 +378,7 @@ namespace irr
 					if (size != 0)
 					{
 						shader->RealocateBufferPointers();
-						Context->HSSetConstantBuffers(0, size, &shader->buffs[0]);
+						Context->HSSetConstantBuffers(0, (UINT)shader->buffs.size(), &shader->buffs[0]);
 					}
 				}
 				else
@@ -428,7 +428,7 @@ namespace irr
 					if (size != 0)
 					{
 						shader->RealocateBufferPointers();
-						Context->DSSetConstantBuffers(0, size, &shader->buffs[0]);
+						Context->DSSetConstantBuffers(0, (UINT)shader->buffs.size(), &shader->buffs[0]);
 					}
 				}
 				else
@@ -479,7 +479,7 @@ namespace irr
 					{
 						shader->RealocateBufferPointers();
 
-						Context->CSSetConstantBuffers(0, size, &shader->buffs[0]);
+						Context->CSSetConstantBuffers(0, (UINT)shader->buffs.size(), &shader->buffs[0]);
 					}
 				}
 				else
@@ -663,11 +663,28 @@ namespace irr
 			texturesChanged = 0;
 			samplersChanged = 0;
 
+			const UINT anisotropyLimit = Driver->getAnisotropyLimit();
+
 			for (u32 i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
 			{
-				if (SamplerDesc[i] != samplerDesc[i])
+				const SD3D11_SAMPLER_DESC* wanted = &samplerDesc[i];
+				SD3D11_SAMPLER_DESC limited;
+				if (wanted->MaxAnisotropy > anisotropyLimit && D3D11_DECODE_IS_ANISOTROPIC_FILTER(wanted->Filter))
 				{
-					SamplerDesc[i] = samplerDesc[i];
+					limited = *wanted;
+					limited.MaxAnisotropy = anisotropyLimit;
+					// Clearing the bit leaves min/mag/mip linear and keeps the reduction type.
+					if (anisotropyLimit <= 1)
+					{
+						limited.Filter = static_cast<D3D11_FILTER>(limited.Filter & ~D3D11_ANISOTROPIC_FILTERING_BIT);
+						limited.MaxAnisotropy = 0;
+					}
+					wanted = &limited;
+				}
+
+				if (SamplerDesc[i] != *wanted)
+				{
+					SamplerDesc[i] = *wanted;
 
 					SamplerStates[i] = getSamplerState(i);
 

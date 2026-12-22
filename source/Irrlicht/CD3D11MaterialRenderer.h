@@ -186,18 +186,15 @@ namespace irr
 			}
 			void RealocateBufferPointers()
 			{
-				u32 BuffCnt = bufferArray.size();
+				// one slot per register up to the highest one used
+				u32 BuffCnt = 0;
 
 				for (int i = 0; i < bufferArray.size(); ++i)
 				{
-					BuffCnt = std::max<u32>(bufferArray[i]->bindPoint, BuffCnt + 1);
+					BuffCnt = std::max<u32>(bufferArray[i]->bindPoint + 1, BuffCnt);
 				}
 
-				buffs.resize(BuffCnt);
-				for (int i = 0; i < buffs.size(); ++i)
-				{
-					buffs[i] = 0;
-				}
+				buffs.assign(BuffCnt, 0);
 
 				for (int i = 0; i < bufferArray.size(); ++i)
 				{

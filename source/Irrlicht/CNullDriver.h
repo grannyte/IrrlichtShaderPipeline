@@ -23,6 +23,7 @@
 #include "SExposedVideoData.h"
 #include "CNullDriverCommon.h"
 #include "CCommandBufferDriver.h"
+#include <atomic>
 #include <shared_mutex>
 #include <concrt.h>
 
@@ -362,6 +363,10 @@ namespace irr
 
 			//! Returns if a texture creation flag is enabled or disabled.
 			virtual bool getTextureCreationFlag(E_TEXTURE_CREATION_FLAG flag) const _IRR_OVERRIDE_;
+
+			//! Limits the anisotropic filtering of every material layer.
+			virtual void setAnisotropyLimit(u8 limit) _IRR_OVERRIDE_;
+			virtual u8 getAnisotropyLimit() const _IRR_OVERRIDE_ { return AnisotropyLimit; }
 
 			//! Creates a software image from a file.
 			virtual IImage* createImageFromFile(const io::path& filename) _IRR_OVERRIDE_;
@@ -962,6 +967,9 @@ namespace irr
 
 			//! setPerTargetBlend(); off, so an MRT set blends like the material unless asked otherwise.
 			bool PerTargetBlend = false;
+
+			//! Atomic: deferred contexts read it while recording.
+			std::atomic<u8> AnisotropyLimit{ 16 };
 		};
 
 	} // end namespace video

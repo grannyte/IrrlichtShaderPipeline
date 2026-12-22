@@ -135,6 +135,9 @@ namespace irr
 			virtual void removeTexture(ITexture* texture) _IRR_OVERRIDE_ { ImmediateDriver->removeTexture(texture); }
 			virtual void removeAllTextures() _IRR_OVERRIDE_ { ImmediateDriver->removeAllTextures(); }
 
+			virtual void setAnisotropyLimit(u8 limit) _IRR_OVERRIDE_ { ImmediateDriver->setAnisotropyLimit(limit); }
+			virtual u8 getAnisotropyLimit() const _IRR_OVERRIDE_ { return ImmediateDriver->getAnisotropyLimit(); }
+
 			// --- Material renderer registry: delegated to the immediate driver, same reason ---
 			//! Not a copy: a material registered on the immediate driver AFTER this context was
 			//! constructed (e.g. a user shader via addHighLevelShaderMaterial()) must still be

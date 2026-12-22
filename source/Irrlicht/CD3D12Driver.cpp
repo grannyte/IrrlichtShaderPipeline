@@ -2949,7 +2949,7 @@ namespace irr
 		//! hardware, same semantics as D3DTEXF_NONE on D3D8/D3D9 (D3D11 doesn't read it either,
 		//! same debt this driver had before this change).
 		static D3D12_SAMPLER_DESC buildD3D12SamplerDesc(const SMaterialLayer& layer, D3D12_TEXTURE_ADDRESS_MODE wrapU,
-			D3D12_TEXTURE_ADDRESS_MODE wrapV, bool useMipMaps, UINT64& outKey)
+			D3D12_TEXTURE_ADDRESS_MODE wrapV, bool useMipMaps, u8 anisotropyLimit, UINT64& outKey)
 		{
 			D3D12_SAMPLER_DESC desc = {};
 			desc.AddressU = wrapU;
@@ -2968,7 +2968,7 @@ namespace irr
 				desc.Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
 				desc.MaxAnisotropy = 1;
 			}
-			else if (layer.TrilinearFilter)
+			else if (layer.TrilinearFilter || (layer.AnisotropicFilter > 1 && anisotropyLimit <= 1))
 			{
 				desc.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
 				desc.MaxAnisotropy = 1;
@@ -2976,7 +2976,7 @@ namespace irr
 			else if (layer.AnisotropicFilter)
 			{
 				desc.Filter = D3D12_FILTER_ANISOTROPIC;
-				desc.MaxAnisotropy = layer.AnisotropicFilter;
+				desc.MaxAnisotropy = core::min_(layer.AnisotropicFilter, anisotropyLimit);
 			}
 			else
 			{
@@ -3015,10 +3015,11 @@ namespace irr
 		{
 			std::array<D3D12_SAMPLER_DESC, MaxUserShaderTextureSlots> descs;
 			std::array<UINT64, MaxUserShaderTextureSlots> keys;
+			const u8 anisotropyLimit = getAnisotropyLimit();
 			for (UINT i = 0; i < MaxUserShaderTextureSlots; ++i)
 			{
 				descs[i] = buildD3D12SamplerDesc(layers[i],
-					getD3D12TextureWrapMode(layers[i].TextureWrapU), getD3D12TextureWrapMode(layers[i].TextureWrapV), useMipMaps, keys[i]);
+					getD3D12TextureWrapMode(layers[i].TextureWrapU), getD3D12TextureWrapMode(layers[i].TextureWrapV), useMipMaps, anisotropyLimit, keys[i]);
 			}
 
 			D3D12_GPU_DESCRIPTOR_HANDLE nullHandle = {};

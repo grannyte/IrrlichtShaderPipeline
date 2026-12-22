@@ -1847,6 +1847,11 @@ namespace irr
 			//! Upload the texels of one mapped region: regionTileCount * tileSizeInBytes bytes,
 			//! tile after tile in the region's row-major order, each tile tightly packed.
 			virtual bool updateTiles(ITexture* texture, const STileRegion& region, const void* data) { return false; }
+
+			//! Upper limit on SMaterialLayer::AnisotropicFilter for every draw; 1 = trilinear instead.
+			/** Applies from the next draw, deferred contexts included. Never raises a layer's own level. */
+			virtual void setAnisotropyLimit(u8 limit) {}
+			virtual u8 getAnisotropyLimit() const { return 16; }
 		};
 
 	} // end namespace video

@@ -1557,6 +1557,12 @@ namespace irr
 			return (TextureCreationFlags & flag) != 0;
 		}
 
+		//! Limits the anisotropic filtering of every material layer.
+		void CNullDriver::setAnisotropyLimit(u8 limit)
+		{
+			AnisotropyLimit = core::clamp<u8>(limit, 1, 16);
+		}
+
 		//! Creates a software image from a file.
 		IImage* CNullDriver::createImageFromFile(const io::path& filename)
 		{
