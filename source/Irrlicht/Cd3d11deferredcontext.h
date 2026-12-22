@@ -87,6 +87,8 @@ namespace irr
 			virtual bool getDisplayColorInfo(SDisplayColorInfo& out) const override { return ImmediateDriver->getDisplayColorInfo(out); }
 			virtual bool setVsync(bool enabled) override { return false; }
 			virtual bool getVsync() const override { return ImmediateDriver->getVsync(); }
+			virtual bool setMaxFrameLatency(u32 frames) override { return false; }
+			virtual void waitForNextFrame() override {}
 
 			//! Refused: readbacks are fetched on the immediate driver, the recording has to be executed first.
 			virtual bool tryReadTexture(ITexture* texture, u32 slot, void* dst, u32 bytes, bool wait = false) override;

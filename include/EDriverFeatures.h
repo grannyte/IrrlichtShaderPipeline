@@ -231,6 +231,9 @@ namespace video
 		//! updateTextureRegion(), copyTextureRegion(), beginTextureReadback() and tryReadTexture().
 		EVDF_TEXTURE_REGIONS,
 
+		//! setMaxFrameLatency() and waitForNextFrame().
+		EVDF_FRAME_LATENCY,
+
 		//! Only used for counting the elements of this enum
 		EVDF_COUNT
 	};

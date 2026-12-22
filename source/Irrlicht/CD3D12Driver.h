@@ -25,6 +25,7 @@
 #include "CNullDriver.h"
 #include "SIrrCreationParameters.h"
 #include "CDisplayHDRInfo.h"
+#include "CDXGIFrameLatency.h"
 #include "IMaterialRendererServices.h"
 #include "IMaterialRenderer.h"
 #include "IShaderConstantSetCallBack.h"
@@ -297,6 +298,8 @@ namespace irr
 			virtual E_SWAPCHAIN_COLOR_SPACE getSwapchainColorSpace() const _IRR_OVERRIDE_ { return SwapchainColorSpace; }
 			virtual bool setVsync(bool enabled) _IRR_OVERRIDE_ { Params.Vsync = enabled; return true; }
 			virtual bool getVsync() const _IRR_OVERRIDE_ { return Params.Vsync; }
+			virtual bool setMaxFrameLatency(u32 frames) _IRR_OVERRIDE_;
+			virtual void waitForNextFrame() _IRR_OVERRIDE_ { FrameLatency.wait(); }
 			virtual bool getDisplayColorInfo(SDisplayColorInfo& out) const _IRR_OVERRIDE_;
 
 			// --- IVideoDriver: vertex/index buffers ---
@@ -1134,13 +1137,13 @@ namespace irr
 
 		private:
 			bool createDeviceAndQueue();
-			bool createSwapChain(HWND hwnd, uint32_t width, uint32_t height);
+			bool createSwapChain(HWND hwnd, const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space);
 			bool createDescriptorHeaps();
 			void updateRenderTargetViews();
 			/** @brief Waits for the GPU, resizes the swap chain and rebuilds back-buffer RTVs and depth.
 			 *  @param size New client size; never called with a scene open.
 			 *  @param space Colour space to change to, or SwapchainColorSpace. */
-			void applyResize(const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space);
+			void applyResize(const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space, s32 newFrameLatency = -1);
 			bool createDepthStencilBuffer(UINT width, UINT height);
 			//! Depth/stencil buffer dedicated to a render-target-texture, cached by size (same pooling
 			//! strategy -- "one buffer per distinct size, reused across calls" -- as
@@ -1914,6 +1917,10 @@ namespace irr
 			//! Same for setSwapchainColorSpace().
 			bool ColorSpacePending = false;
 			E_SWAPCHAIN_COLOR_SPACE PendingColorSpace = ESCS_SRGB_NONLINEAR;
+			CDXGIFrameLatency FrameLatency;
+			s32 PendingFrameLatency = -1;
+			//! Creation flags; ResizeBuffers() must repeat them.
+			UINT getSwapChainFlags() const { return (TearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0) | FrameLatency.getSwapchainFlags(); }
 			//! Back-buffer RTVs live in these slots for the driver's lifetime; a resize rewrites them.
 			bool BackBufferRTVsAllocated = false;
 

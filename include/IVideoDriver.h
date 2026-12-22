@@ -1952,6 +1952,21 @@ namespace irr
 			\param wait Wait for the GPU instead of returning false while the copy is in flight.
 			\return True when `dst` was filled. Otherwise it is untouched. */
 			virtual bool tryReadTexture(ITexture* texture, u32 slot, void* dst, u32 bytes, bool wait = false) { return false; }
+
+			//! Limits the frames that wait for the GPU and the display while the next one is made. EVDF_FRAME_LATENCY.
+			/** Fewer frames shorten the time from input to picture, more of them even out the frame rate. Vsync and
+			tearing work as before. On Vulkan it counts the frames the GPU has not finished, not those that wait for
+			the display, and there are never more than two.
+			On D3D this makes a new swapchain, between two scenes or in endScene(): nobody else may hold a reference to
+			the one of getExposedVideoData().
+			\param frames 1 to 16, or 0 to leave it to the driver as in the beginning.
+			\return false when refused. Inside a scene, true only means that the change is queued. */
+			virtual bool setMaxFrameLatency(u32 frames) { return false; }
+
+			//! Waits until the next frame may begin under the limit of setMaxFrameLatency().
+			/** Call it before reading the input of the frame. beginScene() does it when it was not called; further
+			calls for the same frame return at once, as they do without a limit. */
+			virtual void waitForNextFrame() {}
 		};
 
 	} // end namespace video

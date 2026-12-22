@@ -502,7 +502,7 @@ static void transferChecks(video::E_DRIVER_TYPE type, bool multithreaded)
 	params.Bits = 32;
 	params.Vsync = false;
 	params.DriverMultithreaded = multithreaded;
-	params.LoggingLevel = ELL_NONE; // the refusals log
+	params.LoggingLevel = ELL_WARNING;
 	IrrlichtDevice* device = createDeviceEx(params);
 	check(device != 0, multithreaded ? "device, multithreaded" : "device");
 	if (!device)
@@ -593,7 +593,9 @@ static void transferChecks(video::E_DRIVER_TYPE type, bool multithreaded)
 		transferAtlas(test);
 		if (test.Control)
 			test.Control->beginRecording();
+		device->getLogger()->setLogLevel(ELL_NONE); // every refusal logs
 		transferRefusals(test, textures, named("BC1 with mips"), volume);
+		device->getLogger()->setLogLevel(ELL_WARNING);
 		if (test.Control)
 			d->executeDeferredContext(test.Control);
 	};

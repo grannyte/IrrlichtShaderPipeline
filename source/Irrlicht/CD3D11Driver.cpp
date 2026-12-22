@@ -555,8 +555,6 @@ namespace irr
 			BOOL allowTearing = FALSE;
 			TearingSupported = DXGIFactory && SUCCEEDED(DXGIFactory->CheckFeatureSupport(
 				DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allowTearing, sizeof(allowTearing))) && allowTearing;
-			if (TearingSupported)
-				present.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
 
 			// The largest supported count not above the one asked for, colour and depth alike.
 			EvaluateBestDepthFormat();
@@ -568,23 +566,9 @@ namespace irr
 					BackBufferSamples = samples;
 			}
 
-			// Create swap chain
-			hr = DXGIFactory->CreateSwapChain(DXGIDevice, &present, &SwapChain);
-			if (FAILED(hr))
-			{
-				// Try a second time, may fail the first time due to back buffer count
-				hr = DXGIFactory->CreateSwapChain(DXGIDevice, &present, &SwapChain);
-				if (FAILED(hr))
-				{
-					logFormatError(hr, "Could not create swap chain");
-
-					return false;
-				}
-			}
 			DXGIDevice->Release();
-			SwapChainFlags = present.Flags;
-			// The device owns window modes; DXGI's own Alt+Enter would fight it (same as D3D12).
-			DXGIFactory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+			if (!createSwapChain())
+				return false;
 
 			resizeBackBuffers(core::dimension2d<u32>(present.BufferDesc.Width, present.BufferDesc.Height), Params.ColorSpace);
 
@@ -594,7 +578,6 @@ namespace irr
 
 			// set exposed data
 			ExposedData.D3D11.D3DDev11 = Device;
-			ExposedData.D3D11.SwapChain = SwapChain;
 			ExposedData.D3D11.HWnd = hwnd;
 
 			// creating depth buffer
@@ -1187,6 +1170,7 @@ namespace irr
 		bool CD3D11Driver::beginScene(bool backBuffer, bool zBuffer, SColor color,
 			const SExposedVideoData& videoData, core::rect<s32>* sourceRect)
 		{
+			waitForNextFrame();
 			CNullDriver::beginScene(backBuffer, zBuffer, color, videoData, sourceRect);
 
 			ensureGpuDisjointQueries();
@@ -1330,6 +1314,8 @@ namespace irr
 			// polls updateAllOcclusionQueries(false)/updateAllGpuTimers(false)
 			CNullDriver::endScene();
 
+			if (!SwapChain)
+				return false;
 			HRESULT hr = S_OK;
 
 			if (MultisampledBackBuffer)
@@ -1345,6 +1331,7 @@ namespace irr
 			const u64 presentStart = profile::on() ? profile::nowNs() : 0;
 			hr = SwapChain->Present(Params.Vsync ? 1 : 0,
 				(TearingSupported && !Params.Vsync) ? DXGI_PRESENT_ALLOW_TEARING : 0);
+			FrameLatency.presented();
 			SceneOpen = false;
 			if (presentStart)
 			{
@@ -1379,6 +1366,8 @@ namespace irr
 				ColorSpacePending = false;
 				setSwapchainColorSpace(PendingColorSpace);
 			}
+			if (PendingFrameLatency >= 0)
+				setMaxFrameLatency(PendingFrameLatency);
 			return true;
 		}
 
@@ -1486,6 +1475,7 @@ namespace irr
 			case EVDF_PREDICATION:
 				return true;
 			case EVDF_TIMER_QUERY:
+			case EVDF_FRAME_LATENCY:
 				return SwapChain != NULL; // a deferred context has no scene to time
 			case EVDF_TILED_RESOURCES:
 				return Device2 != NULL && FeatureOptions2.TiledResourcesTier != D3D11_TILED_RESOURCES_NOT_SUPPORTED;
@@ -5405,10 +5395,48 @@ namespace irr
 			return DeptStencil;
 		}
 
+		bool CD3D11Driver::createSwapChain()
+		{
+			present.Flags = (TearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0) | FrameLatency.getSwapchainFlags();
+			HRESULT hr = DXGIFactory->CreateSwapChain(Device, &present, &SwapChain);
+			// Try a second time, may fail the first time due to back buffer count
+			if (FAILED(hr))
+				hr = DXGIFactory->CreateSwapChain(Device, &present, &SwapChain);
+			if (FAILED(hr))
+			{
+				logFormatError(hr, "Could not create swap chain");
+				return false;
+			}
+			// The device owns window modes; DXGI's own Alt+Enter would fight it (same as D3D12).
+			DXGIFactory->MakeWindowAssociation(present.OutputWindow, DXGI_MWA_NO_ALT_ENTER);
+			ExposedData.D3D11.SwapChain = SwapChain;
+			FrameLatency.open(SwapChain);
+			return true;
+		}
+
+		bool CD3D11Driver::setMaxFrameLatency(u32 frames)
+		{
+			if (!Device || !SwapChain || frames > CDXGIFrameLatency::MaxFrames)
+				return false;
+			PendingFrameLatency = -1;
+			if (frames == FrameLatency.getFrames())
+				return true;
+			if (SceneOpen)
+			{
+				PendingFrameLatency = frames;
+				return true;
+			}
+			if (!CDXGIFrameLatency::canReplace(SwapChain))
+				return false;
+			FrameLatency.setFrames(frames);
+			reset(SwapchainColorSpace, true);
+			return true;
+		}
+
 		void CD3D11Driver::resizeBackBuffers(const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space)
 		{
 			HasPresentedFrame = false;
-			const HRESULT hr = resizeSwapchainBuffers(SwapChain, present.BufferCount, size, SwapChainFlags, space, SwapchainColorSpace);
+			const HRESULT hr = resizeSwapchainBuffers(SwapChain, present.BufferCount, size, present.Flags, space, SwapchainColorSpace);
 			if (FAILED(hr))
 				logFormatError(hr, "Could not resize back buffer");
 			present.BufferDesc.Format = getSwapchainBufferFormat(SwapchainColorSpace);
@@ -5489,7 +5517,7 @@ namespace irr
 			return true;
 		}
 
-		void CD3D11Driver::reset(E_SWAPCHAIN_COLOR_SPACE space)
+		void CD3D11Driver::reset(E_SWAPCHAIN_COLOR_SPACE space, bool newSwapChain)
 		{
 			u32 i;
 			u32 size;
@@ -5523,6 +5551,14 @@ namespace irr
 			// Deferred destruction may still hold the old back buffer; ResizeBuffers needs it gone.
 			Context->Flush();
 
+			if (newSwapChain)
+			{
+				SwapChain->Release();
+				SwapChain = NULL;
+				Context->Flush();
+				if (!createSwapChain())
+					return;
+			}
 			resizeBackBuffers(ScreenSize, space);
 
 			// Get default render target

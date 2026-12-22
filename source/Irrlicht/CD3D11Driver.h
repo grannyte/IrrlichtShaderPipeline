@@ -16,6 +16,7 @@
 
 #include "CNullDriver.h"
 #include "CTextureRegionHelpers.h"
+#include "CDXGIFrameLatency.h"
 #include "SIrrCreationParameters.h"
 #include "CDisplayHDRInfo.h"
 #include "IMaterialRendererServices.h"
@@ -451,6 +452,8 @@ namespace irr
 			virtual E_SWAPCHAIN_COLOR_SPACE getSwapchainColorSpace() const _IRR_OVERRIDE_ { return SwapchainColorSpace; }
 			virtual bool setVsync(bool enabled) _IRR_OVERRIDE_ { Params.Vsync = enabled; return true; }
 			virtual bool getVsync() const _IRR_OVERRIDE_ { return Params.Vsync; }
+			virtual bool setMaxFrameLatency(u32 frames) _IRR_OVERRIDE_;
+			virtual void waitForNextFrame() _IRR_OVERRIDE_ { FrameLatency.wait(); }
 			virtual bool getDisplayColorInfo(SDisplayColorInfo& out) const _IRR_OVERRIDE_;
 
 			//! Can be called by an IMaterialRenderer to make its work easier.
@@ -700,14 +703,15 @@ namespace irr
 			IDXGIAdapter* Adapter;
 			IDXGIOutput* Output;
 			IDXGIFactory6* DXGIFactory;
-			//! Creation flags; ResizeBuffers() must repeat them.
-			UINT SwapChainFlags = 0;
+			CDXGIFrameLatency FrameLatency;
 			bool TearingSupported = false;
 			//! The colour space obtained; the buffers use present.BufferDesc.Format.
 			E_SWAPCHAIN_COLOR_SPACE SwapchainColorSpace = ESCS_SRGB_NONLINEAR;
 			mutable CDisplayHDRInfo DisplayHDRInfo;
 			//! Resizes the swapchain and updates SwapchainColorSpace, while no reference to a buffer is held.
 			void resizeBackBuffers(const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space);
+			//! As `present` describes it.
+			bool createSwapChain();
 			//! Creates DefaultBackBuffer on the swapchain's buffer 0.
 			bool createBackBufferView(D3D11_TEXTURE2D_DESC* outDesc = NULL);
 			//! A texture of this driver, or null (logged).
@@ -723,6 +727,7 @@ namespace irr
 			bool ResizePending = false;
 			core::dimension2d<u32> PendingResize;
 			bool ColorSpacePending = false;
+			s32 PendingFrameLatency = -1;
 			//! A frame was presented since the buffers were last created or resized.
 			bool HasPresentedFrame = false;
 			E_SWAPCHAIN_COLOR_SPACE PendingColorSpace = ESCS_SRGB_NONLINEAR;
@@ -1148,7 +1153,7 @@ namespace irr
 				E_VERTEX_TYPE vType, E_INDEX_TYPE iType);
 
 			//! Rebuilds the back buffers at ScreenSize, in the given colour space if possible.
-			void reset(E_SWAPCHAIN_COLOR_SPACE space);
+			void reset(E_SWAPCHAIN_COLOR_SPACE space, bool newSwapChain = false);
 
 			/** @brief Resizes the swap chain and its default targets to size.
 			 *  @param size New client size. */

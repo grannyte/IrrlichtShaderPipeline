@@ -169,6 +169,8 @@ namespace irr
 			virtual bool getDisplayColorInfo(SDisplayColorInfo& out) const _IRR_OVERRIDE_ { return ImmediateDriver->getDisplayColorInfo(out); }
 			virtual bool setVsync(bool enabled) _IRR_OVERRIDE_ { return false; }
 			virtual bool getVsync() const _IRR_OVERRIDE_ { return ImmediateDriver->getVsync(); }
+			virtual bool setMaxFrameLatency(u32 frames) _IRR_OVERRIDE_ { return false; }
+			virtual void waitForNextFrame() _IRR_OVERRIDE_ {}
 
 			//! Refused: readbacks are fetched on the immediate driver, the recording has to be executed first.
 			virtual bool tryReadTexture(ITexture* texture, u32 slot, void* dst, u32 bytes, bool wait = false) _IRR_OVERRIDE_;

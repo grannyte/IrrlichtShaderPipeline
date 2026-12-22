@@ -238,11 +238,10 @@ namespace irr
 				return false;
 
 			chooseBackBufferSamples();
-			if (!createSwapChain(hwnd, WindowSize.Width, WindowSize.Height))
+			if (!createSwapChain(hwnd, WindowSize, Params.ColorSpace))
 				return false;
 
 			ExposedData.D3D12.D3DDev12 = Device.Get();
-			ExposedData.D3D12.SwapChain = SwapChain.Get();
 			ExposedData.D3D12.HWnd = hwnd;
 
 			updateRenderTargetViews();
@@ -609,11 +608,11 @@ namespace irr
 			return true;
 		}
 
-		bool CD3D12Driver::createSwapChain(HWND hwnd, uint32_t width, uint32_t height)
+		bool CD3D12Driver::createSwapChain(HWND hwnd, const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space)
 		{
 			DXGI_SWAP_CHAIN_DESC1 desc = {};
-			desc.Width = width;
-			desc.Height = height;
+			desc.Width = size.Width;
+			desc.Height = size.Height;
 			desc.Format = getSwapchainBufferFormat(ESCS_SRGB_NONLINEAR); // resizeBackBuffers() below changes it
 			desc.Stereo = FALSE;
 			desc.SampleDesc = { 1, 0 };
@@ -622,7 +621,7 @@ namespace irr
 			desc.Scaling = DXGI_SCALING_STRETCH;
 			desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
 			desc.AlphaMode = DXGI_ALPHA_MODE_UNSPECIFIED;
-			desc.Flags = TearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+			desc.Flags = getSwapChainFlags();
 
 			ComPtr<IDXGISwapChain1> swapChain1;
 			HRESULT hr = DXGIFactory->CreateSwapChainForHwnd(
@@ -638,7 +637,9 @@ namespace irr
 			if (FAILED(hr))
 				return false;
 
-			resizeBackBuffers(core::dimension2d<u32>(width, height), Params.ColorSpace);
+			ExposedData.D3D12.SwapChain = SwapChain.Get();
+			FrameLatency.open(SwapChain.Get());
+			resizeBackBuffers(size, space);
 			CurrentRTVFormats[0] = getSwapchainViewFormat(SwapchainColorSpace);
 			CurrentFrameIndex = SwapChain->GetCurrentBackBufferIndex();
 			return true;
@@ -647,7 +648,7 @@ namespace irr
 		void CD3D12Driver::resizeBackBuffers(const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space)
 		{
 			const HRESULT resized = resizeSwapchainBuffers(SwapChain.Get(), NativeFrameCount, size,
-				TearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0, space, SwapchainColorSpace);
+				getSwapChainFlags(), space, SwapchainColorSpace);
 			if (FAILED(resized))
 			{
 				core::stringc message = "CD3D12Driver::resizeBackBuffers: ResizeBuffers failed, hr=0x";
@@ -672,6 +673,22 @@ namespace irr
 			if (space != SwapchainColorSpace)
 				applyResize(WindowSize, space);
 			return SwapchainColorSpace == space;
+		}
+
+		bool CD3D12Driver::setMaxFrameLatency(u32 frames)
+		{
+			if (!SwapChain || frames > CDXGIFrameLatency::MaxFrames)
+				return false;
+			PendingFrameLatency = -1;
+			if (frames == FrameLatency.getFrames())
+				return true;
+			if (SceneOpen)
+			{
+				PendingFrameLatency = frames;
+				return true;
+			}
+			applyResize(WindowSize, SwapchainColorSpace, frames);
+			return FrameLatency.getFrames() == frames;
 		}
 
 		bool CD3D12Driver::getDisplayColorInfo(SDisplayColorInfo& out) const
@@ -6808,6 +6825,7 @@ namespace irr
 		bool CD3D12Driver::beginScene(bool backBuffer, bool zBuffer, SColor color,
 			const SExposedVideoData& videoData, core::rect<s32>* sourceRect)
 		{
+			waitForNextFrame();
 			// CNullDriver::beginScene() se contente d'incrementer FPSCounter/PrimitivesDrawn ; on
 			// garde le compteur a jour maintenant qu'il existe reellement (getFPS()/
 			// getPrimitiveCountDrawn() sont herites).
@@ -7019,7 +7037,8 @@ namespace irr
 			DirectQueue->ExecuteCommandLists(1, lists);
 
 			UINT presentFlags = (TearingSupported && !Params.Vsync) ? DXGI_PRESENT_ALLOW_TEARING : 0;
-			const HRESULT presented = presentProfiled(Params.Vsync ? 1 : 0, presentFlags);
+			const HRESULT presented = SwapChain ? presentProfiled(Params.Vsync ? 1 : 0, presentFlags) : E_FAIL;
+			FrameLatency.presented();
 
 			frame.FenceValue = signalFence();
 			// This frame's ResolveQueryData calls are readable once that value is reached.
@@ -7057,6 +7076,8 @@ namespace irr
 				ColorSpacePending = false;
 				setSwapchainColorSpace(PendingColorSpace);
 			}
+			if (PendingFrameLatency >= 0)
+				setMaxFrameLatency(PendingFrameLatency);
 
 			// La frame a ete presentee avec succes, c'est ce que ce retour signifie par convention
 			// IVideoDriver::endScene().
@@ -7148,6 +7169,8 @@ namespace irr
 				return FeatureOptions.PSSpecifiedStencilRefSupported != 0;
 			case EVDF_RASTERIZER_ORDERED_VIEWS:
 				return FeatureOptions.ROVsSupported != 0 && queryFeature(EVDF_PIXEL_SHADER_UAV);
+			case EVDF_FRAME_LATENCY:
+				return SwapChain != nullptr;
 			case EVDF_TIMER_QUERY:
 				return ResourceOwner == this && GpuTimerQueryHeap != nullptr; // a deferred context has no scene to time
 			case EVDF_TILED_RESOURCES:
@@ -7328,9 +7351,9 @@ namespace irr
 			applyResize(size, SwapchainColorSpace);
 		}
 
-		void CD3D12Driver::applyResize(const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space)
+		void CD3D12Driver::applyResize(const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space, s32 newFrameLatency)
 		{
-			if (!SwapChain || (size == WindowSize && space == SwapchainColorSpace))
+			if (!SwapChain || (size == WindowSize && space == SwapchainColorSpace && newFrameLatency < 0))
 				return;
 
 			UINT64 finalValue = signalFence();
@@ -7344,7 +7367,16 @@ namespace irr
 			// The presented back buffer createScreenShot() reads is gone with the old buffers.
 			HasPresentedFrame = false;
 
-			resizeBackBuffers(size, space);
+			// The back buffers held it as well.
+			if (newFrameLatency >= 0 && CDXGIFrameLatency::canReplace(SwapChain.Get()))
+			{
+				FrameLatency.setFrames(newFrameLatency);
+				SwapChain.Reset();
+				if (!createSwapChain(static_cast<HWND>(ExposedData.D3D12.HWnd), size, space))
+					return;
+			}
+			else
+				resizeBackBuffers(size, space);
 			if (!CurrentRenderTarget)
 				CurrentRTVFormats[0] = getSwapchainViewFormat(SwapchainColorSpace);
 			DXGI_SWAP_CHAIN_DESC1 actual = {};

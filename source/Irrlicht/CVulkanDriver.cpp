@@ -1630,6 +1630,22 @@ namespace irr
 			return true;
 		}
 
+		bool CVulkanDriver::setMaxFrameLatency(u32 frames)
+		{
+			if (!Context.Device || frames > 16) // as many as D3D takes
+				return false;
+			MaxFrameLatency = frames;
+			return true;
+		}
+
+		void CVulkanDriver::waitForNextFrame()
+		{
+			if (!MaxFrameLatency || SceneOpen)
+				return;
+			const u32 back = core::min_(MaxFrameLatency, (u32)FrameCount);
+			vk::WaitForFences(Context.Device, 1, &Frames[(CurrentFrameIndex + FrameCount - back) % FrameCount].Fence, VK_TRUE, UINT64_MAX);
+		}
+
 		bool CVulkanDriver::recreateSwapchain(const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space)
 		{
 			{
@@ -1927,6 +1943,7 @@ namespace irr
 		bool CVulkanDriver::beginScene(bool backBuffer, bool zBuffer, SColor color,
 			const SExposedVideoData& videoData, core::rect<s32>* sourceRect)
 		{
+			waitForNextFrame();
 			CNullDriver::beginScene(backBuffer, zBuffer, color, videoData, sourceRect);
 
 			// A recreate refused for a 0x0 (minimised) surface leaves none; retry until it has an area.
@@ -2831,6 +2848,8 @@ namespace irr
 				return Context.HasSamplerFilterMinmax;
 			case EVDF_PREDICATION:
 				return Context.HasConditionalRendering && Occlusion && Occlusion->isValid();
+			case EVDF_FRAME_LATENCY:
+				return OwnsDevice;
 			case EVDF_TIMER_QUERY:
 				return OwnsDevice && Context.DeviceProperties.limits.timestampComputeAndGraphics == VK_TRUE;
 			case EVDF_TILED_RESOURCES:

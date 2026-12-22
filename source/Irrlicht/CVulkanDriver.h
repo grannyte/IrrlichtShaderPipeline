@@ -436,6 +436,8 @@ namespace irr
 			virtual bool getDisplayColorInfo(SDisplayColorInfo& out) const _IRR_OVERRIDE_;
 			virtual bool setVsync(bool enabled) _IRR_OVERRIDE_;
 			virtual bool getVsync() const _IRR_OVERRIDE_ { return Params.Vsync; }
+			virtual bool setMaxFrameLatency(u32 frames) _IRR_OVERRIDE_;
+			virtual void waitForNextFrame() _IRR_OVERRIDE_;
 
 			//! The last finished frame, also while the next scene is already open. An HDR one is converted
 			//! to SDR, except scRGB asked for as ECF_A16B16G16R16F.
@@ -1223,6 +1225,7 @@ namespace irr
 			bool ColorSpacePending = false;
 			E_SWAPCHAIN_COLOR_SPACE PendingColorSpace = ESCS_SRGB_NONLINEAR;
 			bool PresentModePending = false;
+			u32 MaxFrameLatency = 0;
 			bool WarnedDrawOutsideScene = false;
 			bool WarnedPatchWithoutTess = false;
 			bool WarnedSampledWhileBound = false;

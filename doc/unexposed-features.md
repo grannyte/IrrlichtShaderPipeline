@@ -25,7 +25,7 @@ Stencil state, a constant blend factor, blending per render target, free depth b
 W address mode and the highest mip of a sampler have been added since: `SMaterial::Stencil`,
 `BlendConstant`, `setTargetBlend()`, `PolygonOffsetDepthBias` and its companions, `DepthClamp`, `SMaterialLayer::TextureWrapW` and
 `MaxLod`, `setScissorRects()` and `setViewPortRanges()`. So have updates, copies and readbacks of a part of a texture
-and `ITexture::lock()` of a given slice. They are no longer listed below.
+and `ITexture::lock()` of a given slice, and `setMaxFrameLatency()`. They are no longer listed below.
 
 One gap remains behind the flags:
 
@@ -91,7 +91,6 @@ Formats without an `ECF_*` value: every UINT/SINT format, `R10G10B10A2`, `R11G11
 | Feature | D3D11 | D3D12 | Vulkan | Today |
 |---|---|---|---|---|
 | HDR metadata of the content | yes | yes | opt | Color space only |
-| Frame latency limit / waitable swapchain | yes | yes | opt | Tearing with vsync off is handled |
 | Stereo swapchain | yes | yes | opt | `Stereobuffer` is ignored |
 | Sharing textures with another device or process | yes | yes | opt | None |
 
