@@ -209,6 +209,8 @@ namespace irr
 			// (its "draw outside beginScene()" guard), and this context's beginScene() is a no-op,
 			// so the recording itself is the open scene here.
 			SceneOpen = true;
+			PredicationActive = false;
+			PixelUAVWritten = false;
 
 			// Clears on every (re)start of recording -- makes an execute() reproducible even
 			// with no draw calls (useful for tests), and resets the target to a clean state
@@ -342,7 +344,10 @@ namespace irr
 				ResourceOwner->closeRecordedStates(RecorderSlot, false);
 				for (auto& query : OcclusionQueries)
 					if (query.second.PendingFenceValue > FenceValue)
+					{
 						query.second.PendingFenceValue = 0;
+						query.second.HasRun = false;
+					}
 			}
 			frame.CommandAllocator->Reset();
 			CommandList->Reset(frame.CommandAllocator.Get(), nullptr);
@@ -367,6 +372,8 @@ namespace irr
 
 			if (SceneOpen && CurrentStreamOutputBuffer)
 				setStreamOutputBuffer(nullptr); // readable for whoever draws it next
+			if (SceneOpen)
+				finishPixelUAVs();
 			// Closed either way: nothing may be recorded until beginRecording() reopens it.
 			SceneOpen = false;
 			HRESULT hr = CommandList->Close();

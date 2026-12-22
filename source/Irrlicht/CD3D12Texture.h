@@ -77,10 +77,12 @@
 
 #include <d3d12.h>
 #include <wrl/client.h>
+#include <memory>
 #include <vector>
 #include <irrArray.h>
 #include "ITexture.h"
 #include "CD3D12Helpers.h"
+#include "CTiledResourceHelpers.h"
 #include "IImage.h"
 
 namespace irr
@@ -154,7 +156,15 @@ namespace irr
 			CD3D12Texture(CD3D12Driver* driver, const core::vector3d<u32>& size,
 				const io::path& name, ECOLOR_FORMAT format, u32 mipLevels);
 
+			//! Tiled texture: a reserved resource, its tiles mapped by CD3D12Driver::updateTileMappings().
+			//! mipLevels 0 = the full chain, which the caller fills: mips are never generated for it.
+			CD3D12Texture(CD3D12Driver* driver, const core::dimension2d<u32>& size, const io::path& name,
+				ECOLOR_FORMAT format, u32 mipLevels, u32 arraySlices, bool renderTarget, STiledTextureTag);
+
 			virtual ~CD3D12Texture();
+
+			//! Shape and tile mappings of a tiled texture; null for every other one.
+			STiledTextureRecord* getTiledRecord() const { return Tiled.get(); }
 
 			virtual void* lock(E_TEXTURE_LOCK_MODE mode = ETLM_READ_WRITE, u32 mipmapLevel = 0) _IRR_OVERRIDE_;
 			virtual void unlock() _IRR_OVERRIDE_;
@@ -284,6 +294,7 @@ namespace irr
 			void releaseDeviceObjects() _IRR_OVERRIDE_;
 			CLiveDeviceObjects::CLink Link{ getLiveObjects(Driver), *this };
 			ComPtr<ID3D12Resource> Resource;
+			std::unique_ptr<STiledTextureRecord> Tiled;
 			D3D12_RESOURCE_STATES CurrentState = D3D12_RESOURCE_STATE_COMMON;
 			SD3D12SceneUse SceneUse;
 			DXGI_FORMAT DxgiFormat = DXGI_FORMAT_UNKNOWN;

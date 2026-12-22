@@ -204,6 +204,7 @@ static bool close(long a, long b) { return a >= b - 1 && a <= b + 1; }
 #include "adapter.inl"
 #include "sm6.inl"
 #include "windowmode.inl"
+#include "features.inl"
 #include "materials.inl"
 
 int main(int argc, char** argv)
@@ -237,6 +238,7 @@ int main(int argc, char** argv)
 		adapterChecks(params.DriverType);
 		multisampledTargetChecks(params.DriverType);
 		shaderModel6Checks(params.DriverType);
+		tiledLifetimeChecks(params.DriverType);
 		printf("%s DEVICE CHECK %s (%d failures)\n", name, failures ? "FAILED" : "PASSED", failures);
 		return failures ? 1 : 0;
 	}
@@ -271,11 +273,13 @@ int main(int argc, char** argv)
 	check(tintMat >= 0, "material with a constant");
 	SParts* partsCallback = new SParts();
 	SPush* pushCallback = new SPush();
-	const s32 bufferMat = vulkan ? graphics(kBufferRead, 0) : -1, uavMat = vulkan ? graphics(kPixelUav, 0) : -1,
-		appendMat = vulkan ? graphics(kPixelAppend, 0) : -1, arrayMat = vulkan ? graphics(kBlockArray, partsCallback) : -1,
+	const bool pixelUavs = d->queryFeature(video::EVDF_PIXEL_SHADER_UAV);
+	const s32 uavMat = pixelUavs ? graphics(kPixelUav, 0) : -1, appendMat = pixelUavs ? graphics(kPixelAppend, 0) : -1;
+	check(!pixelUavs || (uavMat >= 0 && appendMat >= 0), "materials with pixel-stage UAVs");
+	const s32 bufferMat = vulkan ? graphics(kBufferRead, 0) : -1, arrayMat = vulkan ? graphics(kBlockArray, partsCallback) : -1,
 		pushMat = vulkan ? graphics(kPushConstant, pushCallback) : -1;
 	if (vulkan)
-		check(bufferMat >= 0 && uavMat >= 0 && appendMat >= 0 && arrayMat >= 0 && pushMat >= 0, "materials with graphics-stage buffers, block arrays, push constants");
+		check(bufferMat >= 0 && arrayMat >= 0 && pushMat >= 0, "materials with graphics-stage buffers, block arrays, push constants");
 	check(flatMat >= 0 && texMat >= 0 && addMat >= 0 && sampleMat >= 0, "materials");
 
 	const core::dimension2d<u32> size(32, 32);
@@ -288,7 +292,7 @@ int main(int argc, char** argv)
 	setTexture(t, 30);
 	video::ITexture* uav = d->addUAVTexture(size, "uav", video::ECF_A32B32G32R32F);
 	video::ITexture* uavFresh = d->addUAVTexture(size, "uavFresh", video::ECF_A32B32G32R32F);
-	video::ITexture* uavPixel = vulkan ? d->addUAVTexture(size, "uavPixel", video::ECF_A32B32G32R32F) : 0;
+	video::ITexture* uavPixel = pixelUavs ? d->addUAVTexture(size, "uavPixel", video::ECF_A32B32G32R32F) : 0;
 
 	typedef scene::ComputeBuffer<u32> Buffer;
 	auto makeBuffer = [](u32 n)
@@ -344,6 +348,8 @@ int main(int argc, char** argv)
 	Buffer* async = makeBuffer(16);
 	Buffer* values = makeBuffer(16);
 	Buffer* counted = makeBuffer(16);
+	Buffer* counter = makeBuffer(4);
+	counter->setBufferFlags(video::EHBF_DRAW_INDIRECT_ARGS); // D3D11 copies no counter into a structured buffer
 	Buffer* appended = makeBuffer(256);
 	appended->setBufferFlags(video::EHBF_COMPUTE_APPEND);
 	u32 countedBefore = 0;
@@ -470,7 +476,9 @@ int main(int argc, char** argv)
 			d->unbindComputeResources();
 			unset();
 			CHECK(close(g, 60 + frame), "a structured buffer in the vertex stage", texel(b), 60 + frame);
-
+		}
+		if (pixelUavs)
+		{
 			// Pixel-stage UAVs: what they wrote is there for a dispatch, a sample and a readback.
 			d->setRenderTarget(b, true, true, grey(0));
 			CHECK(!g, "a UAV slot below the render targets is refused", (long)d->bindPixelShaderBuffer(0, counted), 0);
@@ -489,21 +497,23 @@ int main(int argc, char** argv)
 			CHECK(close(g, 100), "a texture written by the pixel stage, sampled by the next pass", texel(a), 100);
 			CHECK(close(g, 200), "and the target drawn at the same time", texel(b), 200);
 
-			d->resetStructureCount(appended, 0);
 			d->setRenderTarget(b, true, true, grey(0));
 			d->bindPixelShaderBuffer(1, appended);
+			d->resetStructureCount(appended, 0); // of a bound buffer only, on D3D11
 			draw(quad, appendMat, 0);
 			d->unbindPixelShaderResources();
 			unset();
-			d->copyStructureCount(samples, 0, appended);
-			samples->downloadFromGPU();
-			CHECK(g == 4 * 32, "an append buffer in the pixel stage counts", samples->getElement(0), 4 * 32);
+			d->copyStructureCount(counter, 0, appended);
+			counter->downloadFromGPU();
+			CHECK(g == 4 * 32, "an append buffer in the pixel stage counts", counter->getElement(0), 4 * 32);
 			appended->downloadFromGPU();
 			long sum = 0;
 			for (u32 i = 0; i < 4 * 32; ++i)
 				sum += appended->getElement(i);
 			CHECK(g == 4 * 31 * 32 / 2, "and holds what was appended", sum, 4 * 31 * 32 / 2);
-
+		}
+		if (vulkan)
+		{
 			d->setRenderTarget(b, true, true, grey(0));
 			draw(quad, arrayMat, 0);
 			unset();
@@ -612,6 +622,7 @@ int main(int argc, char** argv)
 	limitChecks(d);
 	layoutChecks(d);
 	draw2dChecks(device, d);
+	featureChecks(device, flatMat, texMat, addMat, uavMat);
 	deferredChecks(device, params.DriverType, flatMat, addMat, tintMat, tintCallback);
 	tintCallback->drop();
 	printf("INFO: total %.0f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
@@ -623,6 +634,7 @@ int main(int argc, char** argv)
 	values->drop();
 	counted->drop();
 	appended->drop();
+	counter->drop();
 	partsCallback->drop();
 	pushCallback->drop();
 	validationCheck(d);

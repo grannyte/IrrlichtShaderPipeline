@@ -48,9 +48,9 @@ Three D3D11-side observations came out of the same test and are left as they are
 - `CD3D11Driver::setRenderTarget()` swaps red and blue in the clear colour of a render target
   texture (a clear to blue shows red). D3D12 and Vulkan do not. Whether content relies on it is
   unknown; the parity test avoids coloured clears on textures.
-- The D3D11 driver draws an index-less mesh buffer with `DrawAuto`, so every non-indexed buffer
-  is treated as a stream-output result. The test builds its ordinary geometry indexed for that
-  reason.
+- The D3D11 driver drew every index-less mesh buffer with `DrawAuto`, as if it were a stream-output
+  result. Since fixed: only a captured buffer is drawn that way. The test still builds its ordinary
+  geometry indexed.
 - The D3D11 pooled depth buffers were keyed on size alone and their depth-stencil views were
   always created as `TEXTURE2D`, so a multisampled render target got a single-sample depth
   buffer (nothing drew) and, once that was fixed, a null view that crashed the next clear. Both
@@ -77,14 +77,14 @@ Vulkan (lavapipe); the table says what the check renders and where the VM stops 
 | Multiple viewports (6) | GS routes a quad to viewport 1 | yes | yes | yes |
 | Min/max filter, MinLod (6) | checkerboard min/max, mip clamp | yes | yes | yes |
 | sRGB / scRGB swapchain (7) | second device: clear 128 reads back 188; scRGB obtained or fallen back | yes / obtained | yes / obtained | yes / falls back |
-| Tiled resources (8) | 2x2-tile texture: mapped tile shows its upload, unmapped reads zero, remap + unmap | yes, tier 2 | yes, tier 3 | code complete, not run: this lavapipe build reports no sparse features |
+| Tiled resources (8) | 2x2-tile texture: mapped tile shows its upload, unmapped reads zero, remap + unmap | yes, tier 2 | yes, tier 3 | not run on a driver with sparse images: this lavapipe build reports none. Checked over an emulation of them |
 | Native deferred context (9.1) | worker-thread recording into a user RTT and the default target | spliced | yes | yes |
 
 Two things learned on the way that the code now accounts for: the AMD D3D11 driver drops every
 mapping of a tiled resource when `UpdateTileMappings` is given a null tile pool for a NULL range
 (the driver names a live pool instead), and reading a pool tile through a second alias in the
-same texture is undefined without a tiled-resource barrier on D3D11/D3D12 (the check does not
-rely on it). Tiled buffers (`EHBF_TILED`) were left out of section 8, see the API document.
+same texture is undefined without a tiled-resource barrier on D3D11/D3D12 (issued at a change of
+mapping only, see the API document). Tiled buffers (`EHBF_TILED`) were left out of section 8, see the API document.
 
 ## 1. Pixel-shader UAVs, then rasterizer ordered views (order-independent transparency)
 

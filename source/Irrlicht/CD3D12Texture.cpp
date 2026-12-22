@@ -394,6 +394,33 @@ namespace irr
 			createResource(false);
 		}
 
+		CD3D12Texture::CD3D12Texture(CD3D12Driver* driver, const core::dimension2d<u32>& size,
+			const io::path& name, ECOLOR_FORMAT format, u32 mipLevels, u32 arraySlices, bool renderTarget,
+			STiledTextureTag)
+			: ITexture(name), Driver(driver), Tiled(std::make_unique<STiledTextureRecord>())
+		{
+			DriverType = EDT_DIRECT3D12;
+			NumberOfArraySlices = arraySlices ? arraySlices : 1;
+			TextureType = (NumberOfArraySlices > 1) ? ETT_2D_ARRAY : ETT_2D;
+			Source = ETS_UNKNOWN;
+			OriginalSize = Size = size;
+			MipLevelCount = mipLevels ? mipLevels : computeMipLevels(size.Width, size.Height);
+			MipMaps = MipLevelCount > 1;
+
+			// The format rules of an empty texture, see the constructor above.
+			const ECOLOR_FORMAT requestedFormat = (format == ECF_UNKNOWN) ? ECF_A8R8G8B8 : format;
+			DxgiFormat = getD3D12ColorFormat(requestedFormat);
+			ColorFormat = (requestedFormat == ECF_R8G8B8 && DxgiFormat == DXGI_FORMAT_R8G8B8A8_UNORM)
+				? ECF_A8R8G8B8 : requestedFormat;
+			IsRenderTarget = renderTarget;
+			if (!renderTarget)
+				DxgiFormat = applyNonRenderTargetChannelOrder(DxgiFormat);
+			Pitch = size.Width * (video::IImage::getBitsPerPixelFromFormat(ColorFormat) / 8);
+
+			if (DxgiFormat != DXGI_FORMAT_UNKNOWN)
+				createResource(renderTarget);
+		}
+
 		// Every texture release passes through this destructor, regardless of origin
 		// (removeTexture(), a replaced render target, a caller's drop()...), so this
 		// is where GPU-side lifetime is decided.
@@ -407,6 +434,9 @@ namespace irr
 		{
 			if (Link.leave())
 				CD3D12Texture::releaseDeviceObjects();
+			// Not above: this may delete a pool, which the driver could still be about to empty.
+			if (Tiled)
+				Tiled->release();
 		}
 
 		void CD3D12Texture::releaseDeviceObjects()
@@ -464,7 +494,8 @@ namespace irr
 			// SampleCount > 1 only for a render-target-texture (see the
 			// constructor's comment) -- SampleQuality stays 0 for any other resource.
 			desc.SampleDesc = { SampleCount, SampleQuality };
-			desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN; // let the driver choose the optimal tiling
+			// Required of a reserved resource; otherwise the driver chooses the optimal tiling.
+			desc.Layout = Tiled ? D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE : D3D12_TEXTURE_LAYOUT_UNKNOWN;
 
 			// ALLOW_RENDER_TARGET is also needed when MipLevelCount > 1, even for a
 			// normal loaded texture: generateMips() creates a transient RTV per mip.
@@ -475,7 +506,7 @@ namespace irr
 			//
 			// A depth format wants ALLOW_DEPTH_STENCIL and specifically not
 			// ALLOW_RENDER_TARGET; combining them is an E_INVALIDARG.
-			const bool mipBlitCapable = !IsDepth
+			const bool mipBlitCapable = !IsDepth && !Tiled
 				&& !IImage::isCompressedFormat(ColorFormat)
 				&& supportsRenderTarget(Driver, DxgiFormat);
 			if (IsDepth)
@@ -511,11 +542,14 @@ namespace irr
 			CurrentState = IsDepth ? D3D12_RESOURCE_STATE_DEPTH_WRITE :
 				(asRenderTarget ? D3D12_RESOURCE_STATE_RENDER_TARGET : D3D12_RESOURCE_STATE_COPY_DEST);
 
-			HRESULT hr = device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc,
-				CurrentState, pClearValue, IID_PPV_ARGS(&Resource));
+			HRESULT hr = Tiled ?
+				device->CreateReservedResource(&desc, CurrentState, pClearValue, IID_PPV_ARGS(&Resource)) :
+				device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc,
+					CurrentState, pClearValue, IID_PPV_ARGS(&Resource));
 			if (FAILED(hr))
 			{
-				os::Printer::log("CD3D12Texture: CreateCommittedResource a echoue", ELL_ERROR);
+				os::Printer::log(Tiled ? "CD3D12Texture: CreateReservedResource failed" :
+					"CD3D12Texture: CreateCommittedResource a echoue", ELL_ERROR);
 				return false;
 			}
 
@@ -1168,6 +1202,8 @@ namespace irr
 		{
 			// mipmapData is ignored: regeneration always re-reads the GPU resource's
 			// current mip 0, not an external CPU source.
+			if (Tiled)
+				return; // its mips are the caller's, any of their tiles may be unmapped
 			if (MipLevelCount <= 1)
 			{
 				os::Printer::log("CD3D12Texture::regenerateMipMapLevels: texture sans chaine de "
@@ -1179,7 +1215,7 @@ namespace irr
 
 		void CD3D12Texture::regenerateMipMapLevels(u32 firstSlice, u32 sliceCount)
 		{
-			if (MipLevelCount <= 1)
+			if (MipLevelCount <= 1 || Tiled)
 				return;
 			if (sliceCount == 0 || firstSlice >= NumberOfArraySlices || sliceCount > NumberOfArraySlices - firstSlice)
 			{

@@ -1108,8 +1108,16 @@ namespace irr
 			// non-resident read defined (D3D tier 2) and visible to the shader.
 			features.sparseBinding = supported.sparseBinding;
 			features.sparseResidencyImage2D = supported.sparseResidencyImage2D;
+			features.sparseResidencyAliased = supported.sparseResidencyAliased;
 			features.shaderResourceResidency = supported.shaderResourceResidency;
-			Context.HasSparseResidency = supported.sparseBinding == VK_TRUE && supported.sparseResidencyImage2D == VK_TRUE;
+			// The mappings change on the graphics queue, which has to be able to.
+			u32 familyCount = 0;
+			vk::GetPhysicalDeviceQueueFamilyProperties(Context.PhysicalDevice, &familyCount, nullptr);
+			std::vector<VkQueueFamilyProperties> families(familyCount);
+			vk::GetPhysicalDeviceQueueFamilyProperties(Context.PhysicalDevice, &familyCount, families.data());
+			Context.HasSparseResidency = supported.sparseBinding == VK_TRUE && supported.sparseResidencyImage2D == VK_TRUE &&
+				supported.sparseResidencyAliased == VK_TRUE &&
+				(families[Context.GraphicsQueueFamily].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT) != 0;
 			Context.HasShaderResourceResidency = supported.shaderResourceResidency == VK_TRUE;
 			Context.HasSparseResidencyStrict = Context.DeviceProperties.sparseProperties.residencyNonResidentStrict == VK_TRUE;
 
@@ -2488,6 +2496,36 @@ namespace irr
 			owner.RetiredLoose.push_back(entry);
 		}
 
+		bool CVulkanDriver::bindSparse(const VkBindSparseInfo& bindInfo)
+		{
+			// The queue does not order a binding with the command buffers around it, and none of them
+			// may be using the memory: the GPU is waited for on both sides.
+			if (canRecordIntoFrame() && !flushOpenFrame())
+				return false;
+			{
+				std::lock_guard<std::mutex> queueLock(ResourceOwner->QueueMutex);
+				vk::QueueWaitIdle(Context.GraphicsQueue);
+				if (vulkanFailed("CVulkanDriver: vkQueueBindSparse",
+					vk::QueueBindSparse(Context.GraphicsQueue, 1, &bindInfo, VK_NULL_HANDLE)))
+					return false;
+				vk::QueueWaitIdle(Context.GraphicsQueue);
+			}
+
+			// The memory may have been written through another image.
+			VkCommandBuffer commandBuffer = beginOrdered();
+			if (commandBuffer != VK_NULL_HANDLE)
+			{
+				VkMemoryBarrier barrier = {};
+				barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+				barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+				barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+				vk::CmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+					VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+				endOrdered(commandBuffer);
+			}
+			return true;
+		}
+
 		void CVulkanDriver::openRecording(const void* key)
 		{
 			CVulkanDriver& owner = *ResourceOwner;
@@ -2739,7 +2777,7 @@ namespace irr
 			case EVDF_PIXEL_SHADER_UAV:
 				return Context.HasFragmentStores;
 			case EVDF_RASTERIZER_ORDERED_VIEWS:
-				return Context.HasFragmentStores && Context.HasFragmentShaderInterlock;
+				return Context.HasFragmentShaderInterlock && queryFeature(EVDF_PIXEL_SHADER_UAV);
 			case EVDF_MULTIPLE_VIEWPORTS:
 				return Context.HasMultiViewport;
 			case EVDF_MINMAX_FILTER:
@@ -6809,6 +6847,336 @@ namespace irr
 			CNullDriver::addTexture(texture);
 			texture->drop();
 			return texture;
+		}
+
+		// ================================ Tiled resources ================================
+
+		//! What every tiled image is created with: D3D lets two tiles share one tile of the pool.
+		static const VkImageCreateFlags TiledImageFlags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+			VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT | VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
+
+		//! A tile pool as blocks of VkDeviceMemory of one memory type: resize() appends a block, and
+		//! frees the last ones once they are past the new size. The application may keep the pool past
+		//! the end of its driver, hence the device object.
+		class CVulkanTilePool : public CTilePoolBase, public IDeviceObject
+		{
+		public:
+			CVulkanTilePool(const SVulkanContext& context, IVulkanUploadContext& upload, u32 memoryType)
+				: MemoryTypeIndex(memoryType), Context(context), Upload(upload), Link(upload.getLiveObjects(), *this) {}
+
+			virtual ~CVulkanTilePool()
+			{
+				if (Link.leave())
+					CVulkanTilePool::releaseDeviceObjects();
+			}
+
+			virtual void releaseDeviceObjects() _IRR_OVERRIDE_
+			{
+				while (!Blocks.empty())
+					releaseLastBlock();
+				DriverGone = true;
+			}
+
+			virtual bool resize(u32 tileCount) _IRR_OVERRIDE_
+			{
+				if (tileCount == 0 || DriverGone)
+					return false;
+				if (tileCount < TileCount && !canShrinkTo(tileCount))
+				{
+					os::Printer::log("ITilePool::resize: a tile past the new size is still mapped", ELL_ERROR);
+					return false;
+				}
+				const u32 capacity = Blocks.empty() ? 0 : Blocks.back().FirstTile + Blocks.back().TileCount;
+				if (tileCount > capacity)
+				{
+					SBlock block;
+					block.FirstTile = capacity;
+					block.TileCount = tileCount - capacity;
+					VkMemoryAllocateInfo info = {};
+					info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+					info.allocationSize = static_cast<VkDeviceSize>(block.TileCount) * TILED_RESOURCE_TILE_BYTES;
+					info.memoryTypeIndex = MemoryTypeIndex;
+					if (vulkanFailed("CVulkanDriver: tile pool memory",
+						vk::AllocateMemory(Context.Device, &info, nullptr, &block.Memory)))
+						return false;
+					Blocks.push_back(block);
+				}
+				while (Blocks.back().FirstTile >= tileCount)
+					releaseLastBlock();
+				TileCount = tileCount;
+				MappedCount.resize(tileCount, 0);
+				return true;
+			}
+
+			//! The memory holding pool tile `tile` (below getTileCount()), and its offset in there.
+			VkDeviceMemory locate(u32 tile, VkDeviceSize& offset) const
+			{
+				size_t i = 0;
+				while (tile >= Blocks[i].FirstTile + Blocks[i].TileCount)
+					++i;
+				offset = static_cast<VkDeviceSize>(tile - Blocks[i].FirstTile) * TILED_RESOURCE_TILE_BYTES;
+				return Blocks[i].Memory;
+			}
+
+			const u32 MemoryTypeIndex;
+
+		private:
+			struct SBlock
+			{
+				VkDeviceMemory Memory = VK_NULL_HANDLE;
+				u32 FirstTile = 0;
+				u32 TileCount = 0;
+			};
+
+			void releaseLastBlock()
+			{
+				SVulkanRetired retired;
+				retired.Memory = Blocks.back().Memory;
+				Upload.retire(retired);
+				Blocks.pop_back();
+			}
+
+			std::vector<SBlock> Blocks;
+			const SVulkanContext& Context;
+			IVulkanUploadContext& Upload;
+			bool DriverGone = false;
+			CLiveDeviceObjects::CLink Link;
+		};
+
+		ITilePool* CVulkanDriver::createTilePool(u32 tileCount)
+		{
+			if (!queryFeature(EVDF_TILED_RESOURCES) || tileCount == 0)
+			{
+				os::Printer::log("CVulkanDriver::createTilePool: tiled resources unavailable or empty pool", ELL_ERROR);
+				return nullptr;
+			}
+
+			// The memory types are the same for every sparse colour image, so any one tells them.
+			VkImageCreateInfo info = {};
+			info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+			info.flags = TiledImageFlags;
+			info.imageType = VK_IMAGE_TYPE_2D;
+			info.format = VK_FORMAT_R8G8B8A8_UNORM;
+			info.extent = { 256, 256, 1 };
+			info.mipLevels = 1;
+			info.arrayLayers = 1;
+			info.samples = VK_SAMPLE_COUNT_1_BIT;
+			info.tiling = VK_IMAGE_TILING_OPTIMAL;
+			info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+			VkImage probe = VK_NULL_HANDLE;
+			if (vulkanFailed("CVulkanDriver::createTilePool: vkCreateImage",
+				vk::CreateImage(Context.Device, &info, nullptr, &probe)))
+				return nullptr;
+			VkMemoryRequirements requirements = {};
+			vk::GetImageMemoryRequirements(Context.Device, probe, &requirements);
+			vk::DestroyImage(Context.Device, probe, nullptr);
+
+			const u32 memoryType = findMemoryTypeIndex(Context.MemoryProperties, requirements.memoryTypeBits,
+				VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+			if (memoryType == 0xffffffffu)
+			{
+				os::Printer::log("CVulkanDriver::createTilePool: no memory type for sparse images", ELL_ERROR);
+				return nullptr;
+			}
+
+			CVulkanTilePool* pool = new CVulkanTilePool(ResourceOwner->Context, *ResourceOwner, memoryType);
+			if (!pool->resize(tileCount))
+			{
+				pool->drop();
+				return nullptr;
+			}
+			return pool;
+		}
+
+		ITexture* CVulkanDriver::addTiledTexture(const core::dimension2d<u32>& size, const io::path& name,
+			ECOLOR_FORMAT format, u32 mipLevels, u32 arraySlices, bool isRenderTarget)
+		{
+			if (!queryFeature(EVDF_TILED_RESOURCES) || IImage::isDepthFormat(format))
+			{
+				os::Printer::log("CVulkanDriver::addTiledTexture: no tiled resources, or a depth format", name, ELL_ERROR);
+				return nullptr;
+			}
+			CVulkanTexture* texture = new CVulkanTexture(ResourceOwner->Context, *ResourceOwner, size, format,
+				mipLevels, arraySlices, isRenderTarget, TiledImageFlags, name, STiledTextureTag());
+			// The sampler is made last: without it some step before failed.
+			if (!texture->hasDeviceResource() || texture->getSampler() == VK_NULL_HANDLE)
+			{
+				os::Printer::log("CVulkanDriver::addTiledTexture: image creation failed", name, ELL_ERROR);
+				texture->drop();
+				return nullptr;
+			}
+			CNullDriver::addTexture(texture);
+			texture->drop();
+			return texture;
+		}
+
+		//! The record of a tiled texture of this driver; null, logged for `caller`, for any other.
+		static STiledTextureRecord* getTiledRecord(const ITexture* texture, const c8* caller)
+		{
+			STiledTextureRecord* const record = texture && texture->getDriverType() == EDT_VULKAN ?
+				static_cast<const CVulkanTexture*>(texture)->getTiledRecord() : nullptr;
+			if (!record)
+				os::Printer::log(caller, "not a tiled texture of this driver", ELL_ERROR);
+			return record;
+		}
+
+		//! The texels tile (x, y) of a level covers: cut at the edge of the level, as Vulkan wants it.
+		static void getTileBox(const STiledTextureRecord& record, u32 mip, u32 x, u32 y,
+			VkOffset3D& offset, VkExtent3D& extent)
+		{
+			const u32 left = x * record.Shape.TexelsWide;
+			const u32 top = y * record.Shape.TexelsHigh;
+			offset.x = static_cast<s32>(left);
+			offset.y = static_cast<s32>(top);
+			offset.z = 0;
+			extent.width = core::min_(record.Shape.TexelsWide, core::max_(1u, record.Size.Width >> mip) - left);
+			extent.height = core::min_(record.Shape.TexelsHigh, core::max_(1u, record.Size.Height >> mip) - top);
+			extent.depth = 1;
+		}
+
+		bool CVulkanDriver::getTileShape(const ITexture* texture, STileShape& out) const
+		{
+			const STiledTextureRecord* const record = getTiledRecord(texture, "CVulkanDriver::getTileShape");
+			if (record)
+				out = record->Shape;
+			return record != nullptr;
+		}
+
+		bool CVulkanDriver::updateTileMappings(ITexture* texture, const STileRegion* regions, u32 regionCount,
+			ITilePool* pool, const u32* poolTileIndices)
+		{
+			const c8* const caller = "CVulkanDriver::updateTileMappings";
+			STiledTextureRecord* const record = getTiledRecord(texture, caller);
+			CVulkanTilePool* const vkPool = static_cast<CVulkanTilePool*>(pool);
+			if (!record || !record->validate(regions, regionCount, vkPool, poolTileIndices, caller))
+				return false;
+			if (vkPool && !((record->MemoryTypeBits >> vkPool->MemoryTypeIndex) & 1))
+			{
+				os::Printer::log(caller, "this image cannot use the memory of the pool", ELL_ERROR);
+				return false;
+			}
+
+			std::vector<VkSparseImageMemoryBind> tileBinds;
+			std::vector<VkSparseMemoryBind> tailBinds;
+			for (u32 i = 0; i < regionCount; ++i)
+			{
+				const STileRegion& region = regions[i];
+				const bool tail = record->isMipTail(region.MipLevel);
+				if (tail && record->SingleMipTail && region.ArraySlice != 0)
+				{
+					os::Printer::log(caller, "the slices of this image share one mip tail, that of slice 0", ELL_ERROR);
+					return false;
+				}
+				u32 poolTile = vkPool ? poolTileIndices[i] : 0;
+				for (u32 y = region.Y; y < region.Y + region.Height; ++y)
+					for (u32 x = region.X; x < region.X + region.Width; ++x, ++poolTile)
+					{
+						VkDeviceSize offset = 0;
+						const VkDeviceMemory memory = vkPool ? vkPool->locate(poolTile, offset) : VK_NULL_HANDLE;
+						if (tail)
+						{
+							VkSparseMemoryBind bind = {};
+							bind.resourceOffset = record->MipTailOffset + record->MipTailStride * region.ArraySlice +
+								static_cast<VkDeviceSize>(x) * TILED_RESOURCE_TILE_BYTES;
+							bind.size = TILED_RESOURCE_TILE_BYTES;
+							bind.memory = memory;
+							bind.memoryOffset = offset;
+							tailBinds.push_back(bind);
+						}
+						else
+						{
+							VkSparseImageMemoryBind bind = {};
+							bind.subresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+							bind.subresource.mipLevel = region.MipLevel;
+							bind.subresource.arrayLayer = region.ArraySlice;
+							getTileBox(*record, region.MipLevel, x, y, bind.offset, bind.extent);
+							bind.memory = memory;
+							bind.memoryOffset = offset;
+							tileBinds.push_back(bind);
+						}
+					}
+			}
+
+			VkSparseImageMemoryBindInfo tiles = {};
+			tiles.image = static_cast<CVulkanTexture*>(texture)->getImage();
+			tiles.bindCount = static_cast<u32>(tileBinds.size());
+			tiles.pBinds = tileBinds.data();
+			VkSparseImageOpaqueMemoryBindInfo tails = {};
+			tails.image = tiles.image;
+			tails.bindCount = static_cast<u32>(tailBinds.size());
+			tails.pBinds = tailBinds.data();
+			VkBindSparseInfo bindInfo = {};
+			bindInfo.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO;
+			bindInfo.imageBindCount = tileBinds.empty() ? 0 : 1;
+			bindInfo.pImageBinds = &tiles;
+			bindInfo.imageOpaqueBindCount = tailBinds.empty() ? 0 : 1;
+			bindInfo.pImageOpaqueBinds = &tails;
+			if (!bindSparse(bindInfo))
+				return false;
+
+			for (u32 i = 0; i < regionCount; ++i)
+			{
+				const STileRegion& region = regions[i];
+				const u32 subresource = region.MipLevel + region.ArraySlice * record->MipLevels;
+				u32 poolTile = vkPool ? poolTileIndices[i] : 0;
+				for (u32 y = region.Y; y < region.Y + region.Height; ++y)
+					for (u32 x = region.X; x < region.X + region.Width; ++x, ++poolTile)
+						record->account(STiledTextureRecord::tileKey(subresource, x, y, 0), vkPool, poolTile);
+			}
+			return true;
+		}
+
+		bool CVulkanDriver::updateTiles(ITexture* texture, const STileRegion& region, const void* data)
+		{
+			const c8* const caller = "CVulkanDriver::updateTiles";
+			const STiledTextureRecord* const record = getTiledRecord(texture, caller);
+			if (!record || !data || !record->validate(&region, 1, nullptr, nullptr, caller))
+				return false;
+			if (record->isMipTail(region.MipLevel))
+			{
+				os::Printer::log(caller, "packed mips have no per-tile layout; write them through lock()", ELL_ERROR);
+				return false;
+			}
+
+			const VkDeviceSize bytes = static_cast<VkDeviceSize>(region.getTileCount()) * TILED_RESOURCE_TILE_BYTES;
+			SVulkanStaging staging;
+			void* mapped = nullptr;
+			if (!createVulkanStaging(Context, bytes, staging, mapped))
+				return false;
+			memcpy(mapped, data, static_cast<size_t>(bytes));
+			vk::UnmapMemory(Context.Device, staging.Memory);
+
+			// A tile over the edge of the level is a whole one in `data` all the same.
+			std::vector<VkBufferImageCopy> copies;
+			for (u32 y = region.Y; y < region.Y + region.Height; ++y)
+				for (u32 x = region.X; x < region.X + region.Width; ++x)
+				{
+					VkBufferImageCopy copy = {};
+					copy.bufferOffset = static_cast<VkDeviceSize>(copies.size()) * TILED_RESOURCE_TILE_BYTES;
+					copy.bufferRowLength = record->Shape.TexelsWide;
+					copy.bufferImageHeight = record->Shape.TexelsHigh;
+					copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+					copy.imageSubresource.mipLevel = region.MipLevel;
+					copy.imageSubresource.baseArrayLayer = region.ArraySlice;
+					copy.imageSubresource.layerCount = 1;
+					getTileBox(*record, region.MipLevel, x, y, copy.imageOffset, copy.imageExtent);
+					copies.push_back(copy);
+				}
+
+			VkCommandBuffer commandBuffer = beginOrdered();
+			if (commandBuffer == VK_NULL_HANDLE)
+			{
+				retireBuffer(staging.Buffer, staging.Memory);
+				return false;
+			}
+			CVulkanTexture* const vkTexture = static_cast<CVulkanTexture*>(texture);
+			const VkImageLayout before = vkTexture->getImageLayout();
+			vkTexture->transitionTo(commandBuffer, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+			vk::CmdCopyBufferToImage(commandBuffer, staging.Buffer, vkTexture->getImage(),
+				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<u32>(copies.size()), copies.data());
+			vkTexture->transitionTo(commandBuffer, before);
+			endOrdered(commandBuffer, &staging);
+			return true;
 		}
 
 		// The array path of CNullDriver::getTexture(files, type): the slices are already textures of

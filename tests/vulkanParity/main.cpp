@@ -671,8 +671,8 @@ int main(int argc, char** argv)
 		video::STileShape shape = {};
 		const bool shaped = tiledTex && driver->getTileShape(tiledTex, shape);
 		if (shaped)
-			printf("tiled: %ux%ux%u texel tiles\n", shape.WidthInTexels, shape.HeightInTexels, shape.DepthInTexels);
-		check(shaped && shape.WidthInTexels == 128 && shape.HeightInTexels == 128, "getTileShape: 128x128 texel tiles");
+			printf("tiled: %ux%ux%u texel tiles\n", shape.TexelsWide, shape.TexelsHigh, shape.TexelsDeep);
+		check(shaped && shape.TexelsWide == 128 && shape.TexelsHigh == 128, "getTileShape: 128x128 texel tiles");
 		if (shaped && tilePool)
 		{
 			const video::STileRegion region = { 0, 0, 0, 0, 0, 1, 1, 1 }; // tile (0,0) of mip 0

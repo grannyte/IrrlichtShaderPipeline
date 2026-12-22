@@ -116,8 +116,22 @@ namespace irr
 			{
 				return ImmediateDriver->addUAVTexture3D(size, name, format, mipLevels);
 			}
+			virtual ITilePool* createTilePool(u32 tileCount) _IRR_OVERRIDE_ { return ImmediateDriver->createTilePool(tileCount); }
+			virtual ITexture* addTiledTexture(const core::dimension2d<u32>& size, const io::path& name,
+				ECOLOR_FORMAT format, u32 mipLevels = 0, u32 arraySlices = 1, bool isRenderTarget = false) _IRR_OVERRIDE_
+			{
+				return ImmediateDriver->addTiledTexture(size, name, format, mipLevels, arraySlices, isRenderTarget);
+			}
 			virtual void removeTexture(ITexture* texture) _IRR_OVERRIDE_ { ImmediateDriver->removeTexture(texture); }
 			virtual void removeAllTextures() _IRR_OVERRIDE_ { ImmediateDriver->removeAllTextures(); }
+
+			//! At once, not at execute(): a recording cannot hold a queue operation.
+			virtual bool updateTileMappings(ITexture* texture, const STileRegion* regions, u32 regionCount,
+				ITilePool* pool, const u32* poolTileIndices) _IRR_OVERRIDE_
+			{
+				return ImmediateDriver->updateTileMappings(texture, regions, regionCount, pool, poolTileIndices);
+			}
+			virtual bool updateTiles(ITexture* texture, const STileRegion& region, const void* data) _IRR_OVERRIDE_ { return ImmediateDriver->updateTiles(texture, region, data); }
 
 			virtual IVertexDescriptor* getVertexDescriptor(u32 id) const _IRR_OVERRIDE_ { return ImmediateDriver->getVertexDescriptor(id); }
 			virtual IVertexDescriptor* getVertexDescriptor(const core::stringc& pName) const _IRR_OVERRIDE_ { return ImmediateDriver->getVertexDescriptor(pName); }

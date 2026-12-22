@@ -180,6 +180,9 @@
     <ClInclude Include="..\..\include\ITexture.h">
       <Filter>include\video</Filter>
     </ClInclude>
+    <ClInclude Include="..\..\include\ITilePool.h">
+      <Filter>include\video</Filter>
+    </ClInclude>
     <ClInclude Include="..\..\include\IVideoDriver.h">
       <Filter>include\video</Filter>
     </ClInclude>
@@ -1432,6 +1435,9 @@
     </ClInclude>
     <ClInclude Include="CVulkanHelpers.h">
       <Filter>Irrlicht\video\Vulkan</Filter>
+    </ClInclude>
+    <ClInclude Include="CTiledResourceHelpers.h">
+      <Filter>Irrlicht\video</Filter>
     </ClInclude>
     <ClInclude Include="CVulkanTexture.h">
       <Filter>Irrlicht\video\Vulkan</Filter>

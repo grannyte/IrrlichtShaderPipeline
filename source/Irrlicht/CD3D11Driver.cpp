@@ -141,10 +141,21 @@ namespace irr
 			deleteAllTextures();
 			removeAllOcclusionQueries();
 			removeAllGpuTimers();
+			for (SGpuTimerD3D11& timer : IdTimers)
+				releaseGpuTimerQueries(timer);
 			for (u32 i = 0; i < SGpuTimerD3D11::RingSize; ++i)
 			{
 				if (GpuDisjointQueries[i])
 					GpuDisjointQueries[i]->Release();
+				if (StatsQueries[i])
+					StatsQueries[i]->Release();
+			}
+			for (SPixelUAV& uav : PixelUAV)
+			{
+				if (uav.Buffer)
+					uav.Buffer->drop();
+				if (uav.Texture)
+					uav.Texture->drop();
 			}
 			removeAllHardwareBuffers();
 
@@ -666,6 +677,11 @@ namespace irr
 				desc.Query = D3D11_QUERY_OCCLUSION;
 				desc.MiscFlags = 0;
 				Device->CreateQuery(&desc, reinterpret_cast<ID3D11Query**>(&OcclusionQueries[index].PID));
+
+				ID3D11Predicate*& predicate = Predicates[node.get()];
+				desc.Query = D3D11_QUERY_OCCLUSION_PREDICATE;
+				if (!predicate && FAILED(Device->CreatePredicate(&desc, &predicate)))
+					predicate = NULL;
 			}
 		}
 
@@ -690,6 +706,15 @@ namespace irr
 			{
 				if (OcclusionQueries[index].PID != 0)
 					reinterpret_cast<ID3D11Query*>(OcclusionQueries[index].PID)->Release();
+				const auto predicate = Predicates.find(node.get());
+				if (predicate != Predicates.end())
+				{
+					if (CurrentPredicate == predicate->second)
+						CurrentPredicate = NULL;
+					if (predicate->second)
+						predicate->second->Release();
+					Predicates.erase(predicate);
+				}
 				CNullDriver::removeOcclusionQuery(node);
 			}
 		}
@@ -705,11 +730,18 @@ namespace irr
 			const s32 index = OcclusionQueries.linear_search(SOccQuery(node));
 			if (index != -1)
 			{
+				const auto found = Predicates.find(node.get());
+				ID3D11Predicate* const predicate = found != Predicates.end() ? found->second : NULL;
+
 				if (OcclusionQueries[index].PID)
 					Context->Begin(reinterpret_cast<ID3D11Query*>(OcclusionQueries[index].PID));
+				if (predicate)
+					Context->Begin(predicate);
 
 				CNullDriver::runOcclusionQuery(node, visible);
 
+				if (predicate)
+					Context->End(predicate);
 				if (OcclusionQueries[index].PID)
 					Context->End(reinterpret_cast<ID3D11Query*>(OcclusionQueries[index].PID));
 			}
@@ -778,15 +810,38 @@ namespace irr
 				SGpuTimerD3D11* data = reinterpret_cast<SGpuTimerD3D11*>(GpuTimers[index].PID);
 				if (data)
 				{
-					for (u32 i = 0; i < SGpuTimerD3D11::RingSize; ++i)
-					{
-						if (data->Slots[i].Start) data->Slots[i].Start->Release();
-						if (data->Slots[i].End) data->Slots[i].End->Release();
-					}
+					releaseGpuTimerQueries(*data);
 					delete data;
 				}
 				CNullDriver::removeGpuTimer(name);
 			}
+		}
+
+		void CD3D11Driver::releaseGpuTimerQueries(SGpuTimerD3D11& timer)
+		{
+			for (SGpuTimerD3D11::Slot& slot : timer.Slots)
+			{
+				if (slot.Start) slot.Start->Release();
+				if (slot.End) slot.End->Release();
+				slot = SGpuTimerD3D11::Slot();
+			}
+		}
+
+		CD3D11Driver::SGpuTimerD3D11* CD3D11Driver::getGpuTimerData(u32 index)
+		{
+			return index < GpuTimers.size() ? reinterpret_cast<SGpuTimerD3D11*>(GpuTimers[index].PID) :
+				&IdTimers[index - GpuTimers.size()];
+		}
+
+		void CD3D11Driver::storeGpuTimerResult(u32 index, f64 seconds)
+		{
+			if (index < GpuTimers.size())
+			{
+				GpuTimers[index].Result = static_cast<f32>(seconds * 1000.0);
+				return;
+			}
+			IdTimerResults[index - GpuTimers.size()] = static_cast<u64>(seconds * 1000000000.0);
+			IdTimerValid[index - GpuTimers.size()] = true;
 		}
 
 		//! Remove all GPU timers.
@@ -830,17 +885,38 @@ namespace irr
 				stale.EndIssued = false;
 			}
 
-			SGpuTimerD3D11::Slot& slot = data->Slots[GpuTimerWriteSlot];
+			stampGpuTimerStart(*data);
+		}
+
+		void CD3D11Driver::stampGpuTimerStart(SGpuTimerD3D11& timer)
+		{
+			SGpuTimerD3D11::Slot& slot = timer.Slots[GpuTimerWriteSlot];
 			if (!slot.Start)
 			{
 				D3D11_QUERY_DESC desc; desc.Query = D3D11_QUERY_TIMESTAMP; desc.MiscFlags = 0;
-				Device->CreateQuery(&desc, &slot.Start);
+				if (FAILED(Device->CreateQuery(&desc, &slot.Start)))
+					slot.Start = nullptr;
 			}
 			if (slot.Start)
 				Context->End(slot.Start);
-			slot.BeginIssued = true;
+			slot.BeginIssued = slot.Start != nullptr;
 			slot.EndIssued = false;
-			data->OpenSlot = (s32)GpuTimerWriteSlot;
+			timer.OpenSlot = (s32)GpuTimerWriteSlot;
+		}
+
+		void CD3D11Driver::stampGpuTimerEnd(SGpuTimerD3D11& timer)
+		{
+			SGpuTimerD3D11::Slot& slot = timer.Slots[GpuTimerWriteSlot];
+			if (!slot.End)
+			{
+				D3D11_QUERY_DESC desc; desc.Query = D3D11_QUERY_TIMESTAMP; desc.MiscFlags = 0;
+				if (FAILED(Device->CreateQuery(&desc, &slot.End)))
+					slot.End = nullptr;
+			}
+			if (slot.End)
+				Context->End(slot.End);
+			slot.EndIssued = slot.End != nullptr;
+			timer.OpenSlot = -1;
 		}
 
 		//! Stop timing name. Drops the sample instead of a mismatched End() -- see OpenSlot.
@@ -858,24 +934,15 @@ namespace irr
 			if (data->OpenSlot != (s32)GpuTimerWriteSlot)
 				return;
 
-			SGpuTimerD3D11::Slot& slot = data->Slots[GpuTimerWriteSlot];
-			if (!slot.End)
-			{
-				D3D11_QUERY_DESC desc; desc.Query = D3D11_QUERY_TIMESTAMP; desc.MiscFlags = 0;
-				Device->CreateQuery(&desc, &slot.End);
-			}
-			if (slot.End)
-				Context->End(slot.End);
-			slot.EndIssued = true;
-			data->OpenSlot = -1;
+			stampGpuTimerEnd(*data);
 		}
 
 		//! Drops slot's in-flight samples (disjoint + every timer's pair) instead of waiting on them.
 		void CD3D11Driver::invalidateGpuTimerSlot(u32 slot)
 		{
-			for (u32 i = 0; i < GpuTimers.size(); ++i)
+			for (u32 i = 0; i < getGpuTimerCount(); ++i)
 			{
-				SGpuTimerD3D11* data = reinterpret_cast<SGpuTimerD3D11*>(GpuTimers[i].PID);
+				SGpuTimerD3D11* data = getGpuTimerData(i);
 				if (!data)
 					continue;
 				if (data->OpenSlot == (s32)slot)
@@ -884,6 +951,7 @@ namespace irr
 				data->Slots[slot].EndIssued = false;
 			}
 			GpuTimerSlotInFlight[slot] = false;
+			StatsInFlight[slot] = false;
 		}
 
 		//! Resolve every timer's slot against slot's disjoint query, dropping an unpaired begin/end.
@@ -911,20 +979,41 @@ namespace irr
 			// The disjoint query resolves before the GPU reaches late-frame stamps: keep the slot until all are in.
 			if (!block)
 			{
-				for (u32 i = 0; i < GpuTimers.size(); ++i)
+				for (u32 i = 0; i < getGpuTimerCount(); ++i)
 				{
-					SGpuTimerD3D11* data = reinterpret_cast<SGpuTimerD3D11*>(GpuTimers[i].PID);
+					SGpuTimerD3D11* data = getGpuTimerData(i);
 					if (!data || !data->Slots[slot].BeginIssued || !data->Slots[slot].EndIssued)
 						continue;
 					if (Context->GetData(data->Slots[slot].End, NULL, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK)
 						return;
 				}
 			}
+			if (StatsInFlight[slot])
+			{
+				D3D11_QUERY_DATA_PIPELINE_STATISTICS stats = {};
+				do { hr = Context->GetData(StatsQueries[slot], &stats, sizeof(stats), block ? 0 : D3D11_ASYNC_GETDATA_DONOTFLUSH); }
+				while (block && hr == S_FALSE && std::chrono::steady_clock::now() < deadline);
+				if (hr == S_FALSE)
+					return;
+				if (hr == S_OK)
+				{
+					LastStats.VerticesIn = stats.IAVertices;
+					LastStats.PrimitivesIn = stats.IAPrimitives;
+					LastStats.VertexShaderInvocations = stats.VSInvocations;
+					LastStats.GeometryShaderInvocations = stats.GSInvocations;
+					LastStats.GeometryShaderPrimitives = stats.GSPrimitives;
+					LastStats.RasterizedPrimitives = stats.CPrimitives;
+					LastStats.PixelShaderInvocations = stats.PSInvocations;
+					LastStats.ComputeShaderInvocations = stats.CSInvocations;
+					StatsValid = true;
+				}
+				StatsInFlight[slot] = false;
+			}
 			GpuTimerSlotInFlight[slot] = false;
 
-			for (u32 i = 0; i < GpuTimers.size(); ++i)
+			for (u32 i = 0; i < getGpuTimerCount(); ++i)
 			{
-				SGpuTimerD3D11* data = reinterpret_cast<SGpuTimerD3D11*>(GpuTimers[i].PID);
+				SGpuTimerD3D11* data = getGpuTimerData(i);
 				if (!data)
 					continue;
 				SGpuTimerD3D11::Slot& s = data->Slots[slot];
@@ -950,7 +1039,7 @@ namespace irr
 					hrE = Context->GetData(s.End, &end, sizeof(end), D3D11_ASYNC_GETDATA_DONOTFLUSH);
 				}
 				if ((hrS == S_OK) && (hrE == S_OK) && (end >= start) && disjointData.Frequency)
-					GpuTimers[i].Result = static_cast<f32>((end - start) * 1000.0 / static_cast<double>(disjointData.Frequency));
+					storeGpuTimerResult(i, (end - start) / static_cast<f64>(disjointData.Frequency));
 			}
 		}
 
@@ -986,6 +1075,91 @@ namespace irr
 		{
 			const s32 index = GpuTimers.linear_search(SGpuTimer(name));
 			return index != -1 ? GpuTimers[index].Result : 0.f;
+		}
+
+		void CD3D11Driver::beginTimer(u32 id)
+		{
+			// Without an open disjoint query there is no scene, or this is a deferred context.
+			if (id >= EMCS_MAX_TIMER_QUERIES || GpuDisjointOpenSlot == -1)
+				return;
+			if (IdTimers.empty())
+				IdTimers.resize(EMCS_MAX_TIMER_QUERIES);
+			if (IdTimers[id].Slots[GpuTimerWriteSlot].BeginIssued)
+			{
+				if (!WarnedTimerReuse)
+					os::Printer::log("CD3D11Driver::beginTimer: a timer id was begun twice in one frame, "
+						"the second pair is ignored", ELL_WARNING);
+				WarnedTimerReuse = true;
+				return;
+			}
+			stampGpuTimerStart(IdTimers[id]);
+		}
+
+		void CD3D11Driver::endTimer(u32 id)
+		{
+			if (id < IdTimers.size() && GpuDisjointOpenSlot != -1 && IdTimers[id].OpenSlot == GpuDisjointOpenSlot)
+				stampGpuTimerEnd(IdTimers[id]);
+		}
+
+		bool CD3D11Driver::getTimerResult(u32 id, u64& nanoseconds) const
+		{
+			if (id >= EMCS_MAX_TIMER_QUERIES || !IdTimerValid[id])
+				return false;
+			nanoseconds = IdTimerResults[id];
+			return true;
+		}
+
+		bool CD3D11Driver::getPipelineStatistics(SPipelineStatistics& out) const
+		{
+			StatsArmed = true; // from the next beginScene() on
+			if (!StatsValid)
+				return false;
+			out = LastStats;
+			return true;
+		}
+
+		void CD3D11Driver::endStatistics()
+		{
+			if (!StatsOpen)
+				return;
+			Context->End(StatsQueries[GpuTimerWriteSlot]);
+			StatsOpen = false;
+		}
+
+		void CD3D11Driver::beginPredicatedDraws(std::shared_ptr<scene::ISceneNode> node)
+		{
+			if (CurrentPredicate || !node || !queryFeature(EVDF_PREDICATION))
+				return;
+			// A node whose query never ran draws normally: its predicate has no value yet.
+			const s32 index = OcclusionQueries.linear_search(SOccQuery(node));
+			const auto predicate = Predicates.find(node.get());
+			if (index != -1 && OcclusionQueries[index].Run != u32(~0) && predicate != Predicates.end())
+				CurrentPredicate = predicate->second;
+		}
+
+		void CD3D11Driver::endPredicatedDraws()
+		{
+			CurrentPredicate = NULL;
+		}
+
+		namespace
+		{
+			//! Skips the draw issued in its lifetime when the predicate's query saw no sample.
+			struct SPredicatedDraw
+			{
+				SPredicatedDraw(ID3D11DeviceContext* context, ID3D11Predicate* predicate)
+					: Context(predicate ? context : NULL)
+				{
+					if (Context)
+						Context->SetPredication(predicate, FALSE);
+				}
+				~SPredicatedDraw()
+				{
+					if (Context)
+						Context->SetPredication(NULL, FALSE);
+				}
+				ID3D11DeviceContext* const Context;
+			};
 		}
 
 		void CD3D11Driver::beginDebugEvent(const core::stringc& name)
@@ -1025,6 +1199,7 @@ namespace irr
 			// SceneBegin() finding one open) -- close and drop it, never leave it unended.
 			if (GpuDisjointOpenSlot != -1)
 			{
+				endStatistics();
 				if (GpuDisjointQueries[GpuDisjointOpenSlot])
 					Context->End(GpuDisjointQueries[GpuDisjointOpenSlot]);
 				invalidateGpuTimerSlot((u32)GpuDisjointOpenSlot);
@@ -1045,7 +1220,20 @@ namespace irr
 				Context->Begin(GpuDisjointQueries[GpuTimerWriteSlot]);
 				GpuTimerSlotInFlight[GpuTimerWriteSlot] = true;
 				GpuDisjointOpenSlot = (s32)GpuTimerWriteSlot;
+				if (StatsArmed)
+				{
+					ID3D11Query*& stats = StatsQueries[GpuTimerWriteSlot];
+					const D3D11_QUERY_DESC desc = { D3D11_QUERY_PIPELINE_STATISTICS, 0 };
+					if (!stats && FAILED(Device->CreateQuery(&desc, &stats)))
+						stats = NULL;
+					if (stats)
+					{
+						Context->Begin(stats);
+						StatsOpen = StatsInFlight[GpuTimerWriteSlot] = true;
+					}
+				}
 			}
+			CurrentPredicate = NULL;
 			beginGpuTimer(GPU_TIMER_WHOLE_FRAME);
 
 			// Present() unbinds the back buffer of a flip-model swapchain; every frame starts on it, as on D3D12.
@@ -1130,6 +1318,7 @@ namespace irr
 		bool CD3D11Driver::endScene()
 		{
 			endGpuTimer(GPU_TIMER_WHOLE_FRAME);
+			endStatistics();
 			// Only End() a disjoint query this driver knows is open -- never one beginScene()
 			// already closed itself (re-entry recovery) or never opened.
 			if (GpuDisjointOpenSlot == (s32)GpuTimerWriteSlot && GpuDisjointQueries[GpuTimerWriteSlot])
@@ -1274,7 +1463,15 @@ namespace irr
 			case EVDF_PIXEL_SHADER_STENCIL_REF:
 				return FeatureOptions2.PSSpecifiedStencilRefSupported != 0;
 			case EVDF_RASTERIZER_ORDERED_VIEWS:
-				return FeatureOptions2.ROVsSupported != 0;
+				return FeatureOptions2.ROVsSupported != 0 && queryFeature(EVDF_PIXEL_SHADER_UAV);
+			case EVDF_PIXEL_SHADER_UAV:
+				return FeatureLevel >= D3D_FEATURE_LEVEL_11_0;
+			case EVDF_PREDICATION:
+				return true;
+			case EVDF_TIMER_QUERY:
+				return SwapChain != NULL; // a deferred context has no scene to time
+			case EVDF_TILED_RESOURCES:
+				return Device2 != NULL && FeatureOptions2.TiledResourcesTier != D3D11_TILED_RESOURCES_NOT_SUPPORTED;
 			case EVDF_NATIVE_DEFERRED_CONTEXT:
 				return Params.DriverMultithreaded;
 			case EVDF_MULTIPLE_VIEWPORTS:
@@ -1470,6 +1667,7 @@ namespace irr
 
 			if (profile::on())
 				profile::add(profile::Counters.Draws, 1);
+			const SPredicatedDraw predicated(Context, CurrentPredicate);
 			// finally, draw
 			if (pType == scene::EPT_POINTS || pType == scene::EPT_POINT_SPRITES)
 				Context->Draw(vertexCount, 0);
@@ -1551,6 +1749,7 @@ namespace irr
 			ID3D11ShaderResourceView* ppSRVNull[1] = { NULL };
 			Context->CSSetShaderResources(0, 1, ppSRVNull);
 			BridgeCalls->forgetComputeTextures(1);
+			restorePixelShaderUAVs();
 		}
 
 		void CD3D11Driver::dispatchComputeShaderToTexture(const core::vector3d<u32>& groupCount, scene::IComputeBuffer* Src, ITexture* Dst)
@@ -1583,6 +1782,7 @@ namespace irr
 			// The UAV bind above kicked Dst out of every SRV slot it was in, so drop the cached
 			// binding too or the next material set sees no change and never rebinds it.
 			BridgeCalls->invalidateTextureBinding(Dst);
+			restorePixelShaderUAVs();
 		}
 
 		CD3D11HardwareBuffer* CD3D11Driver::prepareComputeBuffer(scene::IComputeBuffer* buffer)
@@ -1684,6 +1884,7 @@ namespace irr
 			// Counter resets are one-shot: a later dispatch must not silently re-zero.
 			for (u32 i = 0; i < ComputeUAVCount; ++i)
 				ComputeUAVInitialCounts[i] = (u32)-1;
+			restorePixelShaderUAVs();
 		}
 
 		void CD3D11Driver::dispatchComputeShaderIndirect(scene::IComputeBuffer* argBuffer, u32 byteOffset)
@@ -1713,6 +1914,7 @@ namespace irr
 
 			for (u32 i = 0; i < ComputeUAVCount; ++i)
 				ComputeUAVInitialCounts[i] = (u32)-1;
+			restorePixelShaderUAVs();
 		}
 
 		void CD3D11Driver::copyStructureCount(scene::IComputeBuffer* dst, u32 dstByteOffset, scene::IComputeBuffer* appendBuffer)
@@ -1751,7 +1953,149 @@ namespace irr
 				}
 			}
 
+			// The counter of a pixel-stage binding is applied by the bind, so that one is issued again.
+			for (SPixelUAV& uav : PixelUAV)
+			{
+				if (uav.Buffer == appendBuffer)
+				{
+					uav.InitialCount = value;
+					applyPixelShaderUAVs();
+					return;
+				}
+			}
+
 			os::Printer::log("CD3D11Driver::resetStructureCount: buffer is not bound - bind it as a UAV first", ELL_WARNING);
+		}
+
+		// ================================ pixel-stage UAVs ================================
+
+		void CD3D11Driver::applyPixelShaderUAVs()
+		{
+			if (!Context)
+				return;
+			ID3D11UnorderedAccessView* views[MaxPixelUAVSlots] = {};
+			UINT counts[MaxPixelUAVSlots];
+			u32 first = MaxPixelUAVSlots, end = 0;
+			for (u32 i = 0; i < MaxPixelUAVSlots; ++i)
+			{
+				counts[i] = (UINT)-1;
+				SPixelUAV& uav = PixelUAV[i];
+				if (!uav.Buffer && !uav.Texture)
+					continue;
+				if (i < CurrentRenderTargetCount)
+				{
+					// The target count grew past this slot since it was bound; D3D11 refuses the call.
+					if (!WarnedPixelUAVSlot)
+						os::Printer::log("CD3D11Driver: a pixel-stage UAV slot overlaps the bound render "
+							"targets and is left unbound", ELL_WARNING);
+					WarnedPixelUAVSlot = true;
+					continue;
+				}
+				// Asked for again each time: an update of the buffer may have replaced its view.
+				if (uav.Texture)
+					views[i] = static_cast<CD3D11Texture*>(uav.Texture)->getUnorderedAccessView();
+				else if (uav.Buffer->getHardwareBuffer())
+					views[i] = std::static_pointer_cast<CD3D11HardwareBuffer>(uav.Buffer->getHardwareBuffer())->getUnorderedAccessView();
+				if (!views[i])
+					continue;
+				counts[i] = uav.InitialCount;
+				uav.InitialCount = (u32)-1; // one-shot, as on the compute path
+				first = core::min_(first, i);
+				end = i + 1;
+			}
+			const u32 bound = end > first ? end - first : 0;
+			const u32 boundStart = first;
+
+			// Slots bound before and not any more get a null view.
+			if (PixelUAVBoundCount)
+			{
+				first = core::min_(first, PixelUAVBoundStart);
+				end = core::max_(end, PixelUAVBoundStart + PixelUAVBoundCount);
+			}
+			PixelUAVBoundStart = boundStart;
+			PixelUAVBoundCount = bound;
+			if (end > first)
+				Context->OMSetRenderTargetsAndUnorderedAccessViews(D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL,
+					NULL, NULL, first, end - first, views + first, counts + first);
+		}
+
+		bool CD3D11Driver::setPixelUAV(u32 slot, scene::IComputeBuffer* buffer, ITexture* texture, const c8* caller)
+		{
+			if (slot >= MaxPixelUAVSlots)
+			{
+				os::Printer::log(caller, "slot out of range", ELL_ERROR);
+				return false;
+			}
+			if ((buffer || texture) && !queryFeature(EVDF_PIXEL_SHADER_UAV))
+			{
+				os::Printer::log(caller, "this device has no pixel shader UAVs", ELL_ERROR);
+				return false;
+			}
+			if ((buffer || texture) && slot < CurrentRenderTargetCount)
+			{
+				os::Printer::log(caller, "the slot must be at or above the number of bound render targets", ELL_ERROR);
+				return false;
+			}
+
+			if (buffer)
+				buffer->grab();
+			if (texture)
+				texture->grab();
+			SPixelUAV& uav = PixelUAV[slot];
+			// The context holds null for the shader views of a bound UAV, which is not what the bridge
+			// has cached: neither for the texture coming in nor for the one going out.
+			if (texture)
+				BridgeCalls->invalidateTextureBinding(texture);
+			if (uav.Texture)
+			{
+				BridgeCalls->invalidateTextureBinding(uav.Texture);
+				uav.Texture->drop();
+			}
+			if (uav.Buffer)
+				uav.Buffer->drop();
+			uav.Buffer = buffer;
+			uav.Texture = texture;
+			uav.InitialCount = (u32)-1;
+			return true;
+		}
+
+		bool CD3D11Driver::bindPixelShaderBuffer(u32 slot, scene::IComputeBuffer* buffer)
+		{
+			const c8* const caller = "CD3D11Driver::bindPixelShaderBuffer";
+			if (buffer)
+			{
+				CD3D11HardwareBuffer* hw = prepareComputeBuffer(buffer);
+				if (!hw || !hw->getUnorderedAccessView())
+				{
+					os::Printer::log(caller, "the buffer has no unordered access view", ELL_ERROR);
+					return false;
+				}
+			}
+			if (!setPixelUAV(slot, buffer, NULL, caller))
+				return false;
+			applyPixelShaderUAVs();
+			return true;
+		}
+
+		bool CD3D11Driver::bindPixelShaderTexture(u32 slot, ITexture* texture)
+		{
+			const c8* const caller = "CD3D11Driver::bindPixelShaderTexture";
+			if (texture && (texture->getDriverType() != EDT_DIRECT3D11 || !texture->isUnorderedAccess()))
+			{
+				os::Printer::log(caller, "not an addUAVTexture() texture", ELL_ERROR);
+				return false;
+			}
+			if (!setPixelUAV(slot, NULL, texture, caller))
+				return false;
+			applyPixelShaderUAVs();
+			return true;
+		}
+
+		void CD3D11Driver::unbindPixelShaderResources()
+		{
+			for (u32 i = 0; i < MaxPixelUAVSlots; ++i)
+				setPixelUAV(i, NULL, NULL, "");
+			applyPixelShaderUAVs();
 		}
 
 		bool CD3D11Driver::beginComputeReadback(scene::IComputeBuffer* buffer, u32 slot)
@@ -1857,7 +2201,10 @@ namespace irr
 
 			if (profile::on())
 				profile::add(profile::Counters.Draws, 1);
-			Context->DrawIndexedInstancedIndirect(args->getBuffer(), byteOffset);
+			{
+				const SPredicatedDraw predicated(Context, CurrentPredicate);
+				Context->DrawIndexedInstancedIndirect(args->getBuffer(), byteOffset);
+			}
 
 			for (u32 i = 0; i < slotCount; ++i)
 			{
@@ -1939,6 +2286,10 @@ namespace irr
 
 			for (u32 i = 0; i < OutputTextures.size(); ++i)
 				BridgeCalls->invalidateTextureBinding(OutputTextures[i]);
+
+			CurrentRenderTargetCount = core::max_(1u, count);
+			PixelUAVBoundCount = 0;
+			applyPixelShaderUAVs();
 		}
 
 		bool CD3D11Driver::setRenderTargetSlice(video::ITexture* texture, u32 arraySlice,
@@ -2305,6 +2656,7 @@ namespace irr
 
 			if (profile::on())
 				profile::add(profile::Counters.Draws, 1);
+			const SPredicatedDraw predicated(Context, CurrentPredicate);
 			// finally, draw
 			if (!numInstances)
 			{
@@ -3522,6 +3874,280 @@ namespace irr
 				Context->RSSetViewports(count, viewports);
 		}
 
+		// ---------------- Tiled resources (D3D11.2) ----------------
+
+		//! A D3D11_RESOURCE_MISC_TILE_POOL buffer, grown or shrunk in place by ResizeTilePool.
+		class CD3D11TilePool : public CTilePoolBase
+		{
+		public:
+			CD3D11TilePool(ID3D11Device2* device, ID3D11DeviceContext2* context)
+				: Buffer(0), Device(device), Context(context)
+			{
+				Device->AddRef();
+				Context->AddRef();
+			}
+
+			virtual ~CD3D11TilePool()
+			{
+				if (Buffer)
+					Buffer->Release();
+				Context->Release();
+				Device->Release();
+			}
+
+			bool create(u32 tileCount)
+			{
+				D3D11_BUFFER_DESC desc;
+				ZeroMemory(&desc, sizeof(desc));
+				// ByteWidth is 32 bits wide; ResizeTilePool() takes a larger pool the rest of the way.
+				const u32 first = core::min_(tileCount, 0x7fffu);
+				desc.ByteWidth = first * TILED_RESOURCE_TILE_BYTES;
+				desc.Usage = D3D11_USAGE_DEFAULT;
+				desc.MiscFlags = D3D11_RESOURCE_MISC_TILE_POOL;
+				if (FAILED(Device->CreateBuffer(&desc, NULL, &Buffer)))
+				{
+					os::Printer::log("CD3D11Driver::createTilePool: CreateBuffer(TILE_POOL) failed", ELL_ERROR);
+					Buffer = 0;
+					return false;
+				}
+				TileCount = first;
+				MappedCount.assign(first, 0);
+				return first == tileCount || resize(tileCount);
+			}
+
+			virtual bool resize(u32 tileCount) _IRR_OVERRIDE_
+			{
+				if (tileCount == 0 || !Buffer)
+					return false;
+				if (tileCount < TileCount && !canShrinkTo(tileCount))
+				{
+					os::Printer::log("ITilePool::resize: a tile past the new size is still mapped", ELL_ERROR);
+					return false;
+				}
+				if (FAILED(Context->ResizeTilePool(Buffer, (UINT64)tileCount * TILED_RESOURCE_TILE_BYTES)))
+				{
+					os::Printer::log("ITilePool::resize: ResizeTilePool failed", ELL_ERROR);
+					return false;
+				}
+				TileCount = tileCount;
+				MappedCount.resize(tileCount, 0);
+				return true;
+			}
+
+			ID3D11Buffer* Buffer;
+
+		private:
+			ID3D11Device2* Device;
+			ID3D11DeviceContext2* Context;
+		};
+
+		ID3D11DeviceContext2* CD3D11Driver::getTiledContext() const
+		{
+			if (!Device2 || !Device)
+				return NULL;
+			ID3D11DeviceContext* immediate = NULL;
+			Device->GetImmediateContext(&immediate);
+			if (!immediate)
+				return NULL;
+			ID3D11DeviceContext2* context2 = NULL;
+			immediate->QueryInterface(__uuidof(ID3D11DeviceContext2), reinterpret_cast<void**>(&context2));
+			immediate->Release();
+			return context2;
+		}
+
+		ITilePool* CD3D11Driver::createTilePool(u32 tileCount)
+		{
+			if (!queryFeature(EVDF_TILED_RESOURCES) || tileCount == 0)
+			{
+				os::Printer::log("CD3D11Driver::createTilePool: tiled resources unavailable or empty pool", ELL_ERROR);
+				return 0;
+			}
+			ID3D11DeviceContext2* context = getTiledContext();
+			if (!context)
+				return 0;
+			CD3D11TilePool* pool = new CD3D11TilePool(Device2, context);
+			context->Release();
+			if (!pool->create(tileCount))
+			{
+				pool->drop();
+				return 0;
+			}
+			return pool;
+		}
+
+		bool CD3D11Driver::queryTileShape(CD3D11Texture* texture) const
+		{
+			UINT tileCount = 0;
+			D3D11_PACKED_MIP_DESC packed = {};
+			D3D11_TILE_SHAPE shape = {};
+			UINT subresourceCount = texture->NumberOfMipLevels * texture->NumberOfArraySlices;
+			std::vector<D3D11_SUBRESOURCE_TILING> tilings(subresourceCount);
+			Device2->GetResourceTiling(texture->Texture, &tileCount, &packed, &shape, &subresourceCount, 0, tilings.data());
+			if (tileCount == 0 || shape.WidthInTexels == 0)
+			{
+				os::Printer::log("CD3D11Driver::addTiledTexture: GetResourceTiling reported no tiles", ELL_ERROR);
+				return false;
+			}
+			STiledTextureRecord& out = *texture->getTiledRecord();
+			out.Size = texture->getSize();
+			out.MipLevels = texture->NumberOfMipLevels;
+			out.ArraySlices = texture->NumberOfArraySlices;
+			out.Shape.TexelsWide = shape.WidthInTexels;
+			out.Shape.TexelsHigh = shape.HeightInTexels;
+			out.Shape.TexelsDeep = shape.DepthInTexels;
+			out.Shape.TilesWide = out.tilesWide(0);
+			out.Shape.TilesHigh = out.tilesHigh(0);
+			out.Shape.TilesDeep = 1;
+			out.Shape.MipTailStart = packed.NumStandardMips;
+			out.Shape.MipTailTiles = packed.NumTilesForPackedMips;
+			out.Shape.TotalTiles = tileCount;
+			return true;
+		}
+
+		ITexture* CD3D11Driver::addTiledTexture(const core::dimension2d<u32>& size, const io::path& name,
+			ECOLOR_FORMAT format, u32 mipLevels, u32 arraySlices, bool isRenderTarget)
+		{
+			if (!queryFeature(EVDF_TILED_RESOURCES) || IImage::isDepthFormat(format))
+			{
+				os::Printer::log("CD3D11Driver::addTiledTexture: no tiled resources, or a depth format", name, ELL_ERROR);
+				return 0;
+			}
+			CD3D11Texture* texture = new CD3D11Texture(this, size, name, format, mipLevels, arraySlices,
+				isRenderTarget, STiledTextureTag());
+			if (texture->getTiledRecord() && queryTileShape(texture))
+				addTexture(texture);
+			else
+			{
+				texture->drop();
+				return 0;
+			}
+			texture->drop();
+			return texture;
+		}
+
+		STiledTextureRecord* CD3D11Driver::getTiledRecord(const ITexture* texture, const c8* caller) const
+		{
+			STiledTextureRecord* record = texture && texture->getDriverType() == EDT_DIRECT3D11 ?
+				static_cast<const CD3D11Texture*>(texture)->getTiledRecord() : NULL;
+			if (!record)
+				os::Printer::log(caller, "not a tiled texture of this driver", ELL_ERROR);
+			return record;
+		}
+
+		bool CD3D11Driver::getTileShape(const ITexture* texture, STileShape& out) const
+		{
+			const STiledTextureRecord* record = getTiledRecord(texture, "CD3D11Driver::getTileShape");
+			if (record)
+				out = record->Shape;
+			return record != NULL;
+		}
+
+		namespace
+		{
+			//! The D3D11 coordinate + size of one region: a box for a standard mip, a linear tile run
+			//! (bUseBox = FALSE, X = the first tile) inside the packed tail.
+			void fillTileRegion(const STiledTextureRecord& record, const STileRegion& region,
+				D3D11_TILED_RESOURCE_COORDINATE& coordinate, D3D11_TILE_REGION_SIZE& size)
+			{
+				ZeroMemory(&coordinate, sizeof(coordinate));
+				ZeroMemory(&size, sizeof(size));
+				coordinate.Subresource = D3D11CalcSubresource(region.MipLevel, region.ArraySlice, record.MipLevels);
+				coordinate.X = region.X;
+				size.NumTiles = region.getTileCount();
+				if (record.isMipTail(region.MipLevel))
+					return;
+				coordinate.Y = region.Y;
+				coordinate.Z = region.Z;
+				size.bUseBox = TRUE;
+				size.Width = region.Width;
+				size.Height = static_cast<UINT16>(region.Height);
+				size.Depth = static_cast<UINT16>(region.Depth);
+			}
+		}
+
+		bool CD3D11Driver::updateTileMappings(ITexture* texture, const STileRegion* regions, u32 regionCount,
+			ITilePool* pool, const u32* poolTileIndices)
+		{
+			STiledTextureRecord* const found = getTiledRecord(texture, "CD3D11Driver::updateTileMappings");
+			if (!found)
+				return false;
+			STiledTextureRecord& record = *found;
+			CD3D11TilePool* d3dPool = static_cast<CD3D11TilePool*>(pool);
+			if (!record.validate(regions, regionCount, d3dPool, poolTileIndices, "CD3D11Driver::updateTileMappings"))
+				return false;
+			// Unmapping names a pool too, one the texture maps into: with a null pTilePool an AMD driver
+			// drops every mapping of the resource instead of the NULL ranges. No pool, nothing mapped.
+			ID3D11Buffer* poolBuffer = pool ? d3dPool->Buffer : NULL;
+			if (!pool)
+			{
+				if (record.PoolRefs.empty())
+					return true;
+				poolBuffer = static_cast<CD3D11TilePool*>(record.PoolRefs.begin()->first)->Buffer;
+			}
+			ID3D11DeviceContext2* context = getTiledContext();
+			if (!context)
+				return false;
+
+			std::vector<D3D11_TILED_RESOURCE_COORDINATE> coordinates(regionCount);
+			std::vector<D3D11_TILE_REGION_SIZE> sizes(regionCount);
+			std::vector<UINT> rangeFlags(regionCount), rangeStarts(regionCount), rangeCounts(regionCount);
+			for (u32 i = 0; i < regionCount; ++i)
+			{
+				fillTileRegion(record, regions[i], coordinates[i], sizes[i]);
+				rangeFlags[i] = pool ? 0 : D3D11_TILE_RANGE_NULL;
+				rangeStarts[i] = pool ? poolTileIndices[i] : 0;
+				rangeCounts[i] = regions[i].getTileCount();
+			}
+			const HRESULT hr = context->UpdateTileMappings(static_cast<CD3D11Texture*>(texture)->getTextureResource(),
+				regionCount, coordinates.data(), sizes.data(), poolBuffer,
+				regionCount, rangeFlags.data(), rangeStarts.data(), rangeCounts.data(), 0);
+			// The pool tiles may have been written through another texture.
+			if (pool && SUCCEEDED(hr))
+				context->TiledResourceBarrier(NULL, NULL);
+			context->Release();
+			if (FAILED(hr))
+			{
+				logFormatError(hr, "CD3D11Driver::updateTileMappings: UpdateTileMappings failed");
+				return false;
+			}
+
+			for (u32 i = 0; i < regionCount; ++i)
+			{
+				const STileRegion& r = regions[i];
+				u32 n = 0;
+				for (u32 z = 0; z < r.Depth; ++z)
+					for (u32 y = 0; y < r.Height; ++y)
+						for (u32 x = 0; x < r.Width; ++x, ++n)
+							record.account(STiledTextureRecord::tileKey(coordinates[i].Subresource, r.X + x, r.Y + y, r.Z + z),
+								pool ? d3dPool : 0, pool ? poolTileIndices[i] + n : 0);
+			}
+			return true;
+		}
+
+		bool CD3D11Driver::updateTiles(ITexture* texture, const STileRegion& region, const void* data)
+		{
+			const STiledTextureRecord* const found = getTiledRecord(texture, "CD3D11Driver::updateTiles");
+			if (!found || !data)
+				return false;
+			const STiledTextureRecord& record = *found;
+			if (!record.validate(&region, 1, 0, 0, "CD3D11Driver::updateTiles"))
+				return false;
+			if (record.isMipTail(region.MipLevel))
+			{
+				os::Printer::log("CD3D11Driver::updateTiles: packed mips have no per-tile layout; write them through lock()", ELL_ERROR);
+				return false;
+			}
+			ID3D11DeviceContext2* context = getTiledContext();
+			if (!context)
+				return false;
+			D3D11_TILED_RESOURCE_COORDINATE coordinate;
+			D3D11_TILE_REGION_SIZE size;
+			fillTileRegion(record, region, coordinate, size);
+			context->UpdateTiles(static_cast<CD3D11Texture*>(texture)->getTextureResource(), &coordinate, &size, data, 0);
+			context->Release();
+			return true;
+		}
+
 		bool CD3D11Driver::formatSupportsLogicOp(DXGI_FORMAT format)
 		{
 			std::map<DXGI_FORMAT, bool>::iterator cached = LogicOpFormatSupport.find(format);
@@ -4709,6 +5335,7 @@ namespace irr
 			CurrentBackBuffer = DefaultBackBuffer;
 			CurrentDepthBuffer = DefaultDepthBuffer;
 			CurrentRendertargetSize = core::dimension2d<u32>(0, 0);
+			noteOutputTextures(0, 0, DefaultDepthBuffer);
 			setViewPort(ViewPort);
 
 			ResetRenderStates = true;

@@ -21,6 +21,7 @@
 #include "ID3D11MaterialRendererServices.h"
 #include "CD3D11CallBridge.h"
 #include "IDeferredContext.h"
+#include "CTiledResourceHelpers.h"
 #include "CD3D11VertexDescriptor.h"
 
 #include"CMeshBuffer.h"
@@ -310,6 +311,31 @@ namespace irr
 
 			//! Up to 16 viewports (D3D11.x feature set); the shader picks one with SV_ViewportArrayIndex.
 			virtual void setViewPorts(const core::array<core::rect<s32> >& areas) _IRR_OVERRIDE_;
+
+			//! GPU timers by id and per-frame pipeline statistics, in the ring of the named timers.
+			virtual void beginTimer(u32 id) _IRR_OVERRIDE_;
+			virtual void endTimer(u32 id) _IRR_OVERRIDE_;
+			virtual bool getTimerResult(u32 id, u64& nanoseconds) const _IRR_OVERRIDE_;
+			virtual bool getPipelineStatistics(SPipelineStatistics& out) const _IRR_OVERRIDE_;
+
+			//! Predication on the occlusion predicate run beside the node's occlusion query.
+			virtual void beginPredicatedDraws(std::shared_ptr<scene::ISceneNode> node) _IRR_OVERRIDE_;
+			virtual void endPredicatedDraws() _IRR_OVERRIDE_;
+
+			//! Pixel-stage UAVs (OMSetRenderTargetsAndUnorderedAccessViews).
+			virtual bool bindPixelShaderBuffer(u32 slot, scene::IComputeBuffer* buffer) _IRR_OVERRIDE_;
+			virtual bool bindPixelShaderTexture(u32 slot, ITexture* texture) _IRR_OVERRIDE_;
+			virtual void unbindPixelShaderResources() _IRR_OVERRIDE_;
+
+			//! Tiled resources (D3D11.2): a tile pool buffer and D3D11_RESOURCE_MISC_TILED textures. The
+			//! mappings go through the immediate context. updateTiles() refuses packed mips.
+			virtual ITilePool* createTilePool(u32 tileCount) _IRR_OVERRIDE_;
+			virtual ITexture* addTiledTexture(const core::dimension2d<u32>& size, const io::path& name,
+				ECOLOR_FORMAT format, u32 mipLevels = 0, u32 arraySlices = 1, bool isRenderTarget = false) _IRR_OVERRIDE_;
+			virtual bool getTileShape(const ITexture* texture, STileShape& out) const _IRR_OVERRIDE_;
+			virtual bool updateTileMappings(ITexture* texture, const STileRegion* regions, u32 regionCount,
+				ITilePool* pool, const u32* poolTileIndices) _IRR_OVERRIDE_;
+			virtual bool updateTiles(ITexture* texture, const STileRegion& region, const void* data) _IRR_OVERRIDE_;
 
 			//! gets the area of the current viewport
 			virtual const core::rect<s32>& getViewPort() const;
@@ -730,7 +756,8 @@ namespace irr
 
 			//! Textures of the current render targets and depth buffer. Only compared, never used: they may be gone.
 			core::array<ITexture*> OutputTextures;
-			//! To call after each OMSetRenderTargets(): makes the bridge bind these and the previous outputs again.
+			//! To call after each OMSetRenderTargets(): makes the bridge bind these and the previous outputs
+			//! again, and binds the pixel-stage UAVs that call dropped.
 			void noteOutputTextures(ITexture* const* colors, u32 count, ITexture* depth);
 
 			// Buffers for dynamic data
@@ -820,6 +847,35 @@ namespace irr
 			void drainGpuTimerSlot(u32 slot, bool block);
 			//! Drops slot's in-flight samples (disjoint + every timer's pair) instead of waiting on them.
 			void invalidateGpuTimerSlot(u32 slot);
+
+			//! The timers of beginTimer(id), stamped and read with the named ones.
+			std::vector<SGpuTimerD3D11> IdTimers;
+			u64 IdTimerResults[EMCS_MAX_TIMER_QUERIES] = {};
+			bool IdTimerValid[EMCS_MAX_TIMER_QUERIES] = {};
+			bool WarnedTimerReuse = false;
+			//! Every timer of the ring: the named ones, then those of beginTimer(id).
+			u32 getGpuTimerCount() const { return GpuTimers.size() + (u32)IdTimers.size(); }
+			SGpuTimerD3D11* getGpuTimerData(u32 index);
+			void storeGpuTimerResult(u32 index, f64 seconds);
+			void stampGpuTimerStart(SGpuTimerD3D11& timer);
+			void stampGpuTimerEnd(SGpuTimerD3D11& timer);
+			static void releaseGpuTimerQueries(SGpuTimerD3D11& timer);
+
+			//! Pipeline statistics of the frame in each ring slot; armed by the first getPipelineStatistics().
+			ID3D11Query* StatsQueries[SGpuTimerD3D11::RingSize] = {};
+			bool StatsInFlight[SGpuTimerD3D11::RingSize] = {};
+			mutable bool StatsArmed = false;
+			bool StatsOpen = false;
+			bool StatsValid = false;
+			SPipelineStatistics LastStats;
+			void endStatistics();
+
+			//! One D3D11_QUERY_OCCLUSION_PREDICATE per occlusion query, run around the same draw:
+			//! SetPredication() does not take the counting query.
+			std::unordered_map<scene::ISceneNode*, ID3D11Predicate*> Predicates;
+			//! The predicate of the open beginPredicatedDraws(); set around each draw only, because
+			//! D3D11 also skips the copies, clears and dispatches issued under a predicate.
+			ID3D11Predicate* CurrentPredicate = nullptr;
 
 			//! Immediate context's annotation interface, queried on the first beginScene().
 			ID3DUserDefinedAnnotation* Annotation = nullptr;
@@ -953,6 +1009,32 @@ namespace irr
 			u32 ComputeUAVInitialCounts[EMCS_MAX_COMPUTE_UAV_SLOTS] = {};
 			u32 ComputeSRVCount = 0;
 			u32 ComputeUAVCount = 0;
+
+			//! Pixel-stage UAVs, valid until unbindPixelShaderResources(). They share the slots of the
+			//! render targets: a slot below the bound target count is refused.
+			struct SPixelUAV
+			{
+				scene::IComputeBuffer* Buffer = nullptr;	//!< grabbed
+				ITexture* Texture = nullptr;				//!< grabbed
+				u32 InitialCount = (u32)-1;					//!< as ComputeUAVInitialCounts
+			};
+			static const u32 MaxPixelUAVSlots = 8;
+			SPixelUAV PixelUAV[MaxPixelUAVSlots];
+			u32 PixelUAVBoundStart = 0;	//!< the range the context holds
+			u32 PixelUAVBoundCount = 0;
+			u32 CurrentRenderTargetCount = 1;
+			bool WarnedPixelUAVSlot = false;
+			bool setPixelUAV(u32 slot, scene::IComputeBuffer* buffer, ITexture* texture, const c8* caller);
+			void applyPixelShaderUAVs();
+			//! A dispatch may have taken over a resource that is also bound to the pixel stage.
+			void restorePixelShaderUAVs() { if (PixelUAVBoundCount) applyPixelShaderUAVs(); }
+
+			//! The immediate context's ID3D11DeviceContext2 (a deferred one refuses tile mappings),
+			//! AddRef'd; null without D3D11.2.
+			ID3D11DeviceContext2* getTiledContext() const;
+			//! The record of a tiled texture of this driver, or null (logged).
+			STiledTextureRecord* getTiledRecord(const ITexture* texture, const c8* caller) const;
+			bool queryTileShape(CD3D11Texture* texture) const;
 
 			//! sets the needed renderstates
 			void setRenderStates2DMode(bool alpha, bool texture, bool alphaChannel);

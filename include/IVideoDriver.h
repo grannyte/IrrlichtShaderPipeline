@@ -1223,7 +1223,8 @@ namespace irr
 			/** This is the counter maintained by Append()/Consume(), NOT
 			* IComputeBuffer::getStructureCount(), which is the CPU-side element count and knows
 			* nothing about what the GPU appended. Feeds dispatchComputeShaderIndirect() without a
-			* readback. appendBuffer must have been created with EHBF_COMPUTE_APPEND/CONSUME.
+			* readback. appendBuffer must have been created with EHBF_COMPUTE_APPEND/CONSUME, and
+			* dst must not be a structured buffer: D3D11 ignores the call then.
 			*/
 			virtual void copyStructureCount(scene::IComputeBuffer* dst, u32 dstByteOffset,
 				scene::IComputeBuffer* appendBuffer) {};

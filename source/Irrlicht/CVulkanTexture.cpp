@@ -443,10 +443,143 @@ namespace irr
 			createSampler(true, MipLevelCount > 1, 0, (type == ETT_2D_ARRAY) ? ETC_REPEAT : ETC_CLAMP_TO_EDGE);
 		}
 
+		CVulkanTexture::CVulkanTexture(const SVulkanContext& context, IVulkanUploadContext& upload,
+			const core::dimension2d<u32>& size, ECOLOR_FORMAT format, u32 mipLevels, u32 arrayLayers,
+			bool renderTarget, VkImageCreateFlags tiledFlags, const io::path& name, STiledTextureTag)
+			: ITexture(name), Context(context), Upload(upload), Tiled(std::make_unique<STiledTextureRecord>())
+		{
+			DriverType = EDT_VULKAN;
+			LayerCount = arrayLayers ? arrayLayers : 1;
+			TextureType = (LayerCount > 1) ? ETT_2D_ARRAY : ETT_2D;
+			Source = ETS_UNKNOWN;
+			OriginalSize = Size = size;
+			ColorFormat = (format == ECF_UNKNOWN) ? ECF_A8R8G8B8 : format;
+			Format = getVulkanFormat(ColorFormat);
+			if (Format == VK_FORMAT_UNDEFINED || isDepthFormat(Format))
+				return;
+			// The channel order of any other render target, see above.
+			if (renderTarget && ColorFormat == ECF_A8R8G8B8)
+				Format = VK_FORMAT_R8G8B8A8_UNORM;
+			IsRenderTarget = renderTarget;
+			HasAlpha = IImage::hasAlphaFormat(ColorFormat);
+			Pitch = size.Width * getBytesPerPixel();
+			const u32 fullChain = computeMipLevels(size.Width, size.Height);
+			MipLevelCount = (mipLevels && mipLevels < fullChain) ? mipLevels : fullChain;
+			MipMaps = MipLevelCount > 1;
+
+			VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+				VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+			if (renderTarget)
+				usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+			if (!createImage(usage, tiledFlags) || !queryTileShape() || !createImageView() ||
+				(renderTarget && !createTargetViews()))
+				return;
+
+			// Into the layout every texture is in between two uses; there is no texel to clear yet.
+			VkCommandBuffer commandBuffer = Upload.beginUpload();
+			if (commandBuffer == VK_NULL_HANDLE)
+				return;
+			transitionTo(commandBuffer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+			Upload.endUpload(commandBuffer);
+			createSampler(true, MipLevelCount > 1, 0, ETC_CLAMP_TO_EDGE);
+		}
+
+		bool CVulkanTexture::queryTileShape()
+		{
+			u32 count = 0;
+			vk::GetImageSparseMemoryRequirements(Context.Device, Image, &count, nullptr);
+			std::vector<VkSparseImageMemoryRequirements> requirements(count);
+			if (count)
+				vk::GetImageSparseMemoryRequirements(Context.Device, Image, &count, requirements.data());
+			VkMemoryRequirements memory = {};
+			vk::GetImageMemoryRequirements(Context.Device, Image, &memory);
+
+			const VkSparseImageMemoryRequirements* color = nullptr;
+			for (u32 i = 0; i < count; ++i)
+			{
+				if (requirements[i].formatProperties.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT)
+					color = &requirements[i];
+				if ((requirements[i].formatProperties.aspectMask & VK_IMAGE_ASPECT_METADATA_BIT) &&
+					!bindSparseMetadata(requirements[i]))
+					return false;
+			}
+			// The alignment is the size of a sparse block, the only size the interface knows.
+			if (!color || memory.alignment != TILED_RESOURCE_TILE_BYTES)
+			{
+				os::Printer::log("CVulkanTexture: the device has no 64 KB tiles for this image",
+					getName().getPath(), ELL_ERROR);
+				return false;
+			}
+
+			Tiled->Size = Size;
+			Tiled->MipLevels = MipLevelCount;
+			Tiled->ArraySlices = LayerCount;
+			Tiled->MemoryTypeBits = memory.memoryTypeBits;
+			Tiled->SingleMipTail = (color->formatProperties.flags & VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT) != 0;
+			Tiled->MipTailOffset = color->imageMipTailOffset;
+			Tiled->MipTailStride = Tiled->SingleMipTail ? 0 : color->imageMipTailStride;
+
+			STileShape& shape = Tiled->Shape;
+			shape.TexelsWide = color->formatProperties.imageGranularity.width;
+			shape.TexelsHigh = color->formatProperties.imageGranularity.height;
+			shape.TexelsDeep = color->formatProperties.imageGranularity.depth;
+			shape.TilesWide = Tiled->tilesWide(0);
+			shape.TilesHigh = Tiled->tilesHigh(0);
+			shape.TilesDeep = 1;
+			shape.MipTailStart = core::min_(color->imageMipTailFirstLod, MipLevelCount);
+			shape.MipTailTiles = (shape.MipTailStart < MipLevelCount) ?
+				static_cast<u32>(color->imageMipTailSize / TILED_RESOURCE_TILE_BYTES) : 0;
+			shape.TotalTiles = shape.MipTailTiles * (Tiled->SingleMipTail ? 1 : LayerCount);
+			for (u32 mip = 0; mip < shape.MipTailStart; ++mip)
+				shape.TotalTiles += Tiled->tilesWide(mip) * Tiled->tilesHigh(mip) * LayerCount;
+			return true;
+		}
+
+		bool CVulkanTexture::bindSparseMetadata(const VkSparseImageMemoryRequirements& metadata)
+		{
+			const VkDeviceSize size = metadata.imageMipTailSize;
+			const u32 parts = (metadata.formatProperties.flags & VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT) ? 1 : LayerCount;
+			if (size == 0)
+				return true;
+
+			VkMemoryRequirements requirements = {};
+			vk::GetImageMemoryRequirements(Context.Device, Image, &requirements);
+			VkMemoryAllocateInfo allocInfo = {};
+			allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+			allocInfo.allocationSize = size * parts;
+			allocInfo.memoryTypeIndex = findMemoryTypeIndex(Context.MemoryProperties,
+				requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+			if (allocInfo.memoryTypeIndex == 0xffffffffu || vulkanFailed("CVulkanTexture: sparse image metadata",
+				vk::AllocateMemory(Context.Device, &allocInfo, nullptr, &Memory)))
+				return false;
+
+			std::vector<VkSparseMemoryBind> binds(parts);
+			for (u32 i = 0; i < parts; ++i)
+			{
+				binds[i].resourceOffset = metadata.imageMipTailOffset + metadata.imageMipTailStride * i;
+				binds[i].size = size;
+				binds[i].memory = Memory;
+				binds[i].memoryOffset = size * i;
+				binds[i].flags = VK_SPARSE_MEMORY_BIND_METADATA_BIT;
+			}
+			VkSparseImageOpaqueMemoryBindInfo opaque = {};
+			opaque.image = Image;
+			opaque.bindCount = parts;
+			opaque.pBinds = binds.data();
+			VkBindSparseInfo bindInfo = {};
+			bindInfo.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO;
+			bindInfo.imageOpaqueBindCount = 1;
+			bindInfo.pImageOpaqueBinds = &opaque;
+			return Upload.bindSparse(bindInfo);
+		}
+
 		CVulkanTexture::~CVulkanTexture()
 		{
 			if (Link.leave())
 				CVulkanTexture::releaseDeviceObjects();
+			// Not above: this may delete a pool, which the driver could still be about to empty.
+			if (Tiled)
+				Tiled->release();
 		}
 
 		void CVulkanTexture::releaseDeviceObjects()
@@ -542,7 +675,7 @@ namespace irr
 			return false;
 		}
 
-		bool CVulkanTexture::createImage(VkImageUsageFlags usage)
+		bool CVulkanTexture::createImage(VkImageUsageFlags usage, VkImageCreateFlags flags)
 		{
 			const VkPhysicalDeviceLimits& limits = Context.DeviceProperties.limits;
 			const bool cube = TextureType == ETT_CUBE || TextureType == ETT_CUBE_ARRAY;
@@ -568,11 +701,25 @@ namespace irr
 			imageInfo.samples = ImageSamples;
 			imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
 			imageInfo.usage = usage;
+			imageInfo.flags = flags;
 			imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 			imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 			// A cube view can only be created over an image that was declared cube compatible.
 			if (cube)
 				imageInfo.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+
+			if (Tiled)
+			{
+				// Which formats and usages can be sparse is up to the device.
+				VkImageFormatProperties properties = {};
+				if (vk::GetPhysicalDeviceImageFormatProperties(Context.PhysicalDevice, Format, imageInfo.imageType,
+					imageInfo.tiling, usage, imageInfo.flags, &properties) != VK_SUCCESS)
+				{
+					os::Printer::log("CVulkanTexture: the device cannot tile a texture of this format",
+						getName().getPath(), ELL_ERROR);
+					return false;
+				}
+			}
 
 			if (vulkanFailed("vkCreateImage", vk::CreateImage(Context.Device, &imageInfo, nullptr, &Image)))
 			{
@@ -580,6 +727,8 @@ namespace irr
 				return false;
 			}
 			CurrentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+			if (Tiled)
+				return true;
 
 			VkMemoryRequirements requirements = {};
 			vk::GetImageMemoryRequirements(Context.Device, Image, &requirements);
@@ -1294,6 +1443,8 @@ namespace irr
 		{
 			// mipmapData is ignored: the chain is always rebuilt from the image's own
 			// level 0, never from CPU data.
+			if (Tiled)
+				return; // its mips are the caller's, any of their tiles may be unmapped
 			if (MipLevelCount <= 1)
 			{
 				os::Printer::log("CVulkanTexture::regenerateMipMapLevels: texture has no mip chain "
@@ -1305,7 +1456,7 @@ namespace irr
 
 		void CVulkanTexture::regenerateMipMapLevels(u32 firstSlice, u32 sliceCount)
 		{
-			if (MipLevelCount <= 1)
+			if (MipLevelCount <= 1 || Tiled)
 				return;
 			if (sliceCount == 0 || firstSlice >= LayerCount || sliceCount > LayerCount - firstSlice)
 			{

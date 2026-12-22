@@ -150,6 +150,8 @@ namespace irr
 #endif
 			WindowSize = params.WindowSize;
 			CurrentRenderTargetSize = WindowSize;
+			if (sharedResources)
+				FeatureOptions = sharedResources->FeatureOptions; // same device, and draws depend on it
 
 			// Initial "back buffer" state (1 target, swap chain format) -- see
 			// CurrentRTVCount/CurrentRTVFormats.
@@ -193,6 +195,8 @@ namespace irr
 			// deleteAllTextures() is a no-op for a deferred context (its cache stays empty, it
 			// delegates everything to the immediate driver).
 			removeAllGpuTimers();
+			for (u32 i = 0; i < MaxPixelUAVSlots; ++i)
+				setPixelUAV(i, nullptr, nullptr, "");
 
 			deleteAllTextures();
 			NullTexture = nullptr;
@@ -965,6 +969,8 @@ namespace irr
 			//       CD3D12MaterialRenderer::UserCBVTables -- the two MUST stay in step, since that
 			//       vector is what bindDrawState() feeds to SetGraphicsRootDescriptorTable().
 			//       A built-in material sets none of these bits and stops at 7 parameters.
+			//   [last] With PixelUAVLayoutBit: descriptor table, UAV u0..u7 of space0, visible in PS (see
+			//       bindPixelShaderBuffer()/allocatePixelUAVTable()).
 			// b0/b1/b2/b3/b4 are root descriptors (no table): faster to update per draw, a single CBV
 			// each. [7..] are tables: multiple user cbuffers per (stage, space) are possible, and a
 			// table is the only way to expose several without blowing up the number of root parameters.
@@ -1101,6 +1107,22 @@ namespace irr
 				}
 			}
 
+			D3D12_DESCRIPTOR_RANGE1 pixelUAVRange = {};
+			if (layoutKey & PixelUAVLayoutBit)
+			{
+				pixelUAVRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+				pixelUAVRange.NumDescriptors = MaxPixelUAVSlots;
+				// Volatile descriptors: an access through the null one of an empty slot is then defined.
+				pixelUAVRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+				pixelUAVRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+
+				D3D12_ROOT_PARAMETER1& param = rootParams[paramCount++];
+				param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+				param.DescriptorTable.NumDescriptorRanges = 1;
+				param.DescriptorTable.pDescriptorRanges = &pixelUAVRange;
+				param.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+			}
+
 			// CBV b3, space4 (DriverConstantRegisterSpace) -- dynamic lighting, same pattern as
 			// rootParams[4] (ClipPlanes) above: single root descriptor visible on the VS side only
 			// (see bindLighting()/CD3D12DefaultShaders.h).
@@ -1201,7 +1223,7 @@ namespace irr
 				renderer->DS != nullptr, // ED3D12UCS_DOMAIN
 			};
 
-			u32 layoutKey = 0;
+			u32 layoutKey = renderer->UsesPixelUAVs ? PixelUAVLayoutBit : 0;
 			for (UINT stage = 0; stage < ED3D12UCS_COUNT; ++stage)
 			{
 				if (stagePresent[stage])
@@ -1252,6 +1274,7 @@ namespace irr
 					renderer->UserCBVTables.push_back(table);
 				}
 			}
+			renderer->PixelUAVRootSlot = rootSlot; // only there with UsesPixelUAVs
 
 			return true;
 		}
@@ -2366,9 +2389,11 @@ namespace irr
 			}
 
 			FreeGpuTimerSlots.clear();
-			FreeGpuTimerSlots.reserve(GpuTimerCapacity);
-			for (UINT i = 0; i < GpuTimerCapacity; ++i)
-				FreeGpuTimerSlots.push_back(GpuTimerCapacity - 1 - i);
+			FreeGpuTimerSlots.reserve(GpuTimerNamedSlots);
+			for (UINT i = 0; i < GpuTimerNamedSlots; ++i)
+				FreeGpuTimerSlots.push_back(GpuTimerNamedSlots - 1 - i);
+			for (UINT i = 0; i < EMCS_MAX_TIMER_QUERIES; ++i)
+				IdTimers[i].Slot = GpuTimerNamedSlots + i;
 
 			addGpuTimer(GPU_TIMER_WHOLE_FRAME);
 			return true;
@@ -2888,6 +2913,28 @@ namespace irr
 					desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
 					desc.Texture2D.MipLevels = 1;
 					break;
+				}
+				return desc;
+			}
+
+			//! The same for a UAV: writes go nowhere. A register that is no texture gets a buffer view.
+			D3D12_UNORDERED_ACCESS_VIEW_DESC makeNullUAVDesc(D3D12_UAV_DIMENSION dimension)
+			{
+				D3D12_UNORDERED_ACCESS_VIEW_DESC desc = {};
+				desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+				desc.ViewDimension = dimension;
+				switch (dimension)
+				{
+				case D3D12_UAV_DIMENSION_UNKNOWN:
+				case D3D12_UAV_DIMENSION_BUFFER:
+					desc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+					desc.Format = DXGI_FORMAT_R32_UINT;
+					desc.Buffer.NumElements = 1;
+					break;
+				case D3D12_UAV_DIMENSION_TEXTURE1DARRAY: desc.Texture1DArray.ArraySize = 1; break;
+				case D3D12_UAV_DIMENSION_TEXTURE2DARRAY: desc.Texture2DArray.ArraySize = 1; break;
+				case D3D12_UAV_DIMENSION_TEXTURE3D: desc.Texture3D.WSize = 1; break;
+				default: break;
 				}
 				return desc;
 			}
@@ -3587,7 +3634,8 @@ namespace irr
 			// the same UserCBVTables vector that loop walks, so the two cannot drift.
 			const UINT drawDescriptorCount = MaxUserShaderTextureSlots +
 				static_cast<UINT>(activeRenderer ? activeRenderer->UserCBVTables.size() : 0) *
-				MaxUserShaderCBVSlotsPerStage;
+				MaxUserShaderCBVSlotsPerStage +
+				(activeRenderer && activeRenderer->UsesPixelUAVs ? MaxPixelUAVSlots : 0);
 
 			SD3D12FrameContext& drawFrame = Frames[CurrentFrameIndex];
 			if (!reserveShaderVisibleSRVDescriptors(drawFrame, drawDescriptorCount))
@@ -3665,6 +3713,9 @@ namespace irr
 					CommandList->SetGraphicsRootDescriptorTable(table.RootSlot,
 						allocateUserCBVTable(*buffers, table.Space));
 				}
+				if (activeRenderer->UsesPixelUAVs)
+					CommandList->SetGraphicsRootDescriptorTable(activeRenderer->PixelUAVRootSlot,
+						allocatePixelUAVTable(*activeRenderer));
 			}
 
 			return true;
@@ -3741,6 +3792,7 @@ namespace irr
 
 			CommandList->IASetPrimitiveTopology(topology);
 			CommandList->IASetVertexBuffers(0, 1, &vbView);
+			const SPredicatedDraw predicated(*this);
 			CommandList->DrawInstanced(vertexCount, 1, 0, 0);
 		}
 
@@ -4068,10 +4120,12 @@ namespace irr
 
 				D3D12_INDEX_BUFFER_VIEW ibView = static_cast<CD3D12HardwareBuffer*>(ibHardware.get())->getIndexBufferView(this);
 				CommandList->IASetIndexBuffer(&ibView);
+				const SPredicatedDraw predicated(*this);
 				CommandList->DrawIndexedInstanced(ib->getIndexCount(), drawInstanceCount, 0, 0, 0);
 			}
 			else
 			{
+				const SPredicatedDraw predicated(*this);
 				CommandList->DrawInstanced(drawVertexCount, drawInstanceCount, 0, 0);
 			}
 		}
@@ -5021,6 +5075,7 @@ namespace irr
 				bindTransformsAndTexture(Matrices[ETS_WORLD], Matrices[ETS_VIEW], Matrices[ETS_PROJECTION], nullptr);
 				CommandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 				CommandList->IASetVertexBuffers(0, 1, &vbView);
+				const SPredicatedDraw predicated(*this);
 				CommandList->DrawInstanced(count, 1, 0, 0);
 			}
 
@@ -5036,6 +5091,7 @@ namespace irr
 				bindTransformsAndTexture(Matrices[ETS_WORLD], Matrices[ETS_VIEW], Matrices[ETS_PROJECTION], nullptr);
 				CommandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 				CommandList->IASetVertexBuffers(0, 1, &vbView);
+				const SPredicatedDraw predicated(*this);
 				CommandList->DrawInstanced(count, 1, 0, 0);
 			}
 		}
@@ -5085,6 +5141,7 @@ namespace irr
 					setScissorFromClip(nullptr);
 					CommandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 					CommandList->IASetVertexBuffers(0, 1, &vbView);
+					const SPredicatedDraw predicated(*this);
 					CommandList->DrawInstanced(6, 1, 0, 0);
 				}
 			}
@@ -5196,6 +5253,7 @@ namespace irr
 			// value (FenceValue+1, same calculation as frame.FenceValue = signalFence() in
 			// endScene()). No mid-frame flush/wait here, see updateOcclusionQuery().
 			q.PendingFenceValue = FenceValue + 1;
+			q.HasRun = true;
 		}
 
 		void CD3D12Driver::runAllOcclusionQueries(bool visible)
@@ -5296,13 +5354,39 @@ namespace irr
 			if (index == -1)
 				return;
 			SD3D12GpuTimer* data = reinterpret_cast<SD3D12GpuTimer*>(GpuTimers[index].PID);
-			if (!data)
-				return;
+			if (data)
+				stampGpuTimerBegin(*data);
+		}
+
+		void CD3D12Driver::stampGpuTimerBegin(SD3D12GpuTimer& timer)
+		{
 			CommandList->EndQuery(GpuTimerQueryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
-				gpuTimerQueryIndex(GpuTimerWriteSlot, data->Slot));
+				gpuTimerQueryIndex(GpuTimerWriteSlot, timer.Slot));
 			TimerSegment = SceneSegment;
-			data->BeginIssued[GpuTimerWriteSlot] = true;
-			data->EndIssued[GpuTimerWriteSlot] = false;
+			timer.BeginIssued[GpuTimerWriteSlot] = true;
+			timer.EndIssued[GpuTimerWriteSlot] = false;
+		}
+
+		void CD3D12Driver::stampGpuTimerEnd(SD3D12GpuTimer& timer)
+		{
+			const UINT base = gpuTimerQueryIndex(GpuTimerWriteSlot, timer.Slot);
+			CommandList->EndQuery(GpuTimerQueryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, base + 1);
+			CommandList->ResolveQueryData(GpuTimerQueryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, base, 2,
+				GpuTimerReadback.Get(), static_cast<UINT64>(base) * sizeof(UINT64));
+			TimerSegment = SceneSegment;
+			timer.EndIssued[GpuTimerWriteSlot] = true;
+		}
+
+		bool CD3D12Driver::takeGpuTimerPair(SD3D12GpuTimer& timer, UINT ring, UINT64& start, UINT64& end)
+		{
+			const bool paired = timer.BeginIssued[ring] && timer.EndIssued[ring];
+			timer.BeginIssued[ring] = timer.EndIssued[ring] = false;
+			if (!paired)
+				return false;
+			const UINT64* const pair = static_cast<const UINT64*>(GpuTimerReadbackMapped) + gpuTimerQueryIndex(ring, timer.Slot);
+			start = pair[0];
+			end = pair[1];
+			return end >= start && GpuTimerFrequency;
 		}
 
 		//! Start timing name. D3D12_QUERY_TYPE_TIMESTAMP is an EndQuery-only query type.
@@ -5324,15 +5408,10 @@ namespace irr
 			SD3D12GpuTimer* data = reinterpret_cast<SD3D12GpuTimer*>(GpuTimers[index].PID);
 			if (!data || !data->BeginIssued[GpuTimerWriteSlot])
 				return;
-			const UINT base = gpuTimerQueryIndex(GpuTimerWriteSlot, data->Slot);
-			CommandList->EndQuery(GpuTimerQueryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, base + 1);
-			CommandList->ResolveQueryData(GpuTimerQueryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, base, 2,
-				GpuTimerReadback.Get(), static_cast<UINT64>(base) * sizeof(UINT64));
-			TimerSegment = SceneSegment;
-			data->EndIssued[GpuTimerWriteSlot] = true;
+			stampGpuTimerEnd(*data);
 		}
 
-		//! Read back every timer's pair for one ring, dropping a begin that was never ended.
+		//! Read back every timer's pair and the statistics of one ring, dropping a begin that was never ended.
 		void CD3D12Driver::drainGpuTimerSlot(UINT ring, bool block)
 		{
 			if (!GpuTimerReadbackMapped || GpuTimerSlotFence[ring] == 0)
@@ -5346,21 +5425,11 @@ namespace irr
 				::WaitForSingleObject(FenceEvent, INFINITE);
 			}
 
-			const UINT64* results = static_cast<const UINT64*>(GpuTimerReadbackMapped);
+			UINT64 start = 0, end = 0;
 			for (u32 i = 0; i < GpuTimers.size(); ++i)
 			{
 				SD3D12GpuTimer* data = reinterpret_cast<SD3D12GpuTimer*>(GpuTimers[i].PID);
-				if (!data)
-					continue;
-				const bool paired = data->BeginIssued[ring] && data->EndIssued[ring];
-				data->BeginIssued[ring] = false;
-				data->EndIssued[ring] = false;
-				if (!paired)
-					continue;
-				const UINT base = gpuTimerQueryIndex(ring, data->Slot);
-				const UINT64 start = results[base];
-				const UINT64 end = results[base + 1];
-				if ((end >= start) && GpuTimerFrequency)
+				if (data && takeGpuTimerPair(*data, ring, start, end))
 				{
 					GpuTimers[i].Result = static_cast<f32>((end - start) * 1000.0 / static_cast<double>(GpuTimerFrequency));
 					// Every ring counts here; Result alone keeps only the last ring drained.
@@ -5372,6 +5441,35 @@ namespace irr
 						profile::raiseMax(profile::Counters.FrameGpuMaxNs, ns);
 					}
 				}
+			}
+			for (u32 id = 0; id < EMCS_MAX_TIMER_QUERIES; ++id)
+			{
+				if (!takeGpuTimerPair(IdTimers[id], ring, start, end))
+					continue;
+				IdTimerResults[id] = static_cast<u64>(static_cast<double>(end - start) * 1e9 / static_cast<double>(GpuTimerFrequency));
+				IdTimerValid[id] = true;
+			}
+
+			if (StatsPieces[ring])
+			{
+				SPipelineStatistics sum;
+				for (UINT piece = 0; piece < StatsPieces[ring]; ++piece)
+				{
+					const D3D12_QUERY_DATA_PIPELINE_STATISTICS& stats = StatsResults[statisticsIndex(ring, piece)];
+					sum.VerticesIn += stats.IAVertices;
+					sum.PrimitivesIn += stats.IAPrimitives;
+					sum.VertexShaderInvocations += stats.VSInvocations;
+					sum.GeometryShaderInvocations += stats.GSInvocations;
+					sum.GeometryShaderPrimitives += stats.GSPrimitives;
+					sum.RasterizedPrimitives += stats.CPrimitives;
+					sum.PixelShaderInvocations += stats.PSInvocations;
+				}
+				// Dispatches run on the pending lists, along with driver work that is no part of the frame.
+				for (UINT piece = 0; piece < StatsComputePieces[ring]; ++piece)
+					sum.ComputeShaderInvocations += StatsResults[statisticsIndex(ring, StatisticsPieces + piece)].CSInvocations;
+				LastStats = sum;
+				StatsValid = true;
+				StatsPieces[ring] = StatsComputePieces[ring] = 0;
 			}
 			GpuTimerSlotFence[ring] = 0;
 		}
@@ -5406,6 +5504,588 @@ namespace irr
 		{
 			const s32 index = GpuTimers.linear_search(SGpuTimer(name));
 			return index != -1 ? GpuTimers[index].Result : 0.f;
+		}
+
+		namespace
+		{
+			HRESULT createBuffer(ID3D12Device* device, D3D12_HEAP_TYPE heap, UINT64 bytes, D3D12_RESOURCE_STATES state,
+				ComPtr<ID3D12Resource>& out)
+			{
+				D3D12_HEAP_PROPERTIES heapProps = {};
+				heapProps.Type = heap;
+				D3D12_RESOURCE_DESC desc = {};
+				desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+				desc.Width = bytes;
+				desc.Height = 1;
+				desc.DepthOrArraySize = 1;
+				desc.MipLevels = 1;
+				desc.SampleDesc = { 1, 0 };
+				desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+				return device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
+					IID_PPV_ARGS(out.ReleaseAndGetAddressOf()));
+			}
+		}
+
+		// ================== Timers by id, pipeline statistics, predication ==================
+
+		void CD3D12Driver::beginTimer(u32 id)
+		{
+			if (!SceneOpen || id >= EMCS_MAX_TIMER_QUERIES || !queryFeature(EVDF_TIMER_QUERY))
+				return;
+			if (IdTimers[id].BeginIssued[GpuTimerWriteSlot])
+			{
+				if (!WarnedTimerReuse)
+					os::Printer::log("CD3D12Driver::beginTimer: a timer id was begun twice in one frame, "
+						"the second pair is ignored", ELL_WARNING);
+				WarnedTimerReuse = true;
+				return;
+			}
+			stampGpuTimerBegin(IdTimers[id]);
+		}
+
+		void CD3D12Driver::endTimer(u32 id)
+		{
+			if (SceneOpen && id < EMCS_MAX_TIMER_QUERIES && IdTimers[id].BeginIssued[GpuTimerWriteSlot] &&
+				!IdTimers[id].EndIssued[GpuTimerWriteSlot])
+				stampGpuTimerEnd(IdTimers[id]);
+		}
+
+		bool CD3D12Driver::getTimerResult(u32 id, u64& nanoseconds) const
+		{
+			if (id >= EMCS_MAX_TIMER_QUERIES || !IdTimerValid[id])
+				return false;
+			nanoseconds = IdTimerResults[id];
+			return true;
+		}
+
+		bool CD3D12Driver::getPipelineStatistics(SPipelineStatistics& out) const
+		{
+			StatsArmed = true; // from the next beginScene() on
+			if (!StatsValid)
+				return false;
+			out = LastStats;
+			return true;
+		}
+
+		bool CD3D12Driver::createStatisticsResources()
+		{
+			if (StatsQueryHeap || StatsFailed)
+				return !StatsFailed;
+			StatsFailed = true;
+
+			D3D12_QUERY_HEAP_DESC heapDesc = {};
+			heapDesc.Type = D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS;
+			heapDesc.Count = GpuTimerRingSize * 2 * StatisticsPieces;
+			ComPtr<ID3D12QueryHeap> heap;
+			HRESULT hr = Device->CreateQueryHeap(&heapDesc, IID_PPV_ARGS(&heap));
+			void* mapped = nullptr;
+			if (SUCCEEDED(hr))
+				hr = createBuffer(Device.Get(), D3D12_HEAP_TYPE_READBACK,
+					static_cast<UINT64>(heapDesc.Count) * sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS),
+					D3D12_RESOURCE_STATE_COPY_DEST, StatsReadback);
+			if (SUCCEEDED(hr))
+				hr = StatsReadback->Map(0, nullptr, &mapped);
+			if (FAILED(hr))
+			{
+				logD3D12Failure("CD3D12Driver: pipeline statistics queries", hr, Device.Get());
+				return false;
+			}
+			StatsResults = static_cast<const D3D12_QUERY_DATA_PIPELINE_STATISTICS*>(mapped);
+			StatsQueryHeap = heap;
+			StatsFailed = false;
+			return true;
+		}
+
+		void CD3D12Driver::beginStatistics()
+		{
+			// Only in a scene that opened with them: its first part would be missing otherwise.
+			if (StatsComputeRing == StatisticsNone || StatsOpen || StatsPieces[GpuTimerWriteSlot] >= StatisticsPieces)
+				return;
+			CommandList->BeginQuery(StatsQueryHeap.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS,
+				statisticsIndex(GpuTimerWriteSlot, StatsPieces[GpuTimerWriteSlot]++));
+			StatsOpen = true;
+		}
+
+		void CD3D12Driver::endStatistics()
+		{
+			if (!StatsOpen)
+				return;
+			const UINT index = statisticsIndex(GpuTimerWriteSlot, StatsPieces[GpuTimerWriteSlot] - 1);
+			CommandList->EndQuery(StatsQueryHeap.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, index);
+			CommandList->ResolveQueryData(StatsQueryHeap.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, index, 1,
+				StatsReadback.Get(), static_cast<UINT64>(index) * sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS));
+			StatsOpen = false;
+		}
+
+		void CD3D12Driver::setComputeStatisticsRing(UINT ring)
+		{
+			std::unique_lock<std::mutex> lock(UploadMutex, std::defer_lock);
+			profile::lockTimed(lock);
+			flushPendingComputeLocked();
+			// A list opened from here on is submitted by signalFence() at the latest, so the ring's fence
+			// covers every list that counts in it.
+			StatsComputeRing = ring;
+		}
+
+		void CD3D12Driver::beginPredicatedDraws(std::shared_ptr<scene::ISceneNode> node)
+		{
+			if (PredicationActive || !SceneOpen || !node || !queryFeature(EVDF_PREDICATION))
+				return;
+			// A node whose query never ran draws normally: there is no result to decide on.
+			const auto it = OcclusionQueries.find(node);
+			if (it == OcclusionQueries.end() || !it->second.HasRun)
+				return;
+
+			if (!PredicationBuffer)
+			{
+				const HRESULT hr = createBuffer(Device.Get(), D3D12_HEAP_TYPE_DEFAULT, OcclusionBlockSize * sizeof(UINT64),
+					D3D12_RESOURCE_STATE_COMMON, PredicationBuffer);
+				if (FAILED(hr))
+				{
+					logD3D12Failure("CD3D12Driver: predication buffer", hr, Device.Get());
+					return;
+				}
+			}
+
+			// Slots of different blocks share a value: the barriers keep their uses in order. Between two
+			// predicated passes the buffer is in COPY_DEST, or in COMMON on a new list, which promotes.
+			const UINT query = it->second.Slot % OcclusionBlockSize;
+			PredicationOffset = static_cast<UINT64>(query) * sizeof(UINT64);
+			CommandList->ResolveQueryData(OcclusionBlocks[it->second.Slot / OcclusionBlockSize].Heap.Get(),
+				D3D12_QUERY_TYPE_OCCLUSION, query, 1, PredicationBuffer.Get(), PredicationOffset);
+			const CD3DX12_RESOURCE_BARRIER toPredication = CD3DX12_RESOURCE_BARRIER::Transition(PredicationBuffer.Get(),
+				D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PREDICATION);
+			CommandList->ResourceBarrier(1, &toPredication);
+			PredicationActive = true;
+		}
+
+		void CD3D12Driver::endPredicatedDraws()
+		{
+			if (!PredicationActive || !SceneOpen)
+				return;
+			const CD3DX12_RESOURCE_BARRIER toCopy = CD3DX12_RESOURCE_BARRIER::Transition(PredicationBuffer.Get(),
+				D3D12_RESOURCE_STATE_PREDICATION, D3D12_RESOURCE_STATE_COPY_DEST);
+			CommandList->ResourceBarrier(1, &toCopy);
+			PredicationActive = false;
+		}
+
+		// ================================ Pixel-stage UAVs ================================
+
+		bool CD3D12Driver::setPixelUAV(u32 slot, scene::IComputeBuffer* buffer, ITexture* texture, const c8* caller)
+		{
+			if (slot >= MaxPixelUAVSlots)
+			{
+				os::Printer::log(caller, "slot out of range", ELL_ERROR);
+				return false;
+			}
+			// D3D11 shares one slot space between render targets and pixel-stage UAVs.
+			if ((buffer || texture) && slot < core::max_(1u, CurrentRTVCount))
+			{
+				os::Printer::log(caller, "the slot must be at or above the number of bound render targets", ELL_ERROR);
+				return false;
+			}
+
+			finishPixelUAVs();
+			if (buffer)
+				buffer->grab();
+			if (texture)
+				texture->grab();
+			SD3D12ComputeSlot& uav = PixelUAV[slot];
+			if (uav.Buffer)
+				uav.Buffer->drop();
+			if (uav.Texture)
+				uav.Texture->drop();
+			uav.Buffer = buffer;
+			uav.Texture = texture;
+			return true;
+		}
+
+		bool CD3D12Driver::bindPixelShaderBuffer(u32 slot, scene::IComputeBuffer* buffer)
+		{
+			const c8* const caller = "CD3D12Driver::bindPixelShaderBuffer";
+			if (buffer)
+			{
+				CD3D12HardwareBuffer* hardware = prepareComputeBuffer(buffer);
+				if (!hardware || !hardware->hasUnorderedAccessView())
+				{
+					os::Printer::log(caller, "the buffer has no unordered access view", ELL_ERROR);
+					return false;
+				}
+			}
+			return setPixelUAV(slot, buffer, nullptr, caller);
+		}
+
+		bool CD3D12Driver::bindPixelShaderTexture(u32 slot, ITexture* texture)
+		{
+			const c8* const caller = "CD3D12Driver::bindPixelShaderTexture";
+			if (texture && (texture->getDriverType() != EDT_DIRECT3D12 || !static_cast<CD3D12Texture*>(texture)->hasUnorderedAccessView()))
+			{
+				os::Printer::log(caller, "not an addUAVTexture() texture", ELL_ERROR);
+				return false;
+			}
+			return setPixelUAV(slot, nullptr, texture, caller);
+		}
+
+		// The states follow by themselves: whatever uses these resources next asks for its own.
+		void CD3D12Driver::unbindPixelShaderResources()
+		{
+			for (u32 i = 0; i < MaxPixelUAVSlots; ++i)
+				setPixelUAV(i, nullptr, nullptr, "");
+		}
+
+		void CD3D12Driver::finishPixelUAVs()
+		{
+			if (PixelUAVWritten && SceneOpen)
+			{
+				const CD3DX12_RESOURCE_BARRIER everyUAV = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
+				CommandList->ResourceBarrier(1, &everyUAV);
+			}
+			PixelUAVWritten = false;
+		}
+
+		D3D12_GPU_DESCRIPTOR_HANDLE CD3D12Driver::allocatePixelUAVTable(const CD3D12MaterialRenderer& renderer)
+		{
+			finishPixelUAVs(); // D3D11 orders the UAV accesses of one draw before those of the next
+
+			// bindDrawState() reserved the room.
+			SD3D12FrameContext& frame = Frames[CurrentFrameIndex];
+			D3D12_CPU_DESCRIPTOR_HANDLE cpu = frame.ShaderVisibleSRVHeapStartCPU;
+			cpu.ptr += static_cast<SIZE_T>(frame.ShaderVisibleSRVNext) * CBVSRVUAVDescriptorSize;
+			D3D12_GPU_DESCRIPTOR_HANDLE gpu = frame.ShaderVisibleSRVHeapStartGPU;
+			gpu.ptr += static_cast<UINT64>(frame.ShaderVisibleSRVNext) * CBVSRVUAVDescriptorSize;
+			frame.ShaderVisibleSRVNext += MaxPixelUAVSlots;
+
+			for (u32 i = 0; i < MaxPixelUAVSlots; ++i, cpu.ptr += CBVSRVUAVDescriptorSize)
+			{
+				const SD3D12ComputeSlot& uav = PixelUAV[i];
+				D3D12_CPU_DESCRIPTOR_HANDLE view = {};
+				if ((uav.Buffer || uav.Texture) && i < CurrentRTVCount)
+				{
+					// The target count grew past this slot since it was bound.
+					if (!WarnedPixelUAVSlot)
+						os::Printer::log("CD3D12Driver: a pixel-stage UAV slot overlaps the bound render "
+							"targets and is left unbound", ELL_WARNING);
+					WarnedPixelUAVSlot = true;
+				}
+				else if (uav.Texture && uav.Texture->getDriverType() == EDT_DIRECT3D12)
+				{
+					CD3D12Texture* const texture = static_cast<CD3D12Texture*>(uav.Texture);
+					texture->transitionTo(CommandList.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+					view = texture->getUnorderedAccessView();
+				}
+				else if (uav.Buffer && uav.Buffer->getHardwareBuffer() &&
+					uav.Buffer->getHardwareBuffer()->getDriverType() == EDT_DIRECT3D12)
+				{
+					// Asked for again each time: an update of the buffer may have replaced its view.
+					CD3D12HardwareBuffer* const buffer = static_cast<CD3D12HardwareBuffer*>(uav.Buffer->getHardwareBuffer().get());
+					if (buffer->hasUnorderedAccessView())
+					{
+						buffer->transitionTo(CommandList.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+						buffer->transitionCounterTo(CommandList.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+						view = buffer->getUnorderedAccessView();
+					}
+				}
+
+				if (view.ptr)
+				{
+					Device->CopyDescriptorsSimple(1, cpu, view, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+					PixelUAVWritten = true;
+				}
+				else
+				{
+					const D3D12_UNORDERED_ACCESS_VIEW_DESC nullDesc = makeNullUAVDesc(renderer.UAVTextureDimensions[i]);
+					Device->CreateUnorderedAccessView(nullptr, nullptr, &nullDesc, cpu);
+				}
+			}
+			return gpu;
+		}
+
+		// ================================ Tiled resources ================================
+
+		//! A tile pool as chunks of ID3D12Heap: a heap cannot grow, so resize() appends one, and
+		//! releases the last ones once they are past the new size. The application may keep the pool
+		//! past the end of its driver, hence the device object.
+		class CD3D12TilePool : public CTilePoolBase, public IDeviceObject
+		{
+		public:
+			CD3D12TilePool(CD3D12Driver* driver, D3D12_HEAP_FLAGS flags) : Driver(driver), Flags(flags) {}
+
+			virtual ~CD3D12TilePool()
+			{
+				if (Link.leave())
+					CD3D12TilePool::releaseDeviceObjects();
+			}
+
+			virtual void releaseDeviceObjects() _IRR_OVERRIDE_
+			{
+				for (SChunk& chunk : Chunks)
+					Driver->retireResource(std::move(chunk.Heap));
+				Chunks.clear();
+				Driver = nullptr;
+			}
+
+			virtual bool resize(u32 tileCount) _IRR_OVERRIDE_
+			{
+				if (tileCount == 0 || !Driver)
+					return false;
+				if (tileCount < TileCount && !canShrinkTo(tileCount))
+				{
+					os::Printer::log("ITilePool::resize: a tile past the new size is still mapped", ELL_ERROR);
+					return false;
+				}
+				const u32 capacity = Chunks.empty() ? 0 : Chunks.back().FirstTile + Chunks.back().TileCount;
+				if (tileCount > capacity)
+				{
+					D3D12_HEAP_DESC desc = {};
+					desc.SizeInBytes = static_cast<UINT64>(tileCount - capacity) * TILED_RESOURCE_TILE_BYTES;
+					desc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+					desc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+					desc.Flags = Flags;
+					SChunk chunk;
+					chunk.FirstTile = capacity;
+					chunk.TileCount = tileCount - capacity;
+					const HRESULT hr = Driver->getDevice()->CreateHeap(&desc, IID_PPV_ARGS(&chunk.Heap));
+					if (FAILED(hr))
+					{
+						logD3D12Failure("CD3D12Driver: tile pool heap", hr, Driver->getDevice());
+						return false;
+					}
+					Chunks.push_back(chunk);
+				}
+				while (Chunks.back().FirstTile >= tileCount)
+				{
+					Driver->retireResource(std::move(Chunks.back().Heap));
+					Chunks.pop_back();
+				}
+				TileCount = tileCount;
+				MappedCount.resize(tileCount, 0);
+				return true;
+			}
+
+			//! The heap holding pool tile `tile` (below getTileCount()), its offset in that heap, and
+			//! how many tiles from it on stay in the same heap.
+			ID3D12Heap* locate(u32 tile, u32& offsetInHeap, u32& runInHeap) const
+			{
+				size_t i = 0;
+				while (tile >= Chunks[i].FirstTile + Chunks[i].TileCount)
+					++i;
+				offsetInHeap = tile - Chunks[i].FirstTile;
+				runInHeap = Chunks[i].TileCount - offsetInHeap;
+				return Chunks[i].Heap.Get();
+			}
+
+		private:
+			struct SChunk
+			{
+				ComPtr<ID3D12Heap> Heap;
+				u32 FirstTile = 0;
+				u32 TileCount = 0;
+			};
+			std::vector<SChunk> Chunks;
+			CD3D12Driver* Driver;
+			const D3D12_HEAP_FLAGS Flags;
+			CLiveDeviceObjects::CLink Link{ getLiveObjects(Driver), *this };
+		};
+
+		ITilePool* CD3D12Driver::createTilePool(u32 tileCount)
+		{
+			if (!queryFeature(EVDF_TILED_RESOURCES) || tileCount == 0)
+			{
+				os::Printer::log("CD3D12Driver::createTilePool: tiled resources unavailable or empty pool", ELL_ERROR);
+				return nullptr;
+			}
+			// Heap tier 1 keeps render targets apart from other textures: the pool then backs the latter only.
+			const D3D12_HEAP_FLAGS flags = FeatureOptions.ResourceHeapTier >= D3D12_RESOURCE_HEAP_TIER_2 ?
+				D3D12_HEAP_FLAG_ALLOW_ALL_BUFFERS_AND_TEXTURES : D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
+			CD3D12TilePool* pool = new CD3D12TilePool(ResourceOwner, flags);
+			if (!pool->resize(tileCount))
+			{
+				pool->drop();
+				return nullptr;
+			}
+			return pool;
+		}
+
+		bool CD3D12Driver::queryTileShape(CD3D12Texture* texture) const
+		{
+			UINT tileCount = 0;
+			D3D12_PACKED_MIP_INFO packed = {};
+			D3D12_TILE_SHAPE shape = {};
+			UINT subresourceCount = 0; // the layout of each one is not needed
+			Device->GetResourceTiling(texture->getResource(), &tileCount, &packed, &shape, &subresourceCount, 0, nullptr);
+			if (tileCount == 0)
+			{
+				os::Printer::log("CD3D12Driver::addTiledTexture: GetResourceTiling reported no tiles", ELL_ERROR);
+				return false;
+			}
+			STiledTextureRecord& out = *texture->getTiledRecord();
+			out.Size = texture->getSize();
+			out.MipLevels = texture->getMipLevelCount();
+			out.ArraySlices = texture->getArraySliceCount();
+			out.Shape.TexelsWide = shape.WidthInTexels;
+			out.Shape.TexelsHigh = shape.HeightInTexels;
+			out.Shape.TexelsDeep = shape.DepthInTexels;
+			out.Shape.TilesWide = out.tilesWide(0);
+			out.Shape.TilesHigh = out.tilesHigh(0);
+			out.Shape.TilesDeep = 1;
+			out.Shape.MipTailStart = packed.NumStandardMips;
+			out.Shape.MipTailTiles = packed.NumTilesForPackedMips;
+			out.Shape.TotalTiles = tileCount;
+			return true;
+		}
+
+		ITexture* CD3D12Driver::addTiledTexture(const core::dimension2d<u32>& size, const io::path& name,
+			ECOLOR_FORMAT format, u32 mipLevels, u32 arraySlices, bool isRenderTarget)
+		{
+			if (!queryFeature(EVDF_TILED_RESOURCES) || IImage::isDepthFormat(format))
+			{
+				os::Printer::log("CD3D12Driver::addTiledTexture: no tiled resources, or a depth format", name, ELL_ERROR);
+				return nullptr;
+			}
+			if (isRenderTarget && FeatureOptions.ResourceHeapTier < D3D12_RESOURCE_HEAP_TIER_2)
+			{
+				os::Printer::log("CD3D12Driver::addTiledTexture: this device cannot back a render target with a tile pool", name, ELL_ERROR);
+				return nullptr;
+			}
+			CD3D12Texture* texture = new CD3D12Texture(ResourceOwner, size, name, format, mipLevels, arraySlices,
+				isRenderTarget, STiledTextureTag());
+			if (!texture->hasDeviceResource() || !texture->hasShaderResourceView() || !queryTileShape(texture))
+			{
+				texture->drop();
+				return nullptr;
+			}
+			CNullDriver::addTexture(texture);
+			texture->drop();
+			return texture;
+		}
+
+		STiledTextureRecord* CD3D12Driver::getTiledRecord(const ITexture* texture, const c8* caller) const
+		{
+			STiledTextureRecord* const record = texture && texture->getDriverType() == EDT_DIRECT3D12 ?
+				static_cast<const CD3D12Texture*>(texture)->getTiledRecord() : nullptr;
+			if (!record)
+				os::Printer::log(caller, "not a tiled texture of this driver", ELL_ERROR);
+			return record;
+		}
+
+		bool CD3D12Driver::getTileShape(const ITexture* texture, STileShape& out) const
+		{
+			const STiledTextureRecord* const record = getTiledRecord(texture, "CD3D12Driver::getTileShape");
+			if (record)
+				out = record->Shape;
+			return record != nullptr;
+		}
+
+		bool CD3D12Driver::updateTileMappings(ITexture* texture, const STileRegion* regions, u32 regionCount,
+			ITilePool* pool, const u32* poolTileIndices)
+		{
+			const c8* const caller = "CD3D12Driver::updateTileMappings";
+			STiledTextureRecord* const record = getTiledRecord(texture, caller);
+			CD3D12TilePool* const d3dPool = static_cast<CD3D12TilePool*>(pool);
+			if (!record || !record->validate(regions, regionCount, d3dPool, poolTileIndices, caller))
+				return false;
+
+			// The queue applies a mapping between the lists around it.
+			if (canSplitScene())
+				flushCommandList(false);
+			else
+				flushPendingCompute();
+
+			ID3D12Resource* const resource = static_cast<CD3D12Texture*>(texture)->getResource();
+			std::vector<D3D12_TILED_RESOURCE_COORDINATE> tiles;
+			for (u32 i = 0; i < regionCount; ++i)
+			{
+				// Tile by tile, so that a run of pool tiles can be cut where it changes heap.
+				const STileRegion& region = regions[i];
+				D3D12_TILED_RESOURCE_COORDINATE tile = {};
+				tile.Subresource = region.MipLevel + region.ArraySlice * record->MipLevels;
+				tiles.clear();
+				for (tile.Z = region.Z; tile.Z < region.Z + region.Depth; ++tile.Z)
+					for (tile.Y = region.Y; tile.Y < region.Y + region.Height; ++tile.Y)
+						for (tile.X = region.X; tile.X < region.X + region.Width; ++tile.X)
+							tiles.push_back(tile);
+
+				u32 run = 0;
+				for (u32 n = 0; n < tiles.size(); n += run)
+				{
+					u32 offset = 0;
+					run = static_cast<u32>(tiles.size()) - n;
+					u32 runInHeap = run;
+					ID3D12Heap* const heap = pool ? d3dPool->locate(poolTileIndices[i] + n, offset, runInHeap) : nullptr;
+					run = core::min_(run, runInHeap);
+					const D3D12_TILE_RANGE_FLAGS flags = pool ? D3D12_TILE_RANGE_FLAG_NONE : D3D12_TILE_RANGE_FLAG_NULL;
+					// Without region sizes, every coordinate is one tile.
+					DirectQueue->UpdateTileMappings(resource, run, &tiles[n], nullptr, heap, 1, &flags,
+						pool ? &offset : nullptr, &run, D3D12_TILE_MAPPING_FLAG_NONE);
+				}
+				for (u32 n = 0; n < tiles.size(); ++n)
+					record->account(STiledTextureRecord::tileKey(tiles[n].Subresource, tiles[n].X, tiles[n].Y, tiles[n].Z),
+						d3dPool, pool ? poolTileIndices[i] + n : 0);
+			}
+
+			if (pool)
+			{
+				// The pool tiles may have been written through another texture.
+				PendingComputeScope pending(this);
+				const CD3DX12_RESOURCE_BARRIER aliasing = CD3DX12_RESOURCE_BARRIER::Aliasing(nullptr, nullptr);
+				if (pending.commandList())
+					pending.commandList()->ResourceBarrier(1, &aliasing);
+			}
+			return true;
+		}
+
+		bool CD3D12Driver::updateTiles(ITexture* texture, const STileRegion& region, const void* data)
+		{
+			const c8* const caller = "CD3D12Driver::updateTiles";
+			const STiledTextureRecord* const record = getTiledRecord(texture, caller);
+			if (!record || !data || !record->validate(&region, 1, nullptr, nullptr, caller))
+				return false;
+			if (record->isMipTail(region.MipLevel))
+			{
+				os::Printer::log(caller, "packed mips have no per-tile layout; write them through lock()", ELL_ERROR);
+				return false;
+			}
+
+			const UINT64 bytes = static_cast<UINT64>(region.getTileCount()) * TILED_RESOURCE_TILE_BYTES;
+			ComPtr<ID3D12Resource> upload;
+			HRESULT hr = createBuffer(Device.Get(), D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_STATE_GENERIC_READ, upload);
+			void* mapped = nullptr;
+			const D3D12_RANGE noRead = { 0, 0 };
+			if (SUCCEEDED(hr))
+				hr = upload->Map(0, &noRead, &mapped);
+			if (FAILED(hr))
+			{
+				logD3D12Failure("CD3D12Driver::updateTiles: upload buffer", hr, Device.Get());
+				return false;
+			}
+			memcpy(mapped, data, static_cast<size_t>(bytes));
+			upload->Unmap(0, nullptr);
+
+			CD3D12Texture* const d3dTexture = static_cast<CD3D12Texture*>(texture);
+			d3dTexture->orderAfterScene(D3D12_RESOURCE_STATE_COPY_DEST);
+			PendingComputeScope pending(this);
+			ID3D12GraphicsCommandList* const cmdList = pending.commandList();
+			if (!cmdList)
+				return false;
+			const D3D12_RESOURCE_STATES before = d3dTexture->getCurrentState();
+			d3dTexture->transitionTo(cmdList, D3D12_RESOURCE_STATE_COPY_DEST);
+
+			D3D12_TILED_RESOURCE_COORDINATE coordinate = {};
+			coordinate.X = region.X;
+			coordinate.Y = region.Y;
+			coordinate.Z = region.Z;
+			coordinate.Subresource = region.MipLevel + region.ArraySlice * record->MipLevels;
+			D3D12_TILE_REGION_SIZE size = {};
+			size.NumTiles = region.getTileCount();
+			size.UseBox = TRUE;
+			size.Width = region.Width;
+			size.Height = static_cast<UINT16>(region.Height);
+			size.Depth = static_cast<UINT16>(region.Depth);
+			cmdList->CopyTiles(d3dTexture->getResource(), &coordinate, &size, upload.Get(), 0,
+				D3D12_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE);
+			d3dTexture->transitionTo(cmdList, before);
+			pending.keep(std::move(upload));
+			return true;
 		}
 
 		void CD3D12Driver::beginDebugEvent(const core::stringc& name)
@@ -5531,6 +6211,23 @@ namespace irr
 			SRetiredResource retired;
 			retired.FenceValue = FenceValue + 1;
 			retired.DescriptorHeapResource = std::move(heap);
+			OwnedRetiredResources.push_back(std::move(retired));
+		}
+
+		void CD3D12Driver::retireResource(ComPtr<ID3D12Heap>&& heap)
+		{
+			if (!heap)
+				return;
+			if (ResourceOwner != this)
+			{
+				ResourceOwner->retireResource(std::move(heap));
+				return;
+			}
+
+			std::lock_guard<std::mutex> lock(OwnedRetireMutex);
+			SRetiredResource retired;
+			retired.FenceValue = FenceValue + 1;
+			retired.TileHeap = std::move(heap);
 			OwnedRetiredResources.push_back(std::move(retired));
 		}
 
@@ -5737,6 +6434,8 @@ namespace irr
 			if (!SceneOpen)
 				return; // command list fermee : rien d'enregistre, rien a soumettre
 
+			endStatistics();
+			finishPixelUAVs();
 			flushPendingCompute();
 			CommandList->Close();
 			ID3D12CommandList* lists[] = { CommandList.Get() };
@@ -5759,6 +6458,14 @@ namespace irr
 			// d'executer, et la frame n'est pas finie -- il continue simplement d'accumuler. Seule la
 			// command list est rouverte. (Reset de l'allocateur = beginScene(), une fois par frame.)
 			CommandList->Reset(frame.CommandAllocator.Get(), nullptr);
+			beginStatistics();
+			if (PredicationActive)
+			{
+				// The submission sent the buffer back to COMMON.
+				const CD3DX12_RESOURCE_BARRIER toPredication = CD3DX12_RESOURCE_BARRIER::Transition(PredicationBuffer.Get(),
+					D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PREDICATION);
+				CommandList->ResourceBarrier(1, &toPredication);
+			}
 
 			// Les anneaux (constantes/vertex) et le heap SRV de la frame ne sont PAS remis a zero non
 			// plus : leurs curseurs continuent la ou ils en etaient. On pourrait les recycler puisque
@@ -5834,6 +6541,12 @@ namespace irr
 			GpuTimerWriteSlot = (GpuTimerWriteSlot + 1) % GpuTimerRingSize;
 			drainGpuTimerSlot(GpuTimerWriteSlot, true);
 			stampGpuTimerBegin(GPU_TIMER_WHOLE_FRAME);
+			PredicationActive = false;
+			if (StatsArmed && createStatisticsResources())
+			{
+				setComputeStatisticsRing(GpuTimerWriteSlot);
+				beginStatistics();
+			}
 
 			// Phase 5 : remet a zero les curseurs des anneaux par frame (voir
 			// SD3D12FrameContext) — leur contenu de la frame precedente qui utilisait ce meme
@@ -5989,8 +6702,13 @@ namespace irr
 				CommandList->ResourceBarrier(1, &toPresent);
 			}
 
+			endStatistics();
+			finishPixelUAVs();
 			// This frame's draws read what its compute wrote.
-			flushPendingCompute();
+			if (StatsComputeRing != StatisticsNone)
+				setComputeStatisticsRing(StatisticsNone);
+			else
+				flushPendingCompute();
 			CommandList->Close();
 			ID3D12CommandList* lists[] = { CommandList.Get() };
 			DirectQueue->ExecuteCommandLists(1, lists);
@@ -6105,9 +6823,15 @@ namespace irr
 			case EVDF_PIXEL_SHADER_STENCIL_REF:
 				return FeatureOptions.PSSpecifiedStencilRefSupported != 0;
 			case EVDF_RASTERIZER_ORDERED_VIEWS:
-				return FeatureOptions.ROVsSupported != 0;
+				return FeatureOptions.ROVsSupported != 0 && queryFeature(EVDF_PIXEL_SHADER_UAV);
+			case EVDF_TIMER_QUERY:
+				return ResourceOwner == this && GpuTimerQueryHeap != nullptr; // a deferred context has no scene to time
+			case EVDF_TILED_RESOURCES:
+				return FeatureOptions.TiledResourcesTier != D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;
 			case EVDF_SHADER_MODEL_6:
 				return Dxil.isEnabled();
+			case EVDF_PIXEL_SHADER_UAV:
+			case EVDF_PREDICATION:
 			case EVDF_NATIVE_DEFERRED_CONTEXT:
 			case EVDF_MULTIPLE_VIEWPORTS:	// SV_ViewportArrayIndex from a geometry shader, always on FL 11
 			case EVDF_MINMAX_FILTER:		// D3D12_FILTER_REDUCTION_TYPE_MINIMUM/MAXIMUM, required of every D3D12 device
@@ -6785,15 +7509,7 @@ namespace irr
 				else if (u < renderer->UAVTextureDimensions.size() &&
 					renderer->UAVTextureDimensions[u] > D3D12_UAV_DIMENSION_BUFFER)
 				{
-					D3D12_UNORDERED_ACCESS_VIEW_DESC nullDesc = {};
-					nullDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-					nullDesc.ViewDimension = renderer->UAVTextureDimensions[u];
-					if (nullDesc.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE1DARRAY)
-						nullDesc.Texture1DArray.ArraySize = 1;
-					else if (nullDesc.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2DARRAY)
-						nullDesc.Texture2DArray.ArraySize = 1;
-					else if (nullDesc.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE3D)
-						nullDesc.Texture3D.WSize = 1;
+					const D3D12_UNORDERED_ACCESS_VIEW_DESC nullDesc = makeNullUAVDesc(renderer->UAVTextureDimensions[u]);
 					Device->CreateUnorderedAccessView(nullptr, nullptr, &nullDesc, destCPU);
 					destCPU.ptr += CBVSRVUAVDescriptorSize;
 					continue;
@@ -7000,6 +7716,7 @@ namespace irr
 				return;
 			}
 
+			hardware->orderAfterScene(D3D12_RESOURCE_STATE_UNORDERED_ACCESS); // draws may count into it too
 			PendingComputeScope pending(this);
 			ID3D12GraphicsCommandList* cmdList = pending.commandList();
 			ID3D12Resource* source = nullptr;
@@ -7137,7 +7854,10 @@ namespace irr
 			CommandList->IASetVertexBuffers(0, vbCount, vbViews);
 			D3D12_INDEX_BUFFER_VIEW ibView = static_cast<CD3D12HardwareBuffer*>(ibHardware.get())->getIndexBufferView(this);
 			CommandList->IASetIndexBuffer(&ibView);
-			CommandList->ExecuteIndirect(DrawIndexedIndirectSignature.Get(), 1, args->getResource(), byteOffset, nullptr, 0);
+			{
+				const SPredicatedDraw predicated(*this);
+				CommandList->ExecuteIndirect(DrawIndexedIndirectSignature.Get(), 1, args->getResource(), byteOffset, nullptr, 0);
+			}
 
 			instances->transitionTo(CommandList.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 			args->transitionTo(CommandList.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -7367,6 +8087,9 @@ namespace irr
 			for (u32 i = 0; i < OutputCount; ++i)
 				if (Outputs[i] == texture)
 					return true;
+			for (u32 i = CurrentRTVCount; i < MaxPixelUAVSlots; ++i)
+				if (PixelUAV[i].Texture == texture)
+					return true;
 			return false;
 		}
 
@@ -7429,6 +8152,11 @@ namespace irr
 				}
 				else
 					profile::add(profile::Counters.ComputeGpuUntimed, 1);
+			}
+			if (StatsComputeRing != StatisticsNone && StatsComputePieces[StatsComputeRing] < StatisticsPieces)
+			{
+				StatsComputeOpen = statisticsIndex(StatsComputeRing, StatisticsPieces + StatsComputePieces[StatsComputeRing]++);
+				PendingComputeList->BeginQuery(StatsQueryHeap.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, StatsComputeOpen);
 			}
 			return PendingComputeList.Get();
 		}
@@ -7536,6 +8264,14 @@ namespace irr
 			if (!PendingComputeOpen)
 				return;
 			PendingComputeOpen = false;
+
+			if (StatsComputeOpen != StatisticsNone)
+			{
+				PendingComputeList->EndQuery(StatsQueryHeap.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, StatsComputeOpen);
+				PendingComputeList->ResolveQueryData(StatsQueryHeap.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, StatsComputeOpen, 1,
+					StatsReadback.Get(), static_cast<UINT64>(StatsComputeOpen) * sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS));
+				StatsComputeOpen = StatisticsNone;
+			}
 
 			const UINT profPair = ProfComputeOpenPair;
 			ProfComputeOpenPair = ProfComputeNone;

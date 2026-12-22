@@ -292,6 +292,18 @@ namespace irr
 				const io::path& name = "uav3d", const ECOLOR_FORMAT format = ECF_A8R8G8B8,
 				u32 mipLevels = 1) _IRR_OVERRIDE_;
 
+			// --- IVideoDriver: tiled resources ---
+			// Sparse images over blocks of device memory. A change of mapping waits for the GPU, inside a
+			// scene as well: group the regions of a frame into one call. Where the slices of an array
+			// share one mip tail, it is mapped through slice 0.
+			virtual ITilePool* createTilePool(u32 tileCount) _IRR_OVERRIDE_;
+			virtual ITexture* addTiledTexture(const core::dimension2d<u32>& size, const io::path& name,
+				ECOLOR_FORMAT format, u32 mipLevels = 0, u32 arraySlices = 1, bool isRenderTarget = false) _IRR_OVERRIDE_;
+			virtual bool getTileShape(const ITexture* texture, STileShape& out) const _IRR_OVERRIDE_;
+			virtual bool updateTileMappings(ITexture* texture, const STileRegion* regions, u32 regionCount,
+				ITilePool* pool, const u32* poolTileIndices) _IRR_OVERRIDE_;
+			virtual bool updateTiles(ITexture* texture, const STileRegion& region, const void* data) _IRR_OVERRIDE_;
+
 			//! Cube maps, 2D arrays and volumes: every slice is copied on the GPU into one layer of a new
 			//! image, so the slices only have to be Vulkan textures of one size and format.
 			virtual ITexture* createDeviceDependentTexture(const core::array<ITexture*>& surfaces,
@@ -614,6 +626,7 @@ namespace irr
 			virtual void endOrderedAndWait(VkCommandBuffer commandBuffer) _IRR_OVERRIDE_;
 			virtual bool isComplete(const SVulkanTicket& ticket, bool wait) _IRR_OVERRIDE_;
 			virtual void retire(const SVulkanRetired& retired) _IRR_OVERRIDE_;
+			virtual bool bindSparse(const VkBindSparseInfo& bindInfo) _IRR_OVERRIDE_;
 
 			//! Shared device state handed to textures, buffers and the pipeline cache instead of a
 			//! back-pointer to this class.

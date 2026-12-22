@@ -70,6 +70,14 @@ namespace irr
 				return ImmediateDriver->addVertexDescriptor(pName);
 			}
 
+			//! Tile mappings only exist on the immediate context: call these from its thread.
+			virtual ITilePool* createTilePool(u32 tileCount) override { return ImmediateDriver->createTilePool(tileCount); }
+			virtual ITexture* addTiledTexture(const core::dimension2d<u32>& size, const io::path& name,
+				ECOLOR_FORMAT format, u32 mipLevels = 0, u32 arraySlices = 1, bool isRenderTarget = false) override
+			{
+				return ImmediateDriver->addTiledTexture(size, name, format, mipLevels, arraySlices, isRenderTarget);
+			}
+
 			virtual void setAnisotropyLimit(u8 limit) override { ImmediateDriver->setAnisotropyLimit(limit); }
 			virtual u8 getAnisotropyLimit() const override { return ImmediateDriver->getAnisotropyLimit(); }
 

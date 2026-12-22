@@ -13,6 +13,8 @@
 #include "SMaterialLayer.h" // E_TEXTURE_CLAMP
 #include "irrArray.h"
 #include "CVulkanHelpers.h"
+#include "CTiledResourceHelpers.h"
+#include <memory>
 #include <vector>
 
 namespace irr
@@ -62,7 +64,16 @@ namespace irr
 			CVulkanTexture(const SVulkanContext& context, IVulkanUploadContext& upload,
 				const core::array<ITexture*>& slices, E_TEXTURE_TYPE type, const io::path& name);
 
+			//! Tiled texture: a sparse image, its tiles mapped by CVulkanDriver::updateTileMappings().
+			//! `mipLevels` 0 gives the full chain. Colour formats only.
+			CVulkanTexture(const SVulkanContext& context, IVulkanUploadContext& upload,
+				const core::dimension2d<u32>& size, ECOLOR_FORMAT format, u32 mipLevels, u32 arrayLayers,
+				bool renderTarget, VkImageCreateFlags tiledFlags, const io::path& name, STiledTextureTag);
+
 			virtual ~CVulkanTexture();
+
+			//! Shape and tile mappings of a tiled texture; null for every other one.
+			STiledTextureRecord* getTiledRecord() const { return Tiled.get(); }
 
 			//! Maps a staging buffer holding one mip level of one layer; the image itself is never
 			//! mapped (optimal tiling has no CPU layout). `mipmapLevel` is a subresource index, mip +
@@ -124,7 +135,12 @@ namespace irr
 
 		private:
 			void releaseDeviceObjects() _IRR_OVERRIDE_;
-			bool createImage(VkImageUsageFlags usage);
+			bool createImage(VkImageUsageFlags usage, VkImageCreateFlags flags = 0);
+			//! Fills Tiled from the new sparse image. False (logged) without 64 KB tiles.
+			bool queryTileShape();
+			//! Memory for what some devices keep beside the texels of a sparse image; it has to be
+			//! there before the first use, tiles or not.
+			bool bindSparseMetadata(const VkSparseImageMemoryRequirements& metadata);
 			bool createImageView();
 			bool createView(VkImage image, VkImageViewType type, VkImageAspectFlags aspect, u32 firstMip,
 				u32 mipCount, u32 firstLayer, u32 layerCount, VkImageView& view) const;
@@ -167,6 +183,8 @@ namespace irr
 			const SVulkanContext& Context;
 			IVulkanUploadContext& Upload;
 			CLiveDeviceObjects::CLink Link{ Upload.getLiveObjects(), *this };
+
+			std::unique_ptr<STiledTextureRecord> Tiled;
 
 			VkImage Image = VK_NULL_HANDLE;
 			VkDeviceMemory Memory = VK_NULL_HANDLE;

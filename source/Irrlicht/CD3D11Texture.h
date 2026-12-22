@@ -10,6 +10,8 @@
 #include <irrArray.h>
 #include "ITexture.h"
 #include "IImage.h"
+#include "CTiledResourceHelpers.h"
+#include <memory>
 #include <d3d11.h>
 
 namespace irr
@@ -40,6 +42,10 @@ namespace irr
 				u32 flags, const io::path& name, E_TEXTURE_TYPE Type, u32 arraySlices, void* mipmapData);
 			//! Array constructor from raw .dds images, one per slice, each with its own mip chain
 			CD3D11Texture(const core::array<IImage*>& images, CD3D11Driver* driver, const io::path& name);
+			//! Tiled texture (D3D11_RESOURCE_MISC_TILED): address space only, its tiles mapped by
+			//! CD3D11Driver::updateTileMappings(). mipLevels 0 = the full chain.
+			CD3D11Texture(CD3D11Driver* driver, const core::dimension2d<u32>& size, const io::path& name,
+				ECOLOR_FORMAT format, u32 mipLevels, u32 arraySlices, bool renderTarget, STiledTextureTag);
 			//! destructor
 			virtual ~CD3D11Texture();
 
@@ -85,7 +91,11 @@ namespace irr
 			//! UAV of one mip of a 3D compute texture (mip 0 = getUnorderedAccessView())
 			ID3D11UnorderedAccessView* getUnorderedAccessView(u32 mipSlice) const;
 
+			//! Shape and tile mappings of a tiled texture; null for every other one.
+			STiledTextureRecord* getTiledRecord() const { return Tiled.get(); }
+
 		private:
+			std::unique_ptr<STiledTextureRecord> Tiled;
 			core::array<ID3D11UnorderedAccessView*> MipUAViews;
 			friend class CD3D11Driver;
 

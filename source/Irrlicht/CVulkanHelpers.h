@@ -297,7 +297,7 @@ namespace irr
 			//! their own, 0 without it.
 			u32 MaxCustomBorderSamplers = 0;
 			bool HasCubeArrays = false;		//!< imageCubeArray
-			bool HasSparseResidency = false;	//!< sparseBinding + sparseResidencyImage2D: tiled textures
+			bool HasSparseResidency = false;	//!< sparse 2D images with aliasing, on the graphics queue: tiled textures
 			bool HasSparseResidencyStrict = false;	//!< residencyNonResidentStrict: unmapped tiles read zero
 			bool HasShaderResourceResidency = false;	//!< shaderResourceResidency: sparse feedback in the shader
 		};
@@ -366,6 +366,10 @@ namespace irr
 			//! Takes ownership of handles a recorded or executing command may still use, and destroys
 			//! them once the GPU is past every command recorded so far.
 			virtual void retire(const SVulkanRetired& retired) = 0;
+
+			//! Changes the memory behind sparse images, after everything the caller issued so far and
+			//! ahead of what follows. Waits for the GPU. False (logged) if nothing was changed.
+			virtual bool bindSparse(const VkBindSparseInfo& bindInfo) = 0;
 			void retireBuffer(VkBuffer buffer, VkDeviceMemory memory)
 			{
 				SVulkanRetired retired;

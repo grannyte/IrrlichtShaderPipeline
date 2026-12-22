@@ -337,22 +337,36 @@ namespace irr
 			return true;
 		}
 
-		void CD3D12MaterialRenderer::reflectTextureDimensions(ID3DBlob* code)
+		bool CD3D12MaterialRenderer::reflectTextureDimensions(ID3DBlob* code)
 		{
 			if (!code)
-				return;
+				return false;
 
 			ComPtr<ID3D12ShaderReflection> reflector;
 			if (FAILED(CD3D12DxilCompiler::reflect(code, IID_PPV_ARGS(&reflector))))
-				return;
+				return false;
 
 			D3D12_SHADER_DESC shaderDesc = {};
 			reflector->GetDesc(&shaderDesc);
 
+			bool declaresUAV = false;
 			for (UINT i = 0; i < shaderDesc.BoundResources; ++i)
 			{
 				D3D12_SHADER_INPUT_BIND_DESC bindDesc = {};
 				reflector->GetResourceBindingDesc(i, &bindDesc);
+				switch (bindDesc.Type)
+				{
+				case D3D_SIT_UAV_RWTYPED:
+				case D3D_SIT_UAV_RWSTRUCTURED:
+				case D3D_SIT_UAV_RWBYTEADDRESS:
+				case D3D_SIT_UAV_APPEND_STRUCTURED:
+				case D3D_SIT_UAV_CONSUME_STRUCTURED:
+				case D3D_SIT_UAV_RWSTRUCTURED_WITH_COUNTER:
+					declaresUAV = declaresUAV || bindDesc.Space == 0;
+					break;
+				default:
+					break;
+				}
 				if ((bindDesc.Type != D3D_SIT_TEXTURE && bindDesc.Type != D3D_SIT_UAV_RWTYPED) || bindDesc.Space != 0)
 					continue;
 
@@ -370,6 +384,7 @@ namespace irr
 						TextureDimensions[r] = static_cast<D3D12_SRV_DIMENSION>(bindDesc.Dimension);
 				}
 			}
+			return declaresUAV;
 		}
 
 		bool CD3D12MaterialRenderer::compileFromHLSL(
@@ -471,7 +486,8 @@ namespace irr
 			{
 				if (!reflectCBuffer(code[i].Get(), *buffers[i], *variables[i]))
 					return false;
-				reflectTextureDimensions(code[i].Get());
+				if (reflectTextureDimensions(code[i].Get()) && stages[i].Stage == EST_PIXEL_SHADER)
+					UsesPixelUAVs = true;
 			}
 			for (u32 i = 0; i < count; ++i)
 				*targets[i] = code[i];

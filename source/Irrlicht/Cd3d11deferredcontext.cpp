@@ -63,6 +63,7 @@ CD3D11DeferredContext::CD3D11DeferredContext(CD3D11Driver* immediate)
 	// access level, add a small protected/public accessor to CD3D11Driver
 	// for that specific field.
 	DriverType = immediate->DriverType;
+	FeatureLevel = immediate->FeatureLevel;
 	ColorFormat = immediate->ColorFormat;
 	D3DColorFormat = immediate->D3DColorFormat;
 	DepthStencilFormat = immediate->DepthStencilFormat;
@@ -153,6 +154,9 @@ void CD3D11DeferredContext::execute(IVideoDriver* driver)
 	// holding whatever the list ended with -- neither went through a bridge, so both caches now lie.
 	BridgeCalls->invalidateCache();
 	target->getBridgeCalls()->invalidateCache();
+	// The pixel-stage UAVs went with the render targets; the next target change binds them again.
+	PixelUAVBoundCount = 0;
+	target->PixelUAVBoundCount = 0;
 
 	createCompletionQuery();
 	if (CompletionQuery)

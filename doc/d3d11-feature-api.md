@@ -282,25 +282,26 @@ What the implementation does with it, on the three drivers alike:
   (returns false, logged). On D3D12 and Vulkan a pool is a list of heaps / memory blocks, so
   growing appends a block and shrinking only frees whole trailing blocks; D3D11 resizes its tile
   pool buffer in place.
-- **Packed mips map but do not upload.** A region at `MipLevel >= MipTailStart` addresses the
+- **Packed mips map but do not upload.** A region at `MipLevel == MipTailStart` addresses the
   tail linearly (`X` .. `X + Width` of `MipTailTiles`) in `updateTileMappings()`; `updateTiles()`
   refuses it, because no API defines a per-tile layout for the tail. Write those levels through
   `lock()` or a copy. On Vulkan an array whose layers share one tail (`SINGLE_MIPTAIL`) addresses
   it through `ArraySlice` 0.
-- **Ordering.** D3D11 and D3D12 apply a mapping after the draws issued so far and before the ones
-  that follow (D3D12 flushes the open command list first). Vulkan binds on the queue too, but the
-  frame being recorded is submitted after the bind, so inside `beginScene()`/`endScene()` the
-  draws already recorded see the new mapping as well: remap between frames there when that
-  matters. Both `updateTileMappings()` and `updateTiles()` are synchronous, like texture creation.
-- **Aliasing is not a contract.** Mapping two tiles of one texture onto the same pool tile and
-  reading one through the other needs a tiled-resource / aliasing barrier on D3D11 and D3D12 that
-  the engine does not issue; the parity check deliberately remaps onto a different pool tile.
+- **Ordering.** A mapping or an upload takes effect after the draws issued so far and before the
+  ones that follow, inside a scene as well. D3D12 and Vulkan submit what the scene recorded before
+  a change of mapping; Vulkan also waits for the GPU on both sides of it, so pass the regions of a
+  frame in one call there.
+- **Aliasing.** A pool tile keeps its texels when it is mapped somewhere else, and
+  `updateTileMappings()` with a pool issues the barrier that makes them visible to a texture of the
+  same size and format. Writing through one mapping and reading through another that both already
+  exist is not covered: no call tells the driver about it.
 - **D3D11 quirk, handled.** Unmapping with a null tile pool made the AMD driver drop every
   mapping of the resource; the driver now issues NULL ranges against a pool the texture maps into.
-- **Formats.** Any colour format the driver's texture path knows; depth formats are refused on
-  Vulkan. `isRenderTarget` needs D3D12 resource heap tier 2 (warned otherwise) and D3D tier 2.
+- **Formats.** Any colour format the driver's texture path knows; depth formats are refused.
+  `isRenderTarget` needs D3D12 resource heap tier 2 (warned otherwise) and D3D tier 2.
 - **Threading.** Call the five entry points on the driver that created the texture, from its own
-  thread (D3D11 maps on the immediate context even from a deferred context object).
+  thread. A deferred context does not record a mapping or an upload: both take effect at once, on
+  the immediate driver.
 
 The engine-side residency manager (feedback, budget, streaming source) from the plan sits above
 this, in `scene/` or a helper, and is not part of the driver interface.

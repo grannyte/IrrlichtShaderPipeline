@@ -490,6 +490,30 @@ namespace irr
 			virtual void updateAllGpuTimers(bool block = true) _IRR_OVERRIDE_;
 			virtual f32 getGpuTimerResult(const core::stringc& name) const _IRR_OVERRIDE_;
 
+			// --- IVideoDriver: timers by id, pipeline statistics, predication ---
+			virtual void beginTimer(u32 id) _IRR_OVERRIDE_;
+			virtual void endTimer(u32 id) _IRR_OVERRIDE_;
+			virtual bool getTimerResult(u32 id, u64& nanoseconds) const _IRR_OVERRIDE_;
+			virtual bool getPipelineStatistics(SPipelineStatistics& out) const _IRR_OVERRIDE_;
+			virtual void beginPredicatedDraws(std::shared_ptr<scene::ISceneNode> node) _IRR_OVERRIDE_;
+			virtual void endPredicatedDraws() _IRR_OVERRIDE_;
+
+			// --- IVideoDriver: pixel-stage UAVs ---
+			virtual bool bindPixelShaderBuffer(u32 slot, scene::IComputeBuffer* buffer) _IRR_OVERRIDE_;
+			virtual bool bindPixelShaderTexture(u32 slot, ITexture* texture) _IRR_OVERRIDE_;
+			virtual void unbindPixelShaderResources() _IRR_OVERRIDE_;
+
+			// --- IVideoDriver: tiled resources ---
+			// Reserved resources over heaps. Mappings and uploads made inside a scene submit what the
+			// scene recorded so far, so that they land between its draws.
+			virtual ITilePool* createTilePool(u32 tileCount) _IRR_OVERRIDE_;
+			virtual ITexture* addTiledTexture(const core::dimension2d<u32>& size, const io::path& name,
+				ECOLOR_FORMAT format, u32 mipLevels = 0, u32 arraySlices = 1, bool isRenderTarget = false) _IRR_OVERRIDE_;
+			virtual bool getTileShape(const ITexture* texture, STileShape& out) const _IRR_OVERRIDE_;
+			virtual bool updateTileMappings(ITexture* texture, const STileRegion* regions, u32 regionCount,
+				ITilePool* pool, const u32* poolTileIndices) _IRR_OVERRIDE_;
+			virtual bool updateTiles(ITexture* texture, const STileRegion& region, const void* data) _IRR_OVERRIDE_;
+
 			//! Open a capture-tool event group (PIX/RenderDoc) on the frame's command list.
 			virtual void beginDebugEvent(const core::stringc& name) _IRR_OVERRIDE_;
 			//! Close the innermost capture-tool event group.
@@ -913,6 +937,9 @@ namespace irr
 			//! has passed them, exactly like an ID3D12Resource.
 			void retireResource(ComPtr<ID3D12DescriptorHeap>&& heap);
 
+			//! Same, for a tile pool heap: mappings still queued may name it.
+			void retireResource(ComPtr<ID3D12Heap>&& heap);
+
 			//! Same, for a single descriptor slot: reassigning it immediately would let an in-flight
 			//! command list read a descriptor already overwritten by another texture.
 			void retireDescriptor(CD3D12DescriptorHeapAllocator& heap, UINT index);
@@ -1147,7 +1174,8 @@ namespace irr
 			//! Returns the cached root signature for `layoutKey`, creating it on first use. `layoutKey`
 			//! is the bitmask buildMaterialRootSignature() computes: bit
 			//! (stage*MaxUserShaderRegisterSpaces + space) set = that pair needs a CBV table, and bit
-			//! (UserCBVLayoutStageBit + stage) set = that stage's shader exists. Because the key fully
+			//! (UserCBVLayoutStageBit + stage) set = that stage's shader exists, and PixelUAVLayoutBit set =
+			//! the pixel shader declares UAVs. Because the key fully
 			//! determines the parameter list, one entry per distinct layout is enough -- every built-in
 			//! material, and every user shader with the same cbuffer shape, resolves to the same object.
 			//! Returns nullptr on failure (already logged).
@@ -1156,6 +1184,8 @@ namespace irr
 			//! Bit offset, inside a getOrCreateRootSignature() layout key, of the 5 "this stage's shader
 			//! exists" flags -- placed above the ED3D12UCS_COUNT*MaxUserShaderRegisterSpaces table bits.
 			static const u32 UserCBVLayoutStageBit = ED3D12UCS_COUNT * MaxUserShaderRegisterSpaces;
+			//! Set for a pixel shader that declares UAVs: the u0..u7 table comes last.
+			static const u32 PixelUAVLayoutBit = 1u << (UserCBVLayoutStageBit + ED3D12UCS_COUNT);
 
 			//! Compiles the mipmap-generation HLSL shader (D3D12MipGenShaderHLSL,
 			//! CD3D12DefaultShaders.h -- full-screen triangle from SV_VertexID, bilinear sampling of the
@@ -1760,6 +1790,7 @@ namespace irr
 				UINT64 FenceValue = 0;
 				ComPtr<ID3D12Resource> Resource;
 				ComPtr<ID3D12DescriptorHeap> DescriptorHeapResource;
+				ComPtr<ID3D12Heap> TileHeap;
 				CD3D12DescriptorHeapAllocator* Heap = nullptr;
 				UINT DescriptorIndex = 0;
 			};
@@ -1952,6 +1983,23 @@ namespace irr
 			SD3D12ComputeSlot ComputeSRV[EMCS_MAX_COMPUTE_SRV_SLOTS];
 			SD3D12ComputeSlot ComputeUAV[EMCS_MAX_COMPUTE_UAV_SLOTS];
 
+			//! Pixel-stage UAVs, each holding a reference on its resource. As on D3D11, a slot below the
+			//! number of bound render targets is unbound.
+			static const UINT MaxPixelUAVSlots = 8;
+			SD3D12ComputeSlot PixelUAV[MaxPixelUAVSlots];
+			//! A draw may have written one since the last UAV barrier.
+			bool PixelUAVWritten = false;
+			bool WarnedPixelUAVSlot = false;
+			bool setPixelUAV(u32 slot, scene::IComputeBuffer* buffer, ITexture* texture, const c8* caller);
+			//! Orders the pixel-stage writes recorded so far before whatever comes next.
+			void finishPixelUAVs();
+			//! Fills the u0..u7 table of a draw, the resources in their write state.
+			D3D12_GPU_DESCRIPTOR_HANDLE allocatePixelUAVTable(const CD3D12MaterialRenderer& renderer);
+
+			//! The record of a tiled texture of this driver; null, logged for `caller`, for any other.
+			STiledTextureRecord* getTiledRecord(const ITexture* texture, const c8* caller) const;
+			bool queryTileShape(CD3D12Texture* texture) const;
+
 			//! Shader-visible heap the compute dispatches take their tables from: a ring of
 			//! ComputeDescriptorsPerDispatch-sized blocks; a block is reused only once the submission
 			//! that read it has completed (ComputeDescriptorBlockFence). Separate from the per-frame
@@ -2069,7 +2117,7 @@ namespace irr
 			//! D3D12_ROOT_PARAMETER1 array in buildMaterialRootSignature(); real signatures are
 			//! almost always far smaller.
 			static const UINT MaxRootParameters =
-				FirstUserCBVRootSlot + ED3D12UCS_COUNT * MaxUserShaderRegisterSpaces;
+				FirstUserCBVRootSlot + ED3D12UCS_COUNT * MaxUserShaderRegisterSpaces + 1; // the pixel UAV table
 			//! D3D12 counterpart of CNullDriver::MaterialRenderers, at the SAME index: NativeRenderers[i]
 			//! is the CD3D12MaterialRenderer* for MaterialRenderers[i].Renderer when that renderer was
 			//! actually built by this driver (compiled blobs + reflection needed by
@@ -2187,6 +2235,7 @@ namespace irr
 			{
 				UINT Slot = 0;
 				UINT64 PendingFenceValue = 0; // 0 = no GPU request in flight for this slot
+				bool HasRun = false; // the slot holds a result, or will before anything recorded from here on
 				u32 LastResult = ~0u; // "no result yet", as SOccQuery::Result on D3D11; the mesh lives in CNullDriver::OcclusionQueries
 			};
 			std::unordered_map<std::shared_ptr<scene::ISceneNode>, SD3D12OcclusionQuery> OcclusionQueries;
@@ -2200,6 +2249,28 @@ namespace irr
 			//! Slot s is query s % OcclusionBlockSize of block s / OcclusionBlockSize.
 			std::vector<SD3D12OcclusionBlock> OcclusionBlocks;
 			static const UINT OcclusionBlockSize = 256;
+
+			// --- Predication ---
+			// The node's latest result, copied by the GPU for SetPredication(). That one also skips
+			// copies, clears and dispatches, so it is only set around each draw.
+			ComPtr<ID3D12Resource> PredicationBuffer;
+			UINT64 PredicationOffset = 0;
+			bool PredicationActive = false;
+			struct SPredicatedDraw
+			{
+				explicit SPredicatedDraw(CD3D12Driver& driver)
+					: List(driver.PredicationActive ? driver.CommandList.Get() : nullptr)
+				{
+					if (List)
+						List->SetPredication(driver.PredicationBuffer.Get(), driver.PredicationOffset, D3D12_PREDICATION_OP_EQUAL_ZERO);
+				}
+				~SPredicatedDraw()
+				{
+					if (List)
+						List->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+				}
+				ID3D12GraphicsCommandList* const List;
+			};
 
 			// --- GPU timers ---
 			// GpuTimerRingSize rings of GpuTimerCapacity begin/end pairs, one mapped READBACK
@@ -2218,13 +2289,50 @@ namespace irr
 			UINT64 GpuTimerSlotFence[GpuTimerRingSize] = {}; // 0 = nothing resolvable in this ring
 			UINT64 GpuTimerFrequency = 0;                    // GetTimestampFrequency(), ticks per second
 			UINT GpuTimerWriteSlot = 0;
-			static const UINT GpuTimerCapacity = 64;
+			static const UINT GpuTimerNamedSlots = 64;
+			static const UINT GpuTimerCapacity = GpuTimerNamedSlots + EMCS_MAX_TIMER_QUERIES;
+			//! beginTimer()/endTimer(): their slots follow those of the named timers.
+			SD3D12GpuTimer IdTimers[EMCS_MAX_TIMER_QUERIES];
+			u64 IdTimerResults[EMCS_MAX_TIMER_QUERIES] = {};
+			bool IdTimerValid[EMCS_MAX_TIMER_QUERIES] = {};
+			bool WarnedTimerReuse = false;
 			bool createGpuTimerResources();
 			void drainGpuTimerSlot(UINT ring, bool block);
 			//! EndQuery for a timer's begin, without beginGpuTimer()'s SceneOpen gate.
 			void stampGpuTimerBegin(const core::stringc& name);
+			void stampGpuTimerBegin(SD3D12GpuTimer& timer);
+			//! EndQuery for its end, and the copy of the pair to the readback buffer.
+			void stampGpuTimerEnd(SD3D12GpuTimer& timer);
+			//! The begin and end ticks of a ring drained after its fence, false without a full pair.
+			bool takeGpuTimerPair(SD3D12GpuTimer& timer, UINT ring, UINT64& start, UINT64& end);
 			UINT gpuTimerQueryIndex(UINT ring, UINT slot) const { return (ring * GpuTimerCapacity + slot) * 2; }
 			static const UINT GpuTimerQueryCount = GpuTimerCapacity * 2 * GpuTimerRingSize;
+
+			// --- Pipeline statistics ---
+			// In the same rings as the timers. A query cannot span two lists, so each part of a split
+			// scene has its own, and so has each pending compute list of the frame, for its dispatches.
+			static const UINT StatisticsPieces = 64; // of each kind in a ring
+			static const UINT StatisticsNone = ~0u;
+			ComPtr<ID3D12QueryHeap> StatsQueryHeap;
+			ComPtr<ID3D12Resource> StatsReadback;
+			const D3D12_QUERY_DATA_PIPELINE_STATISTICS* StatsResults = nullptr;
+			UINT StatsPieces[GpuTimerRingSize] = {};
+			UINT StatsComputePieces[GpuTimerRingSize] = {};
+			bool StatsOpen = false;
+			bool StatsFailed = false;
+			//! Under UploadMutex: the ring of the open scene, and the query open on the pending list.
+			UINT StatsComputeRing = StatisticsNone;
+			UINT StatsComputeOpen = StatisticsNone;
+			//! Set by the first getPipelineStatistics() (const).
+			mutable bool StatsArmed = false;
+			bool StatsValid = false;
+			SPipelineStatistics LastStats;
+			static UINT statisticsIndex(UINT ring, UINT piece) { return ring * 2 * StatisticsPieces + piece; }
+			bool createStatisticsResources();
+			void beginStatistics();
+			void endStatistics();
+			//! Submits the pending compute list, then has the next ones counted in `ring` (or none).
+			void setComputeStatisticsRing(UINT ring);
 
 			// --- Profiling only (profile::on()): pending compute list timestamps, Present classification ---
 			static const UINT ProfComputePairs = 64;
