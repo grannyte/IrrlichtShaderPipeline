@@ -202,6 +202,8 @@ namespace irr
 		//! destructor
 		CNullDriver::~CNullDriver()
 		{
+			CNullDriver::unbindGraphicsBuffers();
+
 			if (DriverAttributes)
 				DriverAttributes->drop();
 
@@ -223,6 +225,89 @@ namespace irr
 			deleteMaterialRenders();
 
 			deleteVertexDescriptors();
+		}
+
+		bool CNullDriver::bindGraphicsBuffer(u32 slot, scene::IComputeBuffer* buffer)
+		{
+			if (!queryFeature(EVDF_GRAPHICS_BUFFERS))
+			{
+				if (!WarnedGraphicsBuffers)
+					os::Printer::log("bindGraphicsBuffer: this driver has no buffers for graphics shaders", ELL_ERROR);
+				WarnedGraphicsBuffers = true;
+				return false;
+			}
+			if (slot >= EMCS_MAX_COMPUTE_SRV_SLOTS)
+			{
+				os::Printer::log("bindGraphicsBuffer: slot out of range", ELL_ERROR);
+				return false;
+			}
+
+			if (buffer)
+				buffer->grab();
+			if (GraphicsBuffers[slot])
+				GraphicsBuffers[slot]->drop();
+			GraphicsBuffers[slot] = buffer;
+			GraphicsBufferMask = (GraphicsBufferMask & ~(1u << slot)) | (buffer ? 1u << slot : 0);
+			return true;
+		}
+
+		void CNullDriver::unbindGraphicsBuffers()
+		{
+			for (u32 slot = 0; GraphicsBufferMask >> slot; ++slot)
+			{
+				if (GraphicsBuffers[slot])
+					GraphicsBuffers[slot]->drop();
+				GraphicsBuffers[slot] = 0;
+			}
+			GraphicsBufferMask = 0;
+		}
+
+		u32 CNullDriver::getElementFormatSize(ECOLOR_FORMAT format)
+		{
+			switch (format)
+			{
+			case ECF_A1R5G5B5:
+			case ECF_R5G6B5:
+			case ECF_R8G8B8:
+			case ECF_B32G32R32F:
+				return 0;
+			case ECF_R8S:
+				return 1;
+			case ECF_A8R8G8B8S:
+				return 4;
+			default:
+				return IImage::isCompressedFormat(format) || IImage::isDepthFormat(format) ? 0 :
+					IImage::getBitsPerPixelFromFormat(format) / 8;
+			}
+		}
+
+		bool CNullDriver::mergeResourceKind(u8* kinds, u32 slot, E_SHADER_RESOURCE_KIND kind)
+		{
+			if (kinds[slot] == ESRK_NONE)
+				kinds[slot] = (u8)kind;
+			if (kinds[slot] == kind)
+				return true;
+
+			static const c8* const names[] = { "", "a texture", "a structured or raw buffer", "a Buffer<T>" };
+			core::stringc message = "The material is refused: its shader stages declare t";
+			message += slot;
+			message += " as ";
+			message += names[kinds[slot]];
+			message += " and as ";
+			message += names[kind];
+			os::Printer::log(message.c_str(), ELL_ERROR);
+			return false;
+		}
+
+		void CNullDriver::warnBufferKind(u32 slot)
+		{
+			if (WarnedBufferKind)
+				return;
+			WarnedBufferKind = true;
+			core::stringc message = "A shader reads zero at t";
+			message += slot;
+			message += ": Buffer<T> needs a buffer with a usable setElementFormat(), the other kinds one without";
+			os::Printer::log(message.c_str(), ELL_WARNING);
 		}
 
 		void CNullDriver::deleteVertexDescriptors()
@@ -1793,7 +1878,7 @@ namespace irr
 				if (!vertices)
 					continue;
 				if (mb->getVertexDescriptor() && mb->getVertexDescriptor()->getInstanceDataStepRate(i) == EIDSR_PER_INSTANCE)
-					instanceCount = vertices->getVertexCount();
+					instanceCount = vertices->getVertexCount() * mb->getVertexDescriptor()->getInstancesPerRecord(i);
 				else
 					vertexCount = vertices->getVertexCount();
 			}
@@ -1810,6 +1895,11 @@ namespace irr
 				drawHardwareBuffer(HWBuffer);
 			else
 				drawVertexPrimitiveList(mb->getVertexBuffer(), mb->getIndexBuffer(), mb->getVertexDescriptor(), mb->getIndexBuffer()->getIndexCount() / 3, scene::EPT_TRIANGLES);*/
+		}
+
+		void CNullDriver::countPrimitives(const scene::IMeshBuffer* mb, const SDrawRange& range)
+		{
+			PrimitivesDrawn += range.InstanceCount * scene::IMeshBuffer::getPrimitiveCount(mb->getPrimitiveType(), range.ElementCount);
 		}
 
 		//! Draws the normals of a mesh buffer

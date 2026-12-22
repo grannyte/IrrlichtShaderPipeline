@@ -201,8 +201,12 @@ namespace irr
 				case scene::EPT_TRIANGLE_STRIP:	return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
 				case scene::EPT_TRIANGLES:		return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 				case scene::EPT_TRIANGLE_FAN:	return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
-				case scene::EPT_CONTROL_POINT:	return VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
-				default:						return VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
+				case scene::EPT_LINES_ADJACENCY:		return VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY;
+				case scene::EPT_LINE_STRIP_ADJACENCY:	return VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY;
+				case scene::EPT_TRIANGLES_ADJACENCY:	return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY;
+				case scene::EPT_TRIANGLE_STRIP_ADJACENCY: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY;
+				default:
+					return scene::getPatchControlPoints(primitiveType) ? VK_PRIMITIVE_TOPOLOGY_PATCH_LIST : VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
 				}
 			}
 
@@ -323,6 +327,7 @@ namespace irr
 				vk::DeviceWaitIdle(Context.Device);
 			for (u32 i = 0; i < MaxPixelUAVSlots; ++i)
 				setPixelUAV(i, nullptr, nullptr, "");
+			unbindGraphicsBuffers();
 
 			// A deferred context shares the device, the loader and the compiler state with the
 			// immediate driver: it tears down what it created (frames, caches, its own pools) and
@@ -447,6 +452,8 @@ namespace irr
 			Context.HasTransformFeedback = TransformFeedbackEnabled &&
 				vk::CmdBindTransformFeedbackBuffersEXT && vk::CmdBeginTransformFeedbackEXT &&
 				vk::CmdEndTransformFeedbackEXT && vk::CmdDrawIndirectByteCountEXT && vk::CmdFillBuffer;
+			Context.HasStreamOutputBuffers = Context.HasStreamOutputBuffers && Context.HasTransformFeedback &&
+				vk::CmdBeginQueryIndexedEXT && vk::CmdEndQueryIndexedEXT;
 			if (!dynamicRendering)
 			{
 				os::Printer::log("CVulkanDriver: VK_KHR_dynamic_rendering unavailable, "
@@ -1080,12 +1087,16 @@ namespace irr
 			// Both are user-shader territory: no built-in material declares either stage.
 			features.geometryShader = supported.geometryShader;
 			features.tessellationShader = supported.tessellationShader;
+			Context.HasTessellation = supported.tessellationShader == VK_TRUE;
 			HasGeometryShader = supported.geometryShader == VK_TRUE;
 			// Exact sample counts for getOcclusionQueryResult(), which callers scale intensities by.
 			features.occlusionQueryPrecise = supported.occlusionQueryPrecise;
 			HasPreciseOcclusionQuery = supported.occlusionQueryPrecise == VK_TRUE;
 			// Indirect draws/dispatches read their arguments from a buffer a compute shader wrote.
 			features.drawIndirectFirstInstance = supported.drawIndirectFirstInstance;
+			Context.HasIndirectFirstInstance = supported.drawIndirectFirstInstance == VK_TRUE;
+			features.multiDrawIndirect = supported.multiDrawIndirect;
+			Context.HasMultiDrawIndirect = supported.multiDrawIndirect == VK_TRUE;
 			// D3D bounds-checks every buffer access: an append past capacity is dropped while the
 			// counter still advances, which callers use to detect overflow. robustBufferAccess is
 			// the Vulkan feature that gives the same guarantee (core, always supported).
@@ -1159,6 +1170,16 @@ namespace irr
 				if (query.transformFeedback)
 				{
 					transformFeedback.transformFeedback = VK_TRUE;
+					transformFeedback.geometryStreams = query.geometryStreams;
+					VkPhysicalDeviceTransformFeedbackPropertiesEXT limits = {};
+					limits.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT;
+					VkPhysicalDeviceProperties2 properties2 = {};
+					properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+					properties2.pNext = &limits;
+					if (vk::GetPhysicalDeviceProperties2)
+						vk::GetPhysicalDeviceProperties2(Context.PhysicalDevice, &properties2);
+					Context.HasStreamOutputBuffers = query.geometryStreams && limits.transformFeedbackQueries &&
+						limits.maxTransformFeedbackBuffers >= 4 && limits.maxTransformFeedbackStreams >= 4;
 					extensions.push_back(VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME);
 					TransformFeedbackEnabled = true;
 				}
@@ -1201,7 +1222,14 @@ namespace irr
 				Context.HasMirrorClamp = true;
 			}
 
+			if (hasExtension(available, VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME))
+				extensions.push_back(VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME);
+
 			// Extensions with a feature structure that has to be queried and then enabled.
+			VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT divisor = {};
+			divisor.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT;
+			VkPhysicalDeviceShaderDrawParametersFeatures drawParameters = {};
+			drawParameters.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES;
 			VkPhysicalDeviceCustomBorderColorFeaturesEXT customBorder = {};
 			customBorder.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT;
 			VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT interlock = {};
@@ -1225,11 +1253,31 @@ namespace irr
 				VkPhysicalDeviceScalarBlockLayoutFeatures scalarQuery = {};
 				scalarQuery.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES;
 				borderQuery.pNext = &scalarQuery;
+				VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT divisorQuery = {};
+				divisorQuery.sType = divisor.sType;
+				scalarQuery.pNext = &divisorQuery;
+				VkPhysicalDeviceShaderDrawParametersFeatures drawParametersQuery = {};
+				drawParametersQuery.sType = drawParameters.sType;
+				divisorQuery.pNext = &drawParametersQuery;
 				VkPhysicalDeviceFeatures2 features2 = {};
 				features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
 				features2.pNext = &interlockQuery;
 				vk::GetPhysicalDeviceFeatures2(Context.PhysicalDevice, &features2);
 
+				if (hasExtension(available, VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME) &&
+					divisorQuery.vertexAttributeInstanceRateDivisor)
+				{
+					divisor.vertexAttributeInstanceRateDivisor = VK_TRUE;
+					extensions.push_back(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
+					chain(&divisor, &divisor.pNext);
+					Context.HasInstanceDivisor = true;
+				}
+				if (Context.DeviceProperties.apiVersion >= VK_API_VERSION_1_1 && drawParametersQuery.shaderDrawParameters)
+				{
+					drawParameters.shaderDrawParameters = VK_TRUE;
+					chain(&drawParameters, &drawParameters.pNext);
+					Context.HasDrawParameters = true;
+				}
 				// ROVs: pixel interlock is what RasterizerOrdered* compile to.
 				if (hasExtension(available, VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME) &&
 					interlockQuery.fragmentShaderPixelInterlock)
@@ -2002,6 +2050,7 @@ namespace irr
 				vk::CmdResetQueryPool(frame.CommandBuffer, StatsPool,
 					CurrentFrameIndex * MaxStatisticsPieces, MaxStatisticsPieces);
 			beginStatistics();
+			beginStreamPiece();
 
 			RecordThread = std::this_thread::get_id();
 			openRecording(this);
@@ -2132,6 +2181,7 @@ namespace irr
 			endPredicatedDraws();
 			endRendering();
 			endStatistics();
+			endStreamPiece();
 
 			// A target still bound at endScene() has to be released before the present transition,
 			// or its colour textures stay in the attachment layout and cannot be sampled next frame.
@@ -2637,6 +2687,7 @@ namespace irr
 
 			suspendRendering();
 			endStatistics();
+			endStreamPiece();
 			if (vulkanFailed("CVulkanDriver::submitOpenFrame: vkEndCommandBuffer", vk::EndCommandBuffer(frame.CommandBuffer)))
 				return false;
 
@@ -2667,6 +2718,7 @@ namespace irr
 			vulkanFailed("CVulkanDriver::submitOpenFrame: vkBeginCommandBuffer",
 				vk::BeginCommandBuffer(frame.CommandBuffer, &begin));
 			beginStatistics();
+			beginStreamPiece();
 			return submitted;
 		}
 
@@ -2766,6 +2818,7 @@ namespace irr
 			case EVDF_POLYGON_OFFSET:
 			case EVDF_STENCIL_STATE:
 			case EVDF_SCISSOR:
+			case EVDF_GRAPHICS_BUFFERS:
 			case EVDF_RENDER_PASS:
 			case EVDF_TEXTURE_VIEWS:
 			// alphaToCoverageEnable is core pipeline state; multisampled render targets resolve
@@ -2773,6 +2826,9 @@ namespace irr
 			case EVDF_ALPHA_TO_COVERAGE:
 			case EVDF_TEXTURE_MULTISAMPLING:
 				return true;
+			// Else an RWBuffer<T> has the format that the shader declares, whatever the buffer holds.
+			case EVDF_TYPED_BUFFERS:
+				return Context.HasFormatlessStorage;
 			// The per-target IRenderTarget blend/mask of setRenderTarget(array) needs independentBlend.
 			case EVDF_MRT_BLEND:
 			case EVDF_MRT_COLOR_MASK:
@@ -2839,6 +2895,18 @@ namespace irr
 				return Context.HasMultiViewport;
 			case EVDF_MINMAX_FILTER:
 				return Context.HasSamplerFilterMinmax;
+			case EVDF_DRAW_RANGE:
+				return Context.HasDrawParameters;
+			case EVDF_INSTANCE_STEP_RATE:
+				return Context.HasInstanceDivisor;
+			case EVDF_TESSELLATION:
+				return Context.HasTessellation;
+			case EVDF_STREAM_OUTPUT_BUFFERS:
+				return Context.HasStreamOutputBuffers;
+			case EVDF_MULTI_DRAW_INDIRECT:
+				return Context.HasIndirectFirstInstance && Context.HasDrawParameters;
+			case EVDF_INDIRECT_COUNT:
+				return queryFeature(EVDF_MULTI_DRAW_INDIRECT) && vk::CmdDrawIndirectCountKHR && vk::CmdDrawIndexedIndirectCountKHR;
 			case EVDF_PREDICATION:
 				return Context.HasConditionalRendering && Occlusion && Occlusion->isValid();
 			case EVDF_TIMER_QUERY:
@@ -3505,6 +3573,27 @@ namespace irr
 			return isBoundForOutput(native) ? zero : native;
 		}
 
+		static CVulkanHardwareBuffer* getNativeBuffer(scene::IComputeBuffer* buffer)
+		{
+			const std::shared_ptr<IHardwareBuffer> hardware = buffer ? buffer->getHardwareBuffer() : nullptr;
+			return (hardware && hardware->getDriverType() == EDT_VULKAN) ?
+				static_cast<CVulkanHardwareBuffer*>(hardware.get()) : nullptr;
+		}
+
+		CVulkanHardwareBuffer* CVulkanDriver::getGraphicsBuffer(u32 slot) const
+		{
+			if (slot >= EMCS_MAX_COMPUTE_SRV_SLOTS)
+				return nullptr;
+			scene::IComputeBuffer* const buffer = GraphicsBuffers[slot];
+			if (!buffer)
+				return getNativeBuffer(ComputeSRV[slot].Buffer);
+			// As on Direct3D, which has no buffer read and written by one draw.
+			for (u32 i = 0; i < MaxPixelUAVSlots; ++i)
+				if (PixelUAV[i].Buffer == buffer)
+					return nullptr;
+			return buffer->getStructureCount() ? getNativeBuffer(buffer) : nullptr;
+		}
+
 		void CVulkanDriver::prepareDrawResources(const SMaterial& material, const CVulkanUserMaterial* shader)
 		{
 			SVulkanFrameContext& frame = Frames[CurrentFrameIndex];
@@ -3513,8 +3602,7 @@ namespace irr
 			// Buffers first: bringing one up to date may move on to another command buffer.
 			if (shader && shader->ReadsStorageBuffers)
 				for (u32 i = 0; i < EMCS_MAX_COMPUTE_SRV_SLOTS; ++i)
-					if (ComputeSRV[i].Buffer)
-						prepareComputeBuffer(ComputeSRV[i].Buffer);
+					prepareComputeBuffer(GraphicsBuffers[i] ? GraphicsBuffers[i] : ComputeSRV[i].Buffer);
 			if (shader && shader->UsesUnorderedAccess)
 				for (u32 i = 0; i < MaxPixelUAVSlots; ++i)
 				{
@@ -3683,17 +3771,10 @@ namespace irr
 						for (u32 element = 0; element < binding.Count; ++element)
 						{
 							const u32 slot = binding.Binding + element - (unorderedAccess ? VulkanComputeUavBindingBase : 0);
-							scene::IComputeBuffer* bound = nullptr;
-							if (unorderedAccess && slot < MaxPixelUAVSlots)
-								bound = PixelUAV[slot].Buffer;
-							else if (!unorderedAccess && slot < EMCS_MAX_COMPUTE_SRV_SLOTS)
-								bound = ComputeSRV[slot].Buffer;
-
-							VkBufferView view = VK_NULL_HANDLE;
-							if (bound && bound->getHardwareBuffer() &&
-								bound->getHardwareBuffer()->getDriverType() == EDT_VULKAN)
-								view = static_cast<CVulkanHardwareBuffer*>(bound->getHardwareBuffer().get())->
-									getTexelView(binding.TexelFormat, unorderedAccess);
+							CVulkanHardwareBuffer* const native = !unorderedAccess ? getGraphicsBuffer(slot) :
+								slot < MaxPixelUAVSlots ? getNativeBuffer(PixelUAV[slot].Buffer) : nullptr;
+							VkBufferView view = native ?
+								native->getTexelView(binding.TexelFormat, binding.AnyTexelFormat, unorderedAccess) : VK_NULL_HANDLE;
 							if (view == VK_NULL_HANDLE && ResourceOwner->Compute)
 								view = ResourceOwner->Compute->getNullTexelView(binding.TexelFormat, unorderedAccess);
 							if (view == VK_NULL_HANDLE)
@@ -3704,8 +3785,8 @@ namespace irr
 					}
 					else if (binding.Type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
 					{
-						// By register, as in the compute stage: u# is a pixel-stage UAV slot, t# a slot of
-						// bindComputeBuffer(). prepareDrawResources() brought the buffers up to date.
+						// By register, as in the compute stage: u# is a pixel-stage UAV slot, t# a graphics
+						// buffer slot. prepareDrawResources() brought the buffers up to date.
 						const SVulkanUserDescriptorBinding* source = binding.CounterOf.size() ?
 							shader.findDescriptorBinding(binding.CounterOf.c_str()) : &binding;
 						const bool unorderedAccess = source != &binding ||
@@ -3714,25 +3795,20 @@ namespace irr
 						write.pBufferInfo = buffers.data() + buffers.size();
 						for (u32 element = 0; element < binding.Count; ++element)
 						{
-							scene::IComputeBuffer* bound = nullptr;
+							CVulkanHardwareBuffer* native = nullptr;
 							if (source && unorderedAccess)
 							{
 								const u32 slot = source->Binding - VulkanComputeUavBindingBase + element;
 								if (source->Binding >= VulkanComputeUavBindingBase && slot < MaxPixelUAVSlots)
-									bound = PixelUAV[slot].Buffer;
+									native = getNativeBuffer(PixelUAV[slot].Buffer);
 							}
-							else if (source && source->Binding + element < EMCS_MAX_COMPUTE_SRV_SLOTS)
-								bound = ComputeSRV[source->Binding + element].Buffer;
+							else if (source)
+								native = getGraphicsBuffer(source->Binding + element);
 
 							VkDescriptorBufferInfo info = {};
 							info.range = VK_WHOLE_SIZE;
-							if (bound && bound->getHardwareBuffer() &&
-								bound->getHardwareBuffer()->getDriverType() == EDT_VULKAN)
-							{
-								CVulkanHardwareBuffer* native =
-									static_cast<CVulkanHardwareBuffer*>(bound->getHardwareBuffer().get());
+							if (native)
 								info.buffer = binding.CounterOf.size() ? native->getCounterBuffer(true) : native->getBuffer();
-							}
 							if (info.buffer == VK_NULL_HANDLE && ResourceOwner->Compute)
 								info.buffer = ResourceOwner->Compute->getNullBuffer(unorderedAccess);
 							if (info.buffer == VK_NULL_HANDLE)
@@ -3847,7 +3923,7 @@ namespace irr
 		bool CVulkanDriver::bindDrawState(const SMaterial& material, const core::matrix4& world,
 			const core::matrix4& view, const core::matrix4& proj, IVertexDescriptor* descriptor,
 			const SVulkanVertexInputState& vertexInput, VkPrimitiveTopology topology,
-			const SVulkanStencilOverride* stencil)
+			const SVulkanStencilOverride* stencil, u32 patchControlPoints)
 		{
 			// Outside beginScene()/endScene() the command buffer is not recording and swallows
 			// nothing: refuse, and say so once, the way the D3D12 driver does. A suspended pass is
@@ -3887,6 +3963,8 @@ namespace irr
 			}
 			else if (vertexInput.empty())
 				return false; // the caller already logged what it could not translate
+			if (!input->Divisors.empty() && !Context.HasInstanceDivisor)
+				return refuse("draw", "an instance step rate above 1 needs EVDF_INSTANCE_STEP_RATE");
 
 			// Resolved once and handed to both the key and the cache: the pipeline the cache builds
 			// has to be the one the key describes.
@@ -3895,8 +3973,10 @@ namespace irr
 			if (program.Layout == VK_NULL_HANDLE)
 				return false;
 
-			const SVulkanPipelineKey key = buildPipelineKeyFromMaterial(material, program,
+			SVulkanPipelineKey key = buildPipelineKeyFromMaterial(material, program,
 				*input, topology, stencil);
+			if (key.Topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST)
+				key.PatchControlPoints = patchControlPoints;
 
 			// A patch list with no HS+DS pair makes pipeline creation invalid.
 			if (key.Topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST &&
@@ -3904,7 +3984,7 @@ namespace irr
 			{
 				if (!WarnedPatchWithoutTess)
 				{
-					os::Printer::log("CVulkanDriver: EPT_CONTROL_POINT needs a hull+domain shader pair -- draw ignored",
+					os::Printer::log("CVulkanDriver: patches need a hull+domain shader pair -- draw ignored",
 						ELL_WARNING);
 					WarnedPatchWithoutTess = true;
 				}
@@ -3968,21 +4048,27 @@ namespace irr
 
 		void CVulkanDriver::beginTransformFeedbackForDraw()
 		{
-			if (!StreamOutputTarget || !Context.HasTransformFeedback || TransformFeedbackActive)
+			if (StreamOutputTargets.empty() || !Context.HasTransformFeedback || TransformFeedbackActive)
 				return;
 
-			VkBuffer buffer = StreamOutputTarget->getBuffer();
-			VkBuffer counter = StreamOutputTarget->getCounterBuffer(true);
-			if (buffer == VK_NULL_HANDLE || counter == VK_NULL_HANDLE)
-				return;
+			VkBuffer buffers[MaxStreamOutputBuffers] = {};
+			VkBuffer counters[MaxStreamOutputBuffers] = {};
+			const VkDeviceSize offsets[MaxStreamOutputBuffers] = {};
+			const VkDeviceSize sizes[MaxStreamOutputBuffers] = { VK_WHOLE_SIZE, VK_WHOLE_SIZE, VK_WHOLE_SIZE, VK_WHOLE_SIZE };
+			const u32 count = static_cast<u32>(StreamOutputTargets.size());
+			for (u32 i = 0; i < count; ++i)
+			{
+				buffers[i] = getStreamOutputTarget(i)->getBuffer();
+				counters[i] = getStreamOutputTarget(i)->getCounterBuffer(true);
+				if (buffers[i] == VK_NULL_HANDLE || counters[i] == VK_NULL_HANDLE)
+					return;
+			}
 
 			SVulkanFrameContext& frame = Frames[CurrentFrameIndex];
-			const VkDeviceSize offset = 0;
-			const VkDeviceSize size = VK_WHOLE_SIZE;
-			vk::CmdBindTransformFeedbackBuffersEXT(frame.CommandBuffer, 0, 1, &buffer, &offset, &size);
+			vk::CmdBindTransformFeedbackBuffersEXT(frame.CommandBuffer, 0, count, buffers, offsets, sizes);
 			// The counter buffer is the D3D BufferFilledSize: begin resumes at the byte count the
 			// previous draw ended on, so draws between two setStreamOutputBuffer() calls append.
-			vk::CmdBeginTransformFeedbackEXT(frame.CommandBuffer, 0, 1, &counter, &offset);
+			vk::CmdBeginTransformFeedbackEXT(frame.CommandBuffer, 0, count, counters, offsets);
 			TransformFeedbackActive = true;
 		}
 
@@ -3990,16 +4076,25 @@ namespace irr
 		{
 			if (!TransformFeedbackActive)
 				return;
-			VkBuffer counter = StreamOutputTarget ? StreamOutputTarget->getCounterBuffer(false) : VK_NULL_HANDLE;
-			const VkDeviceSize offset = 0;
-			vk::CmdEndTransformFeedbackEXT(Frames[CurrentFrameIndex].CommandBuffer, 0,
-				counter ? 1 : 0, counter ? &counter : nullptr, counter ? &offset : nullptr);
+			VkBuffer counters[MaxStreamOutputBuffers] = {};
+			const VkDeviceSize offsets[MaxStreamOutputBuffers] = {};
+			const u32 count = static_cast<u32>(StreamOutputTargets.size());
+			for (u32 i = 0; i < count; ++i)
+				counters[i] = getStreamOutputTarget(i)->getCounterBuffer(false);
+			vk::CmdEndTransformFeedbackEXT(Frames[CurrentFrameIndex].CommandBuffer, 0, count, counters, offsets);
 			TransformFeedbackActive = false;
+		}
+
+		CVulkanHardwareBuffer* CVulkanDriver::getStreamOutputTarget(u32 index) const
+		{
+			return static_cast<CVulkanHardwareBuffer*>(StreamOutputTargets[index].get());
 		}
 
 		void CVulkanDriver::releaseStreamOutputTarget()
 		{
-			if (!StreamOutputTarget)
+			endStreamPiece();
+			CountingStreamOutput = false;
+			if (StreamOutputTargets.empty())
 				return;
 			endTransformFeedbackForDraw(); // never active between two draws; defensive
 
@@ -4009,34 +4104,45 @@ namespace irr
 				// argument (or a host read). Buffer barriers are not allowed inside a dynamic
 				// rendering instance, hence the suspend.
 				suspendRendering();
-				VkBufferMemoryBarrier barriers[2] = {};
-				barriers[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-				barriers[0].srcAccessMask = VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT;
-				barriers[0].dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT |
-					VK_ACCESS_SHADER_READ_BIT;
-				barriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-				barriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-				barriers[0].buffer = StreamOutputTarget->getBuffer();
-				barriers[0].size = VK_WHOLE_SIZE;
-				barriers[1] = barriers[0];
-				barriers[1].srcAccessMask = VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT;
-				barriers[1].dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_HOST_READ_BIT |
-					VK_ACCESS_TRANSFER_READ_BIT;
-				barriers[1].buffer = StreamOutputTarget->getCounterBuffer(false);
+				std::vector<VkBufferMemoryBarrier> barriers;
+				for (u32 i = 0; i < StreamOutputTargets.size(); ++i)
+				{
+					VkBufferMemoryBarrier barrier = {};
+					barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+					barrier.srcAccessMask = VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT;
+					barrier.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT |
+						VK_ACCESS_SHADER_READ_BIT;
+					barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+					barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+					barrier.buffer = getStreamOutputTarget(i)->getBuffer();
+					barrier.size = VK_WHOLE_SIZE;
+					barriers.push_back(barrier);
+					barrier.srcAccessMask = VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT;
+					barrier.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_HOST_READ_BIT |
+						VK_ACCESS_TRANSFER_READ_BIT;
+					barrier.buffer = getStreamOutputTarget(i)->getCounterBuffer(false);
+					if (barrier.buffer)
+						barriers.push_back(barrier);
+				}
 				vk::CmdPipelineBarrier(Frames[CurrentFrameIndex].CommandBuffer,
 					VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT,
 					VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT |
 					VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
-					0, 0, nullptr, barriers[1].buffer ? 2 : 1, barriers, 0, nullptr);
+					0, 0, nullptr, static_cast<u32>(barriers.size()), barriers.data(), 0, nullptr);
 			}
 
-			// From here on a draw of this buffer takes the byte-count form, see drawMeshBuffer().
-			StreamOutputTarget->setStreamOutputCaptured(true);
-			StreamOutputTarget = nullptr;
-			StreamOutputHold.reset();
+			// From here on a draw of these buffers takes the byte-count form, see drawMeshBuffer().
+			for (u32 i = 0; i < StreamOutputTargets.size(); ++i)
+				getStreamOutputTarget(i)->setStreamOutputCaptured(true);
+			StreamOutputTargets.clear();
 		}
 
 		bool CVulkanDriver::setStreamOutputBuffer(scene::IVertexBuffer* buffer)
+		{
+			return bindStreamOutput(&buffer, buffer ? 1 : 0);
+		}
+
+		bool CVulkanDriver::bindStreamOutput(scene::IVertexBuffer* const* buffers, u32 count)
 		{
 			if (!Context.HasTransformFeedback)
 			{
@@ -4049,156 +4155,247 @@ namespace irr
 				return false;
 			}
 
-			// Whether replacing or merely unbinding, the previous target has to become readable.
+			// Whether replacing or merely unbinding, the previous targets have to become readable.
 			releaseStreamOutputTarget();
-			if (!buffer)
+			if (!count)
 				return true;
 
-			auto hardware = buffer->getHardwareBuffer();
-			if (!hardware || hardware->getDriverType() != EDT_VULKAN)
+			std::vector<std::shared_ptr<video::IHardwareBuffer>> targets;
+			for (u32 i = 0; i < count; ++i)
 			{
-				createHardwareBuffer(buffer);
-				hardware = buffer->getHardwareBuffer();
+				auto hardware = buffers[i]->getHardwareBuffer();
+				if (!hardware || hardware->getDriverType() != EDT_VULKAN)
+				{
+					createHardwareBuffer(buffers[i]);
+					hardware = buffers[i]->getHardwareBuffer();
+				}
+				if (!hardware || hardware->getDriverType() != EDT_VULKAN)
+				{
+					os::Printer::log("CVulkanDriver::setStreamOutputBuffer: the buffer has no Vulkan device "
+						"buffer", ELL_ERROR);
+					return false;
+				}
+				if (hardware->getType() != EHBT_STREAM_OUTPUT)
+				{
+					os::Printer::log("CVulkanDriver::setStreamOutputBuffer: the target must be declared with "
+						"setBufferType(scene::EBT_STREAM) before its first use, as on the D3D drivers", ELL_ERROR);
+					return false;
+				}
+				CVulkanHardwareBuffer* native = static_cast<CVulkanHardwareBuffer*>(hardware.get());
+				if (native->getBuffer() == VK_NULL_HANDLE || native->getCounterBuffer(true) == VK_NULL_HANDLE)
+					return false;
+				targets.push_back(hardware);
 			}
-			if (!hardware || hardware->getDriverType() != EDT_VULKAN)
-			{
-				os::Printer::log("CVulkanDriver::setStreamOutputBuffer: the buffer has no Vulkan device "
-					"buffer", ELL_ERROR);
-				return false;
-			}
-			if (hardware->getType() != EHBT_STREAM_OUTPUT)
-			{
-				os::Printer::log("CVulkanDriver::setStreamOutputBuffer: the target must be declared with "
-					"setBufferType(scene::EBT_STREAM) before its first use, as on the D3D drivers", ELL_ERROR);
-				return false;
-			}
+			StreamOutputTargets.swap(targets);
 
-			CVulkanHardwareBuffer* native = static_cast<CVulkanHardwareBuffer*>(hardware.get());
-			VkBuffer counter = native->getCounterBuffer(true);
-			if (native->getBuffer() == VK_NULL_HANDLE || counter == VK_NULL_HANDLE)
-				return false;
-
-			// The byte count starts over at zero -- SOSetTargets with a zero offset. On the GPU
+			// The byte counts start over at zero -- SOSetTargets with a zero offset. On the GPU
 			// timeline, since a draw recorded earlier may still be reading the old count.
 			if (SceneOpen)
-			{
 				suspendRendering();
-				VkCommandBuffer commandBuffer = Frames[CurrentFrameIndex].CommandBuffer;
-				vk::CmdFillBuffer(commandBuffer, counter, 0, 4, 0);
+			std::vector<VkBufferMemoryBarrier> barriers;
+			for (u32 i = 0; i < count; ++i)
+			{
+				CVulkanHardwareBuffer* native = getStreamOutputTarget(i);
+				native->setStreamOutputCaptured(false);
+				if (!SceneOpen)
+				{
+					native->setCounterValue(0);
+					continue;
+				}
+				VkBuffer counter = native->getCounterBuffer(true);
+				vk::CmdFillBuffer(Frames[CurrentFrameIndex].CommandBuffer, counter, 0, 4, 0);
 
-				VkBufferMemoryBarrier barriers[2] = {};
-				barriers[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-				barriers[0].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
-				barriers[0].dstAccessMask = VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_READ_BIT_EXT |
+				VkBufferMemoryBarrier barrier = {};
+				barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+				barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+				barrier.dstAccessMask = VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_READ_BIT_EXT |
 					VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT;
-				barriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-				barriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-				barriers[0].buffer = counter;
-				barriers[0].size = VK_WHOLE_SIZE;
-				barriers[1] = barriers[0];
-				barriers[1].srcAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-				barriers[1].dstAccessMask = VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT;
-				barriers[1].buffer = native->getBuffer();
-				vk::CmdPipelineBarrier(commandBuffer,
-					VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
-					VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT, 0, 0, nullptr, 2, barriers, 0, nullptr);
+				barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				barrier.buffer = counter;
+				barrier.size = VK_WHOLE_SIZE;
+				barriers.push_back(barrier);
+				barrier.srcAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+				barrier.dstAccessMask = VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT;
+				barrier.buffer = native->getBuffer();
+				barriers.push_back(barrier);
 			}
-			else
-				native->setCounterValue(0);
-
-			native->setStreamOutputCaptured(false);
-			StreamOutputTarget = native;
-			StreamOutputHold = hardware;
+			if (!barriers.empty())
+				vk::CmdPipelineBarrier(Frames[CurrentFrameIndex].CommandBuffer,
+					VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+					VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT, 0, 0, nullptr, static_cast<u32>(barriers.size()),
+					barriers.data(), 0, nullptr);
 			return true;
 		}
 
-		void CVulkanDriver::drawMeshBuffer(const scene::IMeshBuffer* mb)
+		bool CVulkanDriver::setStreamOutputBuffers(const core::array<scene::IVertexBuffer*>& buffers)
 		{
-			if (!mb || mb->getVertexBufferCount() == 0)
+			if (!resolveStreamOutput(buffers) || !bindStreamOutput(buffers.const_pointer(), buffers.size()))
+			{
+				if (Context.HasTransformFeedback)
+					releaseStreamOutputTarget();
+				return false;
+			}
+			if (buffers.empty() || !OwnsDevice)
+				return true;
+
+			if (!StreamCountPool)
+			{
+				VkQueryPoolCreateInfo info = {};
+				info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+				info.queryType = VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT;
+				info.queryCount = MaxStreamPieces * MaxStreamOutputBuffers;
+				if (vulkanFailed("CVulkanDriver: stream output query pool",
+					vk::CreateQueryPool(Context.Device, &info, nullptr, &StreamCountPool)))
+				{
+					StreamCountPool = VK_NULL_HANDLE;
+					return true;
+				}
+				for (u32 i = 0; i < MaxStreamPieces; ++i)
+					FreeStreamPieces.push_back(i);
+			}
+			readStreamCaptures(false);
+			StreamCaptures.emplace_back();
+			CountingStreamOutput = true;
+			if (SceneOpen)
+				beginStreamPiece();
+			return true;
+		}
+
+		void CVulkanDriver::beginStreamPiece()
+		{
+			if (!CountingStreamOutput || StreamPieceOpen)
 				return;
+			// Nobody reads the results: the oldest capture is given up.
+			while (FreeStreamPieces.empty() && StreamCaptures.size() > 1)
+			{
+				FreeStreamPieces = StreamCaptures.front().Pieces;
+				StreamCaptures.pop_front();
+			}
+			if (FreeStreamPieces.empty())
+				return;
+			SStreamCapture& capture = StreamCaptures.back();
+			capture.Pieces.push_back(FreeStreamPieces.back());
+			FreeStreamPieces.pop_back();
+			const VkCommandBuffer commandBuffer = Frames[CurrentFrameIndex].CommandBuffer;
+			const u32 first = capture.Pieces.back() * MaxStreamOutputBuffers;
+			vk::CmdResetQueryPool(commandBuffer, StreamCountPool, first, MaxStreamOutputBuffers);
+			for (u32 stream = 0; stream < MaxStreamOutputBuffers; ++stream)
+				vk::CmdBeginQueryIndexedEXT(commandBuffer, StreamCountPool, first + stream, 0, stream);
+			StreamPieceOpen = true;
+		}
 
-			CNullDriver::drawMeshBuffer(mb); // counts the primitives
+		void CVulkanDriver::endStreamPiece()
+		{
+			if (!StreamPieceOpen)
+				return;
+			suspendRendering(); // the queries were begun outside a rendering instance
+			StreamPieceOpen = false;
+			SStreamCapture& capture = StreamCaptures.back();
+			for (u32 stream = 0; stream < MaxStreamOutputBuffers; ++stream)
+				vk::CmdEndQueryIndexedEXT(Frames[CurrentFrameIndex].CommandBuffer, StreamCountPool,
+					capture.Pieces.back() * MaxStreamOutputBuffers + stream, stream);
+			capture.Ticket.Record = RecordSerial;
+		}
 
+		void CVulkanDriver::readStreamCaptures(bool wait)
+		{
+			while (StreamCaptures.size() > (CountingStreamOutput ? 1u : 0u) && isComplete(StreamCaptures.front().Ticket, wait))
+			{
+				const SStreamCapture& capture = StreamCaptures.front();
+				SStreamOutputResult counts[MaxStreamOutputBuffers];
+				for (u32 piece : capture.Pieces)
+				{
+					u64 values[MaxStreamOutputBuffers][2] = {};
+					if (vk::GetQueryPoolResults(Context.Device, StreamCountPool, piece * MaxStreamOutputBuffers, MaxStreamOutputBuffers,
+						sizeof(values), values, sizeof(values[0]), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+						continue;
+					for (u32 stream = 0; stream < MaxStreamOutputBuffers; ++stream)
+					{
+						counts[stream].PrimitivesWritten += values[stream][0];
+						counts[stream].PrimitivesNeeded += values[stream][1];
+					}
+				}
+				std::copy(counts, counts + MaxStreamOutputBuffers, StreamCounts);
+				HasStreamCounts = true;
+				FreeStreamPieces.insert(FreeStreamPieces.end(), capture.Pieces.begin(), capture.Pieces.end());
+				StreamCaptures.pop_front();
+			}
+		}
+
+		bool CVulkanDriver::getStreamOutputResult(SStreamOutputResult& out, u32 stream, bool wait)
+		{
+			const c8* const call = "getStreamOutputResult";
+			if (!queryFeature(EVDF_STREAM_OUTPUT_BUFFERS) || stream >= MaxStreamOutputBuffers)
+				return refuse(call, "EVDF_STREAM_OUTPUT_BUFFERS is absent or no such stream");
+			if (!OwnsDevice)
+				return refuse(call, "a deferred context has no results");
+
+			readStreamCaptures(wait);
+			if (HasStreamCounts)
+				out = StreamCounts[stream];
+			return HasStreamCounts;
+		}
+
+		bool CVulkanDriver::bindMeshBuffer(const scene::IMeshBuffer* mb, CVulkanHardwareBuffer* instances)
+		{
 			// One binding per stream, indices matching the buffer indices the vertex descriptor
 			// assigned. The floor Vulkan guarantees for maxVertexInputBindings is 16.
-			const u32 maxStreams = Context.DeviceProperties.limits.maxVertexInputBindings;
 			const u32 vbCount = mb->getVertexBufferCount();
-			if (vbCount > maxStreams || vbCount > kMaxVertexStreams)
-			{
-				os::Printer::log("CVulkanDriver::drawMeshBuffer: too many vertex buffers for this "
-					"device", ELL_WARNING);
-				return;
-			}
+			if (vbCount > Context.DeviceProperties.limits.maxVertexInputBindings || vbCount > kMaxVertexStreams)
+				return refuse("draw", "too many vertex buffers for this device");
+			const scene::E_PRIMITIVE_TYPE type = mb->getPrimitiveType();
+			const VkPrimitiveTopology topology = mapPrimitiveType(type);
+			if (topology == VK_PRIMITIVE_TOPOLOGY_MAX_ENUM)
+				return refuse("draw", "unsupported E_PRIMITIVE_TYPE");
+			if (type >= scene::EPT_LINES_ADJACENCY && type <= scene::EPT_TRIANGLE_STRIP_ADJACENCY && !HasGeometryShader)
+				return refuse("draw", "primitives with adjacency need EVDF_GEOMETRY_SHADER");
 
+			// Buffers are brought up to date before the draw state is bound, since an upload suspends
+			// the rendering instance.
 			IVertexDescriptor* descriptor = mb->getVertexDescriptor();
 			VkBuffer vertexBuffers[kMaxVertexStreams] = {};
 			VkDeviceSize vertexOffsets[kMaxVertexStreams] = {};
-			u32 drawVertexCount = 0;
-			u32 instanceVertexCount = 0;
-			// Set when stream 0 was filled by transform feedback: the draw then takes its vertex
-			// count from the captured byte count, not from the IVertexBuffer (the D3D11 DrawAuto).
-			VkBuffer byteCountBuffer = VK_NULL_HANDLE;
-			u32 byteCountStride = 0;
-
 			for (u32 i = 0; i < vbCount; ++i)
 			{
-				scene::IVertexBuffer* streamVb = mb->getVertexBuffer(i);
-				if (!streamVb)
-					return;
-
-				auto streamHardware = streamVb->getHardwareBuffer();
-				if (streamHardware && streamHardware->getDriverType() == EDT_VULKAN &&
-					streamHardware->isRequiredUpdate() && streamVb->getVertexCount() > 0)
-					streamHardware->update(streamVb->getHardwareMappingHint(),
-						streamVb->getVertexCount() * streamVb->getVertexSize(), streamVb->getVertices());
-
-				const bool captured = i == 0 && Context.HasTransformFeedback && streamHardware &&
-					streamHardware->getDriverType() == EDT_VULKAN &&
-					static_cast<CVulkanHardwareBuffer*>(streamHardware.get())->hasStreamOutputCount();
-				if (streamVb->getVertexCount() == 0 && !captured)
-					return;
-
-				if (!streamHardware || streamHardware->getDriverType() != EDT_VULKAN)
-					streamHardware = createHardwareBuffer(streamVb);
-				if (!streamHardware)
-					return;
-
-				CVulkanHardwareBuffer* nativeVb = static_cast<CVulkanHardwareBuffer*>(streamHardware.get());
-				vertexBuffers[i] = nativeVb->getBuffer();
-				vertexOffsets[i] = nativeVb->getOffset();
-				if (vertexBuffers[i] == VK_NULL_HANDLE)
-					return;
-				if (captured)
+				CVulkanHardwareBuffer* native = instances;
+				if (!instances || !descriptor || descriptor->getInstanceDataStepRate(i) != EIDSR_PER_INSTANCE)
 				{
-					byteCountBuffer = nativeVb->getCounterBuffer(false);
-					byteCountStride = streamVb->getVertexSize();
+					scene::IVertexBuffer* streamVb = mb->getVertexBuffer(i);
+					auto streamHardware = streamVb ? streamVb->getHardwareBuffer() : nullptr;
+					const bool created = streamHardware && streamHardware->getDriverType() == EDT_VULKAN;
+					if (streamVb && streamVb->getVertexCount() > 0)
+					{
+						if (!created)
+							streamHardware = createHardwareBuffer(streamVb);
+						else if (streamHardware->isRequiredUpdate())
+							streamHardware->update(streamVb->getHardwareMappingHint(),
+								streamVb->getVertexCount() * streamVb->getVertexSize(), streamVb->getVertices());
+						if (!streamHardware)
+							return false;
+					}
+					else if (!created)
+					{
+						// An indirect draw whose shader makes the vertices: something valid has to be bound.
+						static const u8 zeros[64] = {};
+						const SVulkanTransientRange range = Frames[CurrentFrameIndex].Immediate->allocateVertices(zeros, 1, sizeof(zeros));
+						vertexBuffers[i] = range.Buffer;
+						vertexOffsets[i] = range.Offset;
+						if (!range.isValid())
+							return false;
+						continue;
+					}
+					native = static_cast<CVulkanHardwareBuffer*>(streamHardware.get());
 				}
-
-				// A per-instance stream gives the instance count, a per-vertex one the vertex count,
-				// the same split as the D3D11/D3D12 drivers make.
-				if (descriptor && descriptor->getInstanceDataStepRate(i) == EIDSR_PER_INSTANCE)
-					instanceVertexCount = streamVb->getVertexCount();
-				else
-					drawVertexCount = streamVb->getVertexCount();
+				vertexBuffers[i] = native->getBuffer();
+				vertexOffsets[i] = native->getOffset();
+				if (vertexBuffers[i] == VK_NULL_HANDLE)
+					return false;
 			}
 
-			const VkPrimitiveTopology topology = mapPrimitiveType(mb->getPrimitiveType());
-			if (topology == VK_PRIMITIVE_TOPOLOGY_MAX_ENUM)
-			{
-				os::Printer::log("CVulkanDriver::drawMeshBuffer: unsupported E_PRIMITIVE_TYPE", ELL_WARNING);
-				return;
-			}
-
-			// Indexed when the mesh has an index buffer, otherwise straight from the per-vertex
-			// stream -- the same fork as every other backend takes. A stream-output capture is drawn
-			// from its byte count: transform feedback writes non-indexed vertices, so the index
-			// buffer, if any, is left aside. Brought up to date before the draw state is bound, since
-			// an upload suspends the rendering instance.
-			const bool fromByteCount = byteCountBuffer != VK_NULL_HANDLE && byteCountStride;
-			scene::IIndexBuffer* ib = mb->getIndexBuffer();
-			const bool indexed = !fromByteCount && ib && ib->getIndexCount() > 0;
 			CVulkanHardwareBuffer* nativeIb = nullptr;
-			if (indexed)
+			scene::IIndexBuffer* ib = mb->getIndexBuffer();
+			if (isIndexed(mb))
 			{
 				auto ibHardware = ib->getHardwareBuffer();
 				if (!ibHardware || ibHardware->getDriverType() != EDT_VULKAN)
@@ -4209,45 +4406,92 @@ namespace irr
 					ibHardware->update(ib->getHardwareMappingHint(),
 						ib->getIndexCount() * indexSize, ib->getIndices());
 				}
-				if (!ibHardware)
-					return;
 				nativeIb = static_cast<CVulkanHardwareBuffer*>(ibHardware.get());
-				if (nativeIb->getBuffer() == VK_NULL_HANDLE)
-					return;
+				if (!nativeIb || nativeIb->getBuffer() == VK_NULL_HANDLE)
+					return false;
 			}
 
 			// The descriptor's own layout, or the EVT_STANDARD fallback: resolved once and used both
 			// for the pipeline key and for pipeline creation, so the two cannot drift.
 			SVulkanVertexInputState vertexInput;
 			resolveVulkanVertexInputState(descriptor, vertexInput);
-
+			const u32 controlPoints = scene::getPatchControlPoints(type);
 			if (!bindDrawState(Material, Matrices[ETS_WORLD], Matrices[ETS_VIEW], Matrices[ETS_PROJECTION],
-				descriptor, vertexInput, topology))
+				descriptor, vertexInput, topology, nullptr, controlPoints ? controlPoints : 3))
+				return false;
+
+			const VkCommandBuffer commandBuffer = Frames[CurrentFrameIndex].CommandBuffer;
+			if (vbCount)
+				vk::CmdBindVertexBuffers(commandBuffer, 0, vbCount, vertexBuffers, vertexOffsets);
+			if (nativeIb)
+				vk::CmdBindIndexBuffer(commandBuffer, nativeIb->getBuffer(), nativeIb->getOffset(),
+					(ib->getType() == EIT_32BIT) ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+			return true;
+		}
+
+		void CVulkanDriver::drawMeshBuffer(const scene::IMeshBuffer* mb)
+		{
+			if (!mb || mb->getVertexBufferCount() == 0)
 				return;
 
-			SVulkanFrameContext& frame = Frames[CurrentFrameIndex];
-			vk::CmdBindVertexBuffers(frame.CommandBuffer, 0, vbCount, vertexBuffers, vertexOffsets);
+			CNullDriver::drawMeshBuffer(mb); // counts the primitives
 
-			// No per-instance stream means a plain draw; Vulkan has only the instanced form, so the
-			// count is forced to one rather than taking a different entry point.
-			const u32 instanceCount = instanceVertexCount ? instanceVertexCount : 1;
+			// Set when stream 0 was filled by transform feedback: the draw then takes its vertex
+			// count from the captured byte count, not from the IVertexBuffer (the D3D11 DrawAuto).
+			// Transform feedback writes non-indexed vertices, so the index buffer, if any, is left aside.
+			CVulkanHardwareBuffer* captured = nullptr;
+			if (scene::IVertexBuffer* first = mb->getVertexBuffer(0))
+			{
+				const auto hardware = first->getHardwareBuffer();
+				if (Context.HasTransformFeedback && hardware && hardware->getDriverType() == EDT_VULKAN)
+					captured = static_cast<CVulkanHardwareBuffer*>(hardware.get());
+				if (captured && !captured->hasStreamOutputCount())
+					captured = nullptr;
+			}
 
-			if (fromByteCount)
+			// A per-instance stream gives the instance count, a per-vertex one the vertex count,
+			// the same split as the D3D11/D3D12 drivers make. Without the former there is one instance.
+			IVertexDescriptor* descriptor = mb->getVertexDescriptor();
+			u32 vertexCount = 0;
+			u32 instanceCount = 1;
+			for (u32 i = 0; i < mb->getVertexBufferCount(); ++i)
 			{
-				vk::CmdDrawIndirectByteCountEXT(frame.CommandBuffer, instanceCount, 0, byteCountBuffer, 0, 0,
-					byteCountStride);
+				const u32 count = mb->getVertexBuffer(i) ? mb->getVertexBuffer(i)->getVertexCount() : 0;
+				if (!count && !(i == 0 && captured))
+					return;
+				if (descriptor && descriptor->getInstanceDataStepRate(i) == EIDSR_PER_INSTANCE)
+					instanceCount = count * descriptor->getInstancesPerRecord(i);
+				else
+					vertexCount = count;
 			}
-			else if (indexed)
-			{
-				vk::CmdBindIndexBuffer(frame.CommandBuffer, nativeIb->getBuffer(), nativeIb->getOffset(),
-					(ib->getType() == EIT_32BIT) ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
-				vk::CmdDrawIndexed(frame.CommandBuffer, ib->getIndexCount(), instanceCount, 0, 0, 0);
-			}
+
+			if (!bindMeshBuffer(mb))
+				return;
+			const VkCommandBuffer commandBuffer = Frames[CurrentFrameIndex].CommandBuffer;
+			const VkBuffer byteCount = captured && mb->getVertexBuffer(0)->getVertexSize() ? captured->getCounterBuffer(false) : VK_NULL_HANDLE;
+			if (byteCount != VK_NULL_HANDLE)
+				vk::CmdDrawIndirectByteCountEXT(commandBuffer, instanceCount, 0, byteCount, 0, 0, mb->getVertexBuffer(0)->getVertexSize());
+			else if (isIndexed(mb))
+				vk::CmdDrawIndexed(commandBuffer, mb->getIndexBuffer()->getIndexCount(), instanceCount, 0, 0, 0);
 			else
-			{
-				vk::CmdDraw(frame.CommandBuffer, drawVertexCount, instanceCount, 0, 0);
-			}
+				vk::CmdDraw(commandBuffer, vertexCount, instanceCount, 0, 0);
 			endTransformFeedbackForDraw();
+		}
+
+		bool CVulkanDriver::drawMeshBufferRange(const scene::IMeshBuffer* mb, const SDrawRange& range)
+		{
+			SDrawRange draw = range;
+			if (!resolveDrawRange(mb, draw) || !bindMeshBuffer(mb))
+				return false;
+
+			countPrimitives(mb, draw);
+			const VkCommandBuffer commandBuffer = Frames[CurrentFrameIndex].CommandBuffer;
+			if (isIndexed(mb))
+				vk::CmdDrawIndexed(commandBuffer, draw.ElementCount, draw.InstanceCount, draw.FirstElement, draw.BaseVertex, draw.FirstInstance);
+			else
+				vk::CmdDraw(commandBuffer, draw.ElementCount, draw.InstanceCount, draw.FirstElement, draw.FirstInstance);
+			endTransformFeedbackForDraw();
+			return true;
 		}
 
 		void CVulkanDriver::drawImmediate(const S3DVertex* vertices, u32 vertexCount,
@@ -6080,11 +6324,16 @@ namespace irr
 				vk::DestroyQueryPool(Context.Device, TimestampPool, nullptr);
 			if (StatsPool)
 				vk::DestroyQueryPool(Context.Device, StatsPool, nullptr);
+			if (StreamCountPool)
+				vk::DestroyQueryPool(Context.Device, StreamCountPool, nullptr);
 			if (PredicationBuffer)
 				vk::DestroyBuffer(Context.Device, PredicationBuffer, nullptr);
 			if (PredicationMemory)
 				vk::FreeMemory(Context.Device, PredicationMemory, nullptr);
-			TimestampPool = StatsPool = VK_NULL_HANDLE;
+			TimestampPool = StatsPool = StreamCountPool = VK_NULL_HANDLE;
+			StreamCaptures.clear();
+			FreeStreamPieces.clear();
+			CountingStreamOutput = StreamPieceOpen = false;
 			PredicationBuffer = VK_NULL_HANDLE;
 			PredicationMemory = VK_NULL_HANDLE;
 			QueryResourcesCreated = false;
@@ -6346,6 +6595,12 @@ namespace irr
 				computeBuffer->getStructureStride(), computeBuffer->getBufferPointer());
 			if (buffer->getBuffer() == VK_NULL_HANDLE)
 				return nullptr;
+			const ECOLOR_FORMAT element = computeBuffer->getElementFormat();
+			if (getElementFormatSize(element))
+				buffer->setElementFormat(element == ECF_A8R8G8B8 ? VK_FORMAT_R8G8B8A8_UNORM : // red first, as on Direct3D
+					CVulkanTexture::getVulkanFormat(element));
+			else if (element != ECF_UNKNOWN)
+				os::Printer::log("CVulkanDriver::createHardwareBuffer: the element format can not be used for a buffer", ELL_ERROR);
 
 			computeBuffer->setHardwareBuffer(buffer);
 			return buffer;
@@ -6789,113 +7044,80 @@ namespace irr
 		{
 			if (!mb || !instanceBuffer || !argBuffer || !instanceStride)
 				return;
-			if (!ensureRendering())
-				return; // bindDrawState() would only warn; nothing can be recorded
-
 			IVertexDescriptor* descriptor = mb->getVertexDescriptor();
-			const u32 vbCount = mb->getVertexBufferCount();
-			if (!descriptor || vbCount == 0 || vbCount > kMaxVertexStreams ||
-				vbCount > Context.DeviceProperties.limits.maxVertexInputBindings)
+			if (!descriptor || mb->getVertexBufferCount() == 0)
 				return;
-
-			CVulkanHardwareBuffer* instances = prepareComputeBuffer(instanceBuffer);
-			CVulkanHardwareBuffer* args = prepareComputeBuffer(argBuffer);
-			if (!instances || !args)
-			{
-				os::Printer::log("CVulkanDriver::drawMeshBufferInstancedIndirect: instance or args buffer "
-					"has no device buffer", ELL_ERROR);
-				return;
-			}
-			if (!(instances->getFlags() & EHBF_VERTEX_ADDITIONAL_BIND))
+			if (!(instanceBuffer->getBufferFlags() & EHBF_VERTEX_ADDITIONAL_BIND))
 			{
 				os::Printer::log("CVulkanDriver::drawMeshBufferInstancedIndirect: the instance buffer "
 					"needs EHBF_VERTEX_ADDITIONAL_BIND to be fetched as vertex data", ELL_ERROR);
 				return;
 			}
-			if (!(args->getFlags() & EHBF_DRAW_INDIRECT_ARGS) || byteOffset % 4 != 0 ||
-				byteOffset + 5 * sizeof(u32) > args->getSize())
+			if (!(argBuffer->getBufferFlags() & EHBF_DRAW_INDIRECT_ARGS) || byteOffset % 4 != 0 ||
+				byteOffset + 5 * sizeof(u32) > argBuffer->getBufferSize())
 			{
 				os::Printer::log("CVulkanDriver::drawMeshBufferInstancedIndirect: the args buffer needs "
 					"EHBF_DRAW_INDIRECT_ARGS and five u32 at byteOffset", ELL_ERROR);
 				return;
 			}
-			if (!vk::CmdDrawIndexedIndirect)
-				return;
-
-			scene::IIndexBuffer* ib = mb->getIndexBuffer();
-			if (!ib || ib->getIndexCount() == 0)
+			if (!isIndexed(mb))
 			{
 				os::Printer::log("CVulkanDriver::drawMeshBufferInstancedIndirect: an indexed mesh buffer "
 					"is required", ELL_ERROR);
 				return;
 			}
+			// The stride is baked into the pipeline from the descriptor, so the caller's has to agree with it.
+			for (u32 i = 0; i < mb->getVertexBufferCount(); ++i)
+				if (descriptor->getInstanceDataStepRate(i) == EIDSR_PER_INSTANCE && descriptor->getVertexSize(i) != instanceStride)
+					os::Printer::log("CVulkanDriver::drawMeshBufferInstancedIndirect: instanceStride "
+						"differs from the descriptor's per-instance vertex size, the descriptor's is "
+						"used", ELL_WARNING);
 
-			// The per-instance stream comes from `instanceBuffer`, every other one from the mesh, as
-			// in drawMeshBuffer(). The stride is baked into the pipeline from the descriptor, so the
-			// caller's has to agree with it.
-			VkBuffer vertexBuffers[kMaxVertexStreams] = {};
-			VkDeviceSize vertexOffsets[kMaxVertexStreams] = {};
-			for (u32 i = 0; i < vbCount; ++i)
+			SIndirectDraw draw;
+			draw.Arguments = argBuffer;
+			draw.ArgumentOffset = byteOffset;
+			draw.ArgumentStride = 5 * sizeof(u32);
+			draw.InstanceBuffer = instanceBuffer;
+			draw.InstanceStride = instanceStride;
+			drawIndirect(mb, draw);
+		}
+
+		bool CVulkanDriver::drawMeshBufferIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw)
+		{
+			SIndirectDraw resolved = draw;
+			return resolveIndirectDraw(mb, resolved) && drawIndirect(mb, resolved);
+		}
+
+		bool CVulkanDriver::drawIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw)
+		{
+			if (!ensureRendering())
+				return false; // bindDrawState() would only warn; nothing can be recorded
+
+			const u32 limit = Context.DeviceProperties.limits.maxDrawIndirectCount;
+			if (draw.Count && draw.MaxDrawCount > limit)
+				return refuse("drawMeshBufferIndirect", "MaxDrawCount is above the limit of the device");
+			CVulkanHardwareBuffer* const instances = draw.InstanceBuffer ? prepareComputeBuffer(draw.InstanceBuffer) : nullptr;
+			CVulkanHardwareBuffer* const count = draw.Count ? prepareComputeBuffer(draw.Count) : nullptr;
+			CVulkanHardwareBuffer* const args = prepareComputeBuffer(draw.Arguments);
+			if (!args || (draw.InstanceBuffer && !instances) || (draw.Count && !count))
+				return refuse("drawMeshBufferIndirect", "a compute buffer has no device buffer");
+			if (!bindMeshBuffer(mb, instances))
+				return false;
+
+			// The arguments of D3D are VkDrawIndexedIndirectCommand and VkDrawIndirectCommand, in order.
+			const VkCommandBuffer commandBuffer = Frames[CurrentFrameIndex].CommandBuffer;
+			if (count)
+				(isIndexed(mb) ? vk::CmdDrawIndexedIndirectCountKHR : vk::CmdDrawIndirectCountKHR)(commandBuffer, args->getBuffer(),
+					draw.ArgumentOffset, count->getBuffer(), draw.CountOffset, draw.MaxDrawCount, draw.ArgumentStride);
+			else
 			{
-				if (descriptor->getInstanceDataStepRate(i) == EIDSR_PER_INSTANCE)
-				{
-					if (descriptor->getVertexSize(i) != instanceStride)
-						os::Printer::log("CVulkanDriver::drawMeshBufferInstancedIndirect: instanceStride "
-							"differs from the descriptor's per-instance vertex size, the descriptor's is "
-							"used", ELL_WARNING);
-					vertexBuffers[i] = instances->getBuffer();
-					continue;
-				}
-
-				scene::IVertexBuffer* streamVb = mb->getVertexBuffer(i);
-				if (!streamVb || streamVb->getVertexCount() == 0)
-					return;
-
-				auto streamHardware = streamVb->getHardwareBuffer();
-				if (!streamHardware || streamHardware->getDriverType() != EDT_VULKAN)
-					streamHardware = createHardwareBuffer(streamVb);
-				else if (streamHardware->isRequiredUpdate())
-					streamHardware->update(streamVb->getHardwareMappingHint(),
-						streamVb->getVertexCount() * streamVb->getVertexSize(), streamVb->getVertices());
-				if (!streamHardware)
-					return;
-
-				CVulkanHardwareBuffer* nativeStream = static_cast<CVulkanHardwareBuffer*>(streamHardware.get());
-				vertexBuffers[i] = nativeStream->getBuffer();
-				vertexOffsets[i] = nativeStream->getOffset();
-				if (vertexBuffers[i] == VK_NULL_HANDLE)
-					return;
+				const u32 most = Context.HasMultiDrawIndirect ? limit : 1;
+				for (u32 first = 0; first < draw.MaxDrawCount; first += core::min_(most, draw.MaxDrawCount - first))
+					(isIndexed(mb) ? vk::CmdDrawIndexedIndirect : vk::CmdDrawIndirect)(commandBuffer, args->getBuffer(),
+						draw.ArgumentOffset + VkDeviceSize(first) * draw.ArgumentStride, core::min_(most, draw.MaxDrawCount - first), draw.ArgumentStride);
 			}
-
-			auto ibHardware = ib->getHardwareBuffer();
-			if (!ibHardware || ibHardware->getDriverType() != EDT_VULKAN)
-				ibHardware = createHardwareBuffer(ib);
-			else if (ibHardware->isRequiredUpdate())
-			{
-				const u32 indexSize = (ib->getType() == EIT_32BIT) ? 4 : 2;
-				ibHardware->update(ib->getHardwareMappingHint(), ib->getIndexCount() * indexSize, ib->getIndices());
-			}
-			if (!ibHardware)
-				return;
-			CVulkanHardwareBuffer* nativeIb = static_cast<CVulkanHardwareBuffer*>(ibHardware.get());
-			if (nativeIb->getBuffer() == VK_NULL_HANDLE)
-				return;
-
-			const VkPrimitiveTopology topology = mapPrimitiveType(mb->getPrimitiveType());
-			SVulkanVertexInputState vertexInput;
-			resolveVulkanVertexInputState(descriptor, vertexInput);
-			if (!bindDrawState(Material, Matrices[ETS_WORLD], Matrices[ETS_VIEW], Matrices[ETS_PROJECTION],
-				descriptor, vertexInput, topology))
-				return;
-
-			SVulkanFrameContext& frame = Frames[CurrentFrameIndex];
-			vk::CmdBindVertexBuffers(frame.CommandBuffer, 0, vbCount, vertexBuffers, vertexOffsets);
-			vk::CmdBindIndexBuffer(frame.CommandBuffer, nativeIb->getBuffer(), nativeIb->getOffset(),
-				(ib->getType() == EIT_32BIT) ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
-			// The five D3D arguments (IndexCountPerInstance, InstanceCount, StartIndexLocation,
-			// BaseVertexLocation, StartInstanceLocation) are VkDrawIndexedIndirectCommand in order.
-			vk::CmdDrawIndexedIndirect(frame.CommandBuffer, args->getBuffer(), byteOffset, 1, 0);
 			endTransformFeedbackForDraw();
+			return true;
 		}
 
 		s32 CVulkanDriver::addComputeShader(const c8* computeShaderProgram,

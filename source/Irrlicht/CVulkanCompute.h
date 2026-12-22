@@ -23,7 +23,8 @@
 //   binding 32..47 : uniform blocks (every block is uploaded from its CPU scratch, whatever the binding)
 //   binding 48..63 : separate samplers; those of the material layers 0..15
 // Arrays of resources take consecutive slots; a register space becomes the descriptor set and does
-// not change the slot. Buffer<T>/RWBuffer<T> read the bound buffer through a view of their own format.
+// not change the slot. Buffer<T>/RWBuffer<T> read the bound buffer through a view, in the format of
+// IComputeBuffer::setElementFormat() or else the one they declare.
 // The two-buffer dispatch()/dispatchToTexture() pair predates the slots and stays ORDINAL so GLSL
 // written against "binding = 0 / 1 / 2" keeps working: the source buffer is the lowest-numbered
 // storage buffer, the destination the next one (or the storage image), and the uniform block is
@@ -157,7 +158,8 @@ namespace irr
 			VkDescriptorType Type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 			//! For an image, what it is declared as; MAX_ENUM when any view will do.
 			VkImageViewType ViewType = VK_IMAGE_VIEW_TYPE_MAX_ENUM;
-			VkFormat TexelFormat = VK_FORMAT_UNDEFINED; //!< For a texel buffer.
+			VkFormat TexelFormat = VK_FORMAT_UNDEFINED; //!< For a texel buffer, as declared.
+			bool AnyTexelFormat = false; //!< See relaxTexelBufferFormats().
 			core::stringc Name; //!< Diagnostic only: a binding number says nothing in a log.
 			//! Set on the hidden counter DXC emits for an HLSL Append/ConsumeStructuredBuffer (named
 			//! "counter.var.<buffer>", one uint, its own binding number): the name of the buffer it
@@ -315,7 +317,8 @@ namespace irr
 		private:
 			//! Appends the module's descriptors, uniform blocks and members; false (logged) on a bad
 			//! module, a set past VulkanComputeMaxSets, or two resources on one binding.
-			bool reflectSpirv(const std::vector<u32>& spirv);
+			//! `anyFormat`: see relaxTexelBufferFormats().
+			bool reflectSpirv(const std::vector<u32>& spirv, const std::set<u32>& anyFormat);
 
 			VkDevice Device = VK_NULL_HANDLE; //!< Captured so the destructor needs no context.
 		};

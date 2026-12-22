@@ -61,6 +61,9 @@ namespace irr
 			//! Constant and structured buffers packed as D3D packs them, so one C++ struct serves every
 			//! driver (SVulkanContext::HasScalarBlockLayout).
 			bool DirectXLayout = false;
+			//! -fvk-support-nonzero-base-vertex/-instance: SV_VertexID and SV_InstanceID leave the first
+			//! values of the draw out, as on D3D (SVulkanContext::HasDrawParameters).
+			bool DrawParameters = false;
 			//! Diagnostics name of an in-memory source; 0 for none.
 			const c8* SourceName = 0;
 		};

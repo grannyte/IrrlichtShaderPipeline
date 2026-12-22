@@ -322,13 +322,15 @@ namespace irr
 
 			// Reflect first: a module whose declarations no layout can express is worth rejecting
 			// before it costs a VkShaderModule.
-			if (!reflectSpirv(spirv))
+			std::set<u32> anyFormat;
+			const std::vector<u32> relaxed = relaxTexelBufferFormats(spirv, context.HasFormatlessStorage, anyFormat);
+			if (!reflectSpirv(spirv, anyFormat))
 				return false;
 
 			VkShaderModuleCreateInfo createInfo = {};
 			createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-			createInfo.codeSize = spirv.size() * sizeof(u32); // bytes, not words
-			createInfo.pCode = spirv.data();
+			createInfo.codeSize = relaxed.size() * sizeof(u32); // bytes, not words
+			createInfo.pCode = relaxed.data();
 
 			VkShaderModule module = VK_NULL_HANDLE;
 			if (vulkanFailed("CVulkanCompute: vkCreateShaderModule",
@@ -340,7 +342,7 @@ namespace irr
 			return true;
 		}
 
-		bool CVulkanComputeMaterial::reflectSpirv(const std::vector<u32>& spirv)
+		bool CVulkanComputeMaterial::reflectSpirv(const std::vector<u32>& spirv, const std::set<u32>& anyFormat)
 		{
 			if (spirv.size() < SpirvHeaderSize / sizeof(u32) || spirv[0] != SpirvMagicWord)
 			{
@@ -605,7 +607,10 @@ namespace irr
 				entry.Count = descriptorCount;
 				entry.Type = descriptorType;
 				if (image && image->isTexelBuffer())
+				{
 					entry.TexelFormat = image->getFormat(VK_FORMAT_R32_SFLOAT);
+					entry.AnyTexelFormat = anyFormat.count(type.Op == SpvOpTypeSampledImage ? type.Word0 : typeId) != 0;
+				}
 				else if (image)
 					entry.ViewType = image->getViewType();
 				entry.Name = self.Name.size() ? self.Name : type.Name;
@@ -1349,7 +1354,7 @@ namespace irr
 					{
 						const bool unorderedAccess = binding.Type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
 						VkBufferView view = entry.Buffer ?
-							entry.Buffer->getTexelView(binding.TexelFormat, unorderedAccess) : VK_NULL_HANDLE;
+							entry.Buffer->getTexelView(binding.TexelFormat, binding.AnyTexelFormat, unorderedAccess) : VK_NULL_HANDLE;
 						if (view == VK_NULL_HANDLE)
 							view = getNullTexelView(binding.TexelFormat, unorderedAccess);
 						if (view == VK_NULL_HANDLE)

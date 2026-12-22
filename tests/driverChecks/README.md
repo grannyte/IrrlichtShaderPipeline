@@ -11,6 +11,8 @@ driverChecks.exe <driver> devices             pipeline cache, adapters, multisam
 driverChecks.exe <driver> materials           what one material leaves behind for the next
 driverChecks.exe <driver> capabilities        every EVDF_* flag beside what the driver does
 driverChecks.exe <driver> state               stencil, blend equations, depth bias and clamp, scissors, depth ranges
+driverChecks.exe <driver> draws               draw ranges, step rates, indirect draws, patches, adjacency, stream output
+driverChecks.exe <driver> buffers             buffers read by graphics shaders, typed buffers
 driverChecks.exe <driver> renderpass          setRenderPass(): mips, slices, layers, depth, passes without a target
 driverChecks.exe <driver> window              window modes; takes the whole screen, run one at a time
 ```
@@ -26,6 +28,10 @@ The first six may run side by side, and so may the three drivers.
 - `capabilities.inl`: a probe per flag where there is a cheap one, and the direction of the polygon offset
 - `state.inl`: the material state behind `EVDF_STENCIL_STATE` and `EVDF_DEPTH_CLAMP`, blending, also into several render
   targets at once, scissors and samplers, on the driver and in a deferred context
+- `draws.inl`: `drawMeshBufferRange()`, `drawMeshBufferIndirect()`, the primitive types and `setStreamOutputBuffers()`,
+  on the driver and in a deferred context
+- `buffers.inl`: `bindGraphicsBuffer()` in every stage, between dispatches, beside textures, on the driver and in a
+  deferred context; `IComputeBuffer::setElementFormat()`; prints what a draw costs with and without a buffer
 - `renderpass.inl`: `IVideoDriver::setRenderPass()`, on the driver and in a deferred context
 - `windowmode.inl`: `IrrlichtDevice::setWindowMode()` and the size of everything after it
 - `crash.cpp`: prints a stack on a crash, or after 60 seconds without a finished check

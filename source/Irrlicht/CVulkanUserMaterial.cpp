@@ -7,6 +7,7 @@
 #include "CVulkanCompute.h" // the register-to-binding convention
 #include "CVulkanShaderCompiler.h"
 #include "CVulkanSpirvXfb.h"
+#include "CNullDriver.h"
 #include "matrix4.h"
 #include "os.h"
 #include <algorithm>
@@ -31,7 +32,9 @@ namespace irr
 				SpvOpTypeBool = 20, SpvOpTypeInt = 21, SpvOpTypeFloat = 22, SpvOpTypeVector = 23,
 				SpvOpTypeMatrix = 24, SpvOpTypeImage = 25, SpvOpTypeSampler = 26,
 				SpvOpTypeSampledImage = 27, SpvOpTypeArray = 28, SpvOpTypeRuntimeArray = 29,
-				SpvOpTypeStruct = 30, SpvOpTypePointer = 32, SpvOpConstant = 43, SpvOpVariable = 59,
+				SpvOpTypeStruct = 30, SpvOpTypePointer = 32, SpvOpConstant = 43, SpvOpFunctionCall = 57,
+				SpvOpVariable = 59, SpvOpImageTexelPointer = 60, SpvOpLoad = 61, SpvOpAccessChain = 65,
+				SpvOpInBoundsAccessChain = 66, SpvOpArrayLength = 68, SpvOpCopyObject = 83,
 				SpvOpDecorate = 71, SpvOpMemberDecorate = 72
 			};
 
@@ -75,6 +78,7 @@ namespace irr
 				u32 ArrayStride = 0;
 				bool IsBlock = false;
 				bool IsBufferBlock = false;
+				bool Used = false; //!< of a variable: a function touches it
 				SVulkanSpirvImage Image; //!< of an OpTypeImage
 				core::stringc Name;
 				std::vector<u32> MemberTypes;
@@ -332,9 +336,21 @@ namespace irr
 			}
 		}
 
-		void CVulkanUserMaterial::addDescriptorBinding(u32 set, u32 binding, VkDescriptorType type,
-			u32 count, VkShaderStageFlags stageBit, const core::stringc& name, const SVulkanSpirvImage* image)
+		bool CVulkanUserMaterial::addDescriptorBinding(u32 set, u32 binding, VkDescriptorType type,
+			u32 count, VkShaderStageFlags stageBit, const core::stringc& name, const SVulkanSpirvImage* image,
+			bool anyTexelFormat)
 		{
+			CNullDriver::E_SHADER_RESOURCE_KIND kind = CNullDriver::ESRK_NONE;
+			if (type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+				kind = CNullDriver::ESRK_TEXTURE;
+			else if (type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER)
+				kind = CNullDriver::ESRK_TYPED_BUFFER;
+			else if (type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+				kind = CNullDriver::ESRK_BUFFER;
+			for (u32 slot = binding; kind && set == 0 && slot < binding + count && slot < MATERIAL_MAX_TEXTURES; ++slot)
+				if (!CNullDriver::mergeResourceKind(ResourceKinds, slot, kind))
+					return false;
+
 			for (size_t i = 0; i < DescriptorBindings.size(); ++i)
 			{
 				SVulkanUserDescriptorBinding& existing = DescriptorBindings[i];
@@ -350,7 +366,8 @@ namespace irr
 				existing.StageFlags |= stageBit;
 				if (count > existing.Count)
 					existing.Count = count;
-				return;
+				existing.AnyTexelFormat = existing.AnyTexelFormat && anyTexelFormat;
+				return true;
 			}
 
 			SVulkanUserDescriptorBinding entry;
@@ -360,6 +377,7 @@ namespace irr
 			entry.Count = count;
 			entry.StageFlags = stageBit;
 			entry.Name = name;
+			entry.AnyTexelFormat = anyTexelFormat;
 			if (image && image->isTexelBuffer())
 				entry.TexelFormat = image->getFormat(VK_FORMAT_R32_SFLOAT);
 			else if (image)
@@ -382,6 +400,7 @@ namespace irr
 
 			DescriptorBindings.push_back(entry);
 			UsedSetMask |= (1u << set);
+			return true;
 		}
 
 		const SVulkanUserDescriptorBinding* CVulkanUserMaterial::findDescriptorBinding(const c8* name) const
@@ -393,7 +412,7 @@ namespace irr
 		}
 
 		bool CVulkanUserMaterial::reflectSpirv(const std::vector<u32>& spirv, E_VULKAN_USER_STAGE stage,
-			VkShaderStageFlagBits stageBit, const c8* stageName)
+			VkShaderStageFlagBits stageBit, const c8* stageName, const std::set<u32>& anyFormat)
 		{
 			if (spirv.size() < SpirvHeaderSize / sizeof(u32) || spirv[0] != SpirvMagicWord)
 			{
@@ -551,6 +570,20 @@ namespace irr
 						variables.push_back(variable);
 					}
 					break;
+				case SpvOpFunctionCall:
+					for (u32 w = 4; w < wordCount; ++w)
+						if (words[w] < bound)
+							ids[words[w]].Used = true;
+					break;
+				case SpvOpImageTexelPointer:
+				case SpvOpLoad:
+				case SpvOpAccessChain:
+				case SpvOpInBoundsAccessChain:
+				case SpvOpArrayLength:
+				case SpvOpCopyObject:
+					if (wordCount >= 4 && words[3] < bound)
+						ids[words[3]].Used = true;
+					break;
 				default:
 					break;
 				}
@@ -617,8 +650,10 @@ namespace irr
 								"range 0..3, which belongs to the driver: ", bufferName.c_str(), ELL_ERROR);
 							return false;
 						}
-						addDescriptorBinding(set, binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptorCount,
-							stageBit, bufferName);
+						// A declaration that nothing uses does not count, as in D3D's reflection.
+						if (self.Used && !addDescriptorBinding(set, binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+							descriptorCount, stageBit, bufferName))
+							return false;
 						continue;
 					}
 
@@ -799,7 +834,10 @@ namespace irr
 						return false;
 					}
 
-					addDescriptorBinding(set, binding, descriptorType, descriptorCount, stageBit, self.Name, image);
+					const u32 imageType = type.Op == SpvOpTypeSampledImage ? type.Word0 : typeId;
+					if (self.Used && !addDescriptorBinding(set, binding, descriptorType, descriptorCount, stageBit,
+						self.Name, image, anyFormat.count(imageType) != 0))
+						return false;
 				}
 			}
 
@@ -842,6 +880,7 @@ namespace irr
 			options.SourceName = source.FileName;
 			options.FormatlessStorage = context.HasFormatlessStorage;
 			options.DirectXLayout = context.HasScalarBlockLayout;
+			options.DrawParameters = context.HasDrawParameters;
 
 			if (!CVulkanShaderCompiler::compileToSpirv(source.Source, source.SourceLength, entryPoint,
 				info.ShaderType, lang, spirv, compileError, FileSystem, directory.size() ? directory.c_str() : 0,
@@ -858,6 +897,12 @@ namespace irr
 			if (streamOutput)
 			{
 				core::stringc patchError, patchWarnings;
+				for (u32 buffer = 0; buffer < 4; ++buffer)
+					if (StreamOutputLayout->getOutputStream(buffer) && !context.HasStreamOutputBuffers)
+					{
+						logStage(info.Name, "stream output: streams above 0 need EVDF_STREAM_OUTPUT_BUFFERS", nullptr, ELL_ERROR);
+						return false;
+					}
 				if (!decorateSpirvForStreamOutput(spirv, StreamOutputLayout, patchError, &patchWarnings))
 				{
 					logStage(info.Name, patchError.c_str(), nullptr, ELL_ERROR);
@@ -870,13 +915,15 @@ namespace irr
 
 			// Reflect before creating the module: a set outside the user range is a hard error, and
 			// there is no point holding a VkShaderModule that can never get a pipeline layout.
-			if (!reflectSpirv(spirv, stage, info.Bit, info.Name))
+			std::set<u32> anyFormat;
+			const std::vector<u32> relaxed = relaxTexelBufferFormats(spirv, context.HasFormatlessStorage, anyFormat);
+			if (!reflectSpirv(spirv, stage, info.Bit, info.Name, anyFormat))
 				return false;
 
 			VkShaderModuleCreateInfo createInfo = {};
 			createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-			createInfo.codeSize = spirv.size() * sizeof(u32); // bytes, not words
-			createInfo.pCode = spirv.data();
+			createInfo.codeSize = relaxed.size() * sizeof(u32); // bytes, not words
+			createInfo.pCode = relaxed.data();
 
 			VkShaderModule module = VK_NULL_HANDLE;
 			if (vulkanFailed("CVulkanUserMaterial: vkCreateShaderModule",

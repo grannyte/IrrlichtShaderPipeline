@@ -410,6 +410,7 @@ namespace irr
 				SVulkanPipelineKey Key;
 				std::vector<VkVertexInputBindingDescription> Bindings;
 				std::vector<VkVertexInputAttributeDescription> Attributes;
+				std::vector<VkVertexInputBindingDivisorDescriptionEXT> Divisors;
 				VkPipeline Pipeline;
 			};
 

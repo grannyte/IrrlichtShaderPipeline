@@ -147,6 +147,9 @@
     <ClInclude Include="..\..\include\SDisplayColorInfo.h">
       <Filter>include</Filter>
     </ClInclude>
+    <ClInclude Include="..\..\include\SDrawRange.h">
+      <Filter>include</Filter>
+    </ClInclude>
     <ClInclude Include="..\..\include\SIrrCreationParameters.h">
       <Filter>include</Filter>
     </ClInclude>
