@@ -71,7 +71,7 @@ marked "probed", fails when the answer differs from what the driver does.
 | `PIXEL_SHADER_STENCIL_REF` | device | device | device |  |
 | `PREDICATION` | yes | yes | device |  |
 | `TIMER_QUERY` | immediate driver | immediate driver, device | immediate driver, device |  |
-| `SHADER_MODEL_6` | no | if `PreferShaderModel6` was asked for | no |  |
+| `SHADER_MODEL_6` | no | if `PreferShaderModel6` was asked for, device | if `PreferShaderModel6` was asked for, device | by the `devices` run |
 | `MULTIPLE_VIEWPORTS` | level 10.0 | yes | device |  |
 | `MINMAX_FILTER` | device | yes | device |  |
 | `TILED_RESOURCES` | device | device | device | yes |
@@ -87,8 +87,7 @@ marked "probed", fails when the answer differs from what the driver does.
 - `ARB_VERTEX_PROGRAM_1`, `ARB_FRAGMENT_PROGRAM_1`: OpenGL assembly programs.
 - `ARB_GLSL`: the D3D drivers have no GLSL compiler.
 - `TEXTURE_MATRIX`: none of the built-in shaders applies the texture matrix of a material.
-- `SHADER_MODEL_6` on D3D11: the API stops at 5.0. On Vulkan, HLSL is compiled for `vulkan1.0`, which has no
-  wave intrinsics.
+- `SHADER_MODEL_6` on D3D11: the API stops at 5.0.
 
 ## What some flags mean
 
@@ -111,3 +110,8 @@ marked "probed", fails when the answer differs from what the driver does.
   `BlendFactor`; `LogicOp` wins over it.
 - `DEPTH_CLAMP`: `SMaterial::DepthClamp`.
 - `SCISSOR`: `setScissorRects()` and `setViewPortRanges()`. Both last until the next viewport or render target.
+- `SHADER_MODEL_6`: wave intrinsics in compute and pixel shaders. Without `PreferShaderModel6` HLSL compiles as before:
+  FXC on D3D12, DXC for `vulkan1.0` on Vulkan. With it Vulkan compiles for 1.2, or 1.1 on such a device.
+  The driver attribute `ShaderModel` is the model used: 66 is 6.6. D3D12 takes the newest one that the device, the
+  runtime and `dxcompiler.dll` know. Vulkan stops at 6.4 (6.2 without `shaderIntegerDotProduct`): 6.5 and later
+  want operations that few Vulkan devices have.

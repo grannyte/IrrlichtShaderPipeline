@@ -32,8 +32,9 @@ static void shaderModel6Checks(video::E_DRIVER_TYPE type)
 	if (!device)
 		return;
 	video::IVideoDriver* d = device->getVideoDriver();
-	check(d->queryFeature(video::EVDF_SHADER_MODEL_6) == (type == video::EDT_DIRECT3D12), "EVDF_SHADER_MODEL_6");
-	if (type == video::EDT_DIRECT3D12)
+	// Every Vulkan device the checks run on has wave intrinsics.
+	check(d->queryFeature(video::EVDF_SHADER_MODEL_6) == (type != video::EDT_DIRECT3D11), "EVDF_SHADER_MODEL_6");
+	if (type != video::EDT_DIRECT3D11)
 	{
 		video::IGPUProgrammingServices* gpu = d->getGPUProgrammingServices();
 		io::IAttributes& attributes = const_cast<io::IAttributes&>(d->getDriverAttributes());
@@ -62,7 +63,7 @@ static void shaderModel6Checks(video::E_DRIVER_TYPE type)
 		u32 a = 0, b = 0;
 		check(run(kWave, 17, a, b), "a kernel with wave intrinsics compiles");
 		check(a == 64 && b == 17, "and counts its threads", a, 64);
-		if (attributes.getAttributeAsBool("ShaderInt16"))
+		if (type == video::EDT_DIRECT3D12 && attributes.getAttributeAsBool("ShaderInt16"))
 		{
 			check(run(kSmall, 5, a, b), "a kernel with 16 bit types compiles");
 			check(a == 2 && b == 5, "and wraps at 16 bits", a, 2);

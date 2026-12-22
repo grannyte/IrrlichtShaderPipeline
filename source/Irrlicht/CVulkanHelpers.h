@@ -251,6 +251,15 @@ namespace irr
 		u32 findMemoryTypeIndex(const VkPhysicalDeviceMemoryProperties& memProps,
 			u32 typeBits, VkMemoryPropertyFlags required);
 
+		//! What HLSL user shaders are compiled for, see SIrrlichtCreationParameters::PreferShaderModel6.
+		//! The default is what every Vulkan device takes.
+		struct SVulkanHlslTarget
+		{
+			u32 Environment = 10;	//!< Vulkan version, 11 = 1.1
+			u32 Model = 0;		//!< minor version of the shader model 6 profile
+			bool Waves = false;	//!< wave intrinsics
+		};
+
 		//! The device-level state every CVulkan* class needs. Passed by const reference instead of
 		//! a CVulkanDriver back-pointer so textures, buffers and the pipeline cache do not have to
 		//! see the driver's full definition -- the same reason CD3D12Texture only keeps what it
@@ -296,6 +305,7 @@ namespace irr
 			bool HasFragmentStores = false;		//!< fragmentStoresAndAtomics feature: pixel-stage UAVs
 			bool HasFormatlessStorage = false;	//!< storage images read and written without a format in the shader
 			bool HasScalarBlockLayout = false;	//!< scalarBlockLayout: buffers may be packed as D3D packs them
+			SVulkanHlslTarget HlslTarget;
 			bool HasMirrorClamp = false;		//!< VK_KHR_sampler_mirror_clamp_to_edge: ETC_MIRROR_CLAMP*
 			//! VK_EXT_custom_border_color: samplers that may still use a SMaterialLayer::BorderColor of
 			//! their own, 0 without it.

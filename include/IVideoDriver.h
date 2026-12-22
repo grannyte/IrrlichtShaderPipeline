@@ -451,6 +451,7 @@ namespace irr
 			Version (int) Version of the driver. Should be Major*100+Minor
 			ShaderLanguageVersion (int) Version of the high level shader language. Should be Major*100+Minor.
 			AntiAlias (int) Number of Samples the driver uses for each pixel. 0 and 1 means anti aliasing is off, typical values are 2,4,8,16,32
+			ShaderModel (int) Highest HLSL shader model user shaders are compiled for, 10*Major+Minor: 66 is 6.6. 60 and more goes with EVDF_SHADER_MODEL_6. Only Direct3D 11, Direct3D 12 and Vulkan.
 			*/
 			virtual const io::IAttributes& getDriverAttributes() const = 0;
 

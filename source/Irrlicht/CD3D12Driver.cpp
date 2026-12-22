@@ -151,7 +151,10 @@ namespace irr
 			WindowSize = params.WindowSize;
 			CurrentRenderTargetSize = WindowSize;
 			if (sharedResources)
+			{
 				FeatureOptions = sharedResources->FeatureOptions; // same device, and draws depend on it
+				Dxil = sharedResources->Dxil;
+			}
 
 			// Initial "back buffer" state (1 target, swap chain format) -- see
 			// CurrentRTVCount/CurrentRTVFormats.
@@ -504,6 +507,7 @@ namespace irr
 				::ZeroMemory(&FeatureOptions, sizeof(FeatureOptions));
 			// The D3D11.x additions, see doc/d3d11-feature-api.md.
 			DriverAttributes->setAttribute("ShaderFloat64", FeatureOptions.DoublePrecisionFloatShaderOps != 0);
+			DriverAttributes->setAttribute("ShaderModel", 51);
 			if (Params.PreferShaderModel6)
 			{
 				core::stringc reason;
@@ -512,6 +516,7 @@ namespace irr
 				{
 					DriverAttributes->setAttribute("ShaderInt64", Dxil.Int64);
 					DriverAttributes->setAttribute("ShaderInt16", Dxil.Native16Bit);
+					DriverAttributes->setAttribute("ShaderModel", (s32)(60 + Dxil.Model - 1));
 					os::Printer::log("CD3D12Driver: user shaders compile as shader model 6", core::stringc(Dxil.Model - 1).c_str(), ELL_INFORMATION);
 				}
 				else

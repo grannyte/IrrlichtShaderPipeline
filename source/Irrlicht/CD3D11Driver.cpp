@@ -647,6 +647,7 @@ namespace irr
 			DriverAttributes->setAttribute("MaxTextureLODBias", (s32)SamplerDesc->MipLODBias);
 			DriverAttributes->setAttribute("Version", Params.DriverType == EDT_DIRECT3D11 ? 110 : 101);
 			DriverAttributes->setAttribute("ShaderLanguageVersion", Params.DriverType == EDT_DIRECT3D11 ? 50 : 40);
+			DriverAttributes->setAttribute("ShaderModel", queryFeature(EVDF_PIXEL_SHADER_5_0) ? 50 : (queryFeature(EVDF_PIXEL_SHADER_4_1) ? 41 : 40));
 			// The D3D11.x additions, see doc/d3d11-feature-api.md.
 			DriverAttributes->setAttribute("LogicOpOnUnorm", queryFeature(EVDF_LOGIC_OP) && formatSupportsLogicOp(D3DColorFormat));
 			D3D11_FEATURE_DATA_DOUBLES doubles = {};

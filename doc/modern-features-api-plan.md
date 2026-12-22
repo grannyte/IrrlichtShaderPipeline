@@ -1,7 +1,7 @@
 # API plan for the features the engine does not expose
 
 Proposal of 2026-12-22. Phases 0 and 1 are implemented, with two fields nobody honors yet: the depth bounds and the
-shading rate. The rest is not. It says how the public headers would grow to cover
+shading rate. So is shader model 6 on Vulkan, of phase 4. The rest is not. It says how the public headers would grow to cover
 the gaps listed in `unexposed-features.md`. The conventions of `d3d11-feature-api.md` stay in force; the
 signatures below are drafts to be settled when each phase starts.
 
@@ -334,7 +334,8 @@ virtual bool bindAccelerationStructure(u32 slot, IAccelerationStructure* scene) 
   space100)`), with the space mapped to its own descriptor set on Vulkan. `ResourceDescriptorHeap` would be
   shorter to write, but it needs shader model 6.6 and, on Vulkan, another descriptor extension. The engine
   provides the declarations as an HLSL include.
-- **Shader models.** `getDriverAttributes()` gains `"ShaderModel"` (66 = 6.6), next to `EVDF_SHADER_MODEL_6`.
+- **Shader models** (done). `getDriverAttributes()` has `"ShaderModel"` (66 = 6.6), next to `EVDF_SHADER_MODEL_6`.
+  `PreferShaderModel6` turns it on, on Vulkan as on D3D12: without it user shaders compile exactly as before.
 - **Variable rate shading, multiview and depth bounds** need no call of their own: they are fields of the
   material and the render pass. Sample positions get `setSamplePositions(positions, count)`.
 - **Full ray tracing pipelines** wait until inline queries prove insufficient.
@@ -379,6 +380,4 @@ frame latency and most of phase 5 have to be measured on the real one.
 - **The packed blend factors** are read in many places. `SBlendState` stays opt-in so none of them changes.
 - **State tracking per subresource** touches every barrier of the D3D12 and Vulkan drivers. It goes in as
   its own change, before `setRenderPass()`.
-- **Shader caches.** A new Vulkan target environment changes the compiled code, so the cache version has to
-  change with it.
 - **`SMaterial` size.** It grows by roughly 80 bytes. Most of its size is the 16 texture layers.

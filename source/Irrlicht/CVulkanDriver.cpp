@@ -546,8 +546,12 @@ namespace irr
 			// Every game material is HLSL: a missing or SPIR-V-less dxcompiler.dll is said once, at start-up.
 			core::stringc dxcError;
 			if (!CVulkanShaderCompiler::probeHlsl(dxcError))
+			{
 				os::Printer::log("CVulkanDriver: HLSL materials will not work, DXC cannot compile HLSL to SPIR-V",
 					dxcError.c_str(), ELL_ERROR);
+				Context.HlslTarget = SVulkanHlslTarget();
+				DriverAttributes->setAttribute("ShaderModel", 50);
+			}
 
 			VendorInfo = "Vulkan (native) - ";
 			VendorInfo += Context.DeviceProperties.deviceName;
@@ -559,8 +563,9 @@ namespace irr
 		void CVulkanDriver::loadPipelineCache()
 		{
 			const VkPhysicalDeviceProperties& properties = Context.DeviceProperties;
+			// Another target environment gives other SPIR-V, and none of the pipelines saved would serve.
 			PipelineCacheFile.init(Params.PipelineCacheDirectory, "vulkan", properties.vendorID,
-				properties.deviceID, 1);
+				properties.deviceID, Context.HlslTarget.Environment);
 			std::vector<u8> data;
 			if (PipelineCacheFile.read(data))
 			{
@@ -1270,6 +1275,61 @@ namespace irr
 					Context.MaxCustomBorderSamplers = border.maxCustomBorderColorSamplers;
 				}
 			}
+			// Wave intrinsics, on 64 bit types as well, and packed dot products: whatever there is of it, for
+			// precompiled SPIR-V too.
+			const u32 apiVersion = core::min_(Context.DeviceProperties.apiVersion, (u32)VK_API_VERSION_1_2);
+			VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures subgroupTypes = {};
+			subgroupTypes.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES;
+			VkPhysicalDeviceShaderIntegerDotProductFeatures dotProduct = {};
+			dotProduct.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES;
+			if (apiVersion >= VK_API_VERSION_1_1 && vk::GetPhysicalDeviceFeatures2 && vk::GetPhysicalDeviceProperties2)
+			{
+				// A structure is only known to the device with the extension that brought it.
+				auto offered = [&](const c8* extension, u32 coreVersion)
+				{
+					if (apiVersion >= coreVersion)
+						return true;
+					if (!hasExtension(available, extension))
+						return false;
+					extensions.push_back(extension);
+					return true;
+				};
+				VkPhysicalDeviceFeatures2 features2 = {};
+				features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+				void** const first = tail;
+				if (offered(VK_KHR_SHADER_SUBGROUP_EXTENDED_TYPES_EXTENSION_NAME, VK_API_VERSION_1_2))
+					chain(&subgroupTypes, &subgroupTypes.pNext);
+				if (offered(VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME, VK_API_VERSION_1_3))
+					chain(&dotProduct, &dotProduct.pNext);
+				features2.pNext = *first;
+				// Fills in what is supported, and that is what gets enabled.
+				vk::GetPhysicalDeviceFeatures2(Context.PhysicalDevice, &features2);
+
+				VkPhysicalDeviceSubgroupProperties subgroup = {};
+				subgroup.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+				VkPhysicalDeviceProperties2 properties2 = {};
+				properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+				properties2.pNext = &subgroup;
+				vk::GetPhysicalDeviceProperties2(Context.PhysicalDevice, &properties2);
+				const VkSubgroupFeatureFlags operations = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT |
+					VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+					VK_SUBGROUP_FEATURE_QUAD_BIT;
+				const VkShaderStageFlags stages = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+				SVulkanHlslTarget& target = Context.HlslTarget;
+				target.Waves = Params.PreferShaderModel6 && (subgroup.supportedOperations & operations) == operations &&
+					(subgroup.supportedStages & stages) == stages;
+				if (target.Waves)
+				{
+					target.Environment = apiVersion >= VK_API_VERSION_1_2 ? 12 : 11;
+					// 6.4 brought the dot products of packed bytes, 6.5 wants operations few devices have.
+					target.Model = dotProduct.shaderIntegerDotProduct ? 4 : 2;
+					os::Printer::log("CVulkanDriver: user shaders compile as shader model 6", core::stringc(target.Model).c_str(), ELL_INFORMATION);
+				}
+			}
+			if (Params.PreferShaderModel6 && !Context.HlslTarget.Waves)
+				os::Printer::log("CVulkanDriver: PreferShaderModel6 has no effect, the device has no wave intrinsics", ELL_WARNING);
+			DriverAttributes->setAttribute("ShaderModel", Context.HlslTarget.Waves ? (s32)(60 + Context.HlslTarget.Model) : 50);
+
 			// Min/max sampler reduction: a 1.2 property (the extension promoted into core); on a
 			// 1.1 device the EXT extension carries the same structure.
 			if (vk::GetPhysicalDeviceProperties2)
@@ -2819,6 +2879,8 @@ namespace irr
 				return Context.HasConservativeRaster;
 			case EVDF_PIXEL_SHADER_STENCIL_REF:
 				return Context.HasStencilExport;
+			case EVDF_SHADER_MODEL_6:
+				return Context.HlslTarget.Waves;
 			case EVDF_PIXEL_SHADER_UAV:
 				return Context.HasFragmentStores;
 			case EVDF_RASTERIZER_ORDERED_VIEWS:

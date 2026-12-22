@@ -26,11 +26,8 @@ W address mode and the highest mip of a sampler have been added since: `SMateria
 `BlendConstant`, `PolygonOffsetDepthBias` and its companions, `DepthClamp`, `SMaterialLayer::TextureWrapW` and
 `MaxLod`, `setScissorRects()` and `setViewPortRanges()`. They are no longer listed below.
 
-One gap remains behind the flags:
-
-| Where | Problem |
-|---|---|
-| Vulkan `EVDF_SHADER_MODEL_6` | False. HLSL is compiled for `vulkan1.0`, and wave intrinsics need 1.1 |
+Shader model 6 on Vulkan has been added too, behind `PreferShaderModel6`: `EVDF_SHADER_MODEL_6` and the `ShaderModel`
+driver attribute.
 
 Partly exposed, or different from one driver to the next:
 

@@ -308,6 +308,7 @@ namespace irr
 			SVulkanHlslStageOptions options;
 			options.FormatlessStorage = context.HasFormatlessStorage;
 			options.DirectXLayout = context.HasScalarBlockLayout;
+			options.Target = context.HlslTarget;
 
 			if (!CVulkanShaderCompiler::compileToSpirv(source, sourceLength, name,
 				EST_COMPUTE_SHADER, lang, spirv, compileError, includeFileSystem, includeDirectory, false, &options))

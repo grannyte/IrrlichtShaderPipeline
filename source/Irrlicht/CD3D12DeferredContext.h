@@ -83,6 +83,7 @@ namespace irr
 			virtual size_t pendingCommandCount() const _IRR_OVERRIDE_ { return 0; }
 			virtual void waitForCompletion() _IRR_OVERRIDE_;
 			virtual IDeferredContext* getDeferredContextControl() _IRR_OVERRIDE_ { return this; }
+			virtual const io::IAttributes& getDriverAttributes() const _IRR_OVERRIDE_ { return ImmediateDriver->getDriverAttributes(); }
 			virtual core::dimension2d<u32> getRecordingSize() const _IRR_OVERRIDE_
 			{
 				return Target ? Target->getSize() : core::dimension2d<u32>(0, 0);
