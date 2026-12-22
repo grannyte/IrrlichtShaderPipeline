@@ -657,6 +657,8 @@ namespace irr
 				message += hex;
 				os::Printer::log(message.c_str(), ELL_ERROR);
 			}
+			if (HDRMetadata && isHDRColorSpace(SwapchainColorSpace))
+				setSwapchainHDRMetadata(SwapChain.Get(), *HDRMetadata);
 			DriverAttributes->setAttribute("SwapchainColorSpace", (s32)SwapchainColorSpace);
 		}
 
@@ -689,6 +691,17 @@ namespace irr
 			}
 			applyResize(WindowSize, SwapchainColorSpace, frames);
 			return FrameLatency.getFrames() == frames;
+		}
+
+		bool CD3D12Driver::setHDRMetadata(const SHDRMetadata& metadata)
+		{
+			if (!SwapChain || !isHDRColorSpace(SwapchainColorSpace) || !metadata.isValid())
+			{
+				os::Printer::log("setHDRMetadata: needs a HDR swapchain and values in range", ELL_ERROR);
+				return false;
+			}
+			HDRMetadata = std::make_unique<SHDRMetadata>(metadata);
+			return setSwapchainHDRMetadata(SwapChain.Get(), metadata);
 		}
 
 		bool CD3D12Driver::getDisplayColorInfo(SDisplayColorInfo& out) const
@@ -7170,6 +7183,7 @@ namespace irr
 			case EVDF_RASTERIZER_ORDERED_VIEWS:
 				return FeatureOptions.ROVsSupported != 0 && queryFeature(EVDF_PIXEL_SHADER_UAV);
 			case EVDF_FRAME_LATENCY:
+			case EVDF_HDR_METADATA:
 				return SwapChain != nullptr;
 			case EVDF_TIMER_QUERY:
 				return ResourceOwner == this && GpuTimerQueryHeap != nullptr; // a deferred context has no scene to time

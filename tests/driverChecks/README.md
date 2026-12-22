@@ -12,7 +12,7 @@ driverChecks.exe <driver> materials           what one material leaves behind fo
 driverChecks.exe <driver> capabilities        every EVDF_* flag beside what the driver does
 driverChecks.exe <driver> state               stencil, blend equations, depth bias and clamp, scissors, depth ranges
 driverChecks.exe <driver> transfers           parts of textures updated, copied and read back, slices through lock()
-driverChecks.exe <driver> presentation        frame latency, on a screen that shows what is presented
+driverChecks.exe <driver> presentation        frame latency and HDR metadata
 driverChecks.exe <driver> window              window modes; takes the whole screen, run one at a time
 ```
 
@@ -29,7 +29,8 @@ The first seven may run side by side, and so may the three drivers.
   targets at once, scissors and samplers, on the driver and in a deferred context
 - `transfers.inl`: random boxes in every kind of texture against a copy in system memory, their order against draws,
   refusals, and textures that go away with a readback on its way
-- `presentation.inl`: how many frames may wait for the GPU, over changes of vsync, size and colour space
+- `presentation.inl`: how many frames may wait for the GPU, over changes of vsync, size and colour space, and what
+  `setHDRMetadata()` takes
 - `windowmode.inl`: `IrrlichtDevice::setWindowMode()` and the size of everything after it
 - `crash.cpp`: prints a stack on a crash, or after 60 seconds without a finished check
 

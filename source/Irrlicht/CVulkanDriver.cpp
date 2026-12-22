@@ -1194,6 +1194,11 @@ namespace irr
 				extensions.push_back(VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME);
 				Context.HasMirrorClamp = true;
 			}
+			if (hasExtension(available, VK_EXT_HDR_METADATA_EXTENSION_NAME))
+			{
+				extensions.push_back(VK_EXT_HDR_METADATA_EXTENSION_NAME);
+				Context.HasHdrMetadata = true;
+			}
 
 			// Extensions with a feature structure that has to be queried and then enabled.
 			VkPhysicalDeviceCustomBorderColorFeaturesEXT customBorder = {};
@@ -1479,6 +1484,7 @@ namespace irr
 			if (SwapchainColorSpace != space)
 				os::Printer::log("Swapchain colour space refused, E_SWAPCHAIN_COLOR_SPACE in use",
 					core::stringc((s32)SwapchainColorSpace).c_str(), ELL_WARNING);
+			applyHDRMetadata();
 			DriverAttributes->setAttribute("SwapchainColorSpace", (s32)SwapchainColorSpace);
 
 			u32 count = 0;
@@ -1608,6 +1614,36 @@ namespace irr
 				return false;
 			}
 			return recreateSwapchain(ScreenSize, space) && SwapchainColorSpace == space;
+		}
+
+		bool CVulkanDriver::setHDRMetadata(const SHDRMetadata& metadata)
+		{
+			const bool hdr = SwapchainColorSpace == ESCS_SCRGB_LINEAR || SwapchainColorSpace == ESCS_HDR10_ST2084;
+			if (!Swapchain || !Context.HasHdrMetadata || !hdr || !metadata.isValid())
+			{
+				os::Printer::log("setHDRMetadata: needs a HDR swapchain, VK_EXT_hdr_metadata and values in range", ELL_ERROR);
+				return false;
+			}
+			HDRMetadata = std::make_unique<SHDRMetadata>(metadata);
+			applyHDRMetadata();
+			return true;
+		}
+
+		void CVulkanDriver::applyHDRMetadata()
+		{
+			if (!HDRMetadata || (SwapchainColorSpace != ESCS_SCRGB_LINEAR && SwapchainColorSpace != ESCS_HDR10_ST2084))
+				return;
+			VkHdrMetadataEXT info = {};
+			info.sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT;
+			info.displayPrimaryRed = { HDRMetadata->RedPrimary.X, HDRMetadata->RedPrimary.Y };
+			info.displayPrimaryGreen = { HDRMetadata->GreenPrimary.X, HDRMetadata->GreenPrimary.Y };
+			info.displayPrimaryBlue = { HDRMetadata->BluePrimary.X, HDRMetadata->BluePrimary.Y };
+			info.whitePoint = { HDRMetadata->WhitePoint.X, HDRMetadata->WhitePoint.Y };
+			info.maxLuminance = HDRMetadata->MaxLuminance;
+			info.minLuminance = HDRMetadata->MinLuminance;
+			info.maxContentLightLevel = HDRMetadata->MaxContentLight;
+			info.maxFrameAverageLightLevel = HDRMetadata->MaxFrameAverageLight;
+			vk::SetHdrMetadataEXT(Context.Device, 1, &Swapchain, &info);
 		}
 
 		bool CVulkanDriver::getDisplayColorInfo(SDisplayColorInfo& out) const
@@ -2850,6 +2886,8 @@ namespace irr
 				return Context.HasConditionalRendering && Occlusion && Occlusion->isValid();
 			case EVDF_FRAME_LATENCY:
 				return OwnsDevice;
+			case EVDF_HDR_METADATA:
+				return OwnsDevice && Context.HasHdrMetadata;
 			case EVDF_TIMER_QUERY:
 				return OwnsDevice && Context.DeviceProperties.limits.timestampComputeAndGraphics == VK_TRUE;
 			case EVDF_TILED_RESOURCES:

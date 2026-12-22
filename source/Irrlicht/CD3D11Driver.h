@@ -454,6 +454,7 @@ namespace irr
 			virtual bool getVsync() const _IRR_OVERRIDE_ { return Params.Vsync; }
 			virtual bool setMaxFrameLatency(u32 frames) _IRR_OVERRIDE_;
 			virtual void waitForNextFrame() _IRR_OVERRIDE_ { FrameLatency.wait(); }
+			virtual bool setHDRMetadata(const SHDRMetadata& metadata) _IRR_OVERRIDE_;
 			virtual bool getDisplayColorInfo(SDisplayColorInfo& out) const _IRR_OVERRIDE_;
 
 			//! Can be called by an IMaterialRenderer to make its work easier.
@@ -704,6 +705,8 @@ namespace irr
 			IDXGIOutput* Output;
 			IDXGIFactory6* DXGIFactory;
 			CDXGIFrameLatency FrameLatency;
+			//! Of the last setHDRMetadata(), for swapchains made after it.
+			std::unique_ptr<SHDRMetadata> HDRMetadata;
 			bool TearingSupported = false;
 			//! The colour space obtained; the buffers use present.BufferDesc.Format.
 			E_SWAPCHAIN_COLOR_SPACE SwapchainColorSpace = ESCS_SRGB_NONLINEAR;

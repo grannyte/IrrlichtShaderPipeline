@@ -81,6 +81,7 @@ marked "probed", fails when the answer differs from what the driver does.
 | `DEPTH_CLAMP` | level 10.0 | yes | device | by the `state` run |
 | `SCISSOR` | yes | yes | yes | by the `state` run |
 | `TEXTURE_REGIONS` | yes | yes | yes | yes, and by the `transfers` run |
+| `HDR_METADATA` | immediate driver | immediate driver | immediate driver, device | by the `presentation` run |
 | `FRAME_LATENCY` | immediate driver | immediate driver | immediate driver | by the `presentation` run |
 
 ## Why a flag is "no"
@@ -118,6 +119,9 @@ marked "probed", fails when the answer differs from what the driver does.
   Not for depth and multisampled textures. A copy needs the same format on both sides, and an `ECF_A8R8G8B8`
   render target or UAV texture holds its bytes as RGBA where a plain texture has BGRA, so there is no copy between them.
   Deferred contexts do all but `tryReadTexture()`.
+- `HDR_METADATA`: `setHDRMetadata()`, while the swapchain is a HDR one. Tested on D3D, where the calls
+  succeed. The Vulkan call needs a HDR surface, which neither driver at hand offers, and what a HDR screen makes of the values
+  was never looked at.
 - `FRAME_LATENCY`: `setMaxFrameLatency()` and `waitForNextFrame()`. The D3D drivers replace the swapchain with a waitable
   one, which counts a frame until it is shown. Vulkan waits for the GPU to finish the frame; frames that wait for the display
   after that are not counted, as neither driver at hand has `VK_KHR_present_wait`. It never has more than two frames under way.

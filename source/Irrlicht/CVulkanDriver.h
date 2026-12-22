@@ -438,6 +438,7 @@ namespace irr
 			virtual bool getVsync() const _IRR_OVERRIDE_ { return Params.Vsync; }
 			virtual bool setMaxFrameLatency(u32 frames) _IRR_OVERRIDE_;
 			virtual void waitForNextFrame() _IRR_OVERRIDE_;
+			virtual bool setHDRMetadata(const SHDRMetadata& metadata) _IRR_OVERRIDE_;
 
 			//! The last finished frame, also while the next scene is already open. An HDR one is converted
 			//! to SDR, except scRGB asked for as ECF_A16B16G16R16F.
@@ -1226,6 +1227,9 @@ namespace irr
 			E_SWAPCHAIN_COLOR_SPACE PendingColorSpace = ESCS_SRGB_NONLINEAR;
 			bool PresentModePending = false;
 			u32 MaxFrameLatency = 0;
+			//! Of the last setHDRMetadata(), for swapchains made after it.
+			std::unique_ptr<SHDRMetadata> HDRMetadata;
+			void applyHDRMetadata();
 			bool WarnedDrawOutsideScene = false;
 			bool WarnedPatchWithoutTess = false;
 			bool WarnedSampledWhileBound = false;

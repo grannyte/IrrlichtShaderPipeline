@@ -73,6 +73,7 @@ static const char* const kFeatureNames[] =
 	"SCISSOR",
 	"TEXTURE_REGIONS",
 	"FRAME_LATENCY",
+	"HDR_METADATA",
 };
 static_assert(sizeof(kFeatureNames) / sizeof(kFeatureNames[0]) == video::EVDF_COUNT, "a name for every EVDF_* flag");
 

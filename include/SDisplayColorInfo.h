@@ -4,7 +4,7 @@
 #ifndef __S_DISPLAY_COLOR_INFO_H_INCLUDED__
 #define __S_DISPLAY_COLOR_INFO_H_INCLUDED__
 
-#include "irrTypes.h"
+#include "vector2d.h"
 
 namespace irr
 {
@@ -34,6 +34,39 @@ namespace video
 
 		//! The display and its connection can do HDR, whether or not it is switched on.
 		bool HdrSupported = false;
+	};
+
+	//! What a display is told about HDR content, see IVideoDriver::setHDRMetadata().
+	/** The display uses it to fit brighter content into its own range. Luminances are in nits. */
+	struct SHDRMetadata
+	{
+		//! CIE xy of the colours the content was mastered with; Rec.2020 and D65 unless set.
+		core::vector2df RedPrimary = core::vector2df(0.708f, 0.292f);
+		core::vector2df GreenPrimary = core::vector2df(0.170f, 0.797f);
+		core::vector2df BluePrimary = core::vector2df(0.131f, 0.046f);
+		core::vector2df WhitePoint = core::vector2df(0.3127f, 0.3290f);
+
+		//! Range of the display the content was mastered on.
+		f32 MinLuminance = 0.001f;
+		f32 MaxLuminance = 1000.f;
+
+		//! The brightest pixel of all frames (MaxCLL), 0 when unknown.
+		f32 MaxContentLight = 0.f;
+
+		//! The highest average of a frame (MaxFALL), 0 when unknown.
+		f32 MaxFrameAverageLight = 0.f;
+
+		//! Coordinates within 0 and 1, luminances within what the interfaces can hold.
+		bool isValid() const
+		{
+			const core::vector2df* const points[4] = { &RedPrimary, &GreenPrimary, &BluePrimary, &WhitePoint };
+			for (u32 i = 0; i < 4; ++i)
+				if (!(points[i]->X >= 0.f && points[i]->X <= 1.f && points[i]->Y >= 0.f && points[i]->Y <= 1.f))
+					return false;
+			return MinLuminance >= 0.f && MinLuminance < MaxLuminance && MaxLuminance <= 65535.f &&
+				MaxContentLight >= 0.f && MaxContentLight <= 65535.f &&
+				MaxFrameAverageLight >= 0.f && MaxFrameAverageLight <= 65535.f;
+		}
 	};
 
 } // end namespace video

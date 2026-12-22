@@ -234,6 +234,9 @@ namespace video
 		//! setMaxFrameLatency() and waitForNextFrame().
 		EVDF_FRAME_LATENCY,
 
+		//! setHDRMetadata(), on a HDR swapchain.
+		EVDF_HDR_METADATA,
+
 		//! Only used for counting the elements of this enum
 		EVDF_COUNT
 	};

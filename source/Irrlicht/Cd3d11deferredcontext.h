@@ -89,6 +89,7 @@ namespace irr
 			virtual bool getVsync() const override { return ImmediateDriver->getVsync(); }
 			virtual bool setMaxFrameLatency(u32 frames) override { return false; }
 			virtual void waitForNextFrame() override {}
+			virtual bool setHDRMetadata(const SHDRMetadata& metadata) override { return false; }
 
 			//! Refused: readbacks are fetched on the immediate driver, the recording has to be executed first.
 			virtual bool tryReadTexture(ITexture* texture, u32 slot, void* dst, u32 bytes, bool wait = false) override;

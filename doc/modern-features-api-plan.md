@@ -290,6 +290,7 @@ virtual bool getVideoMemoryInfo(SVideoMemoryInfo& out) const { return false; }
 - `setMaxFrameLatency()` and `waitForNextFrame()` are done (`EVDF_FRAME_LATENCY`). The wait is part of `beginScene()`, so an
   application calls `waitForNextFrame()` only to read its input later. A waitable swapchain has to be created as one, which
   is why the D3D drivers replace theirs on the first limit instead of always having one: without a limit nothing changes.
+- `setHDRMetadata()` is done (`EVDF_HDR_METADATA`). It is refused on a SDR swapchain and with values out of range.
 - A ticket is a number rather than an object, so there is nothing to release.
 - On D3D11, or without the hardware queue, `beginQueue()` succeeds and the work runs on the main queue in
   call order. The application has one code path, and `EVDF_ASYNC_COMPUTE` tells whether it runs in parallel.
@@ -348,7 +349,7 @@ Appended before `EVDF_COUNT`:
 | 1 | `EVDF_STENCIL_STATE`, `EVDF_DEPTH_CLAMP`, `EVDF_SCISSOR` |
 | 2 | `EVDF_GRAPHICS_BUFFERS`, `EVDF_TYPED_BUFFERS`, `EVDF_DRAW_RANGE`, `EVDF_TEXTURE_REGIONS` |
 | 3 | `EVDF_RENDER_PASS`, `EVDF_READ_ONLY_DEPTH`, `EVDF_TEXTURE_VIEWS`, `EVDF_MULTISAMPLE_TEXTURES`, `EVDF_LAYERED_RENDERING`, `EVDF_LAYER_FROM_VERTEX_SHADER` |
-| any | `EVDF_FRAME_LATENCY` |
+| any | `EVDF_FRAME_LATENCY`, `EVDF_HDR_METADATA` |
 | 4 | `EVDF_MULTI_DRAW_INDIRECT`, `EVDF_INDIRECT_COUNT`, `EVDF_ASYNC_COMPUTE`, `EVDF_BINDLESS` |
 | 5 | `EVDF_MESH_SHADER`, `EVDF_RAY_QUERY`, `EVDF_VARIABLE_RATE_SHADING`, `EVDF_MULTIVIEW`, `EVDF_DEPTH_BOUNDS`, `EVDF_SAMPLE_POSITIONS` |
 

@@ -300,6 +300,7 @@ namespace irr
 			virtual bool getVsync() const _IRR_OVERRIDE_ { return Params.Vsync; }
 			virtual bool setMaxFrameLatency(u32 frames) _IRR_OVERRIDE_;
 			virtual void waitForNextFrame() _IRR_OVERRIDE_ { FrameLatency.wait(); }
+			virtual bool setHDRMetadata(const SHDRMetadata& metadata) _IRR_OVERRIDE_;
 			virtual bool getDisplayColorInfo(SDisplayColorInfo& out) const _IRR_OVERRIDE_;
 
 			// --- IVideoDriver: vertex/index buffers ---
@@ -1918,6 +1919,8 @@ namespace irr
 			bool ColorSpacePending = false;
 			E_SWAPCHAIN_COLOR_SPACE PendingColorSpace = ESCS_SRGB_NONLINEAR;
 			CDXGIFrameLatency FrameLatency;
+			//! Of the last setHDRMetadata(), for swapchains made after it.
+			std::unique_ptr<SHDRMetadata> HDRMetadata;
 			s32 PendingFrameLatency = -1;
 			//! Creation flags; ResizeBuffers() must repeat them.
 			UINT getSwapChainFlags() const { return (TearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0) | FrameLatency.getSwapchainFlags(); }

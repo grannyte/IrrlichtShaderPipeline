@@ -172,6 +172,7 @@ namespace irr
 			PFN_vkGetImageSparseMemoryRequirements GetImageSparseMemoryRequirements = nullptr;
 			PFN_vkCmdBeginConditionalRenderingEXT CmdBeginConditionalRenderingEXT = nullptr;
 			PFN_vkCmdEndConditionalRenderingEXT CmdEndConditionalRenderingEXT = nullptr;
+			PFN_vkSetHdrMetadataEXT SetHdrMetadataEXT = nullptr;
 
 			// --- Device: dynamic rendering ---
 			PFN_vkCmdBeginRendering CmdBeginRendering = nullptr;
@@ -406,6 +407,7 @@ namespace irr
 			vk::GetImageSparseMemoryRequirements = nullptr;
 			vk::CmdBeginConditionalRenderingEXT = nullptr;
 			vk::CmdEndConditionalRenderingEXT = nullptr;
+			vk::SetHdrMetadataEXT = nullptr;
 
 			vk::CmdBeginRendering = nullptr;
 			vk::CmdEndRendering = nullptr;
@@ -607,6 +609,7 @@ namespace irr
 			// VK_EXT_conditional_rendering: null without the extension, reported through SVulkanContext.
 			IRR_VK_OPTIONAL_DEVICE_PROC(CmdBeginConditionalRenderingEXT)
 			IRR_VK_OPTIONAL_DEVICE_PROC(CmdEndConditionalRenderingEXT)
+			IRR_VK_OPTIONAL_DEVICE_PROC(SetHdrMetadataEXT)
 
 			// Optional, so resolved by hand: core name first, then the extension alias a 1.1/1.2
 			// driver with VK_KHR_dynamic_rendering exposes. Absence is not a load failure.

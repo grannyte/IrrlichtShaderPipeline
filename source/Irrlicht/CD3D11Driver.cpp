@@ -1476,6 +1476,7 @@ namespace irr
 				return true;
 			case EVDF_TIMER_QUERY:
 			case EVDF_FRAME_LATENCY:
+			case EVDF_HDR_METADATA:
 				return SwapChain != NULL; // a deferred context has no scene to time
 			case EVDF_TILED_RESOURCES:
 				return Device2 != NULL && FeatureOptions2.TiledResourcesTier != D3D11_TILED_RESOURCES_NOT_SUPPORTED;
@@ -5440,6 +5441,8 @@ namespace irr
 			if (FAILED(hr))
 				logFormatError(hr, "Could not resize back buffer");
 			present.BufferDesc.Format = getSwapchainBufferFormat(SwapchainColorSpace);
+			if (HDRMetadata && isHDRColorSpace(SwapchainColorSpace))
+				setSwapchainHDRMetadata(SwapChain, *HDRMetadata);
 			DriverAttributes->setAttribute("SwapchainColorSpace", (s32)SwapchainColorSpace);
 		}
 
@@ -5456,6 +5459,17 @@ namespace irr
 			if (space != SwapchainColorSpace)
 				reset(space);
 			return SwapchainColorSpace == space;
+		}
+
+		bool CD3D11Driver::setHDRMetadata(const SHDRMetadata& metadata)
+		{
+			if (!SwapChain || !isHDRColorSpace(SwapchainColorSpace) || !metadata.isValid())
+			{
+				os::Printer::log("setHDRMetadata: needs a HDR swapchain and values in range", ELL_ERROR);
+				return false;
+			}
+			HDRMetadata = std::make_unique<SHDRMetadata>(metadata);
+			return setSwapchainHDRMetadata(SwapChain, metadata);
 		}
 
 		bool CD3D11Driver::getDisplayColorInfo(SDisplayColorInfo& out) const

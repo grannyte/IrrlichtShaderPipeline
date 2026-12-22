@@ -208,6 +208,9 @@ namespace irr
 			extern PFN_vkCmdBeginConditionalRenderingEXT CmdBeginConditionalRenderingEXT;
 			extern PFN_vkCmdEndConditionalRenderingEXT CmdEndConditionalRenderingEXT;
 
+			// --- Device: VK_EXT_hdr_metadata. Optional, null without it.
+			extern PFN_vkSetHdrMetadataEXT SetHdrMetadataEXT;
+
 			// --- Device: dynamic rendering (core in 1.3, else VK_KHR_dynamic_rendering) ---
 			extern PFN_vkCmdBeginRendering CmdBeginRendering;
 			extern PFN_vkCmdEndRendering CmdEndRendering;
@@ -292,6 +295,7 @@ namespace irr
 			bool HasDepthBiasClamp = false;		//!< depthBiasClamp feature: SMaterial::PolygonOffsetClamp
 			bool HasSamplerFilterMinmax = false;	//!< samplerFilterMinmax (1.2 core feature / EXT)
 			bool HasConditionalRendering = false;	//!< VK_EXT_conditional_rendering: predication
+			bool HasHdrMetadata = false;		//!< VK_EXT_hdr_metadata: setHDRMetadata()
 			bool HasPipelineStatistics = false;	//!< pipelineStatisticsQuery feature
 			bool HasFragmentStores = false;		//!< fragmentStoresAndAtomics feature: pixel-stage UAVs
 			bool HasFormatlessStorage = false;	//!< storage images read and written without a format in the shader

@@ -142,6 +142,55 @@ static void latencyChecks(SPresentation& p, video::E_DRIVER_TYPE type)
 		p.screen(i);
 }
 
+//! What a screen makes of it can't be seen from here, only that it is taken or refused.
+static void hdrMetadataChecks(SPresentation& p)
+{
+	video::IVideoDriver* d = p.D;
+	if (!d->queryFeature(video::EVDF_HDR_METADATA))
+	{
+		check(!d->setHDRMetadata(video::SHDRMetadata()), "no HDR metadata without the feature");
+		return;
+	}
+	video::SHDRMetadata content;
+	content.MaxLuminance = 1200.f;
+	content.MaxContentLight = 900.f;
+	content.MaxFrameAverageLight = 300.f;
+	check(!d->setHDRMetadata(content), "HDR metadata refused on a SDR swapchain");
+	const E_SWAPCHAIN_COLOR_SPACE spaces[2] = { ESCS_HDR10_ST2084, ESCS_SCRGB_LINEAR };
+	for (E_SWAPCHAIN_COLOR_SPACE space : spaces)
+	{
+		const char* const name = space == ESCS_HDR10_ST2084 ? "HDR10" : "scRGB";
+		if (!d->setSwapchainColorSpace(space))
+		{
+			printf("SKIPPED: no %s swapchain here, HDR metadata not checked on it\n", name);
+			continue;
+		}
+		check(d->setHDRMetadata(content), name);
+		video::SHDRMetadata wrong = content;
+		wrong.RedPrimary.X = 1.5f;
+		check(!d->setHDRMetadata(wrong), "a primary outside the diagram");
+		wrong = content;
+		wrong.MinLuminance = 2000.f;
+		check(!d->setHDRMetadata(wrong), "a range upside down");
+		wrong = content;
+		wrong.MaxContentLight = 100000.f;
+		check(!d->setHDRMetadata(wrong), "a light level that does not fit");
+		d->beginScene(true, true, video::SColor(255, 60, 60, 60));
+		check(d->setHDRMetadata(content), "inside a scene");
+		check(d->endScene(), "a frame with it");
+		d->OnResize(core::dimension2d<u32>(180, 110));
+		d->beginScene(true, true, video::SColor(255, 60, 60, 60));
+		check(d->endScene(), "a frame after a resize");
+		if (video::IVideoDriver* context = d->createDeferredContext())
+		{
+			check(!context->setHDRMetadata(content), "refused on a deferred context");
+			context->drop();
+		}
+	}
+	d->setSwapchainColorSpace(ESCS_SRGB_NONLINEAR);
+	check(!d->setHDRMetadata(content) && p.screen(96) == 96, "refused again after the return to SDR", p.screen(96), 96);
+}
+
 static void presentationChecks(video::E_DRIVER_TYPE type)
 {
 	SIrrlichtCreationParameters params;
@@ -167,6 +216,7 @@ static void presentationChecks(video::E_DRIVER_TYPE type)
 		new Mesh(d->getVertexDescriptor(0)), material(kSlow), material(kFlat) };
 	fill(p.Quad, 100);
 	latencyChecks(p, type);
+	hdrMetadataChecks(p);
 	p.Quad->drop();
 	validationCheck(d);
 	if (gQueue)

@@ -1967,6 +1967,12 @@ namespace irr
 			/** Call it before reading the input of the frame. beginScene() does it when it was not called; further
 			calls for the same frame return at once, as they do without a limit. */
 			virtual void waitForNextFrame() {}
+
+			//! Tells the display how bright the content of a HDR swapchain gets. EVDF_HDR_METADATA.
+			/** For ESCS_HDR10_ST2084 and ESCS_SCRGB_LINEAR, from the next presented frame on. Kept over a resize and
+			set again when the swapchain returns to one of these colour spaces.
+			\return false when nothing was changed: the swapchain is not a HDR one or SHDRMetadata::isValid() fails. */
+			virtual bool setHDRMetadata(const SHDRMetadata& metadata) { return false; }
 		};
 
 	} // end namespace video
