@@ -6115,8 +6115,9 @@ namespace irr
 			ID3D12GraphicsCommandList* const cmdList = pending.commandList();
 			if (!cmdList)
 				return false;
-			const D3D12_RESOURCE_STATES before = d3dTexture->getCurrentState();
-			d3dTexture->transitionTo(cmdList, D3D12_RESOURCE_STATE_COPY_DEST);
+			const SSubresourceRange level(region.MipLevel, 1, region.ArraySlice, 1);
+			const D3D12_RESOURCE_STATES before = d3dTexture->getCurrentState(level);
+			d3dTexture->transitionTo(cmdList, D3D12_RESOURCE_STATE_COPY_DEST, level);
 
 			D3D12_TILED_RESOURCE_COORDINATE coordinate = {};
 			coordinate.X = region.X;
@@ -6131,7 +6132,7 @@ namespace irr
 			size.Depth = static_cast<UINT16>(region.Depth);
 			cmdList->CopyTiles(d3dTexture->getResource(), &coordinate, &size, upload.Get(), 0,
 				D3D12_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE);
-			d3dTexture->transitionTo(cmdList, before);
+			d3dTexture->transitionTo(cmdList, before, level);
 			pending.keep(std::move(upload));
 			return true;
 		}
@@ -6396,22 +6397,26 @@ namespace irr
 			closeRecordedStates(slot, false);
 		}
 
-		bool CD3D12Driver::changeState(ID3D12GraphicsCommandList* list, const void* resource, CD3D12Texture* texture,
-			D3D12_RESOURCE_STATES state, D3D12_RESOURCE_STATES& current, D3D12_RESOURCE_STATES& before)
+		CD3D12Driver::SRecordedStates* CD3D12Driver::findRecordedStates(ID3D12GraphicsCommandList* list) const
 		{
 			CD3D12Driver& owner = *ResourceOwner;
 			for (UINT slot = 1; owner.RecordedListCount.load() && slot < MaxRecorderSlots; ++slot)
+				if (owner.RecordedStates[slot].List.load() == list)
+					return &owner.RecordedStates[slot];
+			return nullptr;
+		}
+
+		bool CD3D12Driver::changeState(ID3D12GraphicsCommandList* list, const void* buffer, D3D12_RESOURCE_STATES state,
+			D3D12_RESOURCE_STATES& current, D3D12_RESOURCE_STATES& before)
+		{
+			if (SRecordedStates* recorded = findRecordedStates(list))
 			{
-				SRecordedStates& recorded = owner.RecordedStates[slot];
-				if (recorded.List.load() != list)
-					continue;
-				std::lock_guard<std::mutex> lock(recorded.Mutex);
-				const SRecordedStates::SEntry fresh = { texture, state, state };
-				const auto found = recorded.Entries.emplace(resource, fresh);
-				if (found.second || found.first->second.Last == state)
+				std::lock_guard<std::mutex> lock(recorded->Mutex);
+				const auto found = recorded->Buffers.emplace(buffer, state);
+				if (found.second || found.first->second == state)
 					return false;
-				before = found.first->second.Last;
-				found.first->second.Last = state;
+				before = found.first->second;
+				found.first->second = state;
 				return true;
 			}
 			if (current == state)
@@ -6426,9 +6431,12 @@ namespace irr
 			if (slot >= MaxRecorderSlots || !list)
 				return;
 			std::lock_guard<std::mutex> lock(RecordedStates[slot].Mutex);
-			for (const auto& entry : RecordedStates[slot].Entries)
-				if (entry.second.Texture)
-					entry.second.Texture->transitionTo(list, entry.second.First);
+			for (const auto& entry : RecordedStates[slot].Textures)
+				entry.second.First.forEach(SSubresourceRange(), [&](D3D12_RESOURCE_STATES state, const SSubresourceRange& part)
+				{
+					if (state != SRecordedStates::Untouched)
+						entry.first->transitionTo(list, state, part);
+				});
 		}
 
 		void CD3D12Driver::closeRecordedStates(UINT slot, bool submitted)
@@ -6436,10 +6444,14 @@ namespace irr
 			if (slot >= MaxRecorderSlots)
 				return;
 			std::lock_guard<std::mutex> lock(RecordedStates[slot].Mutex);
-			for (const auto& entry : RecordedStates[slot].Entries)
-				if (submitted && entry.second.Texture)
-					entry.second.Texture->setSubmittedState(entry.second.Last);
-			RecordedStates[slot].Entries.clear();
+			for (const auto& entry : RecordedStates[slot].Textures)
+				entry.second.Last.forEach(SSubresourceRange(), [&](D3D12_RESOURCE_STATES state, const SSubresourceRange& part)
+				{
+					if (submitted && state != SRecordedStates::Untouched)
+						entry.first->setSubmittedState(state, part);
+				});
+			RecordedStates[slot].Textures.clear();
+			RecordedStates[slot].Buffers.clear();
 		}
 
 		void CD3D12Driver::forgetRecordedStates(const void* resource)
@@ -6450,7 +6462,8 @@ namespace irr
 				if (!owner.RecordedStates[slot].List.load())
 					continue;
 				std::lock_guard<std::mutex> lock(owner.RecordedStates[slot].Mutex);
-				owner.RecordedStates[slot].Entries.erase(resource);
+				owner.RecordedStates[slot].Buffers.erase(resource);
+				owner.RecordedStates[slot].Textures.erase(static_cast<CD3D12Texture*>(const_cast<void*>(resource)));
 			}
 		}
 

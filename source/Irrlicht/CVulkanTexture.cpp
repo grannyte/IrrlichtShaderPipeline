@@ -428,7 +428,6 @@ namespace irr
 			for (u32 layer = 0; layer < count; ++layer)
 			{
 				CVulkanTexture* slice = static_cast<CVulkanTexture*>(slices[layer]);
-				const VkImageLayout previous = slice->getImageLayout();
 				slice->transitionTo(commandBuffer, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 
 				for (u32 level = 0; level < MipLevelCount; ++level)
@@ -454,15 +453,12 @@ namespace irr
 				vk::CmdCopyImage(commandBuffer, slice->getImage(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
 					Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, MipLevelCount, regions.data());
 
-				// The slice goes back to where it was; a never-written one lands in the sampled
-				// layout, nothing may transition back to UNDEFINED.
-				slice->transitionTo(commandBuffer, (previous == VK_IMAGE_LAYOUT_UNDEFINED) ?
-					VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : previous);
+				slice->transitionTo(commandBuffer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 			}
 
 			transitionImageLayout(commandBuffer, Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, Aspect, MipLevelCount, LayerCount);
-			CurrentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+			Layouts.reset(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, MipLevelCount, LayerCount);
 			Upload.endOrdered(commandBuffer);
 
 			createSampler(true, MipLevelCount > 1, 0, (type == ETT_2D_ARRAY) ? ETC_REPEAT : ETC_CLAMP_TO_EDGE);
@@ -751,7 +747,7 @@ namespace irr
 				Image = VK_NULL_HANDLE;
 				return false;
 			}
-			CurrentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+			Layouts.reset(VK_IMAGE_LAYOUT_UNDEFINED, MipLevelCount, LayerCount);
 			if (Tiled)
 				return true;
 
@@ -1022,7 +1018,7 @@ namespace irr
 
 			transitionImageLayout(commandBuffer, Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, Aspect, MipLevelCount, LayerCount);
-			CurrentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+			Layouts.reset(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, MipLevelCount, LayerCount);
 
 			Upload.endUpload(commandBuffer, &staging);
 			return true;
@@ -1214,18 +1210,21 @@ namespace irr
 				static_cast<u32>(regions.size()), regions.data());
 			transitionImageLayout(commandBuffer, Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, Aspect, MipLevelCount, LayerCount);
-			CurrentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+			Layouts.reset(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, MipLevelCount, LayerCount);
 			Upload.endUpload(commandBuffer, &staging);
 			return true;
 		}
 
-		void CVulkanTexture::transitionTo(VkCommandBuffer commandBuffer, VkImageLayout newLayout)
+		void CVulkanTexture::transitionTo(VkCommandBuffer commandBuffer, VkImageLayout newLayout,
+			const SSubresourceRange& range)
 		{
-			if (Image == VK_NULL_HANDLE || newLayout == CurrentLayout)
+			if (Image == VK_NULL_HANDLE)
 				return;
-
-			transitionImageLayout(commandBuffer, Image, CurrentLayout, newLayout, Aspect, MipLevelCount, LayerCount);
-			CurrentLayout = newLayout;
+			Layouts.set(range, newLayout, [&](VkImageLayout before, const SSubresourceRange& part)
+			{
+				transitionImageLayout(commandBuffer, Image, before, newLayout, Aspect, part.MipCount, part.SliceCount,
+					part.FirstMip, part.FirstSlice);
+			});
 		}
 
 		u32 CVulkanTexture::getBytesPerPixel() const
@@ -1378,15 +1377,12 @@ namespace irr
 					return nullptr;
 				}
 
-				const VkImageLayout previousLayout = CurrentLayout;
-				transitionTo(commandBuffer, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+				const SSubresourceRange level(mipmapLevel, 1, layer, 1);
+				transitionTo(commandBuffer, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, level);
 				vk::CmdCopyImageToBuffer(commandBuffer, Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
 					Staging.Buffer, Lock.RegionCount, Lock.Regions);
 
-				// Nothing may transition back to UNDEFINED, so an image that was never
-				// written lands in the sampled layout instead.
-				transitionTo(commandBuffer, (previousLayout == VK_IMAGE_LAYOUT_UNDEFINED) ?
-					VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : previousLayout);
+				transitionTo(commandBuffer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, level);
 
 				VkBufferMemoryBarrier toHost = {};
 				toHost.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
@@ -1440,10 +1436,12 @@ namespace irr
 				VkCommandBuffer commandBuffer = Upload.beginOrdered();
 				if (commandBuffer != VK_NULL_HANDLE)
 				{
-					transitionTo(commandBuffer, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+					const VkImageSubresourceLayers& target = Lock.Regions[0].imageSubresource;
+					const SSubresourceRange level(target.mipLevel, 1, target.baseArrayLayer, 1);
+					transitionTo(commandBuffer, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, level);
 					vk::CmdCopyBufferToImage(commandBuffer, Staging.Buffer, Image,
 						VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, Lock.RegionCount, Lock.Regions);
-					transitionTo(commandBuffer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+					transitionTo(commandBuffer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, level);
 					Upload.endOrdered(commandBuffer, nullptr, &Staging.LastUse);
 				}
 			}

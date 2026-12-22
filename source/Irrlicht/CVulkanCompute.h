@@ -49,6 +49,7 @@
 #include "irrString.h"
 #include "vector3d.h"
 #include "CVulkanHelpers.h"
+#include "CSubresourceStates.h"
 
 namespace irr
 {
@@ -392,7 +393,7 @@ namespace irr
 
 			//! General image form, layout transition included, every mip and layer.
 			static void imageBarrier(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspect,
-				u32 mipLevels, u32 layerCount, VkImageLayout oldLayout, VkImageLayout newLayout,
+				const SSubresourceRange& range, VkImageLayout oldLayout, VkImageLayout newLayout,
 				VkAccessFlags srcAccess, VkAccessFlags dstAccess,
 				VkPipelineStageFlags srcStage, VkPipelineStageFlags dstStage);
 

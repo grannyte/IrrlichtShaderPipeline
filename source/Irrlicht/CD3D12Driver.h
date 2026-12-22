@@ -862,10 +862,29 @@ namespace irr
 			//! waiting, when it already used the resource and this work writes it, needs it in another
 			//! state (`changesState`), or reads what the scene wrote.
 			void orderAfterScene(const SD3D12SceneUse& use, bool changesState, bool writes);
-			//! Whether the use of `resource` in `state` on `list` needs a barrier, from `before`. Receives and
-			//! updates `current`, the resource's own state, unless a deferred context records `list`.
-			bool changeState(ID3D12GraphicsCommandList* list, const void* resource, CD3D12Texture* texture,
-				D3D12_RESOURCE_STATES state, D3D12_RESOURCE_STATES& current, D3D12_RESOURCE_STATES& before);
+			//! Whether the use of `buffer` in `state` on `list` needs a barrier, from `before`. Receives and
+			//! updates `current`, the buffer's own state, unless a deferred context records `list`.
+			bool changeState(ID3D12GraphicsCommandList* list, const void* buffer, D3D12_RESOURCE_STATES state,
+				D3D12_RESOURCE_STATES& current, D3D12_RESOURCE_STATES& before);
+
+			//! Resource states of one deferred recording, by slot. A resource's own state follows the
+			//! order of submission and cannot describe a list that runs at some later execute().
+			struct SRecordedStates
+			{
+				//! Of a subresource the recording has not used.
+				static const D3D12_RESOURCE_STATES Untouched = static_cast<D3D12_RESOURCE_STATES>(-1);
+				struct STexture
+				{
+					CSubresourceStates<D3D12_RESOURCE_STATES> First{ Untouched };	//!< What the recording expects when it starts.
+					CSubresourceStates<D3D12_RESOURCE_STATES> Last{ Untouched };
+				};
+				std::atomic<ID3D12GraphicsCommandList*> List{ nullptr };
+				std::mutex Mutex;	//!< Recorded on one thread, resources may be destroyed on another.
+				std::unordered_map<CD3D12Texture*, STexture> Textures;
+				std::unordered_map<const void*, D3D12_RESOURCE_STATES> Buffers;	//!< Every list finds a buffer in COMMON.
+			};
+			//! Those of the deferred context recording `list`, null for any other list.
+			SRecordedStates* findRecordedStates(ID3D12GraphicsCommandList* list) const;
 			//! A texture or buffer being destroyed.
 			void forgetRecordedStates(const void* resource);
 			//! A texture being destroyed: it no longer counts as a bound output.
@@ -1858,20 +1877,6 @@ namespace irr
 			bool acquireRecorderSlot(UINT& slot, ComPtr<ID3D12Fence>& fence, UINT64& value);
 			void releaseRecorderSlot(UINT slot, UINT64 value);
 
-			//! Resource states of one deferred recording, by slot. A resource's own CurrentState follows the
-			//! order of submission and cannot describe a list that runs at some later execute().
-			struct SRecordedStates
-			{
-				struct SEntry
-				{
-					CD3D12Texture* Texture;			//!< Null for a buffer, which every list finds in COMMON.
-					D3D12_RESOURCE_STATES First;	//!< What the recording expects when it starts.
-					D3D12_RESOURCE_STATES Last;
-				};
-				std::atomic<ID3D12GraphicsCommandList*> List{ nullptr };
-				std::mutex Mutex;	//!< Recorded on one thread, resources may be destroyed on another.
-				std::unordered_map<const void*, SEntry> Entries;
-			};
 			SRecordedStates RecordedStates[MaxRecorderSlots];
 			std::atomic<u32> RecordedListCount{ 0 };
 

@@ -6,10 +6,10 @@
 //
 // State tracking: unlike vertex/index buffers (upload heap, always GENERIC_READ), a
 // texture's resource state actually changes over the course of rendering (shader
-// resource <-> render target <-> copy dest). CurrentState is therefore a member of the
-// texture object itself rather than a separate global tracker - sufficient as long as a
-// given resource is not recorded on two command lists in parallel, which does not
-// currently happen here.
+// resource <-> render target <-> copy dest). States, one per subresource, is therefore a
+// member of the texture object itself rather than a separate global tracker - sufficient as
+// long as a given resource is not recorded on two command lists in parallel. A deferred
+// recording has its own, see CD3D12Driver::SRecordedStates.
 //
 // Notes on current coverage:
 // - ETCF_CREATE_MIP_MAPS is honored for the IImage-loading constructor: a full mip chain
@@ -83,6 +83,7 @@
 #include "ITexture.h"
 #include "CD3D12Helpers.h"
 #include "CTiledResourceHelpers.h"
+#include "CSubresourceStates.h"
 #include "IImage.h"
 
 namespace irr
@@ -121,7 +122,7 @@ namespace irr
 			//! a UAV, so a compute shader can write it via
 			//! CD3D12Driver::dispatchComputeShaderToTexture(); ignored (with a warning)
 			//! when combined with renderTarget=true, since the render-target path never
-			//! needs it here. Same non-RT/non-depth CurrentState (COPY_DEST) as the plain
+			//! needs it here. Same non-RT/non-depth state (COPY_DEST) as the plain
 			//! empty-texture case - transitionTo() moves it to UNORDERED_ACCESS on first
 			//! compute write.
 			//! mipLevels != 1 (0 = full chain) gives a single-sample colour render target a mip
@@ -182,17 +183,19 @@ namespace irr
 			//! lock()/getResource()/a draw's binding end up operating on a null Resource.
 			bool hasDeviceResource() const { return Resource != nullptr; }
 
-			//! Issues a CurrentState -> newState resource barrier on cmdList if needed, and
-			//! updates CurrentState. No-op if the requested state is already current.
-			void transitionTo(ID3D12GraphicsCommandList* cmdList, D3D12_RESOURCE_STATES newState);
+			//! Records the barriers that bring the range to newState. No-op if it is there already.
+			void transitionTo(ID3D12GraphicsCommandList* cmdList, D3D12_RESOURCE_STATES newState,
+				const SSubresourceRange& range = SSubresourceRange());
 
 			//! To call before a pending or upload scope that moves this to `newState`: submits what the
 			//! open scene recorded with it when that has to run first (see CD3D12Driver::orderAfterScene()).
-			void orderAfterScene(D3D12_RESOURCE_STATES newState);
+			void orderAfterScene(D3D12_RESOURCE_STATES newState, const SSubresourceRange& range = SSubresourceRange());
 
-			D3D12_RESOURCE_STATES getCurrentState() const { return CurrentState; }
-			//! The state a deferred recording leaves the texture in, once it is submitted.
-			void setSubmittedState(D3D12_RESOURCE_STATES state) { CurrentState = state; }
+			//! Of one subresource, the first of the range.
+			D3D12_RESOURCE_STATES getCurrentState(const SSubresourceRange& range) const { return States.get(range); }
+			//! The state a deferred recording leaves the range in, once it is submitted.
+			void setSubmittedState(D3D12_RESOURCE_STATES state, const SSubresourceRange& range) { States.set(range, state); }
+			const CSubresourceStates<D3D12_RESOURCE_STATES>& getStates() const { return States; }
 
 			bool hasRenderTargetView() const { return HasRTV; }
 			D3D12_CPU_DESCRIPTOR_HANDLE getRenderTargetView() const { return RTVHandle; }
@@ -269,11 +272,7 @@ namespace irr
 
 			//! Uploads N images in a single beginUpload()/endUploadAndWait(), one per
 			//! subresource (array slice/cube face) or Z-layer (3D volume). A single
-			//! ALL_SUBRESOURCES barrier at the end rather than one per slice, since
-			//! CurrentState is a single scalar for the whole resource - transitioning slice
-			//! by slice would break that invariant from the 2nd iteration on (the first
-			//! iteration's ALL_SUBRESOURCES transition would move every subresource to
-			//! PIXEL_SHADER_RESOURCE, including ones not yet copied).
+			//! ALL_SUBRESOURCES barrier at the end rather than one per slice.
 			void uploadArraySlices(const core::array<IImage*>& images, bool expandR8G8B8ToRGBA8);
 
 			//! Number of mip levels for a full width x height chain (down to 1x1 at the
@@ -285,9 +284,7 @@ namespace irr
 			//! successive pixel-shader blits from the previous mip (see
 			//! CD3D12Driver::createMipGenPipeline()/getOrCreateMipGenPSO()).
 			//! No-op (with a warning) if MipLevelCount <= 1 or if the driver's dedicated
-			//! pipeline could not be created. Precondition: mip 0 is already uploaded or drawn and
-			//! the resource is in its resting state (CurrentState, uniform across all
-			//! subresources); a resting state no shader can read moves to one first.
+			//! pipeline could not be created. Precondition: mip 0 is already uploaded or drawn.
 			void generateMips(UINT firstSlice, UINT sliceCount);
 
 			CD3D12Driver* Driver;
@@ -295,7 +292,12 @@ namespace irr
 			CLiveDeviceObjects::CLink Link{ getLiveObjects(Driver), *this };
 			ComPtr<ID3D12Resource> Resource;
 			std::unique_ptr<STiledTextureRecord> Tiled;
-			D3D12_RESOURCE_STATES CurrentState = D3D12_RESOURCE_STATE_COMMON;
+			CSubresourceStates<D3D12_RESOURCE_STATES> States{ D3D12_RESOURCE_STATE_COMMON };
+			//! The one subresource a flat index names, as lock() takes it.
+			SSubresourceRange subresource(UINT index) const
+			{
+				return SSubresourceRange(index % MipLevelCount, 1, index / MipLevelCount, 1, 0, 1);
+			}
 			SD3D12SceneUse SceneUse;
 			DXGI_FORMAT DxgiFormat = DXGI_FORMAT_UNKNOWN;
 			//! 1 if no mipmaps, otherwise computeMipLevels(Size.Width, Size.Height).

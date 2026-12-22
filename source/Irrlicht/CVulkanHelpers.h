@@ -436,11 +436,11 @@ namespace irr
 		bool createVulkanStaging(const SVulkanContext& context, VkDeviceSize size,
 			SVulkanStaging& outStaging, void*& outMapped);
 
-		//! Records an image layout transition covering every mip and array layer, picking
+		//! Records an image layout transition of a range of mips and array layers, picking
 		//! conservative stage masks from the two layouts.
 		void transitionImageLayout(VkCommandBuffer commandBuffer, VkImage image,
 			VkImageLayout oldLayout, VkImageLayout newLayout,
-			VkImageAspectFlags aspect, u32 mipLevels = 1, u32 layerCount = 1);
+			VkImageAspectFlags aspect, u32 mipLevels = 1, u32 layerCount = 1, u32 firstMip = 0, u32 firstLayer = 0);
 
 	} // end namespace video
 } // end namespace irr

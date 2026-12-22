@@ -38,7 +38,7 @@ namespace irr
 			VkDeviceMemory Memory = VK_NULL_HANDLE;
 			VkImageView View = VK_NULL_HANDLE;
 			VkImageAspectFlags Aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
-			//! Tracked like CVulkanTexture::CurrentLayout, so a reuse emits the right barrier.
+			//! Tracked like the layouts of a CVulkanTexture, so a reuse emits the right barrier.
 			VkImageLayout CurrentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 		};
 

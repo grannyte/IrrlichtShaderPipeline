@@ -298,7 +298,8 @@ namespace irr
 			MipLevelCount = ddsResult.MipLevels;
 			MipMaps = MipLevelCount > 1;
 			NumberOfArraySlices = ddsResult.ArraySize;
-			CurrentState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+			States.reset(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, MipLevelCount,
+				(ddsResult.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? 1 : NumberOfArraySlices);
 			TextureType = ddsResult.IsCubeMap ?
 				((ddsResult.ArraySize > 6) ? ETT_CUBE_ARRAY : ETT_CUBE) :
 				(ddsResult.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? ETT_3D :
@@ -539,13 +540,16 @@ namespace irr
 				// only a debug-layer warning, not an error.
 			}
 
-			CurrentState = IsDepth ? D3D12_RESOURCE_STATE_DEPTH_WRITE :
+			const D3D12_RESOURCE_STATES state = IsDepth ? D3D12_RESOURCE_STATE_DEPTH_WRITE :
 				(asRenderTarget ? D3D12_RESOURCE_STATE_RENDER_TARGET : D3D12_RESOURCE_STATE_COPY_DEST);
+			const bool hasStencil = DxgiFormat == DXGI_FORMAT_D24_UNORM_S8_UINT || DxgiFormat == DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+			States.reset(state, MipLevelCount,
+				(desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? 1 : NumberOfArraySlices, hasStencil ? 2 : 1);
 
 			HRESULT hr = Tiled ?
-				device->CreateReservedResource(&desc, CurrentState, pClearValue, IID_PPV_ARGS(&Resource)) :
+				device->CreateReservedResource(&desc, state, pClearValue, IID_PPV_ARGS(&Resource)) :
 				device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc,
-					CurrentState, pClearValue, IID_PPV_ARGS(&Resource));
+					state, pClearValue, IID_PPV_ARGS(&Resource));
 			if (FAILED(hr))
 			{
 				os::Printer::log(Tiled ? "CD3D12Texture: CreateReservedResource failed" :
@@ -576,7 +580,7 @@ namespace irr
 				}
 				else if (!createShaderResourceView())
 					return false;
-				// Initial state already RENDER_TARGET, consistent with CurrentState above.
+				// Initial state already RENDER_TARGET, consistent with States above.
 			}
 			else
 			{
@@ -973,7 +977,7 @@ namespace irr
 			srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
 			srcLoc.PlacedFootprint = footprint;
 
-			// CurrentState is already COPY_DEST from creation, so no barrier is needed
+			// The state is already COPY_DEST from creation, so no barrier is needed
 			// before the copy. Only mip 0/subresource 0 uses this function today.
 			cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
 
@@ -983,25 +987,56 @@ namespace irr
 			pending.keep(std::move(uploadBuffer));
 		}
 
-		void CD3D12Texture::transitionTo(ID3D12GraphicsCommandList* cmdList, D3D12_RESOURCE_STATES newState)
+		void CD3D12Texture::transitionTo(ID3D12GraphicsCommandList* cmdList, D3D12_RESOURCE_STATES newState,
+			const SSubresourceRange& range)
 		{
 			if (!cmdList || !Resource)
 				return;
 			Driver->noteSceneUse(SceneUse, cmdList, newState);
-			D3D12_RESOURCE_STATES before = newState;
-			if (!Driver->changeState(cmdList, this, this, newState, CurrentState, before))
-				return;
 
-			CD3DX12_RESOURCE_BARRIER barrier = CD3DX12_RESOURCE_BARRIER::Transition(
-				Resource.Get(), before, newState);
-			cmdList->ResourceBarrier(1, &barrier);
-			if (profile::on())
-				profile::add(profile::Counters.Barriers, 1);
+			const auto barrier = [&](D3D12_RESOURCE_STATES before, const SSubresourceRange& part)
+			{
+				const SSubresourceRange& whole = States.whole();
+				if (States.isWhole(part))
+				{
+					CD3DX12_RESOURCE_BARRIER all = CD3DX12_RESOURCE_BARRIER::Transition(Resource.Get(), before, newState);
+					cmdList->ResourceBarrier(1, &all);
+				}
+				else for (u32 plane = part.FirstPlane; plane < part.FirstPlane + part.PlaneCount; ++plane)
+					for (u32 slice = part.FirstSlice; slice < part.FirstSlice + part.SliceCount; ++slice)
+						for (u32 mip = part.FirstMip; mip < part.FirstMip + part.MipCount; ++mip)
+						{
+							CD3DX12_RESOURCE_BARRIER one = CD3DX12_RESOURCE_BARRIER::Transition(Resource.Get(), before,
+								newState, mip + (slice + plane * whole.SliceCount) * whole.MipCount);
+							cmdList->ResourceBarrier(1, &one);
+						}
+				if (profile::on())
+					profile::add(profile::Counters.Barriers, 1);
+			};
+
+			if (CD3D12Driver::SRecordedStates* recorded = Driver->findRecordedStates(cmdList))
+			{
+				std::lock_guard<std::mutex> lock(recorded->Mutex);
+				CD3D12Driver::SRecordedStates::STexture fresh;
+				fresh.First.reset(CD3D12Driver::SRecordedStates::Untouched, States.whole().MipCount,
+					States.whole().SliceCount, States.whole().PlaneCount);
+				fresh.Last = fresh.First;
+				CD3D12Driver::SRecordedStates::STexture& own = recorded->Textures.emplace(this, fresh).first->second;
+				own.Last.set(range, newState, [&](D3D12_RESOURCE_STATES before, const SSubresourceRange& part)
+				{
+					if (before == CD3D12Driver::SRecordedStates::Untouched)
+						own.First.set(part, newState);
+					else
+						barrier(before, part);
+				});
+				return;
+			}
+			States.set(range, newState, barrier);
 		}
 
-		void CD3D12Texture::orderAfterScene(D3D12_RESOURCE_STATES newState)
+		void CD3D12Texture::orderAfterScene(D3D12_RESOURCE_STATES newState, const SSubresourceRange& range)
 		{
-			Driver->orderAfterScene(SceneUse, CurrentState != newState,
+			Driver->orderAfterScene(SceneUse, !States.is(newState, range),
 				(newState & (D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_COPY_DEST)) != 0);
 		}
 
@@ -1082,8 +1117,8 @@ namespace irr
 				if (!cmdList)
 					return nullptr;
 
-				D3D12_RESOURCE_STATES stateBeforeCopy = CurrentState;
-				transitionTo(cmdList, D3D12_RESOURCE_STATE_COPY_SOURCE);
+				const D3D12_RESOURCE_STATES stateBeforeCopy = getCurrentState(subresource(subresourceIndex));
+				transitionTo(cmdList, D3D12_RESOURCE_STATE_COPY_SOURCE, subresource(subresourceIndex));
 
 				D3D12_TEXTURE_COPY_LOCATION srcLoc = {};
 				srcLoc.pResource = Resource.Get();
@@ -1095,7 +1130,7 @@ namespace irr
 				dstLoc.PlacedFootprint = footprint;
 				cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
 
-				transitionTo(cmdList, stateBeforeCopy); // restores the original state (e.g. PIXEL_SHADER_RESOURCE)
+				transitionTo(cmdList, stateBeforeCopy, subresource(subresourceIndex)); // restores the original state (e.g. PIXEL_SHADER_RESOURCE)
 				upload.endAndWait();
 
 				void* readMapped = nullptr;
@@ -1173,8 +1208,11 @@ namespace irr
 				ID3D12GraphicsCommandList* cmdList = pending.commandList();
 				if (cmdList)
 				{
-					D3D12_RESOURCE_STATES stateBeforeCopy = CurrentState;
-					transitionTo(cmdList, D3D12_RESOURCE_STATE_COPY_DEST);
+					// An upload that fills a new texture mip by mip leaves all of it readable, written or not.
+					const bool fresh = States.is(D3D12_RESOURCE_STATE_COPY_DEST);
+					const SSubresourceRange written = fresh ? SSubresourceRange() : subresource(LastLockMipLevel);
+					const D3D12_RESOURCE_STATES stateBeforeCopy = getCurrentState(written);
+					transitionTo(cmdList, D3D12_RESOURCE_STATE_COPY_DEST, written);
 
 					D3D12_TEXTURE_COPY_LOCATION dstLoc = {};
 					dstLoc.pResource = Resource.Get();
@@ -1189,7 +1227,7 @@ namespace irr
 					D3D12_RESOURCE_STATES restoreState =
 						(stateBeforeCopy == D3D12_RESOURCE_STATE_COPY_DEST) ?
 						D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE : stateBeforeCopy;
-					transitionTo(cmdList, restoreState);
+					transitionTo(cmdList, restoreState, written);
 					pending.keep(std::move(StagingResource));
 				}
 			}
@@ -1279,12 +1317,9 @@ namespace irr
 			// Mip 0 may have been drawn, and the old mips read, on the open scene's list.
 			orderAfterScene(D3D12_RESOURCE_STATE_COPY_DEST);
 
-			// "Resting" state shared by all subresources before/after this loop. Each
-			// iteration transitions only the destination subresource, reads the source mip
-			// without a barrier (already in that state), then restores the destination.
-			// A resting state no shader can read (a render target's) moves to one first.
-			const D3D12_RESOURCE_STATES restState = (CurrentState & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) ? CurrentState
-				: (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+			// The state the whole texture is in between the blits and after them: what a draw reads it in.
+			const D3D12_RESOURCE_STATES restState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+				D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
 			for (UINT slice = firstSlice; slice < firstSlice + sliceCount; ++slice)
 			{
@@ -1342,11 +1377,8 @@ namespace irr
 					cmdList->SetPipelineState(pso);
 					cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-					// D3D12CalcSubresource(level, slice, 0, MipLevelCount, NumberOfArraySlices).
-					const UINT subresource = level + slice * MipLevelCount;
-					CD3DX12_RESOURCE_BARRIER toRT = CD3DX12_RESOURCE_BARRIER::Transition(
-						Resource.Get(), restState, D3D12_RESOURCE_STATE_RENDER_TARGET, subresource);
-					cmdList->ResourceBarrier(1, &toRT);
+					const SSubresourceRange target(level, 1, slice, 1);
+					transitionTo(cmdList, D3D12_RESOURCE_STATE_RENDER_TARGET, target);
 
 					D3D12_CPU_DESCRIPTOR_HANDLE rtvCpu = rtvHandle;
 					cmdList->OMSetRenderTargets(1, &rtvCpu, FALSE, nullptr);
@@ -1360,9 +1392,7 @@ namespace irr
 					cmdList->SetGraphicsRootDescriptorTable(0, srvTable);
 					cmdList->DrawInstanced(3, 1, 0, 0);
 
-					CD3DX12_RESOURCE_BARRIER toRest = CD3DX12_RESOURCE_BARRIER::Transition(
-						Resource.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, restState, subresource);
-					cmdList->ResourceBarrier(1, &toRest);
+					transitionTo(cmdList, restState, target);
 
 					// OMSetRenderTargets() read the descriptor when it was recorded.
 					Driver->getRTVHeap().free(rtvIndex);
@@ -1464,8 +1494,7 @@ namespace irr
 				return;
 
 			// Keeps each upload buffer alive until the single submission at the end:
-			// all copies are recorded on the same command list so CurrentState (one
-			// scalar for the whole resource) is transitioned only once.
+			// all copies are recorded on the same command list, with one barrier after them.
 			std::vector<ComPtr<ID3D12Resource>> uploadBuffers(images.size());
 
 			// A 3D volume has one subresource per mip (all Z slices combined), so
@@ -1644,7 +1673,7 @@ namespace irr
 				srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
 				srcLoc.PlacedFootprint = footprint;
 
-				// CurrentState is already COPY_DEST from creation, so no barrier is needed
+				// The state is already COPY_DEST from creation, so no barrier is needed
 				// before each copy.
 				cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
 			}
@@ -1716,7 +1745,6 @@ namespace irr
 			for (u32 i = 0; i < surfaces.size(); ++i)
 			{
 				CD3D12Texture* slice = static_cast<CD3D12Texture*>(surfaces[i]);
-				const D3D12_RESOURCE_STATES sliceRestState = slice->getCurrentState();
 				slice->transitionTo(cmdList, D3D12_RESOURCE_STATE_COPY_SOURCE);
 
 				for (UINT mip = 0; mip < MipLevelCount; ++mip)
@@ -1738,7 +1766,7 @@ namespace irr
 					cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
 				}
 
-				slice->transitionTo(cmdList, sliceRestState);
+				slice->transitionTo(cmdList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 			}
 
 			transitionTo(cmdList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);

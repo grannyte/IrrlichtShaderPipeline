@@ -14,6 +14,7 @@
 #include "irrArray.h"
 #include "CVulkanHelpers.h"
 #include "CTiledResourceHelpers.h"
+#include "CSubresourceStates.h"
 #include <memory>
 #include <vector>
 
@@ -113,7 +114,9 @@ namespace irr
 			VkImageView getStorageView(u32 mip) const;
 			VkSampler getSampler() const { return Sampler; }
 			VkFormat getVkFormat() const { return Format; }
-			VkImageLayout getImageLayout() const { return CurrentLayout; }
+			//! The layout of every mip and layer. In the order of recording: a deferred context finds and
+			//! leaves textures in the sampled layout.
+			const CSubresourceStates<VkImageLayout>& getLayouts() const { return Layouts; }
 			VkImageAspectFlags getAspectMask() const { return Aspect; }
 			u32 getMipLevelCount() const { return MipLevelCount; }
 			u32 getLayerCount() const { return LayerCount; }
@@ -124,11 +127,13 @@ namespace irr
 			//! otherwise, so the caller must check this and drop the object.
 			bool hasDeviceResource() const { return Image != VK_NULL_HANDLE; }
 
-			//! Barrier over every mip and layer, then updates CurrentLayout. No-op if already there.
-			void transitionTo(VkCommandBuffer commandBuffer, VkImageLayout newLayout);
+			//! Barriers that bring the range to a layout. No-op if already there.
+			void transitionTo(VkCommandBuffer commandBuffer, VkImageLayout newLayout,
+				const SSubresourceRange& range = SSubresourceRange());
 
-			//! For a layout change the texture did not record, e.g. a pass' finalLayout.
-			void setImageLayout(VkImageLayout layout) { CurrentLayout = layout; }
+			//! For a layout change recorded elsewhere: calls barrier(old layout, part) for the parts that need one.
+			template <class F>
+			void changeLayout(VkImageLayout layout, F barrier) { Layouts.set(SSubresourceRange(), layout, barrier); }
 
 			//! Rebuilds the sampler from SMaterialLayer settings, no-op if unchanged.
 			bool createSampler(bool bilinear, bool trilinear, u8 anisotropic, E_TEXTURE_CLAMP wrap);
@@ -199,7 +204,7 @@ namespace irr
 			std::vector<VkImageView> StorageViews;
 			VkSampler Sampler = VK_NULL_HANDLE;
 			VkFormat Format = VK_FORMAT_UNDEFINED;
-			VkImageLayout CurrentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+			CSubresourceStates<VkImageLayout> Layouts{ VK_IMAGE_LAYOUT_UNDEFINED };
 			VkImageAspectFlags Aspect = VK_IMAGE_ASPECT_COLOR_BIT;
 			u32 MipLevelCount = 1;
 			u32 LayerCount = 1;

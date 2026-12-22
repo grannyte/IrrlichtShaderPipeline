@@ -3479,7 +3479,7 @@ namespace irr
 					if (PixelUAV[i].Buffer)
 						prepareComputeBuffer(PixelUAV[i].Buffer);
 					CVulkanTexture* texture = static_cast<CVulkanTexture*>(PixelUAV[i].Texture);
-					if (!texture || texture->getImageLayout() == VK_IMAGE_LAYOUT_GENERAL)
+					if (!texture || texture->getLayouts().is(VK_IMAGE_LAYOUT_GENERAL))
 						continue;
 					suspendRendering();
 					texture->transitionTo(frame.CommandBuffer, VK_IMAGE_LAYOUT_GENERAL);
@@ -3504,7 +3504,7 @@ namespace irr
 					WarnedSampledWhileBound = true;
 					continue;
 				}
-				if (texture->getImageLayout() == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+				if (texture->getLayouts().is(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL))
 					continue;
 				suspendRendering();
 				texture->transitionTo(frame.CommandBuffer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -7243,11 +7243,11 @@ namespace irr
 				return false;
 			}
 			CVulkanTexture* const vkTexture = static_cast<CVulkanTexture*>(texture);
-			const VkImageLayout before = vkTexture->getImageLayout();
-			vkTexture->transitionTo(commandBuffer, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+			const SSubresourceRange level(region.MipLevel, 1, region.ArraySlice, 1);
+			vkTexture->transitionTo(commandBuffer, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, level);
 			vk::CmdCopyBufferToImage(commandBuffer, staging.Buffer, vkTexture->getImage(),
 				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<u32>(copies.size()), copies.data());
-			vkTexture->transitionTo(commandBuffer, before);
+			vkTexture->transitionTo(commandBuffer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, level);
 			endOrdered(commandBuffer, &staging);
 			return true;
 		}
@@ -7395,8 +7395,6 @@ namespace irr
 			if (cmd == VK_NULL_HANDLE)
 				return false;
 
-			const VkImageLayout sourcePrevious = s->getImageLayout();
-			const VkImageLayout destPrevious = d->getImageLayout();
 			s->transitionTo(cmd, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 			d->transitionTo(cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 
@@ -7421,12 +7419,9 @@ namespace irr
 			vk::CmdCopyImage(cmd, s->getImage(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
 				d->getImage(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, levels, regions.data());
 
-			// Both go back where they were; nothing may transition back to UNDEFINED, so a texture
-			// that was never written lands in the sampled layout instead.
-			s->transitionTo(cmd, (sourcePrevious == VK_IMAGE_LAYOUT_UNDEFINED) ?
-				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : sourcePrevious);
-			d->transitionTo(cmd, (destPrevious == VK_IMAGE_LAYOUT_UNDEFINED) ?
-				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : destPrevious);
+			// A bound target goes back to its attachment layout with the next draw.
+			s->transitionTo(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+			d->transitionTo(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
 			endOrdered(cmd);
 			return true;

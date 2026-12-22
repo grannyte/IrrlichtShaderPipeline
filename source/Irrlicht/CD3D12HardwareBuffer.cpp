@@ -805,7 +805,7 @@ namespace irr
 				return;
 			Driver->noteSceneUse(SceneUse, cmdList, newState);
 			D3D12_RESOURCE_STATES before = newState;
-			if (!Driver->changeState(cmdList, this, nullptr, newState, CurrentState, before))
+			if (!Driver->changeState(cmdList, this, newState, CurrentState, before))
 				return;
 
 			CD3DX12_RESOURCE_BARRIER barrier = CD3DX12_RESOURCE_BARRIER::Transition(
