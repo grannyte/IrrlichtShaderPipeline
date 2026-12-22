@@ -107,10 +107,21 @@ namespace irr
 			SVulkanAttachment Depth;
 			SVulkanRTTDepthBuffer* PooledDepth = nullptr;	//!< What Depth.View belongs to when it has no Texture.
 			bool ClearStencil = false;	//!< Depth.Clear is the depth alone.
+			bool ReadOnlyDepth = false;
+			bool ReadOnlyStencil = false;	//!< Only when Depth has one.
 			u32 Layers = 1;
 			VkSampleCountFlagBits Samples = VK_SAMPLE_COUNT_1_BIT;
 			core::dimension2d<u32> Size;
 			u32 ColorMask = 0xffffffff;	//!< CNullDriver::packColorMasks()
+
+			VkImageLayout getDepthLayout() const
+			{
+				if (ReadOnlyStencil)
+					return ReadOnlyDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL;
+				const bool stencil = Depth.Format == VK_FORMAT_D24_UNORM_S8_UINT || Depth.Format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+				return !ReadOnlyDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL :
+					stencil ? VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+			}
 		};
 
 		//! The bound SVulkanPass: its layout transitions and its VkRenderingInfo.
@@ -125,7 +136,7 @@ namespace irr
 			const SVulkanPass& getPass() const { return Pass; }
 
 			//! Colour attachments to COLOR_ATTACHMENT_OPTIMAL and depth to
-			//! DEPTH_STENCIL_ATTACHMENT_OPTIMAL, ready for CmdBeginRendering.
+			//! SVulkanPass::getDepthLayout(), ready for CmdBeginRendering.
 			void bind(VkCommandBuffer commandBuffer);
 
 			//! Attachments back to SHADER_READ_ONLY_OPTIMAL so the next pass can sample them; a pooled
@@ -144,8 +155,12 @@ namespace irr
 
 			const core::dimension2d<u32>& getSize() const { return Pass.Size; }
 
-			//! Whether `texture` shows some of an attachment, colour or explicit depth.
+			//! Whether `texture` shows some of an attachment, colour or explicit depth, that draws may write.
 			bool uses(const CVulkanTexture* texture) const;
+
+			//! What a texture that is not in use is sampled in: the layout of the read-only depth for all of
+			//! that texture, so that every view of it agrees.
+			VkImageLayout getSampledLayout(const CVulkanTexture* texture) const;
 
 		private:
 			SVulkanPass Pass;

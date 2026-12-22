@@ -44,6 +44,12 @@ static const char* kPassHalfDepth = VS_FLAT
 	"Texture2D<float> above : register(t0);\n"
 	"float psMain(VSOut i) : SV_Depth { int2 p = int2(i.pos.xy) * 2; return min(min(above.Load(int3(p, 0)), above.Load(int3(p + int2(1, 0), 0))),\n"
 	"	min(above.Load(int3(p + int2(0, 1), 0)), above.Load(int3(p + 1, 0)))); }\n";
+// How far a surface is in front of what it is tested against. The color: 16 * slice + mip.
+#define PASS_SOFT(type, at) VS_FLAT \
+	type "<float> depth : register(t0);\n" \
+	"float4 psMain(VSOut i) : SV_Target { uint v = (uint)(i.col.r * 255.0 + 0.5); return (i.pos.z - depth.Load(" at ")).rrrr; }\n"
+static const char* kPassSoft = PASS_SOFT("Texture2D", "int3((uint2)i.pos.xy >> (v & 15), v & 15)");
+static const char* kPassSoftArray = PASS_SOFT("Texture2DArray", "int4((uint2)i.pos.xy >> (v & 15), v >> 4, v & 15)");
 // One texel of each face: the color says which.
 static const char* kPassShowCube = VS_FLAT
 	"TextureCube tex : register(t0);\n"
@@ -61,7 +67,8 @@ static const char* kPassHalfVolume =
 
 struct SPassMaterials
 {
-	s32 Flat, NoColor, Two, Targets, Show2D, ShowArray, ShowVolume, Layers, VertexLayer, Count, Half, HalfDepth, ShowCube, FillVolume, HalfVolume;
+	s32 Flat, NoColor, Two, Targets, Show2D, ShowArray, ShowVolume, Layers, VertexLayer, Count, Half, HalfDepth, ShowCube, FillVolume, HalfVolume,
+		Soft, SoftArray;
 };
 
 //! A channel of an A8R8G8B8 target: red, green, blue, alpha.
@@ -398,6 +405,162 @@ static void passDepth(SStateTest& t, const SPassMaterials& mat)
 		t.expect(passTexel(color, 1, 0, 0, 2), plane ? 10 : 100, plane ? "pass, depth: the stencil cleared alone" : "pass, depth: cleared alone, the stencil is still there");
 		t.expect(passTexel(color, 1, 0, 0, 12), 150, "pass, depth: beside it");
 	}
+}
+
+static void passReadOnly(SStateTest& t, const SPassMaterials& mat)
+{
+	using namespace video;
+	const core::dimension2d<u32> size(32, 32);
+	static ITexture *depth, *stencil, *array;
+	if (!t.Control)
+	{
+		depth = t.D->addRenderTargetTexture(size, "passReadDepth", ECF_D32, 1, 0, 1, ETT_2D, 2);
+		stencil = t.D->addRenderTargetTexture(size, "passReadStencil", ECF_D24S8);
+		array = t.D->addRenderTargetTexture(size, "passReadArray", ECF_D32, 1, 0, 2, ETT_2D_ARRAY);
+	}
+	check(depth && stencil && array, "pass, read only: textures");
+	if (!depth || !stencil || !array)
+		return;
+	const long back = 10;
+	SMaterial write = flat(mat.NoColor);
+	write.ZBuffer = ECFN_ALWAYS;
+	write.ZWriteEnable = true;
+	SMaterial deep = flat(mat.Flat);
+	deep.ZBuffer = ECFN_GREATER;
+	deep.ZWriteEnable = true;
+	SMaterial test = deep;
+	test.ZWriteEnable = false;
+	SMaterial mark = test;
+	mark.ZBuffer = ECFN_ALWAYS;
+	mark.Stencil.Enable = true;
+	mark.Stencil.Ref = 3;
+	mark.Stencil.Front.PassOp = mark.Stencil.Back.PassOp = ESO_REPLACE;
+	SMaterial marked = test;
+	marked.Stencil.Enable = true;
+	marked.Stencil.Ref = 3;
+	marked.Stencil.Front.Func = marked.Stencil.Back.Func = ECFN_EQUAL;
+	auto soft = [&](s32 type, ITexture* texture)
+	{
+		SMaterial m = test;
+		m.MaterialType = (E_MATERIAL_TYPE)type;
+		m.setTexture(0, texture);
+		return m;
+	};
+	// .2 in the left half, .6 in the right one.
+	auto scene = [&](ITexture* texture, u32 mip = 0, u32 slice = 0, f32 more = 0)
+	{
+		SRenderPassDesc desc;
+		desc.DepthStencil = passTarget(texture, mip, slice);
+		desc.ClearDepth = desc.ClearStencil = true;
+		t.On->setRenderPass(desc);
+		t.rect(write, 0, -1, 0, .2f + more);
+		t.rect(write, 0, 0, 1, .6f + more);
+	};
+	auto onto = [&](ITexture* texture, bool readDepth, bool readStencil, long clear = -1)
+	{
+		SRenderPassDesc desc = passOf(passTarget(t.Target, 0, 0, clear));
+		desc.DepthStencil.Texture = texture;
+		desc.ReadOnlyDepth = readDepth;
+		desc.ReadOnlyStencil = readStencil;
+		check(t.On->setRenderPass(desc), "pass, read only: bound");
+	};
+
+	for (u32 kind = 0; kind < 2; ++kind)
+	{
+		ITexture* const texture = kind ? stencil : depth;
+		t.frame(0, [&]
+		{
+			scene(texture);
+			onto(texture, true, false, back);
+			t.rect(soft(mat.Soft, texture), 0, -1, 1, .4f);
+			t.rect(deep, 200, -1, 1, .9f); // would write
+			t.On->clearZBuffer();
+			t.rect(soft(mat.Soft, texture), 0, .5f, 1, .8f);
+		});
+		t.expect(t.P.at(5, 5), 51, "pass, read only: the depth it is tested against, sampled");
+		t.expect(t.P.at(18, 5), back, "pass, read only: hidden");
+		t.expect(t.P.at(29, 5), 51, "pass, read only: and once more, after what was left out");
+	}
+
+	// Written, read, written again.
+	t.frame(0, [&]
+	{
+		scene(depth);
+		onto(depth, true, false, back);
+		t.rect(soft(mat.Soft, depth), 0, -1, 0, .3f);
+		onto(depth, false, false);
+		t.rect(deep, 100, 0, 1, .7f);
+		t.rect(soft(mat.Soft, depth), 0, -1, -.5f, .4f); // written meanwhile, so it reads zero
+		onto(depth, true, true);
+		t.rect(soft(mat.Soft, depth), 0, .5f, 1, .9f);
+	});
+	t.expect(t.P.at(12, 5), 26, "pass, read only: before it is written again");
+	t.expect(t.P.at(2, 5), 102, "pass, read only: zero while it is written");
+	t.expect(t.P.at(18, 5), 100, "pass, read only: written again");
+	t.expect(t.P.at(29, 5), 51, "pass, read only: and read again");
+
+	// ---- the stencil plane, marked while the depth is read and the other way round
+	t.frame(0, [&]
+	{
+		scene(stencil);
+		onto(stencil, true, false, back);
+		SMaterial both = soft(mat.Soft, stencil);
+		both.Stencil = mark.Stencil;
+		t.rect(both, 0, -1, -.5f, .4f);
+		onto(stencil, true, true);
+		t.rect(marked, 100, -1, 0, .3f);
+		both.Stencil = marked.Stencil;
+		t.rect(both, 0, -1, -.75f, .4f);
+		t.rect(mark, 200, 0, 1, .9f); // would write
+	});
+	t.expect(t.P.at(1, 5), 51, "pass, read only: depth and stencil, both read");
+	t.expect(t.P.at(6, 5), 100, "pass, read only: the stencil written while the depth is sampled");
+	t.expect(t.P.at(12, 5), back, "pass, read only: beside it");
+	t.expect(t.P.at(20, 5), back, "pass, read only: a draw that writes the stencil is left out");
+	t.frame(0, [&]
+	{
+		scene(stencil);
+		onto(stencil, false, true, back);
+		t.rect(mark, 200, -1, 0, .9f); // would write
+		t.rect(deep, 100, -1, 0, .4f);
+		t.On->clearZBuffer(); // the depth alone
+		t.rect(deep, 120, 0, 1, .1f);
+		t.rect(soft(mat.Soft, stencil), 0, .5f, 1, .5f);
+	});
+	t.expect(t.P.at(5, 5), 100, "pass, read only: the stencil alone, the depth is written");
+	t.expect(t.P.at(18, 5), 120, "pass, read only: the stencil alone, the depth is cleared");
+	t.expect(t.P.at(29, 5), 128, "pass, read only: the stencil alone, the depth reads zero");
+
+	// ---- other mips and slices of the texture, through one view with the one that is tested
+	t.frame(0, [&]
+	{
+		scene(depth, 1, 0, .1f);
+		scene(depth);
+		onto(depth, true, false, back);
+		t.rect(soft(mat.Soft, depth), 0, -1, -.5f, .4f);
+		t.rect(soft(mat.Soft, depth), 1, -.5f, 0, .4f);
+		scene(array, 0, 1, .1f);
+		scene(array);
+		onto(array, true, false);
+		t.rect(soft(mat.SoftArray, array), 0, 0, .5f, .8f);
+		t.rect(soft(mat.SoftArray, array), 16, .5f, 1, .8f);
+	});
+	t.expect(t.P.at(2, 5), 51, "pass, read only: the mip that is tested");
+	t.expect(t.P.at(12, 5), 26, "pass, read only: the mip below");
+	t.expect(t.P.at(18, 5), 51, "pass, read only: the slice that is tested");
+	t.expect(t.P.at(29, 5), 26, "pass, read only: the slice behind");
+
+	// Sampled as ever afterwards.
+	t.frame(0, [&]
+	{
+		SMaterial show = flat(mat.Show2D);
+		show.setTexture(0, stencil);
+		t.rect(show, 0, -1, 0);
+		show.setTexture(0, depth);
+		t.rect(show, 0, 0, 1);
+	});
+	t.expect(t.P.at(5, 5), 0, "pass, read only: sampled afterwards, cleared");
+	t.expect(t.P.at(20, 5), 153, "pass, read only: sampled afterwards");
 }
 
 static void passLayered(SStateTest& t, const SPassMaterials& mat)
@@ -862,6 +1025,8 @@ static void passRefusals(SStateTest& t, const SPassMaterials& mat)
 	with([&](SRenderPassDesc& d) { for (u32 i = 0; i < 8; ++i) d.Color.push_back(passTarget(array, 0, 1)); });
 	with([&](SRenderPassDesc& d) { d.ViewMask = 3; });
 	with([&](SRenderPassDesc& d) { d.ShadingRateImage = small; });
+	with([&](SRenderPassDesc& d) { d.DepthStencil.Texture = depth; d.ClearDepth = d.ReadOnlyDepth = true; });
+	with([&](SRenderPassDesc& d) { d.DepthStencil.Texture = depth; d.ClearStencil = d.ReadOnlyStencil = true; });
 	with([&](SRenderPassDesc& d) { d.Color.clear(); });
 	with([&](SRenderPassDesc& d) { d.Color.clear(); d.Size = size; d.SampleCount = 3; });
 	printf("The refusals below log an error each.\n");
@@ -916,6 +1081,8 @@ static void renderPassChecks(video::E_DRIVER_TYPE type, bool multithreaded)
 	mat.Half = material(kPassHalf);
 	mat.HalfDepth = material(kPassHalfDepth);
 	mat.ShowCube = material(kPassShowCube);
+	mat.Soft = material(kPassSoft);
+	mat.SoftArray = material(kPassSoftArray);
 	mat.FillVolume = gpu->addComputeShader(kPassFillVolume, "main", video::ECST_CS_5_0, 0);
 	mat.HalfVolume = gpu->addComputeShader(kPassHalfVolume, "main", video::ECST_CS_5_0, 0);
 	mat.Layers = d->queryFeature(video::EVDF_LAYERED_RENDERING) ? material(kPassLayers, true) : -1;
@@ -931,6 +1098,10 @@ static void renderPassChecks(video::E_DRIVER_TYPE type, bool multithreaded)
 	{
 		passParts(test, mat);
 		passDepth(test, mat);
+		if (d->queryFeature(video::EVDF_READ_ONLY_DEPTH))
+			passReadOnly(test, mat);
+		else
+			printf("SKIP: read-only depth, no EVDF_READ_ONLY_DEPTH\n");
 		passLayered(test, mat);
 		passNoTarget(test, mat);
 		passViews(test, mat);

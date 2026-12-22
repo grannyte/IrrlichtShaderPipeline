@@ -219,7 +219,13 @@ namespace irr
 			for (u32 i = 0; i < Pass.ColorCount; ++i)
 				if (texture->overlaps(Pass.Color[i].Texture, Pass.Color[i].Range))
 					return true;
-			return Pass.Depth.Texture && texture->overlaps(Pass.Depth.Texture, Pass.Depth.Range);
+			return Pass.Depth.Texture && !Pass.ReadOnlyDepth && texture->overlaps(Pass.Depth.Texture, Pass.Depth.Range);
+		}
+
+		VkImageLayout CVulkanRenderTarget::getSampledLayout(const CVulkanTexture* texture) const
+		{
+			return Pass.ReadOnlyDepth && texture->getOwner() == Pass.Depth.Texture->getOwner() ?
+				Pass.getDepthLayout() : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 		}
 
 		void CVulkanRenderTarget::bind(VkCommandBuffer commandBuffer)
@@ -238,7 +244,7 @@ namespace irr
 
 			if (Pass.Depth.Texture)
 			{
-				Pass.Depth.Texture->transitionTo(commandBuffer, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, Pass.Depth.Range);
+				Pass.Depth.Texture->transitionTo(commandBuffer, Pass.getDepthLayout(), Pass.Depth.Range);
 			}
 			else if (SVulkanRTTDepthBuffer* pooled = Pass.PooledDepth)
 			{
@@ -301,7 +307,7 @@ namespace irr
 			// An explicit multisampled depth texture carries its samples in its own image, so
 			// its view is the attachment as it is.
 			DepthAttachment.imageView = Pass.Depth.View;
-			DepthAttachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+			DepthAttachment.imageLayout = Pass.getDepthLayout();
 			DepthAttachment.resolveMode = VK_RESOLVE_MODE_NONE;
 			DepthAttachment.loadOp = loadOp(Pass.Depth.Clear);
 			DepthAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -309,6 +315,10 @@ namespace irr
 			// ECFN_GREATER default of SMaterial::ZBuffer.
 			StencilAttachment = DepthAttachment;
 			StencilAttachment.loadOp = loadOp(Pass.ClearStencil);
+			if (Pass.ReadOnlyDepth)
+				DepthAttachment.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+			if (Pass.ReadOnlyStencil)
+				StencilAttachment.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
 
 			RenderingInfo = VkRenderingInfo();
 			RenderingInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;

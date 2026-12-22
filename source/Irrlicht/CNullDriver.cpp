@@ -84,7 +84,8 @@ namespace irr
 		//! constructor
 		CNullDriver::CNullDriver(io::IFileSystem* io, const core::dimension2d<u32>& screenSize)
 			: FileSystem(io), MeshManipulator(0), ScreenSize(screenSize),
-			PrimitivesDrawn(0), MinVertexCountForVBO(500), TextureCreationFlags(0), AllowZWriteOnTransparent(false)
+			PrimitivesDrawn(0), MinVertexCountForVBO(500), TextureCreationFlags(0), AllowZWriteOnTransparent(false),
+			ReadOnlyDepth(false), ReadOnlyStencil(false), WarnedReadOnlyDepth(false)
 		{
 #ifdef _DEBUG
 			setDebugName("CNullDriver");
@@ -3511,6 +3512,16 @@ namespace irr
 			if (problem)
 				os::Printer::log("setRenderPass", problem, ELL_ERROR);
 			return !problem;
+		}
+
+		bool CNullDriver::writesReadOnly(bool depth, bool stencil)
+		{
+			if (!(depth && ReadOnlyDepth) && !(stencil && ReadOnlyStencil))
+				return false;
+			if (!WarnedReadOnlyDepth)
+				os::Printer::log("a draw or clear that writes the depth or stencil which the render pass has read only is left out", ELL_WARNING);
+			WarnedReadOnlyDepth = true;
+			return true;
 		}
 
 		bool CNullDriver::checkTextureView(const ITexture* texture, STextureViewDesc& desc) const

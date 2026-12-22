@@ -80,6 +80,17 @@ namespace irr
 			D3D12_DEPTH_STENCILOP_DESC StencilFront = { D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
 				D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS };
 			D3D12_DEPTH_STENCILOP_DESC StencilBack = StencilFront;
+			bool writesStencil() const
+			{
+				auto writes = [](const D3D12_DEPTH_STENCILOP_DESC& face)
+				{
+					return face.StencilFailOp != D3D12_STENCIL_OP_KEEP || face.StencilDepthFailOp != D3D12_STENCIL_OP_KEEP ||
+						face.StencilPassOp != D3D12_STENCIL_OP_KEEP;
+				};
+				return StencilEnable && StencilWriteMask && (writes(StencilFront) || writes(StencilBack));
+			}
+			bool writesDepth() const { return DepthTestEnable && DepthWriteEnable; }
+
 			UINT8 RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
 
 			//! CNullDriver::getPolygonOffset().

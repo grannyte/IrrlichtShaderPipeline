@@ -764,13 +764,6 @@ namespace irr
 			virtual IVideoDriver* createDeferredContext() _IRR_OVERRIDE_;
 			virtual void executeDeferredContext(IDeferredContext* context) _IRR_OVERRIDE_;
 
-			//! Issues a resource barrier if necessary (no-op if the state doesn't change) on the
-			//! current frame's command list, and updates CurrentState on the texture.
-			//! Will take an explicit command list once deferred contexts can record on multiple lists
-			//! in parallel -- for now only one list exists at a time (the current frame's), so there's
-			//! no ambiguity.
-			void transitionTexture(CD3D12Texture* texture, D3D12_RESOURCE_STATES newState);
-
 			//! Synchronous upload context: for resources created OUTSIDE a beginScene()/endScene() pair
 			//! (texture loading at startup, streaming...), CommandList (owned by the current frame)
 			//! cannot be reused. A dedicated allocator + command list, executed immediately and waited
@@ -1976,10 +1969,12 @@ namespace irr
 			u32 OutputCount = 0;
 			void addOutput(CD3D12Texture* texture, const SSubresourceRange& range, D3D12_RESOURCE_STATES state);
 			void clearOutputs();
-			//! Whether some of what `texture` shows is an output, or a pixel-stage UAV.
+			//! Whether some of what `texture` shows is written by a draw. The depth of a pass that has it read only is not.
 			bool isBoundForOutput(const CD3D12Texture* texture) const;
 			//! Before a draw: outputs back in their write state, whatever a dispatch or copy left them in.
 			void prepareOutputs();
+			//! Of the bound depth buffer, to 0.
+			void clearDepthPlanes(ID3D12GraphicsCommandList* cmd, D3D12_CLEAR_FLAGS planes);
 			//! Sampled once per beginScene(): is a PIX or RenderDoc capturer loaded.
 			bool DebugEventsActive = false;
 
@@ -2353,9 +2348,11 @@ namespace irr
 				u32 SampleCount = 1;
 				u32 ColorMask = 0xffffffff;
 				bool BackBuffer = false;
+				bool ReadOnlyDepth = false;
+				bool ReadOnlyStencil = false;
 			};
 			bool bindPass(const SD3D12Pass& pass);
-			static void attachPart(SD3D12Attachment& attachment, CD3D12Texture* texture, u32 mip, u32 firstSlice, u32 sliceCount);
+			static void attachPart(SD3D12Attachment& attachment, CD3D12Texture* texture, u32 mip, u32 firstSlice, u32 sliceCount, u32 readOnly = 0);
 			void attachDepth(SD3D12Pass& pass, video::ITexture* depthStencil, u32 slices);
 			virtual STextureShape getTextureShape(const ITexture* texture) const _IRR_OVERRIDE_;
 

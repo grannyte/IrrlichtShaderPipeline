@@ -2054,6 +2054,8 @@ namespace irr
 			std::vector<UINT> soStrides;
 			bool hasStreamOutput = gs && renderer && renderer->StreamOutputVertexType &&
 				buildStreamOutputDeclaration(renderer->StreamOutputVertexType, soEntries, soStrides);
+			if (!hasStreamOutput && writesReadOnly(key.writesDepth(), key.writesStencil()))
+				return nullptr;
 
 			// Same resolution as buildPSOKeyFromMaterial() above (kS3DVertexInputLayout
 			// if descriptor is null) -- must stay the same layout as the one already hashed into key,
@@ -3228,8 +3230,7 @@ namespace irr
 				// layout that doesn't allow it -- undetected by the standard debug layer, but
 				// flagged by GPU-Based Validation (GPU_BASED_VALIDATION_INCOMPATIBLE_TEXTURE_LAYOUT)
 				// and a source of DEVICE_REMOVED/DRIVER_INTERNAL_ERROR on some drivers.
-				transitionTexture(textures[i], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
-					D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+				textures[i]->transitionTo(CommandList.Get(), textures[i]->getSampledState(), textures[i]->getSampledRange());
 
 				D3D12_CPU_DESCRIPTOR_HANDLE destCPU = frame.ShaderVisibleSRVHeapStartCPU;
 				destCPU.ptr += static_cast<SIZE_T>(slot + i) * CBVSRVUAVDescriptorSize;
@@ -4121,6 +4122,8 @@ namespace irr
 
 		ID3D12PipelineState* CD3D12Driver::getOrCreateAuxPSO(const SPSOKey& key)
 		{
+			if (writesReadOnly(key.writesDepth(), key.writesStencil()))
+				return nullptr;
 			// Auxiliary PSOs always draw with the built-in solid shaders, hence always against the
 			// DEFAULT root signature -- forced here rather than trusted from the caller, since some
 			// keys reaching this function come from buildPSOKeyFromMaterial() (see the occlusion query
@@ -4498,6 +4501,20 @@ namespace irr
 			return true;
 		}
 
+		void CD3D12Driver::clearDepthPlanes(ID3D12GraphicsCommandList* cmd, D3D12_CLEAR_FLAGS planes)
+		{
+			// A clear wants both planes writable, the one it leaves alone as well.
+			auto each = [&](const std::function<void(const SOutput&)>& f)
+			{
+				for (u32 i = 0; (ReadOnlyDepth || ReadOnlyStencil) && i < OutputCount; ++i)
+					if (Outputs[i].State != D3D12_RESOURCE_STATE_RENDER_TARGET)
+						f(Outputs[i]);
+			};
+			each([&](const SOutput& plane) { plane.Texture->transitionTo(cmd, D3D12_RESOURCE_STATE_DEPTH_WRITE, plane.Range); });
+			cmd->ClearDepthStencilView(CurrentDSVHandle, planes, 0.0f, 0, 0, nullptr);
+			each([&](const SOutput& plane) { plane.Texture->transitionTo(cmd, plane.State, plane.Range); });
+		}
+
 		void CD3D12Driver::clearZBuffer()
 		{
 			// Targets the DSV actually bound by the last setRenderTarget() (back buffer or
@@ -4510,17 +4527,23 @@ namespace irr
 				return;
 			if (SceneOpen)
 				prepareOutputs();
+			D3D12_CLEAR_FLAGS planes = {};
+			if (!writesReadOnly(true, false))
+				planes |= D3D12_CLEAR_FLAG_DEPTH;
+			if (!writesReadOnly(false, true))
+				planes |= D3D12_CLEAR_FLAG_STENCIL;
+			if (!planes)
+				return;
 			StateRecorder recorder(this);
 			if (ID3D12GraphicsCommandList* cmd = recorder.commandList())
-				cmd->ClearDepthStencilView(CurrentDSVHandle,
-					D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0.0f, 0, 0, nullptr);
+				clearDepthPlanes(cmd, planes);
 		}
 
-		void CD3D12Driver::attachPart(SD3D12Attachment& attachment, CD3D12Texture* texture, u32 mip, u32 firstSlice, u32 sliceCount)
+		void CD3D12Driver::attachPart(SD3D12Attachment& attachment, CD3D12Texture* texture, u32 mip, u32 firstSlice, u32 sliceCount, u32 readOnly)
 		{
 			attachment.Texture = texture;
 			attachment.Range = texture->getTargetRange(mip, firstSlice, sliceCount);
-			attachment.View = texture->getTargetView(mip, firstSlice, sliceCount);
+			attachment.View = texture->getTargetView(mip, firstSlice, sliceCount, readOnly);
 			attachment.Format = texture->getDxgiFormat();
 		}
 
@@ -4575,7 +4598,18 @@ namespace irr
 			CurrentDSVHandle = pass.Depth.View;
 			CurrentDSVFormat = pass.Depth.Format;
 			CurrentSceneHasDepthStencil = pass.Depth.View.ptr != 0;
-			addOutput(pass.Depth.Texture, pass.Depth.Range, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+			ReadOnlyDepth = pass.ReadOnlyDepth;
+			ReadOnlyStencil = pass.ReadOnlyStencil;
+			if (!ReadOnlyDepth && !ReadOnlyStencil)
+				addOutput(pass.Depth.Texture, pass.Depth.Range, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+			else
+			{
+				SSubresourceRange plane = pass.Depth.Range;
+				plane.PlaneCount = 1;
+				addOutput(pass.Depth.Texture, plane, ReadOnlyDepth ? pass.Depth.Texture->getSampledState() : D3D12_RESOURCE_STATE_DEPTH_WRITE);
+				plane.FirstPlane = 1; // nothing when there is no stencil
+				addOutput(pass.Depth.Texture, plane, ReadOnlyStencil ? D3D12_RESOURCE_STATE_DEPTH_READ : D3D12_RESOURCE_STATE_DEPTH_WRITE);
+			}
 			for (u32 i = 0; i < OutputCount; ++i)
 				Outputs[i].Texture->transitionTo(cmd, Outputs[i].State, Outputs[i].Range);
 
@@ -4584,7 +4618,7 @@ namespace irr
 				if (pass.Color[i].Clear && (!pass.BackBuffer || SceneOpen))
 					cmd->ClearRenderTargetView(pass.Color[i].View, pass.Color[i].ClearColor, 0, nullptr);
 			if (CurrentSceneHasDepthStencil && pass.ClearDepth)
-				cmd->ClearDepthStencilView(CurrentDSVHandle, pass.ClearDepth, 0.0f, 0, 0, nullptr);
+				clearDepthPlanes(cmd, pass.ClearDepth);
 
 			if (SceneOpen)
 				cmd->OMSetRenderTargets(CurrentRTVCount, CurrentRTVHandles, FALSE,
@@ -4732,13 +4766,17 @@ namespace irr
 			}
 			if (desc.DepthStencil.Texture)
 			{
-				attachPart(pass.Depth, static_cast<CD3D12Texture*>(desc.DepthStencil.Texture), desc.DepthStencil.MipLevel,
-					desc.DepthStencil.FirstSlice, desc.DepthStencil.SliceCount);
+				CD3D12Texture* const depth = static_cast<CD3D12Texture*>(desc.DepthStencil.Texture);
+				const bool hasStencil = depth->getOwner()->getStates().whole().PlaneCount > 1;
+				pass.ReadOnlyDepth = desc.ReadOnlyDepth;
+				pass.ReadOnlyStencil = desc.ReadOnlyStencil && hasStencil;
+				attachPart(pass.Depth, depth, desc.DepthStencil.MipLevel, desc.DepthStencil.FirstSlice, desc.DepthStencil.SliceCount,
+					(pass.ReadOnlyDepth ? D3D12_DSV_FLAG_READ_ONLY_DEPTH : 0) | (pass.ReadOnlyStencil ? D3D12_DSV_FLAG_READ_ONLY_STENCIL : 0));
 				if (!pass.Depth.View.ptr)
 					return false;
 				if (desc.ClearDepth)
 					pass.ClearDepth |= D3D12_CLEAR_FLAG_DEPTH;
-				if (desc.ClearStencil && pass.Depth.Texture->getOwner()->getStates().whole().PlaneCount > 1)
+				if (desc.ClearStencil && hasStencil)
 					pass.ClearDepth |= D3D12_CLEAR_FLAG_STENCIL;
 			}
 			return bindPass(pass);
@@ -5264,8 +5302,8 @@ namespace irr
 				}
 			}
 
-			if (clearStencilBuffer && HasDepthStencilBuffer)
-				CommandList->ClearDepthStencilView(DSVHandle, D3D12_CLEAR_FLAG_STENCIL, 1.0f, 0, 0, nullptr);
+			if (clearStencilBuffer && CurrentSceneHasDepthStencil && !writesReadOnly(false, true))
+				clearDepthPlanes(CommandList.Get(), D3D12_CLEAR_FLAG_STENCIL);
 		}
 
 		// ============================ Phase 5: occlusion queries ============================
@@ -6680,6 +6718,7 @@ namespace irr
 			// (buildPSOKeyFromMaterial() lit CurrentRTVCount/CurrentRTVFormats).
 			BackBufferBound = true;
 			PassColorMask = 0xffffffff;
+			ReadOnlyDepth = ReadOnlyStencil = false;
 			CurrentRenderTargetSize = WindowSize;
 			CurrentRTVCount = 1;
 			CurrentRTVFormats[0] = getSwapchainViewFormat(SwapchainColorSpace);
@@ -6926,6 +6965,7 @@ namespace irr
 			case EVDF_GRAPHICS_BUFFERS:
 			case EVDF_TYPED_BUFFERS:
 			case EVDF_RENDER_PASS:
+			case EVDF_READ_ONLY_DEPTH:
 			case EVDF_TEXTURE_VIEWS:
 			case EVDF_LAYERED_RENDERING:
 				return true;
@@ -7621,13 +7661,12 @@ namespace irr
 			{
 				if (TimerSegment == SceneSegment && canSplitScene())
 					flushCommandList(false);
-				const D3D12_RESOURCE_STATES sampled = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 				for (CD3D12HardwareBuffer* buffer : srvBuffers)
 					if (buffer)
 						buffer->orderAfterScene(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 				for (CD3D12Texture* texture : srvTextures)
 					if (texture)
-						texture->orderAfterScene(sampled);
+						texture->orderAfterScene(texture->getSampledState(), texture->getSampledRange());
 				for (CD3D12HardwareBuffer* buffer : uavBuffers)
 					if (buffer)
 						buffer->orderAfterScene(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -7691,8 +7730,7 @@ namespace irr
 				else if (srvTextures[s])
 				{
 					srvTextures[s]->resolveIfNeeded(cmdList);
-					srvTextures[s]->transitionTo(cmdList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
-						D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+					srvTextures[s]->transitionTo(cmdList, srvTextures[s]->getSampledState(), srvTextures[s]->getSampledRange());
 					source = srvTextures[s]->getShaderResourceView();
 				}
 				else if (s < renderer->TextureDimensions.size() &&
@@ -8276,7 +8314,8 @@ namespace irr
 		bool CD3D12Driver::isBoundForOutput(const CD3D12Texture* texture) const
 		{
 			for (u32 i = 0; i < OutputCount; ++i)
-				if (texture->overlaps(Outputs[i].Texture, Outputs[i].Range))
+				if (!(Outputs[i].State & D3D12_RESOURCE_STATE_DEPTH_READ) && Outputs[i].Range.FirstPlane == 0 &&
+					texture->overlaps(Outputs[i].Texture, Outputs[i].Range))
 					return true;
 			for (u32 i = CurrentRTVCount; i < MaxPixelUAVSlots; ++i)
 				if (PixelUAV[i].Texture && texture->overlaps(static_cast<CD3D12Texture*>(PixelUAV[i].Texture)))
@@ -8598,12 +8637,6 @@ namespace irr
 			flushPendingComputeLocked();
 			if (wait && recorded)
 				waitUploadFenceLocked(UploadFenceValue);
-		}
-
-		void CD3D12Driver::transitionTexture(CD3D12Texture* texture, D3D12_RESOURCE_STATES newState)
-		{
-			if (texture)
-				texture->transitionTo(CommandList.Get(), newState);
 		}
 
 		// addTexture(name, IImage*) n'est plus surcharge : CNullDriver l'implemente en appelant

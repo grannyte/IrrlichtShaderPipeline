@@ -852,6 +852,13 @@ namespace irr
 			/** Replaces a SliceCount of 0, and gives the size, samples and slices all targets share. */
 			bool checkRenderPass(SRenderPassDesc& desc, core::dimension2d<u32>& size, u32& samples, u32& slices) const;
 
+			//! Whether a draw or clear has to be left out: it writes what the pass has read only. Logged once.
+			bool writesReadOnly(bool depth, bool stencil);
+			//! SRenderPassDesc::ReadOnlyDepth and ReadOnlyStencil of the bound pass, set by the drivers that have them.
+			bool ReadOnlyDepth;
+			bool ReadOnlyStencil;
+			bool WarnedReadOnlyDepth;
+
 			//! Whether createTextureView() can make this, logged when not. Replaces what is left to the defaults.
 			bool checkTextureView(const ITexture* texture, STextureViewDesc& desc) const;
 

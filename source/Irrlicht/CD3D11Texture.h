@@ -86,7 +86,8 @@ namespace irr
 
 			//! A render target view, or a depth stencil view of a depth texture, over one mip and some slices
 			//! (depth slices of a volume). Made on first use and kept; null, logged, when that fails.
-			ID3D11View* getTargetView(u32 mip, u32 firstSlice, u32 sliceCount);
+			//! `readOnly` has the D3D11_DSV_FLAG bits of a depth texture.
+			ID3D11View* getTargetView(u32 mip, u32 firstSlice, u32 sliceCount, u32 readOnly = 0);
 
 			//! return shader resource view
 			ID3D11ShaderResourceView* getShaderResourceView() const;
@@ -114,7 +115,7 @@ namespace irr
 			//! See getTargetView().
 			struct STargetView
 			{
-				u32 Mip, FirstSlice, SliceCount;
+				u32 Mip, FirstSlice, SliceCount, ReadOnly;
 				ID3D11View* View;
 			};
 			std::vector<STargetView> TargetViews;

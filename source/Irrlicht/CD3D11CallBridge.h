@@ -247,6 +247,12 @@ namespace irr
 			//! the debug layer reports as DEVICE_DRAW_VERTEX_SHADER_NOT_SET, a call too late to trace.
 			bool hasVertexShader() const { return shaders[EST_VERTEX_SHADER] != 0; }
 
+			//! True for a material whose primitives go to stream output buffers and nowhere else.
+			bool hasStreamOutputShader() const
+			{
+				return shaders[EST_GEOMETRY_SHADER] != 0 && shaders[EST_GEOMETRY_SHADER]->StreamOutput;
+			}
+
 			//! True if both tessellation stages are bound. D3D11 then requires a patch topology.
 			bool hasTessellationStages() const
 			{

@@ -2820,6 +2820,7 @@ namespace irr
 			case EVDF_SCISSOR:
 			case EVDF_GRAPHICS_BUFFERS:
 			case EVDF_RENDER_PASS:
+			case EVDF_READ_ONLY_DEPTH:
 			case EVDF_TEXTURE_VIEWS:
 			// alphaToCoverageEnable is core pipeline state; multisampled render targets resolve
 			// into their sampled image at the end of the pass (see CVulkanTexture).
@@ -3033,10 +3034,13 @@ namespace irr
 				return;
 
 			VkClearAttachment clear = {};
-			clear.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+			if (!writesReadOnly(true, false))
+				clear.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
 			// Stencil goes with it, as the D3D12 driver's ClearDepthStencilView() clears both.
-			if (currentTargetHasStencil())
+			if (currentTargetHasStencil() && !writesReadOnly(false, true))
 				clear.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+			if (!clear.aspectMask)
+				return;
 			clear.clearValue.depthStencil.depth = 0.0f; // reversed-Z, see beginRendering()
 			clear.clearValue.depthStencil.stencil = 0;
 
@@ -3519,7 +3523,7 @@ namespace irr
 			{
 				CVulkanTexture* texture = getSampledTexture(material.getTexture(i), VK_IMAGE_VIEW_TYPE_2D);
 
-				images[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+				images[i].imageLayout = getSampledLayout(texture);
 				images[i].imageView = texture->getImageView();
 				// The layer's own settings (filter, wrap, bias, min/max, min LOD), as on the D3D drivers.
 				images[i].sampler = getLayerSampler(material, i);
@@ -3548,6 +3552,11 @@ namespace irr
 				if (PixelUAV[i].Texture && texture->overlaps(static_cast<CVulkanTexture*>(PixelUAV[i].Texture)))
 					return true;
 			return false;
+		}
+
+		VkImageLayout CVulkanDriver::getSampledLayout(const CVulkanTexture* texture) const
+		{
+			return RenderTargetActive ? RenderTarget->getSampledLayout(texture) : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 		}
 
 		CVulkanTexture* CVulkanDriver::getSampledTexture(ITexture* texture, VkImageViewType declared)
@@ -3634,10 +3643,11 @@ namespace irr
 					WarnedSampledWhileBound = true;
 					continue;
 				}
-				if (texture->isInLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL))
+				const VkImageLayout layout = getSampledLayout(texture);
+				if (texture->isInLayout(layout))
 					continue;
 				suspendRendering();
-				texture->transitionTo(frame.CommandBuffer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+				texture->transitionTo(frame.CommandBuffer, layout);
 			}
 		}
 
@@ -3866,7 +3876,7 @@ namespace irr
 							VkDescriptorImageInfo info = {};
 							if (!samplerOnly)
 							{
-								info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+								info.imageLayout = getSampledLayout(texture);
 								info.imageView = texture->getImageView();
 							}
 							if (binding.Type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)
@@ -3977,6 +3987,8 @@ namespace irr
 				*input, topology, stencil);
 			if (key.Topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST)
 				key.PatchControlPoints = patchControlPoints;
+			if (!key.RasterizerDiscard && writesReadOnly(key.writesDepth(), key.writesStencil()))
+				return false;
 
 			// A patch list with no HS+DS pair makes pipeline creation invalid.
 			if (key.Topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST &&
@@ -4894,6 +4906,7 @@ namespace irr
 			RenderTarget->unbind(Frames[CurrentFrameIndex].CommandBuffer);
 			RenderTargetActive = false;
 			RenderTarget->reset();
+			ReadOnlyDepth = ReadOnlyStencil = false;
 		}
 
 		bool CVulkanDriver::attachPart(SVulkanAttachment& attachment, ITexture* texture, u32 mip, u32 firstSlice, u32 sliceCount)
@@ -4993,6 +5006,8 @@ namespace irr
 
 			RenderTarget->set(pass);
 			RenderTargetActive = true;
+			ReadOnlyDepth = pass.ReadOnlyDepth;
+			ReadOnlyStencil = pass.ReadOnlyStencil;
 			RenderTarget->bind(Frames[CurrentFrameIndex].CommandBuffer);
 			CurrentRenderTargetSize = pass.Size;
 			// A different target resets the viewport to the full surface, as on every other backend.
@@ -5076,6 +5091,8 @@ namespace irr
 					return false;
 				pass.Depth.Clear = desc.ClearDepth;
 				pass.ClearStencil = desc.ClearStencil;
+				pass.ReadOnlyDepth = desc.ReadOnlyDepth;
+				pass.ReadOnlyStencil = desc.ReadOnlyStencil && depthFormatHasStencil(pass.Depth.Format);
 			}
 			return bindPass(pass);
 		}
@@ -6067,7 +6084,7 @@ namespace irr
 				core::IdentityMatrix, core::IdentityMatrix,
 				CVulkanImmediateGeometry::build2DProjection(CurrentRenderTargetSize), &test);
 
-			if (clearStencilBuffer)
+			if (clearStencilBuffer && !writesReadOnly(false, true))
 			{
 				VkClearAttachment clear = {};
 				clear.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
@@ -6076,7 +6093,7 @@ namespace irr
 				VkClearRect rect = {};
 				rect.rect.extent.width = CurrentRenderTargetSize.Width;
 				rect.rect.extent.height = CurrentRenderTargetSize.Height;
-				rect.layerCount = 1;
+				rect.layerCount = RenderTargetActive ? RenderTarget->getPass().Layers : 1;
 				vk::CmdClearAttachments(Frames[CurrentFrameIndex].CommandBuffer, 1, &clear, 1, &rect);
 			}
 		}

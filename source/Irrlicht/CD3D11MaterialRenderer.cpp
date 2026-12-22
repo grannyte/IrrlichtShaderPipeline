@@ -357,6 +357,7 @@ namespace irr
 					strides.push_back(StreamOutputFormat->getVertexSize(i));
 				//flags |= D3DCOMPILE_ENABLE_BACKWARDS_COMPATIBILITY;
 				hr = Device->CreateGeometryShaderWithStreamOutput(shaderBuffer->GetBufferPointer(), shaderBuffer->GetBufferSize(), &soDecl[0], soDecl.size(), &strides[0], stridecount, D3D11_SO_NO_RASTERIZED_STREAM, 0, (ID3D11GeometryShader**)(&shaders[type]->shader));
+				shaders[type]->StreamOutput = true;
 				break;
 			}
 			}

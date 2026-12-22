@@ -947,6 +947,8 @@ namespace irr
 			`declared` is what the shader expects: a missing or different kind of texture reads zero
 			there unless it is a missing 2D one. MAX_ENUM takes any. */
 			CVulkanTexture* getSampledTexture(ITexture* texture, VkImageViewType declared);
+			//! The layout a draw has to find it in: that of the attachment for a depth the pass has read only.
+			VkImageLayout getSampledLayout(const CVulkanTexture* texture) const;
 			//! Whether `texture` is an attachment of the current pass or a pixel-stage UAV.
 			//! Whether some of what `texture` shows is an attachment, or a pixel-stage UAV.
 			bool isBoundForOutput(const CVulkanTexture* texture) const;

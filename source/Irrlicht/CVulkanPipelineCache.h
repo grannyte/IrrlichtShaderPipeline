@@ -115,6 +115,15 @@ namespace irr
 			VkStencilOp StencilBackPassOp = VK_STENCIL_OP_KEEP;
 			VkCompareOp StencilBackCompareOp = VK_COMPARE_OP_ALWAYS;
 
+			bool writesStencil() const
+			{
+				return StencilTestEnable && StencilWriteMask && (StencilFailOp != VK_STENCIL_OP_KEEP ||
+					StencilDepthFailOp != VK_STENCIL_OP_KEEP || StencilPassOp != VK_STENCIL_OP_KEEP ||
+					StencilBackFailOp != VK_STENCIL_OP_KEEP || StencilBackDepthFailOp != VK_STENCIL_OP_KEEP ||
+					StencilBackPassOp != VK_STENCIL_OP_KEEP);
+			}
+			bool writesDepth() const { return DepthTestEnable && DepthWriteEnable; }
+
 			//! CNullDriver::getPolygonOffset(). Constant and slope zero disables depth bias.
 			f32 DepthBiasConstant = 0.0f;
 			f32 DepthBiasSlope = 0.0f;

@@ -1424,6 +1424,7 @@ namespace irr
 			case EVDF_BLEND_SEPARATE:
 			case EVDF_SCISSOR:
 			case EVDF_RENDER_PASS:
+			case EVDF_READ_ONLY_DEPTH:
 			case EVDF_TEXTURE_VIEWS:
 			case EVDF_LAYERED_RENDERING:
 			// Vertex and pixel targets below 4.0 are compiled as 5.0.
@@ -1698,7 +1699,8 @@ namespace irr
 			// Bind textures and samplers
 			BridgeCalls->setShaderResources(SamplerDesc, CurrentTexture);
 
-			bindRenderStates();
+			if (!bindRenderStates())
+				return;
 
 			// Bind input layout
 			BridgeCalls->setInputLayout(getVertexDescriptor(vType), getRendererFor(Material.MaterialType));
@@ -2307,10 +2309,10 @@ namespace irr
 			applyPixelShaderUAVs();
 		}
 
-		bool CD3D11Driver::attachPart(SD3D11Attachment& attachment, ITexture* texture, u32 mip, u32 firstSlice, u32 sliceCount)
+		bool CD3D11Driver::attachPart(SD3D11Attachment& attachment, ITexture* texture, u32 mip, u32 firstSlice, u32 sliceCount, u32 readOnly)
 		{
 			attachment.Texture = texture;
-			attachment.View = static_cast<CD3D11Texture*>(texture)->getTargetView(mip, firstSlice, sliceCount);
+			attachment.View = static_cast<CD3D11Texture*>(texture)->getTargetView(mip, firstSlice, sliceCount, readOnly);
 			return attachment.View != 0;
 		}
 
@@ -2335,6 +2337,8 @@ namespace irr
 			CurrentRendertargetSize = pass.Size;
 			PassColorMask = pass.ColorMask;
 			PassForcedSamples = pass.ForcedSamples;
+			ReadOnlyDepth = pass.ReadOnlyDepth;
+			ReadOnlyStencil = pass.ReadOnlyStencil;
 
 			for (u32 i = 0; i <= pass.ColorCount; ++i)
 				if (ITexture* output = i < pass.ColorCount ? pass.Color[i].Texture : pass.Depth.Texture)
@@ -2426,8 +2430,11 @@ namespace irr
 			}
 			if (desc.DepthStencil.Texture)
 			{
+				const ECOLOR_FORMAT format = desc.DepthStencil.Texture->getColorFormat();
+				pass.ReadOnlyDepth = desc.ReadOnlyDepth;
+				pass.ReadOnlyStencil = desc.ReadOnlyStencil && (format == ECF_D24S8 || format == ECF_DF32S8);
 				if (!attachPart(pass.Depth, desc.DepthStencil.Texture, desc.DepthStencil.MipLevel, desc.DepthStencil.FirstSlice,
-					desc.DepthStencil.SliceCount))
+					desc.DepthStencil.SliceCount, (pass.ReadOnlyDepth ? D3D11_DSV_READ_ONLY_DEPTH : 0) | (pass.ReadOnlyStencil ? D3D11_DSV_READ_ONLY_STENCIL : 0)))
 					return false;
 				if (desc.ClearDepth)
 					pass.ClearDepth |= D3D11_CLEAR_DEPTH;
@@ -2736,8 +2743,21 @@ namespace irr
 			}
 			return texture;
 		}
-		void CD3D11Driver::bindRenderStates()
+		bool CD3D11Driver::bindRenderStates()
 		{
+			if (ReadOnlyDepth || ReadOnlyStencil)
+			{
+				auto writes = [](const D3D11_DEPTH_STENCILOP_DESC& face)
+				{
+					return face.StencilFailOp != D3D11_STENCIL_OP_KEEP || face.StencilDepthFailOp != D3D11_STENCIL_OP_KEEP ||
+						face.StencilPassOp != D3D11_STENCIL_OP_KEEP;
+				};
+				const D3D11_DEPTH_STENCIL_DESC& depth = DepthStencilDesc;
+				if (!BridgeCalls->hasStreamOutputShader() &&
+					writesReadOnly(depth.DepthEnable && depth.DepthWriteMask != D3D11_DEPTH_WRITE_MASK_ZERO,
+						depth.StencilEnable && depth.StencilWriteMask && (writes(depth.FrontFace) || writes(depth.BackFace))))
+					return false;
+			}
 			BridgeCalls->setDepthStencilState(DepthStencilDesc, Material.Stencil.Ref);
 			if (PassColorMask != 0xffffffff)
 			{
@@ -2754,6 +2774,7 @@ namespace irr
 				BridgeCalls->setBlendState(BlendDesc, Material.BlendConstant);
 			RasterizerDesc.ForcedSampleCount = PassForcedSamples;
 			BridgeCalls->setRasterizerState(RasterizerDesc);
+			return true;
 		}
 
 		bool CD3D11Driver::bindDrawStates(scene::E_PRIMITIVE_TYPE pType)
@@ -2766,7 +2787,8 @@ namespace irr
 			BridgeCalls->setPrimitiveTopology(BridgeCalls->hasTessellationStages()
 				? D3D11_PRIMITIVE_TOPOLOGY(D3D11_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST + (controlPoints ? controlPoints : 3) - 1) : getTopology(pType));
 
-			bindRenderStates();
+			if (!bindRenderStates())
+				return false;
 
 #ifdef _DEBUG
 			// Catches what the debug layer would only report as DEVICE_DRAW_VERTEX_SHADER_NOT_SET a
@@ -3419,7 +3441,7 @@ namespace irr
 			setTransform(ETS_VIEW, view);
 			setTransform(ETS_PROJECTION, projection);
 
-			if (clearStencilBuffer && CurrentDepthView)
+			if (clearStencilBuffer && CurrentDepthView && !writesReadOnly(false, true))
 				Context->ClearDepthStencilView(CurrentDepthView, D3D11_CLEAR_STENCIL, 0.0f, 0);
 		}
 
@@ -4427,8 +4449,9 @@ namespace irr
 
 		void CD3D11Driver::clearZBuffer()
 		{
-			if (CurrentDepthView)
-				Context->ClearDepthStencilView(CurrentDepthView, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 0.0f, 0);
+			const UINT planes = (writesReadOnly(true, false) ? 0 : D3D11_CLEAR_DEPTH) | (writesReadOnly(false, true) ? 0 : D3D11_CLEAR_STENCIL);
+			if (CurrentDepthView && planes)
+				Context->ClearDepthStencilView(CurrentDepthView, planes, 0.0f, 0);
 		}
 
 		IImage* CD3D11Driver::createScreenShot(video::ECOLOR_FORMAT format, video::E_RENDER_TARGET target)

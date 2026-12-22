@@ -210,6 +210,18 @@ namespace irr
 			//! open scene recorded with it when that has to run first (see CD3D12Driver::orderAfterScene()).
 			void orderAfterScene(D3D12_RESOURCE_STATES newState, const SSubresourceRange& range = SSubresourceRange());
 
+			//! The state to be read by shaders in. A shader reads the depth plane only, and the depth test
+			//! may do so at the same time.
+			D3D12_RESOURCE_STATES getSampledState() const
+			{
+				return D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+					(IsDepth ? D3D12_RESOURCE_STATE_DEPTH_READ : D3D12_RESOURCE_STATE_COMMON);
+			}
+			SSubresourceRange getSampledRange() const
+			{
+				return SSubresourceRange(0, SSubresourceRange::Rest, 0, SSubresourceRange::Rest, 0, IsDepth ? 1 : SSubresourceRange::Rest);
+			}
+
 			//! Of one subresource, the first of the range. Not for a view, as the next two.
 			D3D12_RESOURCE_STATES getCurrentState(const SSubresourceRange& range) const { return States.get(range); }
 			//! The state a deferred recording leaves the range in, once it is submitted.
@@ -219,7 +231,8 @@ namespace irr
 			bool hasRenderTargetView() const { return getOwner()->RTVHandle.ptr != 0; }
 			//! RTV over one mip and some slices (depth slices of a volume), or DSV of a depth texture,
 			//! kept as long as the texture. A null handle, logged, when the heap is full.
-			D3D12_CPU_DESCRIPTOR_HANDLE getTargetView(u32 mip, u32 firstSlice, u32 sliceCount);
+			//! `readOnly` has the D3D12_DSV_FLAGS of a depth texture.
+			D3D12_CPU_DESCRIPTOR_HANDLE getTargetView(u32 mip, u32 firstSlice, u32 sliceCount, u32 readOnly = 0);
 			//! What drawing to that part touches.
 			SSubresourceRange getTargetRange(u32 mip, u32 firstSlice, u32 sliceCount) const;
 			//! Slices of an array / faces of a cube; depth for ETT_3D. 1 for a plain 2D texture.
@@ -352,7 +365,7 @@ namespace irr
 			//! See getTargetView(): RTVs, or DSVs of a depth texture.
 			struct STargetView
 			{
-				u32 Mip, FirstSlice, SliceCount;
+				u32 Mip, FirstSlice, SliceCount, ReadOnly;
 				UINT HeapIndex;
 				D3D12_CPU_DESCRIPTOR_HANDLE Handle;
 			};

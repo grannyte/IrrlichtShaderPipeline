@@ -568,16 +568,16 @@ namespace irr
 				Owner->drop();
 		}
 
-		ID3D11View* CD3D11Texture::getTargetView(u32 mip, u32 firstSlice, u32 sliceCount)
+		ID3D11View* CD3D11Texture::getTargetView(u32 mip, u32 firstSlice, u32 sliceCount, u32 readOnly)
 		{
 			if (!Texture || !Device)
 				return 0;
 			std::lock_guard<std::mutex> lock(TargetViewMutex); // deferred contexts ask as well
 			for (const STargetView& view : TargetViews)
-				if (view.Mip == mip && view.FirstSlice == firstSlice && view.SliceCount == sliceCount)
+				if (view.Mip == mip && view.FirstSlice == firstSlice && view.SliceCount == sliceCount && view.ReadOnly == readOnly)
 					return view.View;
 
-			const STargetView part = { mip, firstSlice, sliceCount, 0 };
+			const STargetView part = { mip, firstSlice, sliceCount, readOnly, 0 };
 			mip += FirstMip;
 			firstSlice += FirstSlice;
 			// The array views keep an array dimension for a single slice too: the resource is an array.
@@ -587,6 +587,7 @@ namespace irr
 			if (IsDepthStencil)
 			{
 				D3D11_DEPTH_STENCIL_VIEW_DESC desc = {};
+				desc.Flags = readOnly;
 				desc.Format = ColorFormat == ECF_DF32S8 ? DXGI_FORMAT_D32_FLOAT_S8X24_UINT : ColorFormat == ECF_D32 ? DXGI_FORMAT_D32_FLOAT :
 					ColorFormat == ECF_D24S8 ? DXGI_FORMAT_D24_UNORM_S8_UINT : DXGI_FORMAT_D16_UNORM;
 				if (array && SampleCount > 1)

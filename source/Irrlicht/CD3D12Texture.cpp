@@ -755,14 +755,14 @@ namespace irr
 			return TextureType == ETT_3D ? SSubresourceRange(mip, 1, 0, 1) : SSubresourceRange(mip, 1, firstSlice, sliceCount);
 		}
 
-		D3D12_CPU_DESCRIPTOR_HANDLE CD3D12Texture::getTargetView(u32 mip, u32 firstSlice, u32 sliceCount)
+		D3D12_CPU_DESCRIPTOR_HANDLE CD3D12Texture::getTargetView(u32 mip, u32 firstSlice, u32 sliceCount, u32 readOnly)
 		{
 			std::lock_guard<std::mutex> lock(TargetViewMutex); // deferred contexts ask as well
 			for (const STargetView& view : TargetViews)
-				if (view.Mip == mip && view.FirstSlice == firstSlice && view.SliceCount == sliceCount)
+				if (view.Mip == mip && view.FirstSlice == firstSlice && view.SliceCount == sliceCount && view.ReadOnly == readOnly)
 					return view.Handle;
 
-			STargetView view = { mip, firstSlice, sliceCount };
+			STargetView view = { mip, firstSlice, sliceCount, readOnly };
 			CD3DX12_CPU_DESCRIPTOR_HANDLE handle;
 			if (!(IsDepth ? Driver->getDSVHeap().allocate(view.HeapIndex, handle) : Driver->getRTVHeap().allocate(view.HeapIndex, handle)))
 			{
@@ -779,6 +779,7 @@ namespace irr
 			{
 				D3D12_DEPTH_STENCIL_VIEW_DESC desc = {};
 				desc.Format = DxgiFormat; // the resource itself is typeless
+				desc.Flags = (D3D12_DSV_FLAGS)readOnly;
 				if (array)
 				{
 					desc.ViewDimension = SampleCount > 1 ? D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY : D3D12_DSV_DIMENSION_TEXTURE2DARRAY;

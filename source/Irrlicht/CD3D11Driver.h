@@ -795,17 +795,20 @@ namespace irr
 				core::dimension2d<u32> Size;	//!< 0 for the back buffer
 				u32 ColorMask = 0xffffffff;
 				UINT ForcedSamples = 0;		//!< see PassForcedSamples
+				bool ReadOnlyDepth = false;
+				bool ReadOnlyStencil = false;
 			};
 			void bindPass(const SD3D11Pass& pass);
 			//! False, logged, when the texture has no such view.
-			static bool attachPart(SD3D11Attachment& attachment, ITexture* texture, u32 mip, u32 firstSlice, u32 sliceCount);
+			static bool attachPart(SD3D11Attachment& attachment, ITexture* texture, u32 mip, u32 firstSlice, u32 sliceCount, u32 readOnly = 0);
 			void attachDepth(SD3D11Pass& pass, ITexture* target, ITexture* depthStencil);
 			virtual STextureShape getTextureShape(const ITexture* texture) const _IRR_OVERRIDE_;
 			//! Before each draw: the depth, blend and rasterizer descriptions, with what the pass adds.
-			void bindRenderStates();
+			//! False when the draw writes a depth or stencil that the pass has read only.
+			bool bindRenderStates();
 
-			//! Textures of the current render targets and depth buffer. Only compared, never used: they may be gone.
-			core::array<ITexture*> OutputTextures;	//!< grabbed
+			//! Textures of the current render targets and depth buffer, grabbed.
+			core::array<ITexture*> OutputTextures;
 			//! To call after each OMSetRenderTargets(): makes the bridge bind these and the previous outputs
 			//! again, and binds the pixel-stage UAVs that call dropped.
 			void noteOutputTextures(const SD3D11Pass& pass);
