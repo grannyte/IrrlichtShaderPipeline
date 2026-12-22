@@ -36,8 +36,17 @@ namespace irr
 				core::rect<s32>* sourceRect = 0) _IRR_OVERRIDE_;
 			virtual bool endScene() _IRR_OVERRIDE_;
 
-			//! Nothing to resize; logged and ignored rather than touching the owner's swapchain.
+			//! Resizes the context's own target, from the next beginRecording() on; an open recording
+			//! finishes at the old size. getRenderTarget() returns another texture after that. Call it
+			//! from the thread the immediate driver runs on, as every creation of a texture.
 			virtual void OnResize(const core::dimension2d<u32>& size) _IRR_OVERRIDE_;
+
+			//! The swapchain is the owner's: its state can be read here but not changed.
+			virtual bool setSwapchainColorSpace(E_SWAPCHAIN_COLOR_SPACE) _IRR_OVERRIDE_ { return false; }
+			virtual E_SWAPCHAIN_COLOR_SPACE getSwapchainColorSpace() const _IRR_OVERRIDE_ { return ImmediateDriver->getSwapchainColorSpace(); }
+			virtual bool getDisplayColorInfo(SDisplayColorInfo& out) const _IRR_OVERRIDE_ { return ImmediateDriver->getDisplayColorInfo(out); }
+			virtual bool setVsync(bool) _IRR_OVERRIDE_ { return false; }
+			virtual bool getVsync() const _IRR_OVERRIDE_ { return ImmediateDriver->getVsync(); }
 
 			//! A null texture (ERT_FRAME_BUFFER) means this context's own target, not the owner's
 			//! swapchain; any other texture binds as on the immediate driver.
@@ -91,17 +100,21 @@ namespace irr
 			{
 				return ImmediateDriver->addRenderTargetTexture(size, name, format, sampleCount, sampleQuality, arraySlices, type);
 			}
-			//! Through IVideoDriver: CVulkanDriver does not override this overload, so its own scope hides it.
 			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
 				const io::path& name, const ECOLOR_FORMAT format,
 				u32 sampleCount, u32 sampleQuality, u32 arraySlices, E_TEXTURE_TYPE type, u32 mipLevels) _IRR_OVERRIDE_
 			{
-				return static_cast<IVideoDriver*>(ImmediateDriver)->addRenderTargetTexture(size, name, format, sampleCount, sampleQuality, arraySlices, type, mipLevels);
+				return ImmediateDriver->addRenderTargetTexture(size, name, format, sampleCount, sampleQuality, arraySlices, type, mipLevels);
 			}
 			virtual ITexture* addUAVTexture(const core::dimension2d<u32>& size, const io::path& name,
 				const ECOLOR_FORMAT format = ECF_UNKNOWN) _IRR_OVERRIDE_
 			{
 				return ImmediateDriver->addUAVTexture(size, name, format);
+			}
+			virtual ITexture* addUAVTexture3D(const core::vector3d<u32>& size, const io::path& name = "uav3d",
+				const ECOLOR_FORMAT format = ECF_A8R8G8B8, u32 mipLevels = 1) _IRR_OVERRIDE_
+			{
+				return ImmediateDriver->addUAVTexture3D(size, name, format, mipLevels);
 			}
 			virtual void removeTexture(ITexture* texture) _IRR_OVERRIDE_ { ImmediateDriver->removeTexture(texture); }
 			virtual void removeAllTextures() _IRR_OVERRIDE_ { ImmediateDriver->removeAllTextures(); }
@@ -120,17 +133,23 @@ namespace irr
 
 			//! The render target texture every recording draws into. Named
 			//! "CVulkanDeferredContext_Target" in the immediate driver's cache, which owns it; after
-			//! execute() it is in the sampled layout, ready to be drawn by the immediate driver.
+			//! execute() it is in the sampled layout, ready to be drawn by the immediate driver. OnResize() replaces it, so ask again per use.
 			virtual ITexture* getRenderTarget() const _IRR_OVERRIDE_ { return Target; }
 
 		private:
 			CVulkanDriver* ImmediateDriver;
 			ITexture* Target = nullptr;
+			ITexture* NextTarget = nullptr; //!< From OnResize(), taken by the next beginRecording().
+			//! Replaced targets, removed from the owner's cache by the next execute().
+			std::vector<ITexture*> OldTargets;
 			bool Ready = false;
-			//! Whether execute() submitted the slot since its fence was last reset; a fence that was
-			//! never submitted stays in whatever state the last wait left it.
+			//! Whether execute() submitted the slot and nobody has waited for it since.
 			bool Submitted[FrameCount] = {};
 
+			//! Closes the open command buffer without submitting it.
+			void discardRecording();
+			//! Ends the pass and the stream output capture, if any, and hands the target over.
+			void finishPass();
 			//! Binds Target (cleared to opaque black) with a depth buffer from the pool on the
 			//! current frame's command buffer, so the first draw of a recording has somewhere to go.
 			bool prepareRecordingState();

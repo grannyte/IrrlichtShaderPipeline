@@ -65,8 +65,9 @@ namespace irr
 				core::rect<s32>* sourceRect = 0) _IRR_OVERRIDE_;
 			virtual bool endScene() _IRR_OVERRIDE_;
 
-			//! No swapchain to resize on a deferred context -- logs and ignores rather than
-			//! dereferencing a null SwapChain (inherited from CD3D12Driver::OnResize()).
+			//! Resizes the context's own target, from the next beginRecording() on; an open recording
+			//! finishes at the old size. getRenderTarget() returns another texture after that. Call it
+			//! from the thread the immediate driver runs on, as every creation of a texture.
 			virtual void OnResize(const core::dimension2d<u32>& size) _IRR_OVERRIDE_;
 
 			//! A null texture (ERT_FRAME_BUFFER) means this context's own target (see
@@ -132,6 +133,16 @@ namespace irr
 			{
 				return ImmediateDriver->addRenderTargetTexture(size, name, format, sampleCount, sampleQuality, arraySlices, type, mipLevels);
 			}
+			virtual ITexture* addUAVTexture(const core::dimension2d<u32>& size,
+				const io::path& name = "uav", const ECOLOR_FORMAT format = ECF_A32B32G32R32F) _IRR_OVERRIDE_
+			{
+				return ImmediateDriver->addUAVTexture(size, name, format);
+			}
+			virtual ITexture* addUAVTexture3D(const core::vector3d<u32>& size,
+				const io::path& name = "uav3d", const ECOLOR_FORMAT format = ECF_A8R8G8B8, u32 mipLevels = 1) _IRR_OVERRIDE_
+			{
+				return ImmediateDriver->addUAVTexture3D(size, name, format, mipLevels);
+			}
 			virtual void removeTexture(ITexture* texture) _IRR_OVERRIDE_ { ImmediateDriver->removeTexture(texture); }
 			virtual void removeAllTextures() _IRR_OVERRIDE_ { ImmediateDriver->removeAllTextures(); }
 
@@ -142,6 +153,8 @@ namespace irr
 			virtual bool setSwapchainColorSpace(E_SWAPCHAIN_COLOR_SPACE space) _IRR_OVERRIDE_ { return false; }
 			virtual E_SWAPCHAIN_COLOR_SPACE getSwapchainColorSpace() const _IRR_OVERRIDE_ { return ImmediateDriver->getSwapchainColorSpace(); }
 			virtual bool getDisplayColorInfo(SDisplayColorInfo& out) const _IRR_OVERRIDE_ { return ImmediateDriver->getDisplayColorInfo(out); }
+			virtual bool setVsync(bool enabled) _IRR_OVERRIDE_ { return false; }
+			virtual bool getVsync() const _IRR_OVERRIDE_ { return ImmediateDriver->getVsync(); }
 
 			// --- Material renderer registry: delegated to the immediate driver, same reason ---
 			//! Not a copy: a material registered on the immediate driver AFTER this context was
@@ -167,6 +180,9 @@ namespace irr
 		private:
 			CD3D12Driver* ImmediateDriver;
 			ITexture* Target = nullptr;
+			ITexture* NextTarget = nullptr; //!< From OnResize(), taken by the next beginRecording().
+			//! Replaced targets, removed from the owner's cache by the next execute().
+			std::vector<ITexture*> OldTargets;
 
 			//! Resets the ring cursors (constants/vertex/shader-visible SRV) of the current frame
 			//! slot, (re)binds its shader-visible SRV heap on CommandList, and targets this

@@ -1385,6 +1385,9 @@
     <ClInclude Include="CD3D12Driver.h">
       <Filter>Irrlicht\video\Direct3D12</Filter>
     </ClInclude>
+    <ClInclude Include="CLiveDeviceObjects.h">
+      <Filter>Irrlicht\video</Filter>
+    </ClInclude>
     <ClInclude Include="CD3D12Helpers.h">
       <Filter>Irrlicht\video\Direct3D12</Filter>
     </ClInclude>
@@ -1396,6 +1399,21 @@
     </ClInclude>
     <ClInclude Include="DDSTextureLoader12.h">
       <Filter>Irrlicht\video\Direct3D12</Filter>
+    </ClInclude>
+    <ClInclude Include="CD3D12DxilCompiler.h">
+      <Filter>Irrlicht\video\Direct3D12</Filter>
+    </ClInclude>
+    <ClInclude Include="CDxcLibrary.h">
+      <Filter>Irrlicht\video</Filter>
+    </ClInclude>
+    <ClInclude Include="CD3D12PipelineLibrary.h">
+      <Filter>Irrlicht\video\Direct3D12</Filter>
+    </ClInclude>
+    <ClInclude Include="CPipelineCacheFile.h">
+      <Filter>Irrlicht\video</Filter>
+    </ClInclude>
+    <ClInclude Include="C2DPrimitiveList.h">
+      <Filter>Irrlicht\video</Filter>
     </ClInclude>
     <ClInclude Include="CD3D12PSOCache.h">
       <Filter>Irrlicht\video\Direct3D12</Filter>
@@ -2489,6 +2507,15 @@
       <Filter>Irrlicht\video\Direct3D12</Filter>
     </ClCompile>
     <ClCompile Include="DDSTextureLoader12.cpp">
+      <Filter>Irrlicht\video\Direct3D12</Filter>
+    </ClCompile>
+    <ClCompile Include="CD3D12DxilCompiler.cpp">
+      <Filter>Irrlicht\video\Direct3D12</Filter>
+    </ClCompile>
+    <ClCompile Include="CDxcLibrary.cpp">
+      <Filter>Irrlicht\video</Filter>
+    </ClCompile>
+    <ClCompile Include="CD3D12PipelineLibrary.cpp">
       <Filter>Irrlicht\video\Direct3D12</Filter>
     </ClCompile>
     <ClCompile Include="CD3D12PSOCache.cpp">

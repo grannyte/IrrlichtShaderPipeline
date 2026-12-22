@@ -32,6 +32,7 @@
 #include <unordered_map>
 #include <array>
 #include <memory>
+#include <atomic>
 
 namespace irr
 {
@@ -410,6 +411,8 @@ namespace irr
 
 			virtual bool setSwapchainColorSpace(E_SWAPCHAIN_COLOR_SPACE space) _IRR_OVERRIDE_;
 			virtual E_SWAPCHAIN_COLOR_SPACE getSwapchainColorSpace() const _IRR_OVERRIDE_ { return SwapchainColorSpace; }
+			virtual bool setVsync(bool enabled) _IRR_OVERRIDE_ { Params.Vsync = enabled; return true; }
+			virtual bool getVsync() const _IRR_OVERRIDE_ { return Params.Vsync; }
 			virtual bool getDisplayColorInfo(SDisplayColorInfo& out) const _IRR_OVERRIDE_;
 
 			//! Can be called by an IMaterialRenderer to make its work easier.
@@ -644,6 +647,8 @@ namespace irr
 			SMaterial Material, LastMaterial;
 			bool ResetRenderStates; // bool to make all renderstates be reseted if set.
 			bool Transformation3DChanged;
+			//! Target size the 2D projection was made for.
+			core::dimension2d<u32> Projection2DSize;
 
 			ITexture* CurrentTexture[MATERIAL_MAX_TEXTURES];
 			ITexture* NullTexture;						// 1x1 texture replacement for NULL textures in materials
@@ -674,6 +679,8 @@ namespace irr
 			bool ResizePending = false;
 			core::dimension2d<u32> PendingResize;
 			bool ColorSpacePending = false;
+			//! A frame was presented since the buffers were last created or resized.
+			bool HasPresentedFrame = false;
 			E_SWAPCHAIN_COLOR_SPACE PendingColorSpace = ESCS_SRGB_NONLINEAR;
 
 			// D3D 11 Device objects
@@ -711,9 +718,18 @@ namespace irr
 
 			// Back and depth buffers
 			ID3D11RenderTargetView* DefaultBackBuffer;
+			//! SIrrlichtCreationParameters::AntiAlias: a flip-model swapchain has no multisampled buffers, so
+			//! DefaultBackBuffer views this texture and endScene() resolves it into the swapchain. Null without.
+			ID3D11Texture2D* MultisampledBackBuffer = NULL;
+			UINT BackBufferSamples = 1;
 			CD3D11Texture* DefaultDepthBuffer;
 			ID3D11RenderTargetView* CurrentBackBuffer;
 			CD3D11Texture* CurrentDepthBuffer;
+
+			//! Textures of the current render targets and depth buffer. Only compared, never used: they may be gone.
+			core::array<ITexture*> OutputTextures;
+			//! To call after each OMSetRenderTargets(): makes the bridge bind these and the previous outputs again.
+			void noteOutputTextures(ITexture* const* colors, u32 count, ITexture* depth);
 
 			// Buffers for dynamic data
 			ID3D11Buffer* DynVertexBuffer;
@@ -830,6 +846,7 @@ namespace irr
 			// (Context/BridgeCalls swapped) or not.
 			virtual CD3D11CallBridge* getBridgeCalls() override { return BridgeCalls; }
 			virtual ID3D11DeviceContext* getContext() override { return Context; }
+			virtual const SMaterial& getDrawnMaterial() const override { return Material; }
 
 		protected:
 			// Every draw-time material renderer lookup goes through this
@@ -841,6 +858,13 @@ namespace irr
 			// compilation and the refcounting/double-drop hazard of
 			// copying MaterialRenderers between two owning instances.
 			virtual IMaterialRenderer* getRendererFor(u32 materialType) { return MaterialRenderers[materialType].Renderer; }
+
+			//! The context that last set a material on those shared renderers. Their callbacks remember
+			//! what they were told, so another context tells them again even if its own material did not
+			//! change.
+			virtual std::atomic<const CD3D11Driver*>& materialOwner() { return MaterialOwner; }
+			bool takeMaterialRenderers() { return materialOwner().exchange(this) != this; }
+			std::atomic<const CD3D11Driver*> MaterialOwner{ nullptr };
 
 		public:
 
@@ -906,7 +930,7 @@ namespace irr
 
 			void createMaterialRenderers();
 
-			void renderArray(u32 vertexCount, u32 indexCount, scene::E_PRIMITIVE_TYPE pType, u32 numInstances = 0);
+			void renderArray(u32 vertexCount, u32 indexCount, scene::E_PRIMITIVE_TYPE pType, u32 numInstances = 0, bool streamOutput = false);
 
 			D3D11_TEXTURE_ADDRESS_MODE getTextureWrapMode(const u8 clamp);
 

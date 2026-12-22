@@ -270,6 +270,12 @@ namespace irr
 							os::Printer::log("CD3D11Texture[array]: slice has no texture", core::stringc(i), ELL_WARNING);
 							continue;
 						}
+						if (TextureType == ETT_3D || TextureType == ETT_3D_ARRAY)
+						{
+							// A volume has one subresource per level: the slices are depths of it.
+							Context->CopySubresourceRegion(Texture, 0, 0, 0, i, stex->Texture, 0, NULL);
+							continue;
+						}
 						const u32 mips = core::min_(NumberOfMipLevels, stex->NumberOfMipLevels);
 						for (u32 k = 0; k < mips; ++k)
 							Context->CopySubresourceRegion(Texture, D3D11CalcSubresource(k, i, NumberOfMipLevels), 0, 0, 0,

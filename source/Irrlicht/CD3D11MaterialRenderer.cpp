@@ -485,12 +485,14 @@ namespace irr
 			if (!var)
 				return false;
 
-			core::matrix4* m = NULL;
-			// if it is a matrix transpose it
-			if (var->classType == D3D_SVC_MATRIX_COLUMNS)
+			// if it is a matrix transpose it, in a copy: the caller may hand the same one over again.
+			// The floats are a core::matrix4 even when fewer than 16 are asked for (float4x3).
+			core::matrix4 transposed;
+			const bool isMatrix = var->classType == D3D_SVC_MATRIX_COLUMNS;
+			if (isMatrix)
 			{
-				m = (core::matrix4*)floats;
-				*m = m->getTransposed();
+				memcpy(transposed.pointer(), floats, 16 * sizeof(f32));
+				transposed = transposed.getTransposed();
 			}
 			SShaderBuffer* buff = getBuffer(type, var->buffer);
 			if (buff == NULL)
@@ -504,10 +506,9 @@ namespace irr
 				return false;
 			}
 
-			if (m)
-				memcpy(byteData, m, count * sizeof(f32));
-			else
-				memcpy(byteData, floats, count * sizeof(f32));
+			memcpy(byteData, floats, count * sizeof(f32));
+			if (isMatrix)
+				memcpy(byteData, transposed.pointer(), core::min_(count, 16) * sizeof(f32));
 
 			return true;
 		}
@@ -705,21 +706,11 @@ namespace irr
 		void CD3D11MaterialRenderer::OnSetMaterial(const video::SMaterial& material, const video::SMaterial& lastMaterial,
 			bool resetAllRenderstates, video::IMaterialRendererServices* services)
 		{
-			if (material.MaterialType != lastMaterial.MaterialType || resetAllRenderstates)
-			{
-				if (BaseRenderer)
-				{
-					//os::Printer::log("Befor Base OnsetMaterial");
-					BaseRenderer->OnSetMaterial(material, material, resetAllRenderstates, services);
-					//os::Printer::log("After Base OnsetMaterial");
-				}
-				else
-				{
-					//os::Printer::log("Befor Base setBasicRenderStates");
-					services->setBasicRenderStates(material, lastMaterial, resetAllRenderstates);
-					//os::Printer::log("After Base setBasicRenderStates");
-				}
-			}
+			// Also when only the settings changed and not the type, as the built-in materials do.
+			if (BaseRenderer)
+				BaseRenderer->OnSetMaterial(material, lastMaterial, resetAllRenderstates, services);
+			else
+				services->setBasicRenderStates(material, lastMaterial, resetAllRenderstates);
 
 			//let callback know used material
 			if (CallBack)
@@ -973,7 +964,8 @@ namespace irr
 					return NULL;
 				}
 
-				sBuffer->cData = malloc(sBuffer->size);
+				// Zero until set, as on the other drivers: a constant nobody sets would read what was there.
+				sBuffer->cData = calloc(1, sBuffer->size);
 			}
 
 			return sBuffer;

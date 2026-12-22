@@ -7,6 +7,7 @@
 #include "os.h"
 #include "CD3D12Helpers.h"
 #include "CDriverProfile.h"
+#include "CD3D12PipelineLibrary.h"
 
 namespace irr
 {
@@ -24,49 +25,86 @@ namespace irr
 				combine(static_cast<size_t>(elements[i].InputSlotClass));
 				combine(static_cast<size_t>(elements[i].SemanticIndex));
 				combine(static_cast<size_t>(elements[i].InstanceDataStepRate));
-				// SemanticName (const char*) intentionally not hashed, see CD3D12PSOCache.h.
+				for (const char* c = elements[i].SemanticName; c && *c; ++c)
+					h = (h ^ static_cast<size_t>(*c)) * 0x01000193;
 			}
 			return h;
 		}
 
-		ID3D12PipelineState* CD3D12PSOCache::getOrCreate(ID3D12Device* device, ID3D12RootSignature* rootSignature,
-			const SPSOKey& key, ID3DBlob* vertexShader, ID3DBlob* pixelShader,
-			const D3D12_INPUT_ELEMENT_DESC* inputElements, UINT inputElementCount,
-			ID3DBlob* geometryShader,
-			const D3D12_SO_DECLARATION_ENTRY* soEntries, UINT soEntryCount,
-			const UINT* soStrides, UINT soStrideCount,
-			bool disableRasterization,
-			ID3DBlob* hullShader, ID3DBlob* domainShader)
+		namespace
 		{
-			size_t hash = key.computeHash();
+			bool sameLayout(const std::vector<D3D12_INPUT_ELEMENT_DESC>& a, const D3D12_INPUT_ELEMENT_DESC* b, UINT count)
+			{
+				if (a.size() != count)
+					return false;
+				for (UINT i = 0; i < count; ++i)
+					if (a[i].Format != b[i].Format || a[i].InputSlot != b[i].InputSlot ||
+						a[i].AlignedByteOffset != b[i].AlignedByteOffset || a[i].InputSlotClass != b[i].InputSlotClass ||
+						a[i].SemanticIndex != b[i].SemanticIndex || a[i].InstanceDataStepRate != b[i].InstanceDataStepRate ||
+						(a[i].SemanticName != b[i].SemanticName && strcmp(a[i].SemanticName, b[i].SemanticName)))
+						return false;
+				return true;
+			}
+		}
+
+		ID3D12PipelineState* CD3D12PSOCache::getOrCreate(CD3D12PipelineLibrary& library, const SPSOKey& key,
+			const SD3D12PipelineInputs& inputs)
+		{
+			const size_t hash = key.computeHash();
 			auto it = Cache.find(hash);
 			if (it != Cache.end())
-				return it->second.Get();
+				for (const SEntry& entry : it->second)
+					if (entry.Key == key && sameLayout(entry.Layout, inputs.InputElements, inputs.InputElementCount))
+						return entry.PSO.Get();
 
-			if (!device || !rootSignature || !vertexShader || !pixelShader)
+			if (!inputs.RootSignature || !inputs.VS || !inputs.PS)
 			{
 				os::Printer::log("CD3D12PSOCache::getOrCreate: null parameter, PSO not created", ELL_ERROR);
 				return nullptr;
 			}
 
-			D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
-			desc.pRootSignature = rootSignature;
-			desc.VS = { vertexShader->GetBufferPointer(), vertexShader->GetBufferSize() };
-			desc.PS = { pixelShader->GetBufferPointer(), pixelShader->GetBufferSize() };
-			desc.InputLayout = { inputElements, inputElementCount };
-			if (geometryShader)
-				desc.GS = { geometryShader->GetBufferPointer(), geometryShader->GetBufferSize() };
-			if (hullShader)
-				desc.HS = { hullShader->GetBufferPointer(), hullShader->GetBufferSize() };
-			if (domainShader)
-				desc.DS = { domainShader->GetBufferPointer(), domainShader->GetBufferSize() };
-			if (soEntryCount > 0)
+			// What the draw waits for, whether the pipeline is compiled, loaded or only looked up.
+			const u64 t0 = profile::on() ? profile::nowNs() : 0;
+			ComPtr<ID3D12PipelineState> pso = library.getGraphics(key, inputs);
+			if (t0)
 			{
-				desc.StreamOutput.pSODeclaration = soEntries;
-				desc.StreamOutput.NumEntries = soEntryCount;
-				desc.StreamOutput.pBufferStrides = soStrides;
-				desc.StreamOutput.NumStrides = soStrideCount;
-				desc.StreamOutput.RasterizedStream = disableRasterization ?
+				const u64 dt = profile::nowNs() - t0;
+				profile::add(profile::Counters.PsoMisses, 1);
+				profile::add(profile::Counters.PsoCreateNs, dt);
+				profile::raiseMax(profile::Counters.PsoCreateMaxNs, dt);
+			}
+			if (!pso)
+				return nullptr;
+
+			SEntry entry;
+			entry.Key = key;
+			entry.Layout.assign(inputs.InputElements, inputs.InputElements + inputs.InputElementCount);
+			entry.PSO = pso;
+			Cache[hash].push_back(std::move(entry));
+			return pso.Get(); // kept alive by the entry
+		}
+
+		void fillD3D12PipelineDesc(D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, const SPSOKey& key,
+			const SD3D12PipelineInputs& inputs)
+		{
+			desc = {};
+			desc.pRootSignature = inputs.RootSignature;
+			desc.VS = { inputs.VS->GetBufferPointer(), inputs.VS->GetBufferSize() };
+			desc.PS = { inputs.PS->GetBufferPointer(), inputs.PS->GetBufferSize() };
+			desc.InputLayout = { inputs.InputElements, inputs.InputElementCount };
+			if (inputs.GS)
+				desc.GS = { inputs.GS->GetBufferPointer(), inputs.GS->GetBufferSize() };
+			if (inputs.HS)
+				desc.HS = { inputs.HS->GetBufferPointer(), inputs.HS->GetBufferSize() };
+			if (inputs.DS)
+				desc.DS = { inputs.DS->GetBufferPointer(), inputs.DS->GetBufferSize() };
+			if (inputs.SOEntryCount > 0)
+			{
+				desc.StreamOutput.pSODeclaration = inputs.SOEntries;
+				desc.StreamOutput.NumEntries = inputs.SOEntryCount;
+				desc.StreamOutput.pBufferStrides = inputs.SOStrides;
+				desc.StreamOutput.NumStrides = inputs.SOStrideCount;
+				desc.StreamOutput.RasterizedStream = inputs.DisableRasterization ?
 					D3D12_SO_NO_RASTERIZED_STREAM : 0;
 			}
 			desc.PrimitiveTopologyType = key.TopologyType;
@@ -214,26 +252,6 @@ namespace irr
 					slot.RenderTargetWriteMask = key.TargetWriteMask[i];
 				}
 			}
-
-			ComPtr<ID3D12PipelineState> pso;
-			const u64 t0 = profile::on() ? profile::nowNs() : 0;
-			HRESULT hr = device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pso));
-			if (t0)
-			{
-				const u64 dt = profile::nowNs() - t0;
-				profile::add(profile::Counters.PsoMisses, 1);
-				profile::add(profile::Counters.PsoCreateNs, dt);
-				profile::raiseMax(profile::Counters.PsoCreateMaxNs, dt);
-			}
-			if (FAILED(hr))
-			{
-				logD3D12Failure("CD3D12PSOCache::getOrCreate: CreateGraphicsPipelineState", hr, device);
-				return nullptr;
-			}
-
-			ID3D12PipelineState* raw = pso.Get();
-			Cache[hash] = std::move(pso);
-			return raw;
 		}
 
 	}

@@ -31,6 +31,7 @@
 #include "IShaderConstantSetCallBack.h"
 #include "EShaderTypes.h"
 #include "CD3D12PSOCache.h" // SPSOKey::EBlendMode
+#include "CD3D12DxilCompiler.h"
 
 namespace irr
 {
@@ -70,20 +71,20 @@ namespace irr
 			s32 Buffer = 0; //!< Index into VSBuffers/PSBuffers, not the HLSL register.
 			UINT Offset = 0;
 			UINT Size = 0;
-			//! True for a float4x4 reflected as D3D_SVC_MATRIX_COLUMNS (HLSL's default column-major
+			//! Set for a float4x4 or float4x3 reflected as D3D_SVC_MATRIX_COLUMNS (HLSL's default column-major
 			//! packing). core::matrix4 is row-major, so these must be transposed on the way in or
 			//! every matrix arrives transposed and the geometry is destroyed.
-			bool TransposeOnSet = false;
+			u8 TransposeFloats = 0; // 16 for a float4x4, 12 for a float4x3
 		};
 
-		//! A reflected cbuffer. BindPoint/Space decide which descriptor table covers it. Scratch is
-		//! the CPU-side mirror, copied into the frame's constant ring on every draw.
+		//! A reflected cbuffer. BindPoint/Space decide which descriptor table covers it. Its values
+		//! are in the driver recording the draw, see CD3D12Driver::getConstants().
 		struct SD3D12UserShaderCBuffer
 		{
 			core::stringc Name;
 			UINT BindPoint = 0;
 			UINT Space = 0;
-			std::vector<u8> Scratch;
+			UINT Size = 0; //!< Bytes.
 		};
 
 		//! The 5 programmable graphics stages, in the order buildMaterialRootSignature() assigns
@@ -177,9 +178,11 @@ namespace irr
 			std::vector<SD3D12UserCBVTable> UserCBVTables;
 
 			//! Per texture register t0..t(MATERIAL_MAX_TEXTURES-1) of space0, the SRV dimension the
-			//! graphics stages declare (D3D12_SRV_DIMENSION_UNKNOWN = not declared, or built-in).
+			//! stages declare (D3D12_SRV_DIMENSION_UNKNOWN = not declared, or built-in).
 			//! Lets an empty slot get a null descriptor of the declared dimension.
 			std::array<D3D12_SRV_DIMENSION, MATERIAL_MAX_TEXTURES> TextureDimensions = {};
+			//! The same for the RWTexture registers u0.. of a compute shader.
+			std::array<D3D12_UAV_DIMENSION, MATERIAL_MAX_TEXTURES> UAVTextureDimensions = {};
 
 			//! The reflected cbuffers of one stage, so callers can walk all 5 in a loop.
 			std::vector<SD3D12UserShaderCBuffer>* getStageBuffers(E_D3D12_USER_CBV_STAGE stage);
@@ -219,20 +222,16 @@ namespace irr
 				E_HULL_SHADER_TYPE hsCompileTarget = EHST_COUNT,
 				const c8* domainShaderProgram = nullptr, const c8* domainShaderEntryPointName = nullptr,
 				E_DOMAIN_SHADER_TYPE dsCompileTarget = EDST_COUNT,
-				io::IFileSystem* fileSystem = nullptr);
+				io::IFileSystem* fileSystem = nullptr, const SD3D12DxilSupport& dxil = SD3D12DxilSupport());
 
 			//! Compute renderer (addComputeShader()): compiles and reflects csProgram alone. Kept
 			//! separate from compileFromHLSL(), which requires a VS+PS a compute material lacks.
 			bool compileComputeFromHLSL(const c8* computeShaderProgram,
 				const c8* computeShaderEntryPointName, E_COMPUTE_SHADER_TYPE csCompileTarget,
-				io::IFileSystem* fileSystem = nullptr);
+				io::IFileSystem* fileSystem = nullptr, const SD3D12DxilSupport& dxil = SD3D12DxilSupport());
 
 			//! Mirrors CD3D11MaterialRenderer::getConstantBufferID().
 			s32 getConstantBufferID(const c8* name, E_SHADER_TYPE stage) const;
-
-			//! Overwrites the whole buffer `id` of `stage`, truncated to its size -- the "raw
-			//! struct" shortcut alongside writing variable by variable.
-			bool setConstantBuffer(s32 id, const void* data, size_t dataSizeBytes, E_SHADER_TYPE stage);
 
 		private:
 			//! Reflects a compiled blob into outBuffers/outVariables. A cbuffer whose register
@@ -242,7 +241,7 @@ namespace irr
 				std::vector<SD3D12UserShaderVariable>& outVariables);
 
 			/**
-			 * @brief Records into TextureDimensions the SRV dimension of every texture register of space0
+			 * @brief Records into TextureDimensions (and UAVTextureDimensions) the dimension of every texture register of space0
 			 * that `code` declares; a register already recorded by an earlier stage keeps its value.
 			 * @param code compiled stage blob, may be null.
 			 */

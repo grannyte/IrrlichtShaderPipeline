@@ -7,6 +7,7 @@
 #ifdef _IRR_COMPILE_WITH_VULKAN_
 
 #include "CVulkanTexture.h"
+#include "CVulkanOcclusionQuery.h"
 #include "os.h"
 
 namespace irr
@@ -38,26 +39,26 @@ namespace irr
 			SwapchainFormat = immediate->SwapchainFormat;
 			HasGeometryShader = immediate->HasGeometryShader;
 			HasPreciseOcclusionQuery = immediate->HasPreciseOcclusionQuery;
-			// Stream output, compute and occlusion stay immediate-only (see the header): the flag
-			// below and the null Compute/Occlusion make queryFeature() say so.
-			TransformFeedbackEnabled = false;
-			Context.HasTransformFeedback = false;
+			TransformFeedbackEnabled = immediate->TransformFeedbackEnabled;
+			// The compute half is shared: what a dispatch needs per recording is in the frame slots
+			// and in this driver's constants. The queries are this context's own.
+			Compute = immediate->Compute;
+			if (immediate->Occlusion && immediate->Occlusion->isValid())
+			{
+				Occlusion = new CVulkanOcclusionQuery(Context);
+				if (Occlusion->create())
+					Occlusion->setPreciseCounts(HasPreciseOcclusionQuery);
+			}
 			NullTexture = immediate->NullTexture;
+			NullViews = immediate->NullViews;
 			MaterialTextureSetLayout = immediate->MaterialTextureSetLayout;
 			EmptySetLayout = immediate->EmptySetLayout;
 			DriverUniformSetLayout = immediate->DriverUniformSetLayout;
 			BuiltInPipelineLayout = immediate->BuiltInPipelineLayout;
-			FrameCounter = immediate->FrameCounter;
 
-			// Own upload pool: a copyTexture()/screenshot issued from here goes through
-			// beginUpload() on this object, and command pools are not shareable across threads.
-			VkCommandPoolCreateInfo poolInfo = {};
-			poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-			poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-			poolInfo.queueFamilyIndex = Context.GraphicsQueueFamily;
-			if (vulkanFailed("CVulkanDeferredContext: upload command pool",
-				vk::CreateCommandPool(Context.Device, &poolInfo, nullptr, &UploadPool)))
-				return;
+			// There is no swapchain image, hence no semaphore for a submission to wait on. One-shot
+			// uploads go through the owner's pool, see beginUpload().
+			FrameImageWaited = true;
 
 			// Two frame slots of our own, so a recording can be prepared while the previous
 			// submission is still executing, same as the owner and as the D3D12 context's ring.
@@ -97,11 +98,12 @@ namespace irr
 			if (SceneOpen && Context.Device)
 			{
 				// A recording that was never executed: close the buffer so the pool reset is legal.
-				endRendering();
-				unbindRenderTarget();
-				vk::EndCommandBuffer(Frames[CurrentFrameIndex].CommandBuffer);
-				SceneOpen = false;
+				discardRecording();
 			}
+			if (NextTarget)
+				ImmediateDriver->removeTexture(NextTarget);
+			for (size_t i = 0; i < OldTargets.size(); ++i)
+				ImmediateDriver->removeTexture(OldTargets[i]);
 		}
 
 		bool CVulkanDeferredContext::beginScene(bool, bool, SColor, const SExposedVideoData&, core::rect<s32>*)
@@ -116,10 +118,40 @@ namespace irr
 			return Ready;
 		}
 
-		void CVulkanDeferredContext::OnResize(const core::dimension2d<u32>&)
+		void CVulkanDeferredContext::OnResize(const core::dimension2d<u32>& size)
 		{
-			os::Printer::log("CVulkanDeferredContext::OnResize: a deferred context has no swapchain, "
-				"ignored", ELL_WARNING);
+			if (!Ready || size.Width == 0 || size.Height == 0 ||
+				size == (NextTarget ? NextTarget : Target)->getSize())
+				return;
+			if (NextTarget)
+				ImmediateDriver->removeTexture(NextTarget);
+			NextTarget = nullptr;
+			if (size == Target->getSize())
+				return;
+			NextTarget = ImmediateDriver->addRenderTargetTexture(size, "CVulkanDeferredContext_Target",
+				ECF_A8R8G8B8);
+			if (!NextTarget)
+				os::Printer::log("CVulkanDeferredContext::OnResize: render target creation failed, "
+					"keeping the current one", ELL_ERROR);
+		}
+
+		void CVulkanDeferredContext::finishPass()
+		{
+			releaseStreamOutputTarget();
+			endPredicatedDraws();
+			endRendering();
+			unbindRenderTarget();
+			endDebugEvents();
+		}
+
+		void CVulkanDeferredContext::discardRecording()
+		{
+			finishPass();
+			vk::EndCommandBuffer(Frames[CurrentFrameIndex].CommandBuffer);
+			SceneOpen = false;
+			// Its queries never reach the GPU: nothing may wait for them.
+			if (Occlusion)
+				Occlusion->cancelPending(RecordSerial);
 		}
 
 		bool CVulkanDeferredContext::setRenderTarget(video::ITexture* texture, bool clearBackBuffer,
@@ -175,33 +207,27 @@ namespace irr
 			{
 				os::Printer::log("CVulkanDeferredContext::beginRecording: the previous recording was "
 					"not executed, discarding it", ELL_WARNING);
-				endRendering();
-				unbindRenderTarget();
-				vk::EndCommandBuffer(Frames[CurrentFrameIndex].CommandBuffer);
-				SceneOpen = false;
+				discardRecording();
+			}
+			if (NextTarget)
+			{
+				// The old one stays in the cache until execute(), which runs on the owner's thread.
+				OldTargets.push_back(Target);
+				Target = NextTarget;
+				NextTarget = nullptr;
+				ScreenSize = Target->getSize();
 			}
 
 			CurrentFrameIndex = (CurrentFrameIndex + 1) % FrameCount;
 			SVulkanFrameContext& frame = Frames[CurrentFrameIndex];
 
 			// Same per-slot reset as CVulkanDriver::beginScene(), minus the swapchain: the fence
-			// proves the GPU is done with everything this slot recorded two executes ago.
-			vk::WaitForFences(Context.Device, 1, &frame.Fence, VK_TRUE, UINT64_MAX);
-			vk::ResetFences(Context.Device, 1, &frame.Fence);
+			// proves the GPU is done with everything this slot recorded two executes ago. A slot whose
+			// recording was discarded has nothing to wait for; execute() resets the fence.
+			if (Submitted[CurrentFrameIndex])
+				vk::WaitForFences(Context.Device, 1, &frame.Fence, VK_TRUE, UINT64_MAX);
 			Submitted[CurrentFrameIndex] = false;
-			vk::ResetCommandPool(Context.Device, frame.CommandPool, 0);
-			for (size_t p = 0; p < frame.DescriptorPools.size(); ++p)
-				vk::ResetDescriptorPool(Context.Device, frame.DescriptorPools[p], 0);
-			frame.CurrentDescriptorPool = 0;
-			frame.UniformRingNext = 0;
-			for (size_t r = 0; r < frame.RetiredUniformBuffers.size(); ++r)
-			{
-				vk::DestroyBuffer(Context.Device, frame.RetiredUniformBuffers[r], nullptr);
-				vk::FreeMemory(Context.Device, frame.RetiredUniformMemory[r], nullptr);
-			}
-			frame.RetiredUniformBuffers.clear();
-			frame.RetiredUniformMemory.clear();
-			frame.Immediate->reset(true);
+			resetFrameContext(frame);
 
 			VkCommandBufferBeginInfo begin = {};
 			begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -212,13 +238,15 @@ namespace irr
 
 			SceneOpen = true;
 			RenderingActive = false;
-			// A deferred frame is a frame of the owner's timeline for the stamps it hands out.
-			FrameCounter = ImmediateDriver->FrameCounter;
 			if (!prepareRecordingState())
 			{
 				vk::EndCommandBuffer(frame.CommandBuffer);
 				SceneOpen = false;
 			}
+			// An idle recording holds back nobody's deferred destruction: it only references its own
+			// target so far. The first draw or copy announces it again (see activateRenderTarget()
+			// and bindDrawState()).
+			closeRecording(this);
 		}
 
 		void CVulkanDeferredContext::execute(IVideoDriver*)
@@ -233,14 +261,22 @@ namespace irr
 			SVulkanFrameContext& frame = Frames[CurrentFrameIndex];
 
 			// Close the pass and hand the target over in the sampled layout: the owner draws it next.
-			endRendering();
-			unbindRenderTarget();
+			finishPass();
 			if (vulkanFailed("CVulkanDeferredContext: vkEndCommandBuffer",
 				vk::EndCommandBuffer(frame.CommandBuffer)))
 			{
 				SceneOpen = false;
+				if (Occlusion)
+					Occlusion->cancelPending(RecordSerial);
+				closeRecording(this);
 				return;
 			}
+
+			// The recording executes here, after everything the immediate driver was told before this
+			// call: what its open frame has so far goes first.
+			ImmediateDriver->submitOpenFrame(VK_NULL_HANDLE);
+			drainRetired(this, frame.Retired);
+			frame.RecordSerial = RecordSerial++;
 
 			VkSubmitInfo submit = {};
 			submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -250,13 +286,21 @@ namespace irr
 			// No semaphores: the owner's frame and this submission are ordered by the queue, and
 			// the target is only ever read by a frame recorded after execute() returned. The lock
 			// is the owner's; the queue is shared with its endScene() and every upload.
+			vk::ResetFences(Context.Device, 1, &frame.Fence);
 			{
 				std::lock_guard<std::mutex> queueLock(ResourceOwner->QueueMutex);
 				if (!vulkanFailed("CVulkanDeferredContext: vkQueueSubmit",
 					vk::QueueSubmit(Context.GraphicsQueue, 1, &submit, frame.Fence)))
 					Submitted[CurrentFrameIndex] = true;
 			}
+			closeRecording(this);
 			SceneOpen = false;
+			if (!Submitted[CurrentFrameIndex] && Occlusion)
+				Occlusion->cancelPending(frame.RecordSerial);
+
+			for (size_t i = 0; i < OldTargets.size(); ++i)
+				ImmediateDriver->removeTexture(OldTargets[i]);
+			OldTargets.clear();
 		}
 
 		void CVulkanDeferredContext::waitForCompletion()

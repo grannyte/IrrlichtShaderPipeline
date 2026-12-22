@@ -336,7 +336,7 @@ namespace irr
 				else
 				{
 					DepthTexture = depthTexture;
-					DepthView = depthTexture->getImageView();
+					DepthView = depthTexture->getAttachmentView();
 					DepthFormat = depthTexture->getVkFormat();
 					DepthAspect = depthTexture->getAspectMask();
 					return;
@@ -431,7 +431,7 @@ namespace irr
 			return ClearValues;
 		}
 
-		const VkRenderingInfo& CVulkanRenderTarget::getRenderingInfo(bool clearColor, bool clearDepth,
+		const VkRenderingInfo& CVulkanRenderTarget::getRenderingInfo(u32 clearColorMask, bool clearDepth,
 			SColor color)
 		{
 			getClearValues(color);
@@ -451,13 +451,13 @@ namespace irr
 				// what is sampled afterwards is already averaged -- the ResolveSubresource D3D12 does
 				// in resolveIfNeeded(), done by the pass itself.
 				if (ColorTextures[i]->getSampleCount() > VK_SAMPLE_COUNT_1_BIT &&
-					ColorTextures[i]->getAttachmentView() != ColorTextures[i]->getImageView())
+					ColorTextures[i]->getAttachmentView() != ColorTextures[i]->getSingleSampleView())
 				{
 					attachment.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
-					attachment.resolveImageView = ColorTextures[i]->getImageView();
+					attachment.resolveImageView = ColorTextures[i]->getSingleSampleView();
 					attachment.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 				}
-				attachment.loadOp = clearColor ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+				attachment.loadOp = (clearColorMask >> i) & 1u ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
 				// Always stored: a target only exists to be read by a later pass.
 				attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 				attachment.clearValue = ClearValues[i];

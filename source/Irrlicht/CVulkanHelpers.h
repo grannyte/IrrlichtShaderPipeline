@@ -21,6 +21,7 @@
 #include "IrrCompileConfig.h"
 #ifdef _IRR_COMPILE_WITH_VULKAN_
 
+#include <vector>
 #include "irrTypes.h"
 
 #define VK_NO_PROTOTYPES
@@ -28,6 +29,7 @@
 #define VK_USE_PLATFORM_WIN32_KHR
 #endif
 #include <vulkan/vulkan.h>
+#include "CLiveDeviceObjects.h"
 
 namespace irr
 {
@@ -75,6 +77,8 @@ namespace irr
 			// debug build, and only when the loader actually offers it.
 			extern PFN_vkCreateDebugUtilsMessengerEXT CreateDebugUtilsMessengerEXT;
 			extern PFN_vkDestroyDebugUtilsMessengerEXT DestroyDebugUtilsMessengerEXT;
+			extern PFN_vkCmdBeginDebugUtilsLabelEXT CmdBeginDebugUtilsLabelEXT; //!< null without the extension
+			extern PFN_vkCmdEndDebugUtilsLabelEXT CmdEndDebugUtilsLabelEXT;
 
 			// --- Device: lifetime ---
 			extern PFN_vkDestroyDevice DestroyDevice;
@@ -125,6 +129,8 @@ namespace irr
 			extern PFN_vkBindImageMemory BindImageMemory;
 			extern PFN_vkCreateImageView CreateImageView;
 			extern PFN_vkDestroyImageView DestroyImageView;
+			extern PFN_vkCreateBufferView CreateBufferView;
+			extern PFN_vkDestroyBufferView DestroyBufferView;
 			extern PFN_vkCreateSampler CreateSampler;
 			extern PFN_vkDestroySampler DestroySampler;
 
@@ -147,6 +153,7 @@ namespace irr
 			extern PFN_vkDestroyPipeline DestroyPipeline;
 			extern PFN_vkCreatePipelineCache CreatePipelineCache;
 			extern PFN_vkDestroyPipelineCache DestroyPipelineCache;
+			extern PFN_vkGetPipelineCacheData GetPipelineCacheData;
 
 			// --- Device: render passes (fallback when dynamic rendering is unavailable) ---
 			extern PFN_vkCreateRenderPass CreateRenderPass;
@@ -215,10 +222,10 @@ namespace irr
 
 		//! Opens the Vulkan loader and resolves the global entry points. Returns false (logged) if
 		//! vulkan-1.dll is absent or too old, which is the signal for createDeviceEx() to fall back
-		//! to another driver rather than fail outright.
+		//! to another driver rather than fail outright. Counted: one unload per call, failed or not.
 		bool loadVulkanLibrary();
 
-		//! Releases the loader handle and clears the table. Safe to call without a prior load.
+		//! The last one releases the loader handle and clears the table. Safe without a prior load.
 		void unloadVulkanLibrary();
 
 		//! Resolves the instance-level entry points. Call once, right after vkCreateInstance.
@@ -227,7 +234,7 @@ namespace irr
 		//! Resolves the device-level entry points, including the dynamic-rendering aliases. Call
 		//! once, right after vkCreateDevice. `hasDynamicRendering` reports whether CmdBeginRendering/
 		//! CmdEndRendering actually resolved, so the caller can pick the render-pass fallback.
-		bool loadDeviceFunctions(VkDevice device, bool& hasDynamicRendering);
+		bool loadDeviceFunctions(VkInstance instance, VkDevice device, bool& hasDynamicRendering);
 
 		//! Human-readable VkResult, for logging.
 		const c8* vulkanResultName(VkResult result);
@@ -254,6 +261,9 @@ namespace irr
 			VkPhysicalDeviceProperties DeviceProperties = {};
 			VkQueue GraphicsQueue = VK_NULL_HANDLE;
 			u32 GraphicsQueueFamily = 0;
+			//! What the implementation compiled so far, shared by every pipeline of the device and kept
+			//! between two runs, see CVulkanDriver::loadPipelineCache(). Null is a valid value.
+			VkPipelineCache PipelineCache = VK_NULL_HANDLE;
 			//! VkQueueFamilyProperties::timestampValidBits for GraphicsQueueFamily; 0 means the
 			//! queue cannot timestamp at all, gating EVDF_GPU_TIMER.
 			u32 GraphicsQueueTimestampValidBits = 0;
@@ -279,14 +289,56 @@ namespace irr
 			bool HasSamplerFilterMinmax = false;	//!< samplerFilterMinmax (1.2 core feature / EXT)
 			bool HasConditionalRendering = false;	//!< VK_EXT_conditional_rendering: predication
 			bool HasPipelineStatistics = false;	//!< pipelineStatisticsQuery feature
+			bool HasFragmentStores = false;		//!< fragmentStoresAndAtomics feature: pixel-stage UAVs
+			bool HasFormatlessStorage = false;	//!< storage images read and written without a format in the shader
+			bool HasScalarBlockLayout = false;	//!< scalarBlockLayout: buffers may be packed as D3D packs them
+			bool HasMirrorClamp = false;		//!< VK_KHR_sampler_mirror_clamp_to_edge: ETC_MIRROR_CLAMP*
+			//! VK_EXT_custom_border_color: samplers that may still use a SMaterialLayer::BorderColor of
+			//! their own, 0 without it.
+			u32 MaxCustomBorderSamplers = 0;
+			bool HasCubeArrays = false;		//!< imageCubeArray
 			bool HasSparseResidency = false;	//!< sparseBinding + sparseResidencyImage2D: tiled textures
 			bool HasSparseResidencyStrict = false;	//!< residencyNonResidentStrict: unmapped tiles read zero
 			bool HasShaderResourceResidency = false;	//!< shaderResourceResidency: sparse feedback in the shader
 		};
 
-		//! One-shot command buffer for resource upload, used by texture and buffer creation the way
-		//! CD3D12Driver::UploadScope is: begin(), record copies, then endAndWait() submits and
-		//! blocks until the GPU is done, so the staging buffer can be freed immediately.
+		//! Handles whose destruction has to wait for the GPU, see IVulkanUploadContext::retire().
+		//! Whatever is set is destroyed, views and samplers first and the memory last.
+		struct SVulkanRetired
+		{
+			VkBuffer Buffer = VK_NULL_HANDLE;
+			VkImage Image = VK_NULL_HANDLE;
+			VkImageView View = VK_NULL_HANDLE;
+			VkBufferView TexelView = VK_NULL_HANDLE;
+			VkSampler Sampler = VK_NULL_HANDLE;
+			VkDeviceMemory Memory = VK_NULL_HANDLE;
+		};
+
+		//! Destroys what `retired` holds; the caller has proved the GPU is done with it.
+		void destroyVulkanRetired(VkDevice device, const SVulkanRetired& retired);
+
+		//! A host-visible copy source, filled once and handed to endUpload()/endOrdered().
+		struct SVulkanStaging
+		{
+			VkBuffer Buffer = VK_NULL_HANDLE;
+			VkDeviceMemory Memory = VK_NULL_HANDLE;
+			VkDeviceSize Size = 0;
+		};
+
+		//! Where a recorded command stands on the GPU timeline, see IVulkanUploadContext::isComplete().
+		struct SVulkanTicket
+		{
+			u64 Upload = 0; //!< Serial of a one-shot submission, 0 if it went into a frame.
+			u64 Record = 0; //!< Serial of the frame recording it went into, 0 if it did not.
+		};
+
+		//! Command recording for the resource classes. Two kinds of scope:
+		//!  - beginUpload() is a one-shot buffer submitted at once, so it executes BEFORE whatever the
+		//!    open frame has recorded. Right for a resource no command references yet.
+		//!  - beginOrdered() records after everything the caller issued so far, which is what the D3D11
+		//!    immediate context guarantees: into the open frame, or a one-shot buffer outside of one.
+		//!    Required for any resource a recorded draw or dispatch may already use.
+		//! Neither waits for the GPU unless the ...AndWait() form ends it.
 		//! Implemented by CVulkanDriver; declared here so the resource classes need not include it.
 		class IVulkanUploadContext
 		{
@@ -294,19 +346,87 @@ namespace irr
 			virtual ~IVulkanUploadContext() {}
 			//! VK_NULL_HANDLE if no command buffer could be obtained (already logged).
 			virtual VkCommandBuffer beginUpload() = 0;
+			//! Submits and returns. `staging` is taken over and freed once the copy has executed.
+			virtual void endUpload(VkCommandBuffer commandBuffer, const SVulkanStaging* staging = nullptr,
+				SVulkanTicket* ticket = nullptr) = 0;
+			//! Submits and blocks until this submission (not the whole queue) has completed.
 			virtual void endUploadAndWait(VkCommandBuffer commandBuffer) = 0;
-			//! Takes ownership of a buffer the GPU may still read; it is freed once the frame it was
-			//! last recorded in has completed, the same list the uniform rings retire into.
-			virtual void retireBuffer(VkBuffer buffer, VkDeviceMemory memory) = 0;
-			//! Submits the open frame's recorded commands and waits, so a CPU readback sees them; recording resumes after.
-			virtual void flushOpenFrame() {}
+
+			//! Outside any rendering instance; VK_NULL_HANDLE on failure (already logged).
+			virtual VkCommandBuffer beginOrdered() = 0;
+			virtual void endOrdered(VkCommandBuffer commandBuffer, const SVulkanStaging* staging = nullptr,
+				SVulkanTicket* ticket = nullptr) = 0;
+			//! For a CPU readback: submits everything recorded so far and waits for it.
+			virtual void endOrderedAndWait(VkCommandBuffer commandBuffer) = 0;
+
+			//! Whether the commands behind `ticket` have executed; `wait` blocks (and submits the open
+			//! frame's commands when they are still in it) until they have.
+			virtual bool isComplete(const SVulkanTicket& ticket, bool wait) = 0;
+
+			//! Takes ownership of handles a recorded or executing command may still use, and destroys
+			//! them once the GPU is past every command recorded so far.
+			virtual void retire(const SVulkanRetired& retired) = 0;
+			void retireBuffer(VkBuffer buffer, VkDeviceMemory memory)
+			{
+				SVulkanRetired retired;
+				retired.Buffer = buffer;
+				retired.Memory = memory;
+				retire(retired);
+			}
+
+			//! Textures and buffers register here, see CLiveDeviceObjects.
+			const std::shared_ptr<CLiveDeviceObjects>& getLiveObjects() const { return LiveObjects; }
+
+		private:
+			std::shared_ptr<CLiveDeviceObjects> LiveObjects = std::make_shared<CLiveDeviceObjects>();
 		};
+
+		//! What a SPIR-V OpTypeImage declares: its operands by the numbers of the SPIR-V specification.
+		struct SVulkanSpirvImage
+		{
+			enum { DimBuffer = 5, SampledStorage = 2, FormatUnknown = 0 };
+			u32 Dim = 1;
+			u32 Arrayed = 0;
+			u32 Multisampled = 0;
+			u32 Sampled = 1;
+			u32 Format = FormatUnknown;
+
+			void read(const u32* instruction) //!< `instruction` has at least 9 words.
+			{
+				Dim = instruction[3];
+				Arrayed = instruction[5];
+				Multisampled = instruction[6];
+				Sampled = instruction[7];
+				Format = instruction[8];
+			}
+			bool isTexelBuffer() const { return Dim == DimBuffer; }
+			//! Sampled or storage image, uniform or storage texel buffer.
+			VkDescriptorType getDescriptorType() const;
+			//! The view a descriptor of this declaration needs; MAX_ENUM for a multisampled one,
+			//! which has no type of its own.
+			VkImageViewType getViewType() const;
+			//! The declared texel format, `fallback` when it names none.
+			VkFormat getFormat(VkFormat fallback) const;
+		};
+
+		//! Whether the module declares a texel buffer without a format: its view could not be chosen.
+		bool hasFormatlessTexelBuffer(const std::vector<u32>& spirv);
+
+		//! A view of the whole buffer for a texel buffer descriptor, clamped to what the device can
+		//! address. Null (logged) when the format cannot be used that way or not one texel fits.
+		VkBufferView createVulkanTexelView(const SVulkanContext& context, VkBuffer buffer,
+			VkDeviceSize bufferSize, VkFormat format, bool storage);
 
 		//! Allocates a VkBuffer plus its backing memory in one step, the pattern every caller here
 		//! needs. Returns false (logged) and leaves both handles untouched on failure.
 		bool createVulkanBuffer(const SVulkanContext& context, VkDeviceSize size,
 			VkBufferUsageFlags usage, VkMemoryPropertyFlags memoryFlags,
 			VkBuffer& outBuffer, VkDeviceMemory& outMemory);
+
+		//! A staging buffer of `size` bytes, mapped at `outMapped` for the caller to fill and then
+		//! vkUnmapMemory(). False (logged) with nothing allocated on failure.
+		bool createVulkanStaging(const SVulkanContext& context, VkDeviceSize size,
+			SVulkanStaging& outStaging, void*& outMapped);
 
 		//! Records an image layout transition covering every mip and array layer, picking
 		//! conservative stage masks from the two layouts.

@@ -114,6 +114,8 @@ namespace irr
 				CommandList = nullptr;
 				return;
 			}
+			ResourceOwner->RecordedStates[RecorderSlot].List = CommandList.Get();
+			++ResourceOwner->RecordedListCount;
 			// An ID3D12GraphicsCommandList is created already open (ready to record) --
 			// unlike ID3D11DeviceContext::CreateDeferredContext(), no initial reset is required
 			// before the first recording.
@@ -150,6 +152,10 @@ namespace irr
 			// heaps) is already handled by ~CD3D12Driver() -- its `if (DirectQueue && Fence)`
 			// guard is true for this context (shared DirectQueue non-null, our own Fence), so the
 			// base destructor waits correctly.
+			if (NextTarget)
+				ImmediateDriver->removeTexture(NextTarget);
+			for (size_t i = 0; i < OldTargets.size(); ++i)
+				ImmediateDriver->removeTexture(OldTargets[i]);
 		}
 
 		bool CD3D12DeferredContext::beginScene(bool, bool, SColor, const SExposedVideoData&, core::rect<s32>*)
@@ -162,10 +168,20 @@ namespace irr
 			return true;
 		}
 
-		void CD3D12DeferredContext::OnResize(const core::dimension2d<u32>&)
+		void CD3D12DeferredContext::OnResize(const core::dimension2d<u32>& size)
 		{
-			os::Printer::log("CD3D12DeferredContext::OnResize: no swapchain on a deferred"
-				" context -- ignored", ELL_WARNING);
+			if (!Target || size.Width == 0 || size.Height == 0 ||
+				size == (NextTarget ? NextTarget : Target)->getSize())
+				return;
+			if (NextTarget)
+				ImmediateDriver->removeTexture(NextTarget);
+			NextTarget = nullptr;
+			if (size == Target->getSize())
+				return;
+			NextTarget = addRenderTargetTexture(size, "CD3D12DeferredContext_Target", ECF_A8R8G8B8);
+			if (!NextTarget)
+				os::Printer::log("CD3D12DeferredContext::OnResize: render target creation failed, keeping"
+					" the current one", ELL_ERROR);
 		}
 
 		void CD3D12DeferredContext::prepareRecordingState()
@@ -244,6 +260,7 @@ namespace irr
 					D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0.0f, 0, 0, nullptr); // reversed-Z: far = 0
 			CommandList->OMSetRenderTargets(1, &rtv, FALSE, dsvPtr);
 			CurrentRTVHandles[0] = rtv;
+			setOutputs({ target });
 
 			D3D12_VIEWPORT viewport = { 0.0f, 0.0f, static_cast<float>(size.Width),
 				static_cast<float>(size.Height), 0.0f, 1.0f };
@@ -304,6 +321,29 @@ namespace irr
 				}
 			}
 
+			if (NextTarget)
+			{
+				// The old one stays in the cache until execute(), which runs on the owner's thread.
+				OldTargets.push_back(Target);
+				Target = NextTarget;
+				NextTarget = nullptr;
+				WindowSize = Target->getSize();
+				// The depth buffer is replaced in place, so nothing in flight may still use it.
+				waitForCompletion();
+				if (!createDepthStencilBuffer(WindowSize.Width, WindowSize.Height))
+					os::Printer::log("CD3D12DeferredContext::beginRecording: createDepthStencilBuffer failed"
+						" (no depth/stencil on this context's target)", ELL_WARNING);
+			}
+
+			if (SceneOpen)
+			{
+				// Never executed: discarded, and its queries with it.
+				CommandList->Close();
+				ResourceOwner->closeRecordedStates(RecorderSlot, false);
+				for (auto& query : OcclusionQueries)
+					if (query.second.PendingFenceValue > FenceValue)
+						query.second.PendingFenceValue = 0;
+			}
 			frame.CommandAllocator->Reset();
 			CommandList->Reset(frame.CommandAllocator.Get(), nullptr);
 			prepareRecordingState();
@@ -325,18 +365,35 @@ namespace irr
 				return;
 			}
 
+			if (SceneOpen && CurrentStreamOutputBuffer)
+				setStreamOutputBuffer(nullptr); // readable for whoever draws it next
 			// Closed either way: nothing may be recorded until beginRecording() reopens it.
 			SceneOpen = false;
 			HRESULT hr = CommandList->Close();
 			if (FAILED(hr))
 			{
 				os::Printer::log("CD3D12DeferredContext::execute: Close failed", ELL_ERROR);
+				ResourceOwner->closeRecordedStates(RecorderSlot, false);
 				return;
 			}
 
-			target->flushPendingCompute();
+			// What the target recorded before this call runs before it, as on D3D11.
+			if (target->canSplitScene())
+			{
+				ResourceOwner->openRecordedStates(RecorderSlot, target->CommandList.Get());
+				target->flushCommandList(false);
+			}
+			else
+			{
+				{
+					PendingComputeScope pending(target);
+					ResourceOwner->openRecordedStates(RecorderSlot, pending.commandList());
+				}
+				target->flushPendingCompute();
+			}
 			ID3D12CommandList* lists[] = { CommandList.Get() };
 			target->DirectQueue->ExecuteCommandLists(1, lists);
+			ResourceOwner->closeRecordedStates(RecorderSlot, true);
 
 			if (Fence)
 			{
@@ -346,6 +403,10 @@ namespace irr
 				// reset. Without this the ring rotates but never actually waits for anything.
 				Frames[CurrentFrameIndex].FenceValue = FenceValue;
 			}
+
+			for (size_t i = 0; i < OldTargets.size(); ++i)
+				ImmediateDriver->removeTexture(OldTargets[i]);
+			OldTargets.clear();
 		}
 
 		void CD3D12DeferredContext::waitForCompletion()

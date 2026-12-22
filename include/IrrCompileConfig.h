@@ -375,6 +375,14 @@ to provide the user with the proper DLL. That's why it's disabled by default. */
 #undef _IRR_COMPILE_WITH_VULKAN_DXC_
 #endif
 
+//! Define _IRR_COMPILE_WITH_D3D12_DXC_ to let the Direct3D 12 driver compile user shaders as shader
+//! model 6 when SIrrlichtCreationParameters::PreferShaderModel6 asks for it. Same header and same
+//! dxcompiler.dll as above, with the dxil.dll that comes with it; without them it stays with FXC.
+#define _IRR_COMPILE_WITH_D3D12_DXC_
+#if defined(NO_IRR_COMPILE_WITH_D3D12_DXC_) || !defined(_IRR_COMPILE_WITH_DIRECT3D_12_)
+#undef _IRR_COMPILE_WITH_D3D12_DXC_
+#endif
+
 //! Define _IRR_USE_NVIDIA_PERFHUD_ to opt-in to using the nVidia PerHUD tool
 /** Enable, by opting-in, to use the nVidia PerfHUD performance analysis driver
 tool <http://developer.nvidia.com/object/nvperfhud_home.html>. */

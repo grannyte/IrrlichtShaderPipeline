@@ -17,6 +17,7 @@
 #include <vector>
 #include <unordered_map>
 #include <algorithm>
+#include <mutex>
 
 namespace irr
 {
@@ -196,8 +197,7 @@ namespace irr
 					DepthBiasSlope == other.DepthBiasSlope;
 			}
 
-			//! Combines all fields into the cache key. Colliding keys would incorrectly share a
-			//! pipeline; there is no collision handling, see CVulkanPipelineCache::getOrCreate().
+			//! Combines all fields; equal keys have equal hashes, the cache compares the keys themselves.
 			size_t computeHash() const
 			{
 				size_t h = VSHash;
@@ -272,7 +272,8 @@ namespace irr
 
 		//! Descriptor set layouts and pipeline layouts, deduplicated so materials declaring the same
 		//! bindings share one object - the counterpart of CD3D12Driver::getOrCreateRootSignature().
-		//! Owns every handle it returns; callers only ever hold copies.
+		//! Owns every handle it returns; callers only ever hold copies. Materials are registered from
+		//! several threads, hence the lock.
 		class CVulkanPipelineLayoutCache
 		{
 		public:
@@ -293,14 +294,24 @@ namespace irr
 
 			~CVulkanPipelineLayoutCache() { clear(); }
 
-			size_t descriptorSetLayoutCount() const { return DescriptorSetLayouts.size(); }
-			size_t pipelineLayoutCount() const { return PipelineLayouts.size(); }
-
 		private:
 			//! Captured on first creation so clear() takes no argument, like CD3D12PSOCache::clear().
 			VkDevice Device = VK_NULL_HANDLE;
-			std::unordered_map<size_t, VkDescriptorSetLayout> DescriptorSetLayouts;
-			std::unordered_map<size_t, VkPipelineLayout> PipelineLayouts;
+			struct SSetLayout
+			{
+				std::vector<VkDescriptorSetLayoutBinding> Bindings;
+				VkDescriptorSetLayout Layout;
+			};
+			struct SPipelineLayout
+			{
+				std::vector<VkDescriptorSetLayout> SetLayouts;
+				VkPushConstantRange PushConstants; //!< All zero without one.
+				VkPipelineLayout Layout;
+			};
+			std::mutex Mutex;
+			//! By hash; more than one entry only when two contents collide.
+			std::unordered_map<size_t, std::vector<SSetLayout>> DescriptorSetLayouts;
+			std::unordered_map<size_t, std::vector<SPipelineLayout>> PipelineLayouts;
 		};
 
 		//! The entry point of each stage a pipeline is built from. HLSL authored for D3D names them
@@ -333,22 +344,25 @@ namespace irr
 				VkShaderModule tessEvalShader = VK_NULL_HANDLE,
 				const SVulkanStageEntryPoints* entryPoints = nullptr);
 
-			//! Destroys every cached pipeline and the driver-side VkPipelineCache; device must be idle.
+			//! Destroys every cached pipeline; device must be idle.
 			void clear();
 
 			~CVulkanPipelineCache() { clear(); }
 
-			size_t size() const { return Cache.size(); }
-
 		private:
-			//! Creates PipelineCache on first use. Failure is not fatal, hence the void return.
-			void ensurePipelineCache(const SVulkanContext& context);
+			//! The key identifies handles and state exactly, and the vertex input only by a hash:
+			//! its content is kept beside it.
+			struct SEntry
+			{
+				SVulkanPipelineKey Key;
+				std::vector<VkVertexInputBindingDescription> Bindings;
+				std::vector<VkVertexInputAttributeDescription> Attributes;
+				VkPipeline Pipeline;
+			};
 
 			VkDevice Device = VK_NULL_HANDLE;
-			//! Lets the driver reuse compilation work across the pipelines below. Not serialized to
-			//! disk - it only pays off within a single run.
-			VkPipelineCache PipelineCache = VK_NULL_HANDLE;
-			std::unordered_map<size_t, VkPipeline> Cache;
+			//! By SVulkanPipelineKey::computeHash(); more than one entry only when two keys collide.
+			std::unordered_map<size_t, std::vector<SEntry>> Cache;
 		};
 
 	} // end namespace video

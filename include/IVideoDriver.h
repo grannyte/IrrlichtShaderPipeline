@@ -1870,6 +1870,11 @@ namespace irr
 			window at any time: call it when a menu opens or the window moved, not every frame.
 			\return false when unknown, out is then left at its defaults. */
 			virtual bool getDisplayColorInfo(SDisplayColorInfo& out) const { return false; }
+
+			//! Changes SIrrlichtCreationParameters::Vsync, from the next presented frame on.
+			/** \return false when the driver can not change it after creation. */
+			virtual bool setVsync(bool enabled) { return false; }
+			virtual bool getVsync() const { return false; }
 		};
 
 	} // end namespace video

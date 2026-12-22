@@ -37,6 +37,12 @@ namespace video
 		return space == ESCS_SRGB_LINEAR ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : getSwapchainBufferFormat(space);
 	}
 
+	//! Format of the multisampled texture that is resolved into them, castable to the view format.
+	inline DXGI_FORMAT getSwapchainResolveSourceFormat(E_SWAPCHAIN_COLOR_SPACE space)
+	{
+		return space == ESCS_SRGB_LINEAR ? DXGI_FORMAT_R8G8B8A8_TYPELESS : getSwapchainBufferFormat(space);
+	}
+
 	//! Tells DXGI how to read the buffers.
 	/** \return false when the runtime or the display refuses the colour space. */
 	inline bool declareSwapchainColorSpace(IDXGISwapChain* swapChain, E_SWAPCHAIN_COLOR_SPACE space)

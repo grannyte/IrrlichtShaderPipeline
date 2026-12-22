@@ -5,6 +5,8 @@
 #ifndef __C_VULKAN_HARDWARE_BUFFER_H_INCLUDED__
 #define __C_VULKAN_HARDWARE_BUFFER_H_INCLUDED__
 
+#include <mutex>
+#include <vector>
 #include "IrrCompileConfig.h"
 #ifdef _IRR_COMPILE_WITH_VULKAN_
 
@@ -22,7 +24,7 @@ namespace irr
 		//! Immutable/static content (and every compute or stream-output buffer) goes to
 		//! DEVICE_LOCAL memory filled through a staging buffer on the upload context; everything
 		//! else to HOST_VISIBLE|HOST_COHERENT memory mapped once for its whole lifetime.
-		class CVulkanHardwareBuffer : public IHardwareBuffer
+		class CVulkanHardwareBuffer : public IHardwareBuffer, private IDeviceObject
 		{
 		public:
 			//! EHBT_VERTEX, or EHBT_STREAM_OUTPUT for a scene::EBT_STREAM source.
@@ -48,13 +50,11 @@ namespace irr
 			void unlock() _IRR_OVERRIDE_;
 
 			//! Readback slots behind IVideoDriver::beginComputeReadback()/tryReadComputeBuffer(). The
-			//! copy is recorded on the upload context, which waits for it, so a queued readback is
-			//! complete on return and tryAsyncReadback() never has to poll -- correct, if not
-			//! overlapped with GPU work the way the D3D11 staging copies are.
+			//! copy is recorded behind everything issued so far and never waited on here.
 			static const u32 ReadbackSlotCount = 4;
 			bool beginAsyncReadback(u32 slot);
 			//! Copies a completed readback into `dst` (at most `bytes`). False while nothing was
-			//! queued in that slot; `wait` is accepted for interface parity and changes nothing.
+			//! queued in that slot, or, without `wait`, while the GPU has not executed the copy.
 			bool tryAsyncReadback(u32 slot, void* dst, u32 bytes, bool wait);
 
 			//! The hidden counter of an append/consume buffer: one uint in a host-visible buffer of its
@@ -62,10 +62,8 @@ namespace irr
 			//! DXC emits a separate one-uint buffer instead, see SVulkanComputeBinding::CounterOf).
 			//! VK_NULL_HANDLE when `create` is false and none exists yet.
 			VkBuffer getCounterBuffer(bool create);
-			//! CPU-side write/read of the counter. Only valid while no dispatch touching it is in
-			//! flight -- always the case here, every dispatch is submitted and waited on.
+			//! Records a write of the counter behind every dispatch and draw issued so far.
 			bool setCounterValue(u32 value);
-			bool getCounterValue(u32& outValue) const;
 
 			//! True once setStreamOutputBuffer() captured into this buffer: its counter then holds the
 			//! byte count transform feedback wrote, and a draw from it takes the byte-count form (the
@@ -78,6 +76,9 @@ namespace irr
 			void setStreamOutputCaptured(bool captured) { StreamOutputCaptured = captured; }
 
 			VkBuffer getBuffer() const { return Buffer; }
+			//! The buffer as an array of `format` texels, for an HLSL Buffer<T>/RWBuffer<T>. Made on the
+			//! first ask, null when it cannot be (see createVulkanTexelView()).
+			VkBufferView getTexelView(VkFormat format, bool storage);
 			//! Byte offset of the live content inside getBuffer(): 0 except for a renaming dynamic buffer.
 			VkDeviceSize getOffset() const { return RegionOffset; }
 			VkDeviceMemory getMemory() const { return Memory; }
@@ -88,16 +89,21 @@ namespace irr
 			bool isDeviceLocal() const { return DeviceLocal; }
 
 		private:
+			void releaseDeviceObjects() _IRR_OVERRIDE_;
 			bool createInternalBuffer(const void* initialData);
 			void destroyInternalBuffer();
 
-			//! Device-local path: pushes size bytes through a throwaway staging buffer, blocking.
-			bool uploadThroughStaging(const void* data, u32 size);
+			//! Device-local path: pushes size bytes through a throwaway staging buffer. `fresh`: the
+			//! buffer was just created, nothing recorded can use it yet.
+			bool uploadThroughStaging(const void* data, u32 size, bool fresh);
 			void releaseStagingBuffer();
 
-			//! TRANSFER_WRITE -> dstAccess barrier, so the copy just recorded is visible next.
-			void recordCopyBarrier(VkCommandBuffer commandBuffer, VkBuffer buffer,
+			void recordBarrier(VkCommandBuffer commandBuffer, VkBuffer buffer,
+				VkAccessFlags srcAccess, VkPipelineStageFlags srcStage,
 				VkAccessFlags dstAccess, VkPipelineStageFlags dstStage);
+			//! Both copies come with the barriers against whatever used Buffer before and uses it next.
+			void recordCopyFromStaging(VkCommandBuffer commandBuffer, VkBuffer staging, VkDeviceSize size);
+			void recordCopyToHost(VkCommandBuffer commandBuffer, VkBuffer destination);
 
 			//! Bind points implied by Type plus the extras asked for through Flags. The transfer
 			//! bits are added by the caller, which knows which memory the buffer lands in.
@@ -106,6 +112,7 @@ namespace irr
 
 			const SVulkanContext& Context;
 			IVulkanUploadContext& Upload;
+			CLiveDeviceObjects::CLink Link{ Upload.getLiveObjects(), *this };
 			E_HARDWARE_BUFFER_ACCESS Access;
 
 			VkBuffer Buffer = VK_NULL_HANDLE;
@@ -133,18 +140,27 @@ namespace irr
 				VkBuffer Buffer = VK_NULL_HANDLE;
 				VkDeviceMemory Memory = VK_NULL_HANDLE;
 				VkDeviceSize Size = 0;
+				SVulkanTicket Ticket; //!< Of the last copy recorded into Buffer.
 				bool Ready = false;
 			};
 			SReadbackSlot Readback[ReadbackSlotCount];
 			void releaseReadbackSlots();
 
+			//! See getTexelView(). Two contexts may ask for the same buffer at once.
+			struct STexelView
+			{
+				VkFormat Format;
+				VkBufferView View;
+			};
+			std::vector<STexelView> TexelViews;
+			std::mutex TexelViewMutex;
+
 			//! See hasStreamOutputCount().
 			bool StreamOutputCaptured = false;
 
-			//! See getCounterBuffer(); mapped for its whole lifetime.
+			//! See getCounterBuffer().
 			VkBuffer CounterBuffer = VK_NULL_HANDLE;
 			VkDeviceMemory CounterMemory = VK_NULL_HANDLE;
-			u32* CounterMapped = nullptr;
 			void releaseCounterBuffer();
 
 			video::E_INDEX_TYPE IndexType = video::EIT_16BIT;

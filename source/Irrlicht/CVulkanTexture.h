@@ -19,7 +19,7 @@ namespace irr
 {
 	namespace video
 	{
-		class CVulkanTexture : public ITexture
+		class CVulkanTexture : public ITexture, private IDeviceObject
 		{
 		public:
 			//! Loading path. ETCF_CREATE_MIP_MAPS in `flags` builds and fills the mip chain.
@@ -43,26 +43,37 @@ namespace irr
 
 			//! As above with the texture type asked for: ETT_CUBE (6 layers) and ETT_CUBE_ARRAY (a
 			//! multiple of 6) are honoured, anything else with layers falls back to ETT_2D_ARRAY.
+			//! `mipLevels` other than 1 (0 for the full chain) gives a single-sample colour render
+			//! target a chain for regenerateMipMapLevels(); passes render into level 0. It is ignored
+			//! for every other texture and for a format the device cannot blit.
 			CVulkanTexture(const SVulkanContext& context, IVulkanUploadContext& upload,
 				const core::dimension2d<u32>& size, ECOLOR_FORMAT format,
 				bool renderTarget, const io::path& name, u32 arrayLayers, bool storage,
-				u32 sampleCount, E_TEXTURE_TYPE type);
+				u32 sampleCount, E_TEXTURE_TYPE type, u32 mipLevels = 1);
 
-			//! Cube map / 2D array / cube array built from already-uploaded Vulkan textures of one
-			//! size and format: every slice's mip chain is copied on the GPU into one layer. `type`
-			//! is ETT_CUBE (6 slices), ETT_CUBE_ARRAY (a multiple of 6) or ETT_2D_ARRAY.
+			//! Empty ETT_3D storage texture, zeroed, writable one mip at a time (getStorageView()).
+			CVulkanTexture(const SVulkanContext& context, IVulkanUploadContext& upload,
+				const core::vector3d<u32>& size, ECOLOR_FORMAT format, const io::path& name, u32 mipLevels);
+
+			//! Cube map / 2D array / cube array / volume built from already-uploaded Vulkan textures of
+			//! one size and format: every slice's mip chain is copied on the GPU into one layer. `type`
+			//! is ETT_CUBE (6 slices), ETT_CUBE_ARRAY (a multiple of 6), ETT_2D_ARRAY or ETT_3D, whose
+			//! slices are the depth of a volume without mips.
 			CVulkanTexture(const SVulkanContext& context, IVulkanUploadContext& upload,
 				const core::array<ITexture*>& slices, E_TEXTURE_TYPE type, const io::path& name);
 
 			virtual ~CVulkanTexture();
 
-			//! Maps a staging buffer holding one mip level of layer 0; the image itself is never
-			//! mapped (optimal tiling has no CPU layout). Returns 0 for a block-compressed format.
+			//! Maps a staging buffer holding one mip level of one layer; the image itself is never
+			//! mapped (optimal tiling has no CPU layout). `mipmapLevel` is a subresource index, mip +
+			//! layer * getMipLevelCount(). ETLM_WRITE_ONLY never waits for the GPU, reading does. A
+			//! volume level is its slices back to back, a D24S8 texel has its stencil in the top byte.
 			virtual void* lock(E_TEXTURE_LOCK_MODE mode = ETLM_READ_WRITE, u32 mipmapLevel = 0) _IRR_OVERRIDE_;
 			virtual void unlock() _IRR_OVERRIDE_;
 
 			//! Re-blits the chain from the current mip 0 of every layer; `mipmapData` is ignored.
 			virtual void regenerateMipMapLevels(void* mipmapData = 0) _IRR_OVERRIDE_;
+			virtual void regenerateMipMapLevels(u32 firstSlice, u32 sliceCount) _IRR_OVERRIDE_;
 
 			//! ECOLOR_FORMAT -> VkFormat, VK_FORMAT_UNDEFINED (logged) when unsupported.
 			//! Public so the driver can describe attachments with the same table.
@@ -71,25 +82,32 @@ namespace irr
 			static bool isDepthFormat(VkFormat format);
 
 			VkImage getImage() const { return Image; }
-			//! The view over every layer: 2D, 2D_ARRAY, CUBE or CUBE_ARRAY per getTextureType().
+			//! The view over every mip and layer: 2D, 2D_ARRAY, CUBE, CUBE_ARRAY or 3D per getTextureType().
 			VkImageView getImageView() const { return View; }
+			VkImageViewType getViewType() const { return ViewType; }
 			//! What a render pass attaches: the multisampled image's view for a multisampled colour
-			//! target (getImageView() is then the resolve destination), getImageView() otherwise.
-			VkImageView getAttachmentView() const { return MsaaView != VK_NULL_HANDLE ? MsaaView : View; }
+			//! target (getSingleSampleView() is then the resolve destination), getSingleSampleView()
+			//! otherwise.
+			VkImageView getAttachmentView() const { return MsaaView != VK_NULL_HANDLE ? MsaaView : getSingleSampleView(); }
+			//! Mip 0 alone, never as a cube: an attachment allows neither a chain nor a cube view.
+			VkImageView getSingleSampleView() const { return TargetView != VK_NULL_HANDLE ? TargetView : View; }
 			//! Samples a pass rendering into this texture rasterizes at; 1 for everything but a
 			//! multisampled render target.
 			VkSampleCountFlagBits getSampleCount() const { return SampleCount; }
 			//! Layout barrier on the multisampled companion image, a no-op when there is none.
 			void transitionMultisampleTo(VkCommandBuffer commandBuffer, VkImageLayout newLayout);
-			//! A 2D view over one layer, created on first use, for binding a slice as an attachment
-			//! or copying into it. Layer 0 of a single-layer texture is getImageView() itself.
-			VkImageView getLayerView(u32 layer);
+			//! A 2D view over mip 0 of one layer of a render target, for binding a slice as an attachment.
+			VkImageView getLayerView(u32 layer) const;
+			//! One mip of a storage texture, what a UAV binding writes; null past the last one.
+			VkImageView getStorageView(u32 mip) const;
 			VkSampler getSampler() const { return Sampler; }
 			VkFormat getVkFormat() const { return Format; }
 			VkImageLayout getImageLayout() const { return CurrentLayout; }
 			VkImageAspectFlags getAspectMask() const { return Aspect; }
 			u32 getMipLevelCount() const { return MipLevelCount; }
 			u32 getLayerCount() const { return LayerCount; }
+			//! Slices of a volume, 1 for everything else.
+			u32 getDepth() const { return Depth; }
 
 			//! False when the image could not be created; a constructor cannot report that
 			//! otherwise, so the caller must check this and drop the object.
@@ -105,8 +123,17 @@ namespace irr
 			bool createSampler(bool bilinear, bool trilinear, u8 anisotropic, E_TEXTURE_CLAMP wrap);
 
 		private:
+			void releaseDeviceObjects() _IRR_OVERRIDE_;
 			bool createImage(VkImageUsageFlags usage);
 			bool createImageView();
+			bool createView(VkImage image, VkImageViewType type, VkImageAspectFlags aspect, u32 firstMip,
+				u32 mipCount, u32 firstLayer, u32 layerCount, VkImageView& view) const;
+			//! TargetView and LayerViews of a render target, where View cannot be attached itself.
+			bool createTargetViews();
+			//! Zeroes every mip and layer of a new image and leaves it in the sampled layout.
+			void clearNewImage();
+			//! The device can write this format from a shader; logged when it cannot.
+			bool supportsStorage() const;
 			//! The multisampled companion of a colour render target (SampleCount samples, one mip,
 			//! LayerCount layers) and its view.
 			bool createMultisampleImage(VkImageUsageFlags usage);
@@ -124,34 +151,41 @@ namespace irr
 			//! (logged) on a malformed or truncated file.
 			bool uploadDdsFile(const u8* bytes, u32 byteCount);
 
-			void destroyStagingBuffer();
 
-			//! floor(log2(max(w,h))) + 1, i.e. a chain down to 1x1.
-			static u32 computeMipLevels(u32 width, u32 height);
+			//! floor(log2(max(w,h,d))) + 1, i.e. a chain down to 1x1x1.
+			static u32 computeMipLevels(u32 width, u32 height, u32 depth = 1);
 
-			//! vkCmdBlitImage needs the format linearly filterable in optimal tiling.
+			//! vkCmdBlitImage needs the format blittable and linearly filterable in optimal tiling.
 			bool supportsLinearBlit() const;
 
-			void generateMips();
+			//! `fresh`: called while loading, before anything can have recorded a use of the image.
+			void generateMips(bool fresh, u32 firstLayer, u32 layerCount);
 
 			//! Bytes per pixel of ColorFormat, 0 for a block-compressed format.
 			u32 getBytesPerPixel() const;
 
 			const SVulkanContext& Context;
 			IVulkanUploadContext& Upload;
+			CLiveDeviceObjects::CLink Link{ Upload.getLiveObjects(), *this };
 
 			VkImage Image = VK_NULL_HANDLE;
 			VkDeviceMemory Memory = VK_NULL_HANDLE;
 			VkImageView View = VK_NULL_HANDLE;
-			//! Per-layer 2D views, filled lazily by getLayerView(); empty for a single-layer image.
+			VkImageViewType ViewType = VK_IMAGE_VIEW_TYPE_2D;
+			//! See getSingleSampleView(); null where View will do.
+			VkImageView TargetView = VK_NULL_HANDLE;
+			//! Per-layer 2D views of a layered render target, all made with it: contexts recording on
+			//! several threads may each bind a slice.
 			std::vector<VkImageView> LayerViews;
+			//! Per-mip views of a storage texture with a chain.
+			std::vector<VkImageView> StorageViews;
 			VkSampler Sampler = VK_NULL_HANDLE;
 			VkFormat Format = VK_FORMAT_UNDEFINED;
 			VkImageLayout CurrentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 			VkImageAspectFlags Aspect = VK_IMAGE_ASPECT_COLOR_BIT;
 			u32 MipLevelCount = 1;
 			u32 LayerCount = 1;
-			//! Slices of an ETT_3D texture (a volume .dds); 1 for everything else.
+			//! Slices of an ETT_3D texture; 1 for everything else.
 			u32 Depth = 1;
 
 			//! Sample count of the attachment a pass renders into (see getSampleCount()).
@@ -171,14 +205,37 @@ namespace irr
 			u8 SamplerAnisotropic = 0;
 			E_TEXTURE_CLAMP SamplerWrap = ETC_REPEAT;
 
-			// lock()/unlock() staging buffer, created per lock and destroyed on unlock.
-			VkBuffer StagingBuffer = VK_NULL_HANDLE;
-			VkDeviceMemory StagingMemory = VK_NULL_HANDLE;
+			// The mapped lock()/unlock() staging buffer, one of StagingBuffers while locked.
+			struct SStagingBuffer
+			{
+				VkBuffer Buffer = VK_NULL_HANDLE;
+				VkDeviceMemory Memory = VK_NULL_HANDLE;
+				VkDeviceSize Capacity = 0;
+				u8* Mapped = nullptr;
+				SVulkanTicket LastUse;	//!< The copy to or from it recorded last.
+			};
+			//! Kept from the second lock on: a texture rewritten every frame cycles through a few of
+			//! them instead of allocating memory each time.
+			std::vector<SStagingBuffer> StagingBuffers;
+			SStagingBuffer Staging;
+			u32 LockCount = 0;
 			void* MappedData = nullptr;
-			VkDeviceSize StagingSize = 0;
+			bool acquireStaging(VkDeviceSize size);
+			//! Back to StagingBuffers, or to the retire list.
+			void releaseStaging();
+
+			//! The buffer side of a lock: a copy region per aspect, and the bytes they cover.
+			struct SLockLayout
+			{
+				u32 Width = 0, Height = 0, Depth = 1;
+				u32 RowPitch = 0;
+				VkDeviceSize ColorBytes = 0;	//!< colour or depth, what the caller sees
+				VkDeviceSize TotalBytes = 0;	//!< plus one byte of stencil per texel for D24S8
+				VkBufferImageCopy Regions[2] = {};
+				u32 RegionCount = 1;
+			};
+			SLockLayout Lock;
 			E_TEXTURE_LOCK_MODE LastLockMode = ETLM_READ_WRITE;
-			u32 LastLockMipLevel = 0;
-			u32 LastLockLayer = 0;
 		};
 
 	}

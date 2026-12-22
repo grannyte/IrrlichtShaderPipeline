@@ -7,7 +7,9 @@
 
 #include <d3d12shader.h> // D3DReflect(), see reflectCBuffer()
 #include <cstring>
-#include <algorithm> // std::min(), see setConstantBuffer()
+#include <map>
+#include <mutex>
+#include <string>
 #include "os.h"
 #include "IFileSystem.h"
 #include "IReadFile.h"
@@ -79,6 +81,94 @@ namespace irr
 #endif
 		}
 
+		namespace
+		{
+			struct SStageSource
+			{
+				E_SHADER_TYPE Stage;
+				const c8* Label;
+				const c8* Source;
+				const c8* EntryPoint;
+				const c8* Profile;	//!< of FXC
+				UINT Flags;
+			};
+
+			const c8* entryOrMain(const c8* entryPoint)
+			{
+				return entryPoint && entryPoint[0] ? entryPoint : "main";
+			}
+
+			//! Every stage of a material by the same compiler: a pipeline does not take DXIL and DXBC together.
+			bool compileStages(const SStageSource* stages, u32 count, io::IFileSystem* fileSystem,
+				const SD3D12DxilSupport& dxil, ComPtr<ID3DBlob>* outCode)
+			{
+				bool done = dxil.isEnabled();
+				for (u32 i = 0; i < count && done; ++i)
+				{
+					core::stringc error;
+					done = CD3D12DxilCompiler::compile(dxil, stages[i].Source, stages[i].EntryPoint, stages[i].Stage,
+						stages[i].Flags, fileSystem, outCode[i], error);
+					if (!done)
+					{
+						core::stringc message = "CD3D12MaterialRenderer: ";
+						message += stages[i].Label;
+						message += " does not compile as shader model 6, FXC takes the material: ";
+						os::Printer::log(message.c_str(), error.c_str(), ELL_WARNING);
+					}
+				}
+				if (done)
+					return true;
+
+				// Without a file system a shader just has no #include.
+				CD3D12ShaderInclude includeHandler(fileSystem);
+				for (u32 i = 0; i < count; ++i)
+				{
+					ComPtr<ID3DBlob> errors;
+					if (FAILED(D3DCompile(stages[i].Source, strlen(stages[i].Source), stages[i].Label, nullptr,
+						fileSystem ? &includeHandler : nullptr, stages[i].EntryPoint, stages[i].Profile, stages[i].Flags, 0,
+						outCode[i].ReleaseAndGetAddressOf(), &errors)))
+					{
+						core::stringc message = "CD3D12MaterialRenderer: ";
+						message += stages[i].Label;
+						message += " compilation: ";
+						os::Printer::log(message.c_str(),
+							errors ? static_cast<const char*>(errors->GetBufferPointer()) : "no diagnostics", ELL_ERROR);
+						return false;
+					}
+				}
+				return true;
+			}
+
+			//! One stage of the built-in shaders. Materials share most entry points and FXC takes its
+			//! time, so each is compiled once per process.
+			bool compileBuiltInStage(const c8* source, const c8* entryPoint, const c8* profile, UINT flags,
+				ComPtr<ID3DBlob>& outCode)
+			{
+				static std::mutex mutex;
+				static std::map<std::string, ComPtr<ID3DBlob>> compiled;
+				const std::string key = std::string(entryPoint) + ' ' + profile + ' ' + std::to_string(flags) + ' ' +
+					std::to_string(reinterpret_cast<size_t>(source));
+				std::lock_guard<std::mutex> lock(mutex);
+				ComPtr<ID3DBlob>& code = compiled[key];
+				if (!code)
+				{
+					ComPtr<ID3DBlob> errors;
+					if (FAILED(D3DCompile(source, strlen(source), "D3D12DefaultShaderHLSL", nullptr, nullptr, entryPoint,
+						profile, flags, 0, &code, &errors)))
+					{
+						core::stringc message = "CD3D12MaterialRenderer: built-in shader ";
+						message += entryPoint;
+						message += ": ";
+						os::Printer::log(message.c_str(),
+							errors ? static_cast<const char*>(errors->GetBufferPointer()) : "no diagnostics", ELL_ERROR);
+						code.Reset();
+					}
+				}
+				outCode = code;
+				return code != nullptr;
+			}
+		}
+
 		CD3D12MaterialRenderer::~CD3D12MaterialRenderer()
 		{
 			if (CallBack)
@@ -118,61 +208,15 @@ namespace irr
 			const c8* pixelShaderEntryPoint, const c8* vertexShaderEntryPoint2TCoords, const c8* pixelShaderEntryPointUV2)
 		{
 			const UINT compileFlags = getOptimizationFlags(hlslSource, pixelShaderEntryPoint, nullptr, true);
-			ComPtr<ID3DBlob> vs, ps, errors;
-
-			HRESULT hr = D3DCompile(hlslSource, strlen(hlslSource), "D3D12DefaultShaderHLSL",
-				nullptr, nullptr, vertexShaderEntryPoint, "vs_5_1", compileFlags, 0, &vs, &errors);
-			if (FAILED(hr))
-			{
-				if (errors)
-					os::Printer::log("CD3D12MaterialRenderer: built-in vertex shader compilation: ",
-						static_cast<const char*>(errors->GetBufferPointer()), ELL_ERROR);
+			if (!compileBuiltInStage(hlslSource, vertexShaderEntryPoint, "vs_5_1", compileFlags, VS) ||
+				!compileBuiltInStage(hlslSource, pixelShaderEntryPoint, "ps_5_1", compileFlags, PS))
 				return false;
-			}
-
-			errors.Reset();
-			hr = D3DCompile(hlslSource, strlen(hlslSource), "D3D12DefaultShaderHLSL",
-				nullptr, nullptr, pixelShaderEntryPoint, "ps_5_1", compileFlags, 0, &ps, &errors);
-			if (FAILED(hr))
-			{
-				if (errors)
-					os::Printer::log("CD3D12MaterialRenderer: built-in pixel shader compilation: ",
-						static_cast<const char*>(errors->GetBufferPointer()), ELL_ERROR);
-				return false;
-			}
-
-			VS = vs;
-			PS = ps;
 
 			// EVT_2TCOORDS variant, optional (see the file header comment).
-			if (vertexShaderEntryPoint2TCoords && pixelShaderEntryPointUV2)
-			{
-				ComPtr<ID3DBlob> vs2t, ps2t;
-				errors.Reset();
-				hr = D3DCompile(hlslSource, strlen(hlslSource), "D3D12DefaultShaderHLSL",
-					nullptr, nullptr, vertexShaderEntryPoint2TCoords, "vs_5_1", compileFlags, 0, &vs2t, &errors);
-				if (FAILED(hr))
-				{
-					if (errors)
-						os::Printer::log("CD3D12MaterialRenderer: built-in vertex shader compilation (2tcoords): ",
-							static_cast<const char*>(errors->GetBufferPointer()), ELL_ERROR);
-					return false;
-				}
-
-				errors.Reset();
-				hr = D3DCompile(hlslSource, strlen(hlslSource), "D3D12DefaultShaderHLSL",
-					nullptr, nullptr, pixelShaderEntryPointUV2, "ps_5_1", compileFlags, 0, &ps2t, &errors);
-				if (FAILED(hr))
-				{
-					if (errors)
-						os::Printer::log("CD3D12MaterialRenderer: built-in pixel shader compilation (2tcoords): ",
-							static_cast<const char*>(errors->GetBufferPointer()), ELL_ERROR);
-					return false;
-				}
-
-				VS2TCoords = vs2t;
-				PS2TCoords = ps2t;
-			}
+			if (vertexShaderEntryPoint2TCoords && pixelShaderEntryPointUV2 &&
+				(!compileBuiltInStage(hlslSource, vertexShaderEntryPoint2TCoords, "vs_5_1", compileFlags, VS2TCoords) ||
+				!compileBuiltInStage(hlslSource, pixelShaderEntryPointUV2, "ps_5_1", compileFlags, PS2TCoords)))
+				return false;
 
 #ifdef _DEBUG
 			DebugVSSource = hlslSource;
@@ -193,11 +237,10 @@ namespace irr
 				return true; // stage absent (PS/VS optional in the generic API) -- nothing to reflect
 
 			ComPtr<ID3D12ShaderReflection> reflector;
-			HRESULT hr = D3DReflect(code->GetBufferPointer(), code->GetBufferSize(),
-				IID_PPV_ARGS(&reflector));
+			HRESULT hr = CD3D12DxilCompiler::reflect(code, IID_PPV_ARGS(&reflector));
 			if (FAILED(hr))
 			{
-				os::Printer::log("CD3D12MaterialRenderer: D3DReflect failed on a user shader", ELL_ERROR);
+				os::Printer::log("CD3D12MaterialRenderer: reflection failed on a user shader", ELL_ERROR);
 				return false;
 			}
 
@@ -256,7 +299,7 @@ namespace irr
 				newBuffer.Name = bindDesc.Name;
 				newBuffer.BindPoint = bindDesc.BindPoint;
 				newBuffer.Space = bindDesc.Space;
-				newBuffer.Scratch.assign(bufferDesc.Size, 0);
+				newBuffer.Size = bufferDesc.Size;
 				outBuffers.push_back(newBuffer);
 				const s32 bufferIndex = static_cast<s32>(outBuffers.size() - 1);
 
@@ -272,7 +315,7 @@ namespace irr
 					sv.Offset = varDesc.StartOffset;
 					sv.Size = varDesc.Size;
 
-					// See SD3D12UserShaderVariable::TransposeOnSet: this is where column-major
+					// See SD3D12UserShaderVariable::TransposeFloats: this is where column-major
 					// float4x4 (HLSL's default) is detected, so it can be transposed on write like
 					// CD3D11MaterialRenderer::setVariable() does.
 					if (ID3D12ShaderReflectionType* varType = var->GetType())
@@ -280,13 +323,10 @@ namespace irr
 						D3D12_SHADER_TYPE_DESC typeDesc = {};
 						if (SUCCEEDED(varType->GetDesc(&typeDesc)))
 						{
-							// Restricted to float4x4: the only shape core::matrix4 knows how to
-							// transpose. A column-major float3x3 would still end up misoriented, but
-							// no engine shader passes one (and CD3D11MaterialRenderer, which casts to
-							// core::matrix4 without checking size, would do worse).
-							sv.TransposeOnSet = (typeDesc.Class == D3D_SVC_MATRIX_COLUMNS) &&
-								typeDesc.Type == D3D_SVT_FLOAT &&
-								typeDesc.Rows == 4 && typeDesc.Columns == 4;
+							// Restricted to what a core::matrix4 fills: float4x4 and float4x3.
+							if (typeDesc.Class == D3D_SVC_MATRIX_COLUMNS && typeDesc.Type == D3D_SVT_FLOAT &&
+								typeDesc.Rows == 4 && (typeDesc.Columns == 4 || typeDesc.Columns == 3))
+								sv.TransposeFloats = static_cast<u8>(4 * typeDesc.Columns);
 						}
 					}
 
@@ -303,7 +343,7 @@ namespace irr
 				return;
 
 			ComPtr<ID3D12ShaderReflection> reflector;
-			if (FAILED(D3DReflect(code->GetBufferPointer(), code->GetBufferSize(), IID_PPV_ARGS(&reflector))))
+			if (FAILED(CD3D12DxilCompiler::reflect(code, IID_PPV_ARGS(&reflector))))
 				return;
 
 			D3D12_SHADER_DESC shaderDesc = {};
@@ -313,14 +353,20 @@ namespace irr
 			{
 				D3D12_SHADER_INPUT_BIND_DESC bindDesc = {};
 				reflector->GetResourceBindingDesc(i, &bindDesc);
-				if (bindDesc.Type != D3D_SIT_TEXTURE || bindDesc.Space != 0)
+				if ((bindDesc.Type != D3D_SIT_TEXTURE && bindDesc.Type != D3D_SIT_UAV_RWTYPED) || bindDesc.Space != 0)
 					continue;
 
 				// A Texture2D arr[N] declaration occupies BindCount consecutive registers (0 = unbounded).
 				const UINT count = bindDesc.BindCount ? bindDesc.BindCount : static_cast<UINT>(TextureDimensions.size());
 				for (UINT r = bindDesc.BindPoint; r < bindDesc.BindPoint + count && r < TextureDimensions.size(); ++r)
 				{
-					if (TextureDimensions[r] == D3D12_SRV_DIMENSION_UNKNOWN)
+					if (bindDesc.Type == D3D_SIT_UAV_RWTYPED)
+					{
+						// D3D_SRV_DIMENSION numbers what a UAV can be the way D3D12_UAV_DIMENSION does.
+						if (UAVTextureDimensions[r] == D3D12_UAV_DIMENSION_UNKNOWN)
+							UAVTextureDimensions[r] = static_cast<D3D12_UAV_DIMENSION>(bindDesc.Dimension);
+					}
+					else if (TextureDimensions[r] == D3D12_SRV_DIMENSION_UNKNOWN)
 						TextureDimensions[r] = static_cast<D3D12_SRV_DIMENSION>(bindDesc.Dimension);
 				}
 			}
@@ -332,17 +378,13 @@ namespace irr
 			const c8* geometryShaderProgram, const c8* geometryShaderEntryPointName, E_GEOMETRY_SHADER_TYPE gsCompileTarget,
 			const c8* hullShaderProgram, const c8* hullShaderEntryPointName, E_HULL_SHADER_TYPE hsCompileTarget,
 			const c8* domainShaderProgram, const c8* domainShaderEntryPointName, E_DOMAIN_SHADER_TYPE dsCompileTarget,
-			io::IFileSystem* fileSystem)
+			io::IFileSystem* fileSystem, const SD3D12DxilSupport& dxil)
 		{
 			if (!vertexShaderProgram || !vertexShaderProgram[0])
 			{
 				os::Printer::log("CD3D12MaterialRenderer::compileFromHLSL: vertex shader is required", ELL_ERROR);
 				return false;
 			}
-			// Null if fileSystem is null (backward compat: a caller that doesn't supply a
-			// filesystem just loses #include resolution, as before this fix).
-			CD3D12ShaderInclude includeHandler(fileSystem);
-			ID3DInclude* pInclude = fileSystem ? &includeHandler : nullptr;
 			// pixelShaderProgram is optional: a pure stream-output GS (see
 			// StreamOutputVertexType/RasterizedStream=D3D12_SO_NO_RASTERIZED_STREAM on the
 			// CD3D12Driver::getPSOForMaterial() side) legitimately has no pixel shader -- nothing
@@ -369,119 +411,70 @@ namespace irr
 			// Only an SM 5.1 vertex stage needs it for AVOID_FLOW_CONTROL; the other stages compile at 5.0.
 			const UINT vsFlags = compileFlags | (vsCompileTarget == EVST_VS_5_1 && !(compileFlags & D3DCOMPILE_SKIP_OPTIMIZATION) ? D3DCOMPILE_ALL_RESOURCES_BOUND : 0);
 
-			ComPtr<ID3DBlob> vs, ps, errors;
-			HRESULT hr = D3DCompile(vertexShaderProgram, strlen(vertexShaderProgram), "user_vertex_shader",
-				nullptr, pInclude, vertexShaderEntryPointName && vertexShaderEntryPointName[0] ? vertexShaderEntryPointName : "main",
-				VERTEX_SHADER_TYPE_NAMES[vsCompileTarget], vsFlags, 0, &vs, &errors);
-			if (FAILED(hr))
-			{
-				if (errors)
-					os::Printer::log("CD3D12MaterialRenderer: user vertex shader compilation: ",
-						static_cast<const char*>(errors->GetBufferPointer()), ELL_ERROR);
-				return false;
-			}
-
-			if (hasPixel)
-			{
-				errors.Reset();
-				hr = D3DCompile(pixelShaderProgram, strlen(pixelShaderProgram), "user_pixel_shader",
-					nullptr, pInclude, pixelShaderEntryPointName && pixelShaderEntryPointName[0] ? pixelShaderEntryPointName : "main",
-					PIXEL_SHADER_TYPE_NAMES[psCompileTarget], compileFlags, 0, &ps, &errors);
-				if (FAILED(hr))
-				{
-					if (errors)
-						os::Printer::log("CD3D12MaterialRenderer: user pixel shader compilation: ",
-							static_cast<const char*>(errors->GetBufferPointer()), ELL_ERROR);
-					return false;
-				}
-			}
-
-			if (!reflectCBuffer(vs.Get(), VSBuffers, VSVariables) ||
-				!reflectCBuffer(ps.Get(), PSBuffers, PSVariables))
-				return false;
-			TextureDimensions = {};
-			reflectTextureDimensions(vs.Get());
-			reflectTextureDimensions(ps.Get());
-
-			ComPtr<ID3DBlob> gs;
-			if (geometryShaderProgram && geometryShaderProgram[0])
-			{
-				if (gsCompileTarget < EGST_GS_4_0 || gsCompileTarget >= EGST_COUNT)
-					gsCompileTarget = EGST_GS_5_0; // no pre-SM4 geometry shader, nothing to fall back to
-
-				errors.Reset();
-				hr = D3DCompile(geometryShaderProgram, strlen(geometryShaderProgram), "user_geometry_shader",
-					nullptr, pInclude, geometryShaderEntryPointName && geometryShaderEntryPointName[0] ? geometryShaderEntryPointName : "main",
-					GEOMETRY_SHADER_TYPE_NAMES[gsCompileTarget], compileFlags, 0, &gs, &errors);
-				if (FAILED(hr))
-				{
-					if (errors)
-						os::Printer::log("CD3D12MaterialRenderer: user geometry shader compilation: ",
-							static_cast<const char*>(errors->GetBufferPointer()), ELL_ERROR);
-					return false;
-				}
-
-				if (!reflectCBuffer(gs.Get(), GSBuffers, GSVariables))
-					return false;
-				reflectTextureDimensions(gs.Get());
-			}
+			const bool hasGeometry = geometryShaderProgram && geometryShaderProgram[0];
+			if (gsCompileTarget < EGST_GS_4_0 || gsCompileTarget >= EGST_COUNT)
+				gsCompileTarget = EGST_GS_5_0; // no pre-SM4 geometry shader, nothing to fall back to
 
 			// HS/DS only exist together (see the HS/DS comment in CD3D12MaterialRenderer.h) -- only
 			// one of the two supplied is treated as an invalid user shader rather than silently
 			// ignored, so the caller isn't left believing tessellation works while a stage is
 			// missing.
-			ComPtr<ID3DBlob> hs, ds;
-			bool hasHull = hullShaderProgram && hullShaderProgram[0];
-			bool hasDomain = domainShaderProgram && domainShaderProgram[0];
+			const bool hasHull = hullShaderProgram && hullShaderProgram[0];
+			const bool hasDomain = domainShaderProgram && domainShaderProgram[0];
 			if (hasHull != hasDomain)
 			{
 				os::Printer::log("CD3D12MaterialRenderer::compileFromHLSL: hull and domain shader "
 					"must be supplied together (D3D12 tessellation requires both stages)", ELL_ERROR);
 				return false;
 			}
-			if (hasHull && hasDomain)
+			if (hsCompileTarget < EHST_HS_5_0 || hsCompileTarget >= EHST_COUNT)
+				hsCompileTarget = EHST_HS_5_0;
+			if (dsCompileTarget < EDST_DS_5_0 || dsCompileTarget >= EDST_COUNT)
+				dsCompileTarget = EDST_DS_5_0;
+
+			SStageSource stages[5];
+			ComPtr<ID3DBlob> code[5];
+			ComPtr<ID3DBlob>* targets[5];
+			std::vector<SD3D12UserShaderCBuffer>* buffers[5];
+			std::vector<SD3D12UserShaderVariable>* variables[5];
+			u32 count = 0;
+			auto add = [&](const SStageSource& stage, ComPtr<ID3DBlob>& target,
+				std::vector<SD3D12UserShaderCBuffer>& stageBuffers, std::vector<SD3D12UserShaderVariable>& stageVariables)
 			{
-				if (hsCompileTarget < EHST_HS_5_0 || hsCompileTarget >= EHST_COUNT)
-					hsCompileTarget = EHST_HS_5_0;
-				if (dsCompileTarget < EDST_DS_5_0 || dsCompileTarget >= EDST_COUNT)
-					dsCompileTarget = EDST_DS_5_0;
-
-				errors.Reset();
-				hr = D3DCompile(hullShaderProgram, strlen(hullShaderProgram), "user_hull_shader",
-					nullptr, pInclude, hullShaderEntryPointName && hullShaderEntryPointName[0] ? hullShaderEntryPointName : "main",
-					HULL_SHADER_TYPE_NAMES[hsCompileTarget], compileFlags, 0, &hs, &errors);
-				if (FAILED(hr))
-				{
-					if (errors)
-						os::Printer::log("CD3D12MaterialRenderer: user hull shader compilation: ",
-							static_cast<const char*>(errors->GetBufferPointer()), ELL_ERROR);
-					return false;
-				}
-
-				errors.Reset();
-				hr = D3DCompile(domainShaderProgram, strlen(domainShaderProgram), "user_domain_shader",
-					nullptr, pInclude, domainShaderEntryPointName && domainShaderEntryPointName[0] ? domainShaderEntryPointName : "main",
-					DOMAIN_SHADER_TYPE_NAMES[dsCompileTarget], compileFlags, 0, &ds, &errors);
-				if (FAILED(hr))
-				{
-					if (errors)
-						os::Printer::log("CD3D12MaterialRenderer: user domain shader compilation: ",
-							static_cast<const char*>(errors->GetBufferPointer()), ELL_ERROR);
-					return false;
-				}
-
-				if (!reflectCBuffer(hs.Get(), HSBuffers, HSVariables) ||
-					!reflectCBuffer(ds.Get(), DSBuffers, DSVariables))
-					return false;
-				reflectTextureDimensions(hs.Get());
-				reflectTextureDimensions(ds.Get());
+				stages[count] = stage;
+				targets[count] = &target;
+				buffers[count] = &stageBuffers;
+				variables[count] = &stageVariables;
+				++count;
+			};
+			add({ EST_VERTEX_SHADER, "user vertex shader", vertexShaderProgram, entryOrMain(vertexShaderEntryPointName),
+				VERTEX_SHADER_TYPE_NAMES[vsCompileTarget], vsFlags }, VS, VSBuffers, VSVariables);
+			if (hasPixel)
+				add({ EST_PIXEL_SHADER, "user pixel shader", pixelShaderProgram, entryOrMain(pixelShaderEntryPointName),
+					PIXEL_SHADER_TYPE_NAMES[psCompileTarget], compileFlags }, PS, PSBuffers, PSVariables);
+			if (hasGeometry)
+				add({ EST_GEOMETRY_SHADER, "user geometry shader", geometryShaderProgram, entryOrMain(geometryShaderEntryPointName),
+					GEOMETRY_SHADER_TYPE_NAMES[gsCompileTarget], compileFlags }, GS, GSBuffers, GSVariables);
+			if (hasHull)
+			{
+				add({ EST_HULL_SHADER, "user hull shader", hullShaderProgram, entryOrMain(hullShaderEntryPointName),
+					HULL_SHADER_TYPE_NAMES[hsCompileTarget], compileFlags }, HS, HSBuffers, HSVariables);
+				add({ EST_DOMAIN_SHADER, "user domain shader", domainShaderProgram, entryOrMain(domainShaderEntryPointName),
+					DOMAIN_SHADER_TYPE_NAMES[dsCompileTarget], compileFlags }, DS, DSBuffers, DSVariables);
 			}
 
-			VS = vs;
-			PS = ps;
-			GS = gs;
-			HS = hs;
-			DS = ds;
+			// Without a pixel shader of its own the material is drawn with the built-in one, which is FXC's.
+			if (!compileStages(stages, count, fileSystem, hasPixel ? dxil : SD3D12DxilSupport(), code))
+				return false;
+			TextureDimensions = {};
+			for (u32 i = 0; i < count; ++i)
+			{
+				if (!reflectCBuffer(code[i].Get(), *buffers[i], *variables[i]))
+					return false;
+				reflectTextureDimensions(code[i].Get());
+			}
+			for (u32 i = 0; i < count; ++i)
+				*targets[i] = code[i];
 
 #ifdef _DEBUG
 			DebugVSSource = vertexShaderProgram;
@@ -491,17 +484,17 @@ namespace irr
 				DebugPSSource = pixelShaderProgram;
 				DebugPSEntryPoint = pixelShaderEntryPointName && pixelShaderEntryPointName[0] ? pixelShaderEntryPointName : "main";
 			}
-			if (gs)
+			if (hasGeometry)
 			{
 				DebugGSSource = geometryShaderProgram;
 				DebugGSEntryPoint = geometryShaderEntryPointName && geometryShaderEntryPointName[0] ? geometryShaderEntryPointName : "main";
 			}
-			if (hs)
+			if (hasHull)
 			{
 				DebugHSSource = hullShaderProgram;
 				DebugHSEntryPoint = hullShaderEntryPointName && hullShaderEntryPointName[0] ? hullShaderEntryPointName : "main";
 			}
-			if (ds)
+			if (hasDomain)
 			{
 				DebugDSSource = domainShaderProgram;
 				DebugDSEntryPoint = domainShaderEntryPointName && domainShaderEntryPointName[0] ? domainShaderEntryPointName : "main";
@@ -517,7 +510,7 @@ namespace irr
 
 		bool CD3D12MaterialRenderer::compileComputeFromHLSL(const c8* computeShaderProgram,
 			const c8* computeShaderEntryPointName, E_COMPUTE_SHADER_TYPE csCompileTarget,
-			io::IFileSystem* fileSystem)
+			io::IFileSystem* fileSystem, const SD3D12DxilSupport& dxil)
 		{
 			if (!computeShaderProgram || !computeShaderProgram[0])
 			{
@@ -528,25 +521,19 @@ namespace irr
 			if (csCompileTarget < ECST_CS_5_0 || csCompileTarget >= ECST_COUNT)
 				csCompileTarget = ECST_CS_5_0; // D3D12 requires Shader Model 5.0 minimum, same reason as compileFromHLSL()
 
-			CD3D12ShaderInclude includeHandler(fileSystem);
-			ID3DInclude* pInclude = fileSystem ? &includeHandler : nullptr;
-
 			// D3D11's compute ctor passes vs/ps targets of 0, which sets this flag there too.
 			UINT compileFlags = D3DCOMPILE_ENABLE_BACKWARDS_COMPATIBILITY;
 			compileFlags |= getOptimizationFlags(nullptr, nullptr, computeShaderProgram, false);
 
-			ComPtr<ID3DBlob> cs, errors;
-			HRESULT hr = D3DCompile(computeShaderProgram, strlen(computeShaderProgram), "user_compute_shader",
-				nullptr, pInclude, computeShaderEntryPointName && computeShaderEntryPointName[0] ? computeShaderEntryPointName : "main",
-				COMPUTE_SHADER_TYPE_NAMES[csCompileTarget], compileFlags, 0, &cs, &errors);
-			if (FAILED(hr))
-			{
-				if (errors)
-					os::Printer::log("CD3D12MaterialRenderer: user compute shader compilation: ",
-						static_cast<const char*>(errors->GetBufferPointer()), ELL_ERROR);
+			ComPtr<ID3DBlob> cs;
+			const SStageSource stage = { EST_COMPUTE_SHADER, "user compute shader", computeShaderProgram,
+				entryOrMain(computeShaderEntryPointName), COMPUTE_SHADER_TYPE_NAMES[csCompileTarget], compileFlags };
+			if (!compileStages(&stage, 1, fileSystem, dxil, &cs))
 				return false;
-			}
 
+			TextureDimensions = {};
+			UAVTextureDimensions = {};
+			reflectTextureDimensions(cs.Get());
 			if (!reflectCBuffer(cs.Get(), CSBuffers, CSVariables))
 				return false;
 
@@ -624,30 +611,6 @@ namespace irr
 				if ((*buffers)[i].Name == name)
 					return static_cast<s32>(i);
 			return -1;
-		}
-
-		bool CD3D12MaterialRenderer::setConstantBuffer(s32 id, const void* data, size_t dataSizeBytes, E_SHADER_TYPE stage)
-		{
-			std::vector<SD3D12UserShaderCBuffer>* buffers = nullptr;
-			if (stage == EST_VERTEX_SHADER)
-				buffers = &VSBuffers;
-			else if (stage == EST_PIXEL_SHADER)
-				buffers = &PSBuffers;
-			else if (stage == EST_GEOMETRY_SHADER)
-				buffers = &GSBuffers;
-			else if (stage == EST_HULL_SHADER)
-				buffers = &HSBuffers;
-			else if (stage == EST_DOMAIN_SHADER)
-				buffers = &DSBuffers;
-			else if (stage == EST_COMPUTE_SHADER)
-				buffers = &CSBuffers;
-			if (!buffers || !data || id < 0 || static_cast<size_t>(id) >= buffers->size())
-				return false;
-
-			SD3D12UserShaderCBuffer& buffer = (*buffers)[static_cast<size_t>(id)];
-			const size_t bytes = std::min<size_t>(dataSizeBytes, buffer.Scratch.size());
-			memcpy(buffer.Scratch.data(), data, bytes);
-			return true;
 		}
 
 	} // end namespace video

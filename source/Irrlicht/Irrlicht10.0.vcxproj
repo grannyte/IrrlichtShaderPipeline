@@ -1549,6 +1549,7 @@
     <ClInclude Include="CD3D12Driver.h">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
     </ClInclude>
+    <ClInclude Include="CLiveDeviceObjects.h" />
     <ClInclude Include="CD3D12Helpers.h">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
     </ClInclude>
@@ -1561,6 +1562,13 @@
     <ClInclude Include="DDSTextureLoader12.h">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
     </ClInclude>
+    <ClInclude Include="CD3D12DxilCompiler.h" />
+    <ClInclude Include="CDxcLibrary.h" />
+    <ClInclude Include="CD3D12PipelineLibrary.h">
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
+    </ClInclude>
+    <ClInclude Include="CPipelineCacheFile.h" />
+    <ClInclude Include="C2DPrimitiveList.h" />
     <ClInclude Include="CD3D12PSOCache.h">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
     </ClInclude>
@@ -1919,6 +1927,15 @@
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
     </ClCompile>
     <ClCompile Include="DDSTextureLoader12.cpp">
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
+    </ClCompile>
+    <ClCompile Include="CD3D12DxilCompiler.cpp">
+      <AdditionalIncludeDirectories>$(SolutionDir)dxc\inc;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <ClCompile Include="CDxcLibrary.cpp">
+      <AdditionalIncludeDirectories>$(SolutionDir)dxc\inc;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <ClCompile Include="CD3D12PipelineLibrary.cpp">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
     </ClCompile>
     <ClCompile Include="CD3D12PSOCache.cpp">

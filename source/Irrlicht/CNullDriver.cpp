@@ -976,6 +976,8 @@ namespace irr
 
 			for (u32 i = 0; i < indices.size(); ++i)
 			{
+				if (indices[i] < 0 || static_cast<u32>(indices[i]) >= sourceRects.size())
+					continue;
 				draw2DImage(texture, target, sourceRects[indices[i]],
 					clipRect, color, useAlphaChannelOfTexture);
 				target.X += sourceRects[indices[i]].getWidth();
@@ -1781,17 +1783,25 @@ namespace irr
 			if (!mb || !mb->isVertexBufferCompatible())
 				return;
 
-			if ((mb->getIndexBuffer()->getType() == EIT_16BIT) && (mb->getVertexBuffer(0)->getVertexCount() > 65536))
-				os::Printer::log("Too many vertices for 16bit index type, render artifacts may occur.");
-			irr::u32 instancecount = 1;
-			for (int i = 0; i < mb->getVertexBufferCount(); ++i) {
-				if (mb->getVertexDescriptor()->getInstanceDataStepRate(i) == EIDSR_PER_INSTANCE)
-				{
-					instancecount = mb->getVertexBuffer(i)->getVertexCount();
-				}
+			const scene::IIndexBuffer* const indices = mb->getIndexBuffer();
+			const bool indexed = indices && indices->getIndexCount();
+			u32 instanceCount = 1;
+			u32 vertexCount = 0;
+			for (u32 i = 0; i < mb->getVertexBufferCount(); ++i)
+			{
+				const scene::IVertexBuffer* const vertices = mb->getVertexBuffer(i);
+				if (!vertices)
+					continue;
+				if (mb->getVertexDescriptor() && mb->getVertexDescriptor()->getInstanceDataStepRate(i) == EIDSR_PER_INSTANCE)
+					instanceCount = vertices->getVertexCount();
+				else
+					vertexCount = vertices->getVertexCount();
 			}
+			if (indexed && indices->getType() == EIT_16BIT && vertexCount > 65536)
+				os::Printer::log("Too many vertices for 16bit index type, render artifacts may occur.");
 
-			PrimitivesDrawn += mb->getPrimitiveCount() * instancecount;
+			PrimitivesDrawn += instanceCount * scene::IMeshBuffer::getPrimitiveCount(mb->getPrimitiveType(),
+				indexed ? indices->getIndexCount() : vertexCount);
 
 			/*
 			SHWBufferLink *HWBuffer=getBufferLink(mb);
@@ -2296,6 +2306,12 @@ namespace irr
 			prefix = "MinLod";
 			for (i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
 				attr->addFloat((prefix + core::stringc(i + 1)).c_str(), material.TextureLayer[i].MinLod);
+			prefix = "CompareFunc";
+			for (i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
+				attr->addInt((prefix + core::stringc(i + 1)).c_str(), material.TextureLayer[i].CompareFunc);
+			prefix = "BorderColor";
+			for (i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
+				attr->addColor((prefix + core::stringc(i + 1)).c_str(), material.TextureLayer[i].BorderColor);
 
 			return attr;
 		}
@@ -2413,6 +2429,14 @@ namespace irr
 			for (i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
 				if (attr->existsAttribute((prefix + core::stringc(i + 1)).c_str()))
 					outMaterial.TextureLayer[i].MinLod = attr->getAttributeAsFloat((prefix + core::stringc(i + 1)).c_str());
+			prefix = "CompareFunc";
+			for (i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
+				if (attr->existsAttribute((prefix + core::stringc(i + 1)).c_str()))
+					outMaterial.TextureLayer[i].CompareFunc = attr->getAttributeAsInt((prefix + core::stringc(i + 1)).c_str());
+			prefix = "BorderColor";
+			for (i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
+				if (attr->existsAttribute((prefix + core::stringc(i + 1)).c_str()))
+					outMaterial.TextureLayer[i].BorderColor = attr->getAttributeAsColor((prefix + core::stringc(i + 1)).c_str());
 		}
 
 		//! Returns driver and operating system specific data about the IVideoDriver.

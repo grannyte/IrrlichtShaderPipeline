@@ -110,8 +110,9 @@ namespace irr
 			void unbind(VkCommandBuffer commandBuffer, bool depthToShaderRead = true);
 
 			//! A populated VkRenderingInfo for vk::CmdBeginRendering, its arrays owned here and valid
-			//! until the next call to this method or setTargets()/reset(). storeOp is always STORE.
-			const VkRenderingInfo& getRenderingInfo(bool clearColor, bool clearDepth, SColor color);
+			//! until the next call to this method or setTargets()/reset(). storeOp is always STORE. Bit i of
+			//! `clearColorMask` clears attachment i, the others are loaded.
+			const VkRenderingInfo& getRenderingInfo(u32 clearColorMask, bool clearDepth, SColor color);
 
 			//! Clear values in attachment order, for a mid-pass vk::CmdClearAttachments.
 			const VkClearValue* getClearValues(SColor color);
@@ -143,6 +144,15 @@ namespace irr
 			CVulkanTexture* getColorTexture(u32 index) const
 			{
 				return (index < ColorCount) ? ColorTextures[index] : 0;
+			}
+
+			//! Whether `texture` is one of the attachments, colour or explicit depth.
+			bool uses(const CVulkanTexture* texture) const
+			{
+				for (u32 i = 0; i < ColorCount; ++i)
+					if (ColorTextures[i] == texture)
+						return true;
+				return texture && DepthTexture == texture;
 			}
 
 			//! The explicit depth texture, or 0 when the depth image came from the pool.

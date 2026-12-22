@@ -25,6 +25,25 @@ namespace irr
 				return format == VK_FORMAT_S8_UINT || format == VK_FORMAT_D16_UNORM_S8_UINT ||
 					format == VK_FORMAT_D24_UNORM_S8_UINT || format == VK_FORMAT_D32_SFLOAT_S8_UINT;
 			}
+
+			// For structures of 32-bit fields only: no padding to compare.
+			template <class T>
+			bool sameContent(const std::vector<T>& a, const T* b, u32 count)
+			{
+				return a.size() == count && (!count || !memcmp(a.data(), b, count * sizeof(T)));
+			}
+
+			bool sameBindings(const std::vector<VkDescriptorSetLayoutBinding>& a,
+				const VkDescriptorSetLayoutBinding* b, u32 count)
+			{
+				if (a.size() != count)
+					return false;
+				for (u32 i = 0; i < count; ++i)
+					if (a[i].binding != b[i].binding || a[i].descriptorType != b[i].descriptorType ||
+						a[i].descriptorCount != b[i].descriptorCount || a[i].stageFlags != b[i].stageFlags)
+						return false;
+				return true;
+			}
 		}
 
 		size_t hashVertexInputState(const VkPipelineVertexInputStateCreateInfo& vertexInput)
@@ -84,9 +103,11 @@ namespace irr
 			const SVulkanContext& context, const VkDescriptorSetLayoutBinding* bindings, u32 bindingCount)
 		{
 			const size_t hash = hashDescriptorSetLayoutBindings(bindings, bindingCount);
-			auto cached = DescriptorSetLayouts.find(hash);
-			if (cached != DescriptorSetLayouts.end())
-				return cached->second;
+			std::lock_guard<std::mutex> lock(Mutex);
+			std::vector<SSetLayout>& bucket = DescriptorSetLayouts[hash];
+			for (const SSetLayout& entry : bucket)
+				if (sameBindings(entry.Bindings, bindings, bindingCount))
+					return entry.Layout;
 
 			if (!context.Device)
 			{
@@ -106,7 +127,8 @@ namespace irr
 				return VK_NULL_HANDLE;
 
 			Device = context.Device;
-			DescriptorSetLayouts[hash] = layout;
+			const SSetLayout entry = { std::vector<VkDescriptorSetLayoutBinding>(bindings, bindings + bindingCount), layout };
+			bucket.push_back(entry);
 			return layout;
 		}
 
@@ -115,9 +137,13 @@ namespace irr
 			const VkPushConstantRange* pushConstantRange)
 		{
 			const size_t hash = hashPipelineLayoutKey(setLayouts, setLayoutCount, pushConstantRange);
-			auto cached = PipelineLayouts.find(hash);
-			if (cached != PipelineLayouts.end())
-				return cached->second;
+			const VkPushConstantRange pushConstants = pushConstantRange ? *pushConstantRange : VkPushConstantRange();
+			std::lock_guard<std::mutex> lock(Mutex);
+			std::vector<SPipelineLayout>& bucket = PipelineLayouts[hash];
+			for (const SPipelineLayout& entry : bucket)
+				if (sameContent(entry.SetLayouts, setLayouts, setLayoutCount) &&
+					!memcmp(&entry.PushConstants, &pushConstants, sizeof(pushConstants)))
+					return entry.Layout;
 
 			if (!context.Device)
 			{
@@ -138,7 +164,9 @@ namespace irr
 				return VK_NULL_HANDLE;
 
 			Device = context.Device;
-			PipelineLayouts[hash] = layout;
+			const SPipelineLayout entry = { std::vector<VkDescriptorSetLayout>(setLayouts, setLayouts + setLayoutCount),
+				pushConstants, layout };
+			bucket.push_back(entry);
 			return layout;
 		}
 
@@ -146,28 +174,16 @@ namespace irr
 		{
 			if (Device)
 			{
-				for (auto& entry : PipelineLayouts)
-					vk::DestroyPipelineLayout(Device, entry.second, nullptr);
-				for (auto& entry : DescriptorSetLayouts)
-					vk::DestroyDescriptorSetLayout(Device, entry.second, nullptr);
+				for (auto& bucket : PipelineLayouts)
+					for (SPipelineLayout& entry : bucket.second)
+						vk::DestroyPipelineLayout(Device, entry.Layout, nullptr);
+				for (auto& bucket : DescriptorSetLayouts)
+					for (SSetLayout& entry : bucket.second)
+						vk::DestroyDescriptorSetLayout(Device, entry.Layout, nullptr);
 			}
 			PipelineLayouts.clear();
 			DescriptorSetLayouts.clear();
 			Device = VK_NULL_HANDLE;
-		}
-
-		void CVulkanPipelineCache::ensurePipelineCache(const SVulkanContext& context)
-		{
-			if (PipelineCache != VK_NULL_HANDLE || !context.Device)
-				return;
-
-			VkPipelineCacheCreateInfo info = {};
-			info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
-			if (vulkanFailed("CVulkanPipelineCache: vkCreatePipelineCache",
-				vk::CreatePipelineCache(context.Device, &info, nullptr, &PipelineCache)))
-				PipelineCache = VK_NULL_HANDLE;
-			else
-				Device = context.Device;
 		}
 
 		VkPipeline CVulkanPipelineCache::getOrCreate(const SVulkanContext& context,
@@ -179,13 +195,16 @@ namespace irr
 			const SVulkanStageEntryPoints defaultEntryPoints;
 			if (!entryPoints)
 				entryPoints = &defaultEntryPoints;
-			// Keyed on the hash alone, with no comparison of the keys themselves: two distinct keys
-			// hashing to the same value would silently share a pipeline. Same known limitation as
-			// CD3D12PSOCache::getOrCreate().
 			const size_t hash = key.computeHash();
 			auto it = Cache.find(hash);
 			if (it != Cache.end())
-				return it->second;
+				for (const SEntry& entry : it->second)
+					if (entry.Key == key &&
+						sameContent(entry.Bindings, vertexInput.pVertexBindingDescriptions,
+							vertexInput.vertexBindingDescriptionCount) &&
+						sameContent(entry.Attributes, vertexInput.pVertexAttributeDescriptions,
+							vertexInput.vertexAttributeDescriptionCount))
+						return entry.Pipeline;
 
 			if (!context.Device || !vertexShader || !fragmentShader || !pipelineLayout)
 			{
@@ -199,8 +218,6 @@ namespace irr
 					" pipeline not created", ELL_ERROR);
 				return VK_NULL_HANDLE;
 			}
-
-			ensurePipelineCache(context);
 
 			// At most five stages, packed contiguously: an absent optional module simply adds nothing,
 			// which is how Vulkan expresses what D3D12 expresses with an empty bytecode slot.
@@ -421,26 +438,28 @@ namespace irr
 
 			VkPipeline pipeline = VK_NULL_HANDLE;
 			if (vulkanFailed("CVulkanPipelineCache::getOrCreate: vkCreateGraphicsPipelines",
-				vk::CreateGraphicsPipelines(context.Device, PipelineCache, 1, &desc, nullptr, &pipeline)))
+				vk::CreateGraphicsPipelines(context.Device, context.PipelineCache, 1, &desc, nullptr, &pipeline)))
 				return VK_NULL_HANDLE;
 
 			Device = context.Device;
-			Cache[hash] = pipeline;
+			SEntry entry;
+			entry.Key = key;
+			entry.Bindings.assign(vertexInput.pVertexBindingDescriptions,
+				vertexInput.pVertexBindingDescriptions + vertexInput.vertexBindingDescriptionCount);
+			entry.Attributes.assign(vertexInput.pVertexAttributeDescriptions,
+				vertexInput.pVertexAttributeDescriptions + vertexInput.vertexAttributeDescriptionCount);
+			entry.Pipeline = pipeline;
+			Cache[hash].push_back(std::move(entry));
 			return pipeline;
 		}
 
 		void CVulkanPipelineCache::clear()
 		{
-			// Pipelines first, then the object that cached their compilation - never the other way.
 			if (Device)
-			{
-				for (auto& entry : Cache)
-					vk::DestroyPipeline(Device, entry.second, nullptr);
-				if (PipelineCache != VK_NULL_HANDLE)
-					vk::DestroyPipelineCache(Device, PipelineCache, nullptr);
-			}
+				for (auto& bucket : Cache)
+					for (SEntry& entry : bucket.second)
+						vk::DestroyPipeline(Device, entry.Pipeline, nullptr);
 			Cache.clear();
-			PipelineCache = VK_NULL_HANDLE;
 			Device = VK_NULL_HANDLE;
 		}
 

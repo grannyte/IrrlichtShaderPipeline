@@ -405,9 +405,15 @@ namespace irr
 		// CD3D12Driver::retireResource()).
 		CD3D12Texture::~CD3D12Texture()
 		{
-			if (!Driver)
-				return;
+			if (Link.leave())
+				CD3D12Texture::releaseDeviceObjects();
+		}
 
+		void CD3D12Texture::releaseDeviceObjects()
+		{
+			DriverType = EDT_NULL;
+			Driver->forgetOutput(this);
+			Driver->forgetRecordedStates(this);
 			if (HasRTV)
 				Driver->retireDescriptor(Driver->getRTVHeap(), RTVHeapIndex);
 			for (size_t i = 0; i < SliceRTVs.size(); ++i)
@@ -427,6 +433,7 @@ namespace irr
 			Driver->retireResource(std::move(Resource));
 			Driver->retireResource(std::move(ResolvedResource));
 			Driver->retireResource(std::move(StagingResource));
+			Driver = nullptr;
 		}
 
 		bool CD3D12Texture::createResource(bool asRenderTarget)
@@ -917,8 +924,8 @@ namespace irr
 			}
 			uploadBuffer->Unmap(0, nullptr);
 
-			CD3D12Driver::UploadScope upload(Driver, EDSS_TEXTURE_UPLOAD);
-			ID3D12GraphicsCommandList* cmdList = upload.commandList();
+			CD3D12Driver::PendingComputeScope pending(Driver);
+			ID3D12GraphicsCommandList* cmdList = pending.commandList();
 			if (!cmdList)
 				return;
 
@@ -939,22 +946,29 @@ namespace irr
 			// Exit barrier: the texture must end up readable by a shader.
 			transitionTo(cmdList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
-			upload.endAndWait(); // blocking -- see comment in CD3D12Driver.h
-			// uploadBuffer is freed here, safe since endAndWait() already waited for
-			// the GPU transfer to finish.
+			pending.keep(std::move(uploadBuffer));
 		}
 
 		void CD3D12Texture::transitionTo(ID3D12GraphicsCommandList* cmdList, D3D12_RESOURCE_STATES newState)
 		{
-			if (!cmdList || !Resource || CurrentState == newState)
+			if (!cmdList || !Resource)
+				return;
+			Driver->noteSceneUse(SceneUse, cmdList, newState);
+			D3D12_RESOURCE_STATES before = newState;
+			if (!Driver->changeState(cmdList, this, this, newState, CurrentState, before))
 				return;
 
 			CD3DX12_RESOURCE_BARRIER barrier = CD3DX12_RESOURCE_BARRIER::Transition(
-				Resource.Get(), CurrentState, newState);
+				Resource.Get(), before, newState);
 			cmdList->ResourceBarrier(1, &barrier);
 			if (profile::on())
 				profile::add(profile::Counters.Barriers, 1);
-			CurrentState = newState;
+		}
+
+		void CD3D12Texture::orderAfterScene(D3D12_RESOURCE_STATES newState)
+		{
+			Driver->orderAfterScene(SceneUse, CurrentState != newState,
+				(newState & (D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_COPY_DEST)) != 0);
 		}
 
 		void* CD3D12Texture::lock(E_TEXTURE_LOCK_MODE mode, u32 mipmapLevel)
@@ -1015,8 +1029,8 @@ namespace irr
 				// command list, not yet submitted. The readback copy goes straight onto the
 				// queue, so without this flush it would outrun those draws and read stale
 				// data - this broke screen capture (SaveFrame() draws then immediately reads
-				// back). D3D11's immediate context has no such gap.
-				Driver->flushCommandList();
+				// back). D3D11's immediate context has no such gap. The copy's own wait covers them.
+				Driver->flushCommandList(false);
 
 				// GPU readback uses a D3D12_HEAP_TYPE_READBACK resource, which must stay in
 				// COPY_DEST permanently and can't serve as a copy source for unlock()'s
@@ -1120,8 +1134,9 @@ namespace irr
 				UINT64 totalBytes = 0;
 				device->GetCopyableFootprints(&destDesc, LastLockMipLevel, 1, 0, &footprint, &numRows, &rowSizeBytes, &totalBytes);
 
-				CD3D12Driver::UploadScope upload(Driver, EDSS_TEXTURE_UNLOCK);
-			ID3D12GraphicsCommandList* cmdList = upload.commandList();
+				orderAfterScene(D3D12_RESOURCE_STATE_COPY_DEST);
+				CD3D12Driver::PendingComputeScope pending(Driver);
+				ID3D12GraphicsCommandList* cmdList = pending.commandList();
 				if (cmdList)
 				{
 					D3D12_RESOURCE_STATES stateBeforeCopy = CurrentState;
@@ -1141,8 +1156,7 @@ namespace irr
 						(stateBeforeCopy == D3D12_RESOURCE_STATE_COPY_DEST) ?
 						D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE : stateBeforeCopy;
 					transitionTo(cmdList, restoreState);
-
-					upload.endAndWait();
+					pending.keep(std::move(StagingResource));
 				}
 			}
 
@@ -1226,9 +1240,8 @@ namespace irr
 				return;
 			}
 
-			// A render target's mip 0 was drawn on the open frame command list; the blits below go straight to the queue.
-			if (IsRenderTarget)
-				Driver->flushCommandList();
+			// Mip 0 may have been drawn, and the old mips read, on the open scene's list.
+			orderAfterScene(D3D12_RESOURCE_STATE_COPY_DEST);
 
 			// "Resting" state shared by all subresources before/after this loop. Each
 			// iteration transitions only the destination subresource, reads the source mip
@@ -1237,12 +1250,6 @@ namespace irr
 			const D3D12_RESOURCE_STATES restState = (CurrentState & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) ? CurrentState
 				: (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
-			// One upload submission per mip level, not one for the whole loop:
-			// MipGenSRVHeap has a single descriptor, rewritten every iteration. A D3D12
-			// descriptor table isn't snapshotted at recording time, so recording all
-			// iterations on one command list would make every draw read the last
-			// iteration's descriptor. Submitting synchronously each time guarantees the
-			// previous draw finished reading before the descriptor is rewritten.
 			for (UINT slice = firstSlice; slice < firstSlice + sliceCount; ++slice)
 			{
 				for (UINT level = 1; level < MipLevelCount; ++level)
@@ -1253,14 +1260,15 @@ namespace irr
 					if (dstWidth < 1) dstWidth = 1;
 					if (dstHeight < 1) dstHeight = 1;
 
-					// Transient single-mip, single-slice SRV on the source: allocated in the CPU-only
-					// heap, copied to the mip-gen's shader-visible heap, then freed - it only
-					// needs to survive this one draw. An array view, as PSMipGen reads a Texture2DArray.
-					UINT srvIndex = 0;
-					CD3DX12_CPU_DESCRIPTOR_HANDLE srvHandle;
-					if (!Driver->getSRVHeap().allocate(srvIndex, srvHandle))
+					// Each blit has its own descriptor on the list: a table is not snapshotted when
+					// recorded. A single-mip, single-slice view on the source, an array one as PSMipGen
+					// reads a Texture2DArray.
+					D3D12_CPU_DESCRIPTOR_HANDLE srvHandle;
+					D3D12_GPU_DESCRIPTOR_HANDLE srvTable;
+					CD3D12Driver::PendingComputeScope pending(Driver);
+					if (!pending.allocateDescriptors(srvHandle, srvTable))
 					{
-						os::Printer::log("CD3D12Texture::generateMips: heap SRV plein", ELL_WARNING);
+						os::Printer::log("CD3D12Texture::generateMips: no descriptor for the source mip", ELL_WARNING);
 						return;
 					}
 					D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
@@ -1272,10 +1280,6 @@ namespace irr
 					srvDesc.Texture2DArray.FirstArraySlice = slice;
 					srvDesc.Texture2DArray.ArraySize = 1;
 					device->CreateShaderResourceView(Resource.Get(), &srvDesc, srvHandle);
-
-					device->CopyDescriptorsSimple(1, Driver->getMipGenSRVHeapCPU(), srvHandle,
-						D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-					Driver->getSRVHeap().free(srvIndex);
 
 					// Transient RTV on the destination mip of this slice alone.
 					UINT rtvIndex = 0;
@@ -1293,19 +1297,11 @@ namespace irr
 					rtvDesc.Texture2DArray.ArraySize = 1;
 					device->CreateRenderTargetView(Resource.Get(), &rtvDesc, rtvHandle);
 
-					CD3D12Driver::UploadScope upload(Driver, EDSS_MIPGEN);
-					ID3D12GraphicsCommandList* cmdList = upload.commandList();
-					if (!cmdList)
-					{
-						Driver->getRTVHeap().free(rtvIndex);
-						return;
-					}
+					ID3D12GraphicsCommandList* cmdList = pending.commandList();
 
 					// No-op once the resource rests in restState, i.e. after the first iteration.
 					transitionTo(cmdList, restState);
 
-					ID3D12DescriptorHeap* heaps[] = { Driver->getMipGenSRVHeap() };
-					cmdList->SetDescriptorHeaps(1, heaps);
 					cmdList->SetGraphicsRootSignature(Driver->getMipGenRootSignature());
 					cmdList->SetPipelineState(pso);
 					cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -1325,15 +1321,14 @@ namespace irr
 					cmdList->RSSetViewports(1, &viewport);
 					cmdList->RSSetScissorRects(1, &scissor);
 
-					cmdList->SetGraphicsRootDescriptorTable(0, Driver->getMipGenSRVHeapGPU());
+					cmdList->SetGraphicsRootDescriptorTable(0, srvTable);
 					cmdList->DrawInstanced(3, 1, 0, 0);
 
 					CD3DX12_RESOURCE_BARRIER toRest = CD3DX12_RESOURCE_BARRIER::Transition(
 						Resource.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, restState, subresource);
 					cmdList->ResourceBarrier(1, &toRest);
 
-					upload.endAndWait();
-
+					// OMSetRenderTargets() read the descriptor when it was recorded.
 					Driver->getRTVHeap().free(rtvIndex);
 				}
 			}
@@ -1427,8 +1422,8 @@ namespace irr
 			D3D12_RESOURCE_DESC destDesc = Resource->GetDesc();
 			const bool isVolume = (TextureType == ETT_3D);
 
-			CD3D12Driver::UploadScope upload(Driver, EDSS_TEXTURE_UPLOAD);
-			ID3D12GraphicsCommandList* cmdList = upload.commandList();
+			CD3D12Driver::PendingComputeScope pending(Driver);
+			ID3D12GraphicsCommandList* cmdList = pending.commandList();
 			if (!cmdList)
 				return;
 
@@ -1622,9 +1617,8 @@ namespace irr
 			// faces/slices are copied.
 			transitionTo(cmdList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
-			upload.endAndWait();
-			// uploadBuffers are freed here, safe since endAndWait() already waited for
-			// the GPU transfer to finish.
+			for (ComPtr<ID3D12Resource>& buffer : uploadBuffers)
+				pending.keep(std::move(buffer));
 		}
 
 		// ============================ combine N already-uploaded textures ============================
@@ -1673,8 +1667,10 @@ namespace irr
 			if (!createResource(false))
 				return;
 
-			CD3D12Driver::UploadScope upload(Driver, EDSS_TEXTURE_UPLOAD);
-			ID3D12GraphicsCommandList* cmdList = upload.commandList();
+			for (u32 i = 0; i < surfaces.size(); ++i)
+				static_cast<CD3D12Texture*>(surfaces[i])->orderAfterScene(D3D12_RESOURCE_STATE_COPY_SOURCE);
+			CD3D12Driver::PendingComputeScope pending(Driver);
+			ID3D12GraphicsCommandList* cmdList = pending.commandList();
 			if (!cmdList)
 				return;
 
@@ -1710,7 +1706,6 @@ namespace irr
 			}
 
 			transitionTo(cmdList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-			upload.endAndWait();
 
 			createShaderResourceView();
 		}

@@ -69,26 +69,39 @@ namespace irr
 			s32 Block = 0; //!< Index into the stage's block vector, not the SPIR-V binding.
 			u32 Offset = 0;
 			u32 Size = 0;
-			//! True only for a 4x4 float matrix decorated RowMajor in SPIR-V, which is what DXC emits
+			//! Set only for a 4x4 or 4x3 float matrix decorated RowMajor in SPIR-V, which is what DXC emits
 			//! for HLSL's default column_major (SPIR-V majorness mirrors HLSL's), so it wants exactly
-			//! the transpose SD3D12UserShaderVariable::TransposeOnSet applies. GLSL's default
+			//! the transpose SD3D12UserShaderVariable::TransposeFloats applies. GLSL's default
 			//! (ColMajor, or undecorated) does NOT: core::matrix4's 16 floats already land in a std140
 			//! column-major mat4 as the intended transform, row-major-with-row-vectors and
 			//! column-major-with-column-vectors sharing one memory layout, and transposing them would
 			//! deform every piece of geometry the shader touches.
-			bool TransposeOnSet = false;
+			u8 TransposeFloats = 0; // 16 for a float4x4, 12 for a float4x3
 		};
 
-		//! A reflected uniform block. Set/Binding place it in the descriptor set layout; Scratch is
-		//! the CPU mirror the constant setters write into and the driver uploads once per draw.
+		//! A reflected uniform block. Set/Binding place it in the descriptor set layout; its values
+		//! are in the SVulkanUserConstants of whichever driver draws.
 		struct SVulkanUserUniformBlock
 		{
 			core::stringc Name;
 			u32 Set = 0;
 			u32 Binding = 0;
-			u32 Size = 0; //!< Bytes, == Scratch.size(); the std140 size the reflector computed.
-			std::vector<u8> Scratch;
+			u32 Size = 0; //!< Bytes; the std140 size the reflector computed.
+			//! Index in an array of blocks ("ConstantBuffer<T> lights[4]"): each element is a block of
+			//! its own here, named "lights[i]". 0 for a plain block.
+			u32 Element = 0;
 		};
+
+		//! The CPU mirror of a material's uniform blocks: the constant setters write into it and the
+		//! driver uploads it once per draw. Each recording driver has its own, so that the immediate
+		//! driver and a deferred context can draw with one material from two threads.
+		struct SVulkanUserConstants
+		{
+			std::vector<std::vector<u8>> Blocks[EVUS_COUNT]; //!< Same indices as CVulkanUserMaterial::Blocks.
+		};
+
+		//! Set number of a push constant block: it lives in the pipeline layout, in no descriptor set.
+		const u32 VulkanPushConstantSet = ~0u;
 
 		//! One descriptor the shaders declare. Stages declaring the same (Set, Binding) share an entry
 		//! and OR their stage bit into StageFlags, which is what a VkDescriptorSetLayoutBinding needs.
@@ -98,8 +111,13 @@ namespace irr
 			u32 Binding = 0;
 			VkDescriptorType Type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
 			u32 Count = 1; //!< Array length of the declaration; 1 when it is not an array.
+			//! For an image, what it is declared as; MAX_ENUM when any view will do.
+			VkImageViewType ViewType = VK_IMAGE_VIEW_TYPE_MAX_ENUM;
+			VkFormat TexelFormat = VK_FORMAT_UNDEFINED; //!< For a texel buffer.
 			VkShaderStageFlags StageFlags = 0;
 			core::stringc Name; //!< Diagnostic only: a binding number says nothing in a log.
+			//! Set on the hidden counter of an append/consume buffer: the name of that buffer.
+			core::stringc CounterOf;
 		};
 
 		class CVulkanUserMaterial : public IMaterialRenderer
@@ -109,8 +127,7 @@ namespace irr
 			VkShaderModule Modules[EVUS_COUNT] = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
 				VK_NULL_HANDLE, VK_NULL_HANDLE };
 
-			//! Reflection output, per stage. Blocks[s][i].Scratch is what setConstantBuffer() and
-			//! setVariable() write into and what the driver copies into its uniform ring per draw.
+			//! Reflection output, per stage. Read-only once the material is registered.
 			std::vector<SVulkanUserUniformBlock> Blocks[EVUS_COUNT];
 			std::vector<SVulkanUserShaderVariable> Variables[EVUS_COUNT];
 
@@ -121,6 +138,16 @@ namespace irr
 			//! Bit s set means set s carries at least one binding. A pipeline layout has no holes, so
 			//! the driver still plugs an empty layout into every unused set below the highest used one.
 			u32 UsedSetMask = 0;
+
+			//! Stages declaring a push constant block (0 = none) and the bytes the largest one spans.
+			//! The blocks sit in Blocks with VulkanPushConstantSet as their set number.
+			VkShaderStageFlags PushConstantStages = 0;
+			u32 PushConstantSize = 0;
+
+			//! Whether a stage reads a storage buffer in the t# range, or declares anything in the
+			//! u# range: only then does a draw have to look at the buffers bound to those slots.
+			bool ReadsStorageBuffers = false;
+			bool UsesUnorderedAccess = false;
 
 			IShaderConstantSetCallBack* CallBack = nullptr; //!< grab()'d by the driver, drop()'d here.
 			s32 UserData = 0;
@@ -185,6 +212,9 @@ namespace irr
 			//! getOrCreateDescriptorSetLayout(). Empty is legitimate: that is an unused set's layout.
 			void getDescriptorSetLayoutBindings(u32 set, std::vector<VkDescriptorSetLayoutBinding>& outBindings) const;
 
+			//! The binding of that name in the shared list, 0 when no stage declares one.
+			const SVulkanUserDescriptorBinding* findDescriptorBinding(const c8* name) const;
+
 			//! The reflected blocks of one stage, so callers can walk all five in a loop. 0 on a bad
 			//! stage, mirroring CD3D12MaterialRenderer::getStageBuffers().
 			std::vector<SVulkanUserUniformBlock>* getStageBlocks(E_VULKAN_USER_STAGE stage);
@@ -200,26 +230,27 @@ namespace irr
 			//! or -1 when the name is unknown.
 			s32 getConstantBufferID(const c8* name, E_SHADER_TYPE stage) const;
 
+			//! Every block of every stage, zeroed.
+			void initConstants(SVulkanUserConstants& constants) const;
+
 			//! Overwrites the whole block `id` of `stage`, truncated to its size -- the "raw struct"
 			//! shortcut alongside writing variable by variable.
-			bool setConstantBuffer(s32 id, const void* data, size_t dataSizeBytes, E_SHADER_TYPE stage);
+			bool setConstantBuffer(SVulkanUserConstants& constants, s32 id, const void* data, size_t dataSizeBytes,
+				E_SHADER_TYPE stage) const;
 
 			//! Index into the stage's variables, the id the driver's getVertexShaderConstantID() and
 			//! its siblings hand back. -1 when unknown.
 			s32 getVariableID(const c8* name, E_SHADER_TYPE stage) const;
 
 			//! Writes `count` floats at the variable's reflected offset, transposing a 4x4 matrix when
-			//! TransposeOnSet says so, and truncating rather than overflowing a smaller variable.
-			bool setVariable(s32 id, const f32* floats, int count, E_SHADER_TYPE stage);
-			bool setVariable(s32 id, const s32* ints, int count, E_SHADER_TYPE stage);
-
-			//! Name lookup plus write in one call, for callers holding no id.
-			bool setVariable(const c8* name, const f32* floats, int count, E_SHADER_TYPE stage);
-			bool setVariable(const c8* name, const s32* ints, int count, E_SHADER_TYPE stage);
+			//! TransposeFloats says so, and truncating rather than overflowing a smaller variable.
+			bool setVariable(SVulkanUserConstants& constants, s32 id, const f32* floats, int count, E_SHADER_TYPE stage) const;
+			bool setVariable(SVulkanUserConstants& constants, s32 id, const s32* ints, int count, E_SHADER_TYPE stage) const;
 
 			//! Width-agnostic sibling of the two above: the typed ones assume 4-byte elements, so a
 			//! 64-bit type set through them would copy only half its bytes. Never transposes.
-			bool setVariableRaw(s32 id, const void* data, u32 byteCount, E_SHADER_TYPE stage);
+			bool setVariableRaw(SVulkanUserConstants& constants, s32 id, const void* data, u32 byteCount,
+				E_SHADER_TYPE stage) const;
 
 		private:
 			//! Walks a SPIR-V module and appends what it declares to the stage's blocks/variables and
@@ -234,14 +265,14 @@ namespace irr
 
 			//! Copies a just-written range into every OTHER stage declaring the same (set, binding).
 			//! One Vulkan descriptor is shared by all stages, unlike a D3D12 per-stage root table, so
-			//! without this the two scratches of a shared block would drift apart and one go stale.
-			void mirrorBlockWrite(E_VULKAN_USER_STAGE stage, size_t blockIndex, u32 offset,
-				const void* data, u32 byteCount);
+			//! without this the two mirrors of a shared block would drift apart and one go stale.
+			void mirrorBlockWrite(SVulkanUserConstants& constants, E_VULKAN_USER_STAGE stage, size_t blockIndex,
+				u32 offset, const void* data, u32 byteCount) const;
 
 			//! Adds a (set, binding) to DescriptorBindings, or ORs the stage bit into the existing
 			//! entry. Warns when two stages declare the same slot as different descriptor types.
 			void addDescriptorBinding(u32 set, u32 binding, VkDescriptorType type, u32 count,
-				VkShaderStageFlags stageBit, const core::stringc& name);
+				VkShaderStageFlags stageBit, const core::stringc& name, const SVulkanSpirvImage* image = nullptr);
 
 			//! Captured by compileFromSource() so the destructor needs no context.
 			VkDevice Device = VK_NULL_HANDLE;

@@ -26,6 +26,7 @@
 #include "CNullDriver.h"
 #include "CVulkanHelpers.h"
 #include "CVulkanPipelineCache.h"
+#include "CPipelineCacheFile.h"
 #include "CVulkanMaterialRenderer.h"
 #include "CVulkanUserMaterial.h"
 #include "CVulkanVertexDescriptor.h"
@@ -37,8 +38,11 @@
 #include "CVulkanSamplerCache.h"
 #include "IDeferredContext.h"
 #include "SIrrCreationParameters.h"
-#include <vector>
+#include <atomic>
+#include <deque>
 #include <mutex>
+#include <thread>
+#include <vector>
 
 //! Debug builds ask the loader for VK_LAYER_KHRONOS_validation and VK_EXT_debug_utils, and route
 //! whatever they report through os::Printer::log. Both are looked up before use, so a machine with
@@ -62,7 +66,11 @@ namespace irr
 		struct SVulkanFrameContext
 		{
 			VkCommandPool CommandPool = VK_NULL_HANDLE;
+			//! The buffer being recorded, one of CommandBuffers: a frame submitted in several slices
+			//! (see submitOpenFrame()) takes a further one per slice.
 			VkCommandBuffer CommandBuffer = VK_NULL_HANDLE;
+			std::vector<VkCommandBuffer> CommandBuffers;
+			u32 CurrentCommandBuffer = 0;
 			//! Signalled when this frame's submission completes; waited on before reusing it.
 			VkFence Fence = VK_NULL_HANDLE;
 			//! Signalled by AcquireNextImageKHR, waited on by the submission.
@@ -75,20 +83,35 @@ namespace irr
 			std::vector<VkDescriptorPool> DescriptorPools;
 			u32 CurrentDescriptorPool = 0;
 			//! Host-visible ring for per-draw uniforms, the counterpart of the D3D12 constant ring.
-			//! Grows on demand; see RetiredUniform* below.
+			//! Grows on demand; see Retired below.
 			VkBuffer UniformRing = VK_NULL_HANDLE;
 			VkDeviceMemory UniformRingMemory = VK_NULL_HANDLE;
 			u8* UniformRingMapped = nullptr;
 			VkDeviceSize UniformRingCapacity = 0;
 			VkDeviceSize UniformRingNext = 0;
-			//! Rings this frame outgrew, and dynamic-buffer arenas it replaced (retireBuffer()). Descriptor
-			//! sets and commands already recorded still point into them, so they are only freed once the
-			//! fence proves the GPU is done with this frame.
-			std::vector<VkBuffer> RetiredUniformBuffers;
-			std::vector<VkDeviceMemory> RetiredUniformMemory;
+			//! Rings this frame outgrew, plus whatever retire() was handed while it was recorded.
+			//! Descriptor sets and commands already recorded still point into them, so they are only
+			//! destroyed once the fence proves the GPU is done with this frame.
+			std::vector<SVulkanRetired> Retired;
+			//! Descriptor sets and uniforms of the dispatches recorded into this frame; null until
+			//! the first one.
+			CVulkanComputeArena* ComputeArena = nullptr;
+			//! CVulkanDriver::RecordSerial of the last submission Fence stands for.
+			u64 RecordSerial = 0;
 			//! Transient vertex storage for the 2D/immediate paths, rewound when the frame comes
 			//! round. Owned here; a pointer because the ring holds a context reference.
 			CVulkanImmediateRing* Immediate = nullptr;
+		};
+
+		//! A one-shot command buffer and what has to outlive its execution. Recycled as a whole.
+		struct SVulkanUpload
+		{
+			VkCommandBuffer CommandBuffer = VK_NULL_HANDLE;
+			VkFence Fence = VK_NULL_HANDLE;
+			CVulkanComputeArena* ComputeArena = nullptr; //!< Null until a dispatch goes in.
+			u64 Serial = 0;
+			VkDeviceSize StagingBytes = 0;
+			std::vector<SVulkanRetired> Retired;
 		};
 
 		class CVulkanDriver : public CNullDriver, public IVulkanUploadContext,
@@ -227,8 +250,7 @@ namespace irr
 			virtual bool setRenderTarget(video::ITexture* texture, bool clearBackBuffer = true,
 				bool clearZBuffer = true, SColor color = video::SColor(0, 0, 0, 0),
 				video::ITexture* depthStencil = 0) _IRR_OVERRIDE_;
-			//! MRT. One VkRenderingInfo covers every attachment, so a single loadOp decides for all:
-			//! clearBackBuffer[0] is the one read, unlike D3D12's per-view clears.
+			//! MRT, each target cleared or loaded as its own clearBackBuffer entry says.
 			virtual bool setRenderTarget(const core::array<video::IRenderTarget>& targets,
 				const core::array<bool>& clearBackBuffer, bool clearZBuffer, SColor color,
 				video::ITexture* depthStencil) _IRR_OVERRIDE_;
@@ -237,12 +259,16 @@ namespace irr
 				const io::path& name = "rt", const ECOLOR_FORMAT format = ECF_UNKNOWN) _IRR_OVERRIDE_;
 
 			//! Multisample/array form. `arraySlices` > 1 gives an ETT_2D_ARRAY target whose slices are
-			//! bound one at a time through setRenderTargetSlice(). `sampleCount` > 1 is not served by
-			//! this backend (no resolve pass): it is logged and a single-sample target is created.
+			//! bound one at a time through setRenderTargetSlice(), ETT_CUBE and ETT_CUBE_ARRAY ones whose
+			//! slices are the faces. A `sampleCount` the device lacks, or on an array, falls back to 1.
 			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
 				const io::path& name, const ECOLOR_FORMAT format,
 				u32 sampleCount, u32 sampleQuality, u32 arraySlices,
 				E_TEXTURE_TYPE type = ETT_2D) _IRR_OVERRIDE_;
+			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
+				const io::path& name, const ECOLOR_FORMAT format,
+				u32 sampleCount, u32 sampleQuality, u32 arraySlices,
+				E_TEXTURE_TYPE type, u32 mipLevels) _IRR_OVERRIDE_;
 
 			//! Binds one slice of a render-target array as the current colour target.
 			virtual bool setRenderTargetSlice(video::ITexture* texture, u32 arraySlice,
@@ -261,8 +287,11 @@ namespace irr
 			//! A texture with STORAGE usage, the target of dispatchComputeShaderToTexture().
 			virtual ITexture* addUAVTexture(const core::dimension2d<u32>& size,
 				const io::path& name = "uav", const ECOLOR_FORMAT format = ECF_A32B32G32R32F) _IRR_OVERRIDE_;
+			virtual ITexture* addUAVTexture3D(const core::vector3d<u32>& size,
+				const io::path& name = "uav3d", const ECOLOR_FORMAT format = ECF_A8R8G8B8,
+				u32 mipLevels = 1) _IRR_OVERRIDE_;
 
-			//! Cube maps and 2D arrays: every slice is copied on the GPU into one layer of a new
+			//! Cube maps, 2D arrays and volumes: every slice is copied on the GPU into one layer of a new
 			//! image, so the slices only have to be Vulkan textures of one size and format.
 			virtual ITexture* createDeviceDependentTexture(const core::array<ITexture*>& surfaces,
 				const E_TEXTURE_TYPE Type, const io::path& name, void* mipmapData = 0) _IRR_OVERRIDE_;
@@ -303,9 +332,30 @@ namespace irr
 			virtual void updateAllGpuTimers(bool block = true) _IRR_OVERRIDE_;
 			virtual f32 getGpuTimerResult(const core::stringc& name) const _IRR_OVERRIDE_;
 
-			// --- IVideoDriver: compute. Every dispatch is synchronous and records on its own
-			// command buffer (beginUpload()/endUploadAndWait()), exactly like the D3D12 backend: the
-			// caller may dispatch outside beginScene()/endScene() and read the result back at once.
+			//! VK_EXT_debug_utils labels. Those still open when the recording ends are closed with it.
+			virtual void beginDebugEvent(const core::stringc& name) _IRR_OVERRIDE_;
+			virtual void endDebugEvent() _IRR_OVERRIDE_;
+			virtual bool areDebugEventsActive() const _IRR_OVERRIDE_;
+
+			// --- IVideoDriver: timers by id, per-frame pipeline statistics and predication
+			// (VK_EXT_conditional_rendering over the node's occlusion result).
+			virtual void beginTimer(u32 id) _IRR_OVERRIDE_;
+			virtual void endTimer(u32 id) _IRR_OVERRIDE_;
+			virtual bool getTimerResult(u32 id, u64& nanoseconds) const _IRR_OVERRIDE_;
+			virtual bool getPipelineStatistics(SPipelineStatistics& out) const _IRR_OVERRIDE_;
+			virtual void beginPredicatedDraws(std::shared_ptr<scene::ISceneNode> node) _IRR_OVERRIDE_;
+			virtual void endPredicatedDraws() _IRR_OVERRIDE_;
+
+			// --- IVideoDriver: unordered access in the graphics stages. Slot s is register u<s> of
+			// a user material. A storage buffer in the t# range reads the compute buffer bound to
+			// that slot by bindComputeBuffer(slot, buffer, EHBT_SHADER_RESOURCE).
+			virtual bool bindPixelShaderBuffer(u32 slot, scene::IComputeBuffer* buffer) _IRR_OVERRIDE_;
+			virtual bool bindPixelShaderTexture(u32 slot, ITexture* texture) _IRR_OVERRIDE_;
+			virtual void unbindPixelShaderResources() _IRR_OVERRIDE_;
+
+			// --- IVideoDriver: compute. A dispatch is recorded in call order, into the open frame or,
+			// outside beginScene()/endScene(), on its own command buffer (beginOrdered()). Nothing
+			// waits for it but a CPU read of the result.
 			virtual std::shared_ptr<video::IHardwareBuffer> createHardwareBuffer(scene::IComputeBuffer* computeBuffer) _IRR_OVERRIDE_;
 			virtual void dispatchComputeShader(const core::vector3d<u32>& groupCount,
 				scene::IComputeBuffer* Src, scene::IComputeBuffer* Dst) _IRR_OVERRIDE_;
@@ -357,7 +407,14 @@ namespace irr
 				E_COMPUTE_SHADER_TYPE csCompileTarget = ECST_CS_5_0,
 				IShaderConstantSetCallBack* callback = 0, s32 userData = 0) _IRR_OVERRIDE_;
 
-			//! Reads the last presented swapchain image back, also while the next scene is already open.
+			virtual bool setSwapchainColorSpace(E_SWAPCHAIN_COLOR_SPACE space) _IRR_OVERRIDE_;
+			virtual E_SWAPCHAIN_COLOR_SPACE getSwapchainColorSpace() const _IRR_OVERRIDE_ { return SwapchainColorSpace; }
+			virtual bool getDisplayColorInfo(SDisplayColorInfo& out) const _IRR_OVERRIDE_;
+			virtual bool setVsync(bool enabled) _IRR_OVERRIDE_;
+			virtual bool getVsync() const _IRR_OVERRIDE_ { return Params.Vsync; }
+
+			//! The last finished frame, also while the next scene is already open. An HDR one is converted
+			//! to SDR, except scRGB asked for as ECF_A16B16G16R16F.
 			virtual IImage* createScreenShot(video::ECOLOR_FORMAT format = video::ECF_UNKNOWN,
 				video::E_RENDER_TARGET target = video::ERT_FRAME_BUFFER) _IRR_OVERRIDE_;
 
@@ -545,11 +602,17 @@ namespace irr
 			s32 getShaderConstantBufferID(const c8* name, E_SHADER_TYPE stage);
 			bool setShaderConstantBuffer(s32 id, const void* data, size_t dataSizeBytes, E_SHADER_TYPE stage);
 
-			// --- IVulkanUploadContext: one-shot upload command buffers for textures and buffers ---
+			// --- IVulkanUploadContext: command recording for textures and buffers ---
 			virtual VkCommandBuffer beginUpload() _IRR_OVERRIDE_;
+			virtual void endUpload(VkCommandBuffer commandBuffer, const SVulkanStaging* staging = nullptr,
+				SVulkanTicket* ticket = nullptr) _IRR_OVERRIDE_;
 			virtual void endUploadAndWait(VkCommandBuffer commandBuffer) _IRR_OVERRIDE_;
-			virtual void retireBuffer(VkBuffer buffer, VkDeviceMemory memory) _IRR_OVERRIDE_;
-			virtual void flushOpenFrame() _IRR_OVERRIDE_;
+			virtual VkCommandBuffer beginOrdered() _IRR_OVERRIDE_;
+			virtual void endOrdered(VkCommandBuffer commandBuffer, const SVulkanStaging* staging = nullptr,
+				SVulkanTicket* ticket = nullptr) _IRR_OVERRIDE_;
+			virtual void endOrderedAndWait(VkCommandBuffer commandBuffer) _IRR_OVERRIDE_;
+			virtual bool isComplete(const SVulkanTicket& ticket, bool wait) _IRR_OVERRIDE_;
+			virtual void retire(const SVulkanRetired& retired) _IRR_OVERRIDE_;
 
 			//! Shared device state handed to textures, buffers and the pipeline cache instead of a
 			//! back-pointer to this class.
@@ -572,9 +635,63 @@ namespace irr
 			//! Only the ResourceOwner's instances are ever locked.
 			std::mutex QueueMutex;
 			std::recursive_mutex UploadMutex;
-			//! Guards every frame's Retired* lists: a deferred context's worker thread retires into
-			//! the owner's while the owner's beginScene() drains one.
+
+			// --- one-shot submissions, the ResourceOwner's only, guarded by its UploadMutex ---
+			std::vector<SVulkanUpload> OpenUploads;		//!< Being recorded; nested scopes stack.
+			std::deque<SVulkanUpload> PendingUploads;	//!< Submitted, oldest first.
+			std::vector<SVulkanUpload> FreeUploads;
+			VkDeviceSize PendingStagingBytes = 0;
+			u64 UploadSerial = 0;
+			u64 CompletedUploadSerial = 0;
+			//! Recycles every finished submission, waiting for those up to `waitSerial`. Takes the lock.
+			void reclaimUploads(u64 waitSerial);
+			//! Frees everything the one-shot submissions and retire() still hold; the device is idle.
+			void destroyUploads();
+
+			// --- deferred destruction, the ResourceOwner's only, guarded by its RetireMutex ---
+			//! A retired handle may be used by any recording that was open when it was retired. It
+			//! moves to a submission's list once all of those have been submitted.
 			std::mutex RetireMutex;
+			struct SVulkanRetiredEntry
+			{
+				SVulkanRetired Handles;
+				u64 Stamp;
+			};
+			struct SVulkanOpenRecording
+			{
+				const void* Key;
+				u64 Stamp;
+			};
+			std::deque<SVulkanRetiredEntry> RetiredLoose;	//!< Ascending stamps.
+			std::vector<SVulkanOpenRecording> OpenRecordings;
+			u64 RetireClock = 0;
+			//! Announces a recording that may reference resources; idempotent per key.
+			void openRecording(const void* key);
+			void closeRecording(const void* key);
+			//! Moves out what the submission about to be made by `key` is the last possible user of.
+			void drainRetired(const void* key, std::vector<SVulkanRetired>& out);
+
+			// --- the frame's position on the GPU timeline, per driver object ---
+			u64 RecordSerial = 1;			//!< Of the commands being recorded now.
+			u64 CompletedRecordSerial = 0;
+			//! The thread that called beginScene(): the only one allowed to touch the open frame.
+			std::atomic<std::thread::id> RecordThread;
+			VkFence FlushFence = VK_NULL_HANDLE;
+			//! Whether the calling thread may record into the open frame.
+			bool canRecordIntoFrame() const
+			{
+				return (!OwnsDevice || RecordThread.load() == std::this_thread::get_id()) && SceneOpen;
+			}
+			//! Submits what the open frame has recorded and carries on in a new command buffer.
+			//! `fence` may be null. The rendering instance is left suspended.
+			bool submitOpenFrame(VkFence fence);
+			//! submitOpenFrame(), then waits for it.
+			bool flushOpenFrame();
+			bool addFrameCommandBuffer(SVulkanFrameContext& frame);
+			//! Rewinds a slot whose fence has been waited on.
+			void resetFrameContext(SVulkanFrameContext& frame);
+			//! Where the dispatches recorded into `commandBuffer` take their descriptors from.
+			CVulkanComputeArena& getComputeArena(VkCommandBuffer commandBuffer);
 
 			bool createInstance();
 			//! Hooks the debug-utils messenger up to the log. No-op unless the instance was built
@@ -585,10 +702,21 @@ namespace irr
 			//! falling back to the first suitable device.
 			bool pickPhysicalDevice();
 			bool createLogicalDevice();
-			bool createSwapchain(const core::dimension2d<u32>& size);
+			//! Swapchain, depth buffer and, with Params.AntiAlias, the multisampled colour buffer.
+			//! Tries `space`, then the space in use, then the 8-bit default.
+			bool createSwapchain(const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space);
 			void destroySwapchain();
+			//! The surface's format for a colour space; false when it does not list one.
+			bool pickSurfaceFormat(E_SWAPCHAIN_COLOR_SPACE space, VkSurfaceFormatKHR& out) const;
+			VkPresentModeKHR pickPresentMode() const;
+			//! A single-mip 2D image of the swapchain's size with its memory, and a view unless `view` is null.
+			bool createSwapchainSizedImage(VkFormat format, VkSampleCountFlagBits samples, VkImageUsageFlags usage,
+				VkImageAspectFlags aspect, VkImage& image, VkDeviceMemory& memory, VkImageView* view);
+			//! Copies the finished frame for createScreenShot(); the swapchain image must be in COLOR_ATTACHMENT_OPTIMAL.
+			void recordFrameCopy(VkCommandBuffer commandBuffer);
 			//! Tears down and rebuilds the swapchain after a resize or an OUT_OF_DATE present.
-			bool recreateSwapchain(const core::dimension2d<u32>& size);
+			bool recreateSwapchain(const core::dimension2d<u32>& size) { return recreateSwapchain(size, SwapchainColorSpace); }
+			bool recreateSwapchain(const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space);
 			bool createFrameContexts();
 			void destroyFrameContexts();
 			//! Compiles the embedded SPIR-V (CVulkanDefaultShaders.h) into VkShaderModules and
@@ -617,7 +745,8 @@ namespace irr
 			VkDescriptorSet allocateDescriptorSet(VkDescriptorSetLayout layout);
 			//! Begins dynamic rendering on the bound render target, or on the current swapchain
 			//! image when none is set, with the clear values the caller asked for.
-			void beginRendering(bool clearColor, bool clearDepth, SColor color);
+			//! Bit i of `clearColorMask` clears colour attachment i; a bool addresses the first one.
+			void beginRendering(u32 clearColorMask, bool clearDepth, SColor color);
 			void endRendering();
 			//! Puts the swapchain back in play after a render target pass, without clearing.
 			void unbindRenderTarget();
@@ -633,6 +762,17 @@ namespace irr
 			//! The registered compute material for a type, or 0 for anything else.
 			CVulkanComputeMaterial* getComputeMaterial(s32 index) const;
 
+			//! What this driver has set on the uniform blocks of a material, zeros the first time.
+			SVulkanUserConstants& getConstants(const CVulkanUserMaterial& material);
+			SVulkanComputeConstants& getConstants(const CVulkanComputeMaterial& material);
+			//! The constant setters of IMaterialRendererServices, on the material whose callback runs.
+			bool setUserFloats(s32 index, const f32* floats, int count, E_SHADER_TYPE stage);
+			bool setUserInts(s32 index, const s32* ints, int count, E_SHADER_TYPE stage);
+			//! Wider-than-4-byte scalars: the typed setters above assume 4-byte elements, so a 64-bit
+			//! type set through them would copy half its bytes.
+			bool setUserRaw(s32 index, const void* data, u32 byteCount, E_SHADER_TYPE stage);
+			bool setComputeRaw(s32 index, const void* data, u32 byteCount);
+
 			//! Brings `buffer`'s hardware copy up to date (creating it on first use) and returns it.
 			//! 0 (logged) when the buffer is empty or the allocation failed.
 			CVulkanHardwareBuffer* prepareComputeBuffer(scene::IComputeBuffer* buffer);
@@ -643,7 +783,7 @@ namespace irr
 
 			//! The shared tail of dispatchComputeShaderBound() and dispatchComputeShaderIndirect():
 			//! translates the SRV/UAV slots into a binding table, brings every bound buffer up to
-			//! date, then records and waits for one dispatch. `indirectArgs` null means a direct
+			//! date, then records one dispatch. `indirectArgs` null means a direct
 			//! dispatch of `groupCount`.
 			void dispatchBoundResources(const core::vector3d<u32>& groupCount,
 				CVulkanHardwareBuffer* indirectArgs, u32 indirectOffset);
@@ -662,10 +802,12 @@ namespace irr
 			bool currentTargetHasStencil() const;
 
 			//! Suspends the running dynamic rendering instance, so a barrier, copy, query reset or
-			//! dispatch can be recorded on the frame's command buffer, and resumeRendering() reopens
-			//! it on the same attachments without clearing. Both are no-ops outside a scene.
+			//! dispatch can be recorded on the frame's command buffer. The next draw reopens it
+			//! through ensureRendering(), so a run of such commands costs a single split.
 			void suspendRendering();
-			void resumeRendering();
+			//! Reopens a suspended instance on the same attachments without clearing. False when there
+			//! is nothing to draw into: no scene, or no target.
+			bool ensureRendering();
 
 			//! What a user material's pipelines are created against, built once at registration.
 			//! Sets the shader leaves unused get the empty layout: a VkPipelineLayout is indexed by
@@ -756,6 +898,19 @@ namespace irr
 			bool bindUserMaterialDescriptors(CVulkanUserMaterial& shader, const SMaterial& material,
 				const SVulkanUserLayout& layout);
 
+			//! Brings everything the draw reads or writes into the state its descriptors promise:
+			//! image layouts, and buffers with a pending CPU update. Suspends the pass only when
+			//! something has to move, so it comes before the ensureRendering() of the draw.
+			void prepareDrawResources(const SMaterial& material, const CVulkanUserMaterial* shader);
+			//! What a sampled descriptor of the draw names for a material layer.
+			/** The layer's texture, NullTexture when there is none, and a transparent black texel when
+			it is bound for output at the same time: D3D11 unbinds such a view, and it reads zero.
+			`declared` is what the shader expects: a missing or different kind of texture reads zero
+			there unless it is a missing 2D one. MAX_ENUM takes any. */
+			CVulkanTexture* getSampledTexture(ITexture* texture, VkImageViewType declared);
+			//! Whether `texture` is an attachment of the current pass or a pixel-stage UAV.
+			bool isBoundForOutput(const CVulkanTexture* texture) const;
+
 			//! Uploads `vertices` to the frame's immediate ring and draws them non-indexed.
 			void drawImmediate(const S3DVertex* vertices, u32 vertexCount, VkPrimitiveTopology topology,
 				const SMaterial& material, const core::matrix4& world, const core::matrix4& view,
@@ -771,7 +926,7 @@ namespace irr
 
 			//! Common tail of both setRenderTarget() overloads: binds `RenderTarget`, updates the
 			//! current size/viewport and reopens dynamic rendering.
-			bool activateRenderTarget(bool clearColor, bool clearDepth, SColor color);
+			bool activateRenderTarget(u32 clearColorMask, bool clearDepth, SColor color);
 
 			core::stringw Name;
 			//! getVendorInfo(); filled from VkPhysicalDeviceProperties once the device is up.
@@ -781,7 +936,7 @@ namespace irr
 
 			VkInstance Instance = VK_NULL_HANDLE;
 			VkDebugUtilsMessengerEXT DebugMessenger = VK_NULL_HANDLE;
-			//! Whether VK_EXT_debug_utils was actually enabled on Instance; gates the messenger.
+			//! Whether VK_EXT_debug_utils was actually enabled on Instance; gates messenger and labels.
 			bool DebugUtilsEnabled = false;
 			VkSurfaceKHR Surface = VK_NULL_HANDLE;
 			SVulkanContext Context;
@@ -793,9 +948,12 @@ namespace irr
 			std::vector<VkImageView> SwapchainImageViews;
 			//! Index returned by the last AcquireNextImageKHR; the image being rendered to.
 			u32 CurrentImageIndex = 0;
-			//! The image the last endScene() presented, what createScreenShot() reads while the next scene is already open.
-			u32 LastPresentedImageIndex = 0;
-			bool HasPresentedImage = false;
+			//! A presented image belongs to the presentation engine and can not be read any more, so
+			//! endScene() copies each frame here first, for createScreenShot().
+			VkImage LastFrameImage = VK_NULL_HANDLE;
+			VkDeviceMemory LastFrameMemory = VK_NULL_HANDLE;
+			VkImageLayout LastFrameLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+			bool HasLastFrame = false;
 			//! Whether the surface granted TRANSFER_SRC on its images, i.e. whether a screenshot can
 			//! be copied out of them at all. Optional per the spec, so it has to be checked.
 			bool SwapchainCanReadBack = false;
@@ -804,6 +962,17 @@ namespace irr
 			VkDeviceMemory DepthMemory = VK_NULL_HANDLE;
 			VkImageView DepthImageView = VK_NULL_HANDLE;
 			VkFormat DepthFormat = VK_FORMAT_D32_SFLOAT;
+
+			//! Samples of the default target. Above 1, passes render into SwapchainMsaaImage and
+			//! resolve into the swapchain image when they end.
+			VkSampleCountFlagBits SwapchainSamples = VK_SAMPLE_COUNT_1_BIT;
+			VkImage SwapchainMsaaImage = VK_NULL_HANDLE;
+			VkDeviceMemory SwapchainMsaaMemory = VK_NULL_HANDLE;
+			VkImageView SwapchainMsaaView = VK_NULL_HANDLE;
+
+			E_SWAPCHAIN_COLOR_SPACE SwapchainColorSpace = ESCS_SRGB_NONLINEAR;
+			//! VK_EXT_swapchain_colorspace: without it no surface lists an HDR colour space.
+			bool HasSwapchainColorSpaceExtension = false;
 
 			//! Frames in flight. Two is enough to overlap CPU recording with GPU execution without
 			//! adding latency, the same count the D3D12 driver uses.
@@ -815,6 +984,16 @@ namespace irr
 			//! pools so an upload can happen outside beginScene()/endScene().
 			VkCommandPool UploadPool = VK_NULL_HANDLE;
 
+			//! Fills Context.PipelineCache, from PipelineCacheFile when there is one.
+			void loadPipelineCache();
+			//! Writes the file if this run compiled something, and destroys Context.PipelineCache.
+			void savePipelineCache();
+			CPipelineCacheFile PipelineCacheFile;
+			u64 LoadedPipelineCacheHash = 0;
+			//! Closes the labels a recording leaves open: they must not reach into the next one.
+			void endDebugEvents();
+			u32 OpenDebugEvents = 0;
+
 			CVulkanPipelineCache PipelineCache;
 			CVulkanPipelineLayoutCache LayoutCache;
 			//! The sampler every material texture binding uses, keyed on the SMaterialLayer (filter,
@@ -822,6 +1001,8 @@ namespace irr
 			//! what the D3D drivers derive from the layer per draw. A texture's own sampler is only
 			//! the fallback when the cache cannot create one.
 			CVulkanSamplerCache Samplers;
+			//! The sampler of one layer; one that asks for no filter at all gets D3D11's default.
+			VkSampler getLayerSampler(const SMaterial& material, u32 layer);
 			//! Owns the VkShaderModules the material renderers below borrow; outlives them.
 			CVulkanShaderModuleCache ShaderModules;
 			//! Parallel to CNullDriver::MaterialRenderers, so material.MaterialType indexes all
@@ -829,6 +1010,8 @@ namespace irr
 			//! D3D12 side; a given index is a built-in or a user shader, never both.
 			std::vector<CVulkanMaterialRenderer*> NativeRenderers;
 			std::vector<CVulkanUserMaterial*> UserRenderers;
+			std::unordered_map<const CVulkanUserMaterial*, SVulkanUserConstants> UserConstants;
+			std::unordered_map<const CVulkanComputeMaterial*, SVulkanComputeConstants> ComputeConstants;
 			//! Only the UserRenderers entries carry anything; a built-in draws with
 			//! BuiltInPipelineLayout and needs no per-material layout.
 			std::vector<SVulkanUserLayout> UserLayouts;
@@ -843,19 +1026,61 @@ namespace irr
 			{
 				scene::IComputeBuffer* Buffer = nullptr;
 				ITexture* Texture = nullptr;
+				u32 Mip = 0; //!< the level of Texture a UAV slot writes
 				bool empty() const { return !Buffer && !Texture; }
 			};
 			SVulkanComputeSlot ComputeSRV[EMCS_MAX_COMPUTE_SRV_SLOTS];
 			SVulkanComputeSlot ComputeUAV[EMCS_MAX_COMPUTE_UAV_SLOTS];
+
+			//! bindPixelShaderBuffer()/bindPixelShaderTexture(): slot s is binding 16 + s of a user
+			//! material (the compiler's u-register shift). Holds a reference on what is bound.
+			static const u32 MaxPixelUAVSlots = 8;
+			SVulkanComputeSlot PixelUAV[MaxPixelUAVSlots];
+			bool setPixelUAV(u32 slot, scene::IComputeBuffer* buffer, ITexture* texture, const c8* caller);
+			//! A draw of the running pass may have written a UAV: endRendering() makes it visible.
+			bool PixelUavWritten = false;
+
+			// --- Timers by id, statistics, predication. Created on first use; the pools have one
+			// range per frame in flight, reset at beginScene() and read once its fence has passed.
+			bool createQueryResources();
+			void destroyQueryResources();
+			//! Reads the timers and statistics frame slot `frame` recorded; its fence has passed.
+			void harvestQueryFrame(u32 frame);
+			//! A query cannot span two command buffers: a frame submitted in pieces has one statistics
+			//! query per piece, added up by harvestQueryFrame().
+			void beginStatistics();
+			void endStatistics();
+			//! The conditional block of a predicated run lives inside one rendering instance, so every
+			//! instance opened meanwhile starts its own.
+			void beginConditionalBlock();
+			void endConditionalBlock();
+			static const u32 MaxStatisticsPieces = 32;
+			bool QueryResourcesCreated = false;
+			VkQueryPool TimestampPool = VK_NULL_HANDLE;	//!< FrameCount x 2 x EMCS_MAX_TIMER_QUERIES
+			VkQueryPool StatsPool = VK_NULL_HANDLE;		//!< FrameCount x MaxStatisticsPieces
+			bool TimerUsed[FrameCount][EMCS_MAX_TIMER_QUERIES] = {};
+			bool TimerEnded[FrameCount][EMCS_MAX_TIMER_QUERIES] = {};
+			u64 TimerResults[EMCS_MAX_TIMER_QUERIES] = {};
+			bool TimerResultValid[EMCS_MAX_TIMER_QUERIES] = {};
+			bool WarnedTimerReuse = false;
+			//! getPipelineStatistics() arms the per-frame query on its first call (const method).
+			mutable bool StatsArmed = false;
+			u32 StatsPieces[FrameCount] = {};
+			bool StatsOpen = false;
+			SPipelineStatistics LastStats;
+			bool StatsValid = false;
+			//! One 32-bit occlusion result per query slot, copied by beginPredicatedDraws().
+			VkBuffer PredicationBuffer = VK_NULL_HANDLE;
+			VkDeviceMemory PredicationMemory = VK_NULL_HANDLE;
+			VkDeviceSize PredicationOffset = 0;
+			bool PredicationActive = false;
+			bool ConditionalBlockOpen = false;
 
 			//! Occlusion query pool and per-node records; null until initDriver().
 			CVulkanOcclusionQuery* Occlusion = nullptr;
 			//! GPU timer pool and per-name records, one range per frame-in-flight slot (CurrentFrameIndex);
 			//! null until initDriver().
 			CVulkanGpuTimer* GpuTimer = nullptr;
-			//! Bumped once per endScene(); the marker a query is stamped with, so a readback can tell
-			//! a submitted frame from the one still being recorded (waiting on that one would hang).
-			u64 FrameCounter = 1;
 
 			//! The user material bindDrawState() is currently drawing, i.e. the one every
 			//! IMaterialRendererServices method reads; -1 outside a draw. Equal to
@@ -896,6 +1121,9 @@ namespace irr
 			bool WarnedSrc1OnMrtSlot = false;
 			//! setViewPorts(): the count baked into the pipeline key (1 without multiViewport).
 			u32 ViewportCount = 1;
+			//! The set behind a ViewportCount above one, put back when a suspended pass resumes.
+			VkViewport MultiViewports[16] = {};
+			VkRect2D MultiScissors[16] = {};
 
 			//! Whether createLogicalDevice() enabled VK_EXT_transform_feedback; Context.HasTransformFeedback
 			//! is that plus the resolved entry points.
@@ -930,19 +1158,28 @@ namespace irr
 
 			//! Stands in for every unset SMaterial::TextureLayer, see createNullTexture().
 			CVulkanTexture* NullTexture = nullptr;
+			//! What a null view of each kind reads and writes, shared with the deferred contexts.
+			SVulkanNullTextures NullViews;
+			bool WarnedViewType = false;
 
 			//! Set between beginScene() and endScene(); drawing outside that is ignored with one
 			//! logged warning, as a Vulkan command buffer that is not recording accepts nothing.
 			bool SceneOpen = false;
-			//! The acquired image's semaphore was consumed by a flushOpenFrame() submit, so endScene() must not wait on it again.
+			//! The acquired image's semaphore was consumed by a submitOpenFrame(), so endScene() must not wait on it again.
 			bool FrameImageWaited = false;
 			//! An OnResize() arriving with a scene open, applied after the present in endScene().
 			bool ResizePending = false;
 			core::dimension2d<u32> PendingResize;
+			//! Likewise for setSwapchainColorSpace() and setVsync().
+			bool ColorSpacePending = false;
+			E_SWAPCHAIN_COLOR_SPACE PendingColorSpace = ESCS_SRGB_NONLINEAR;
+			bool PresentModePending = false;
 			bool WarnedDrawOutsideScene = false;
 			bool WarnedPatchWithoutTess = false;
-			bool WarnedTextureLayout = false;
+			bool WarnedSampledWhileBound = false;
 			bool RenderingActive = false;
+			//! suspendRendering() ended the instance and the next draw has to reopen it.
+			bool RenderingSuspended = false;
 
 			SMaterial Material;
 			core::matrix4 Matrices[ETS_COUNT];

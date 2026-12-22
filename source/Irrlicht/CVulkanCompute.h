@@ -7,9 +7,8 @@
 // slot-based path CD3D11Driver::dispatchComputeShaderBound() offers. Two rules the driver must
 // honour, both free on the D3D12 side and neither enforceable here:
 //   1. A dispatch goes OUTSIDE a dynamic-rendering instance -- vkCmdDispatch is illegal between
-//      vkCmdBeginRendering and vkCmdEndRendering. Record it before opening the instance, after
-//      closing it, or on its own command buffer, which is what the D3D12 path does with its
-//      UploadScope command list.
+//      vkCmdBeginRendering and vkCmdEndRendering. IVulkanUploadContext::beginOrdered() hands out a
+//      command buffer in that state, in order with the draws of the open frame.
 //   2. Vulkan orders nothing across a dispatch. D3D12 gets that from the resource state transitions
 //      it already issues; here the driver records the barrier* helpers below itself, around every
 //      dispatch. The image layout transitions a storage image or a sampled texture needs ARE issued
@@ -22,7 +21,9 @@
 //   binding  0..15 : SRV slot 0..15 -- read-only storage buffers and sampled textures
 //   binding 16..31 : UAV slot 0..15 -- read/write storage buffers and storage images
 //   binding 32..47 : uniform blocks (every block is uploaded from its CPU scratch, whatever the binding)
-//   binding 48..63 : separate samplers; the sampler of the SRV texture at slot (binding - 48)
+//   binding 48..63 : separate samplers; those of the material layers 0..15
+// Arrays of resources take consecutive slots; a register space becomes the descriptor set and does
+// not change the slot. Buffer<T>/RWBuffer<T> read the bound buffer through a view of their own format.
 // The two-buffer dispatch()/dispatchToTexture() pair predates the slots and stays ORDINAL so GLSL
 // written against "binding = 0 / 1 / 2" keeps working: the source buffer is the lowest-numbered
 // storage buffer, the destination the next one (or the storage image), and the uniform block is
@@ -34,6 +35,9 @@
 #include "IrrCompileConfig.h"
 #ifdef _IRR_COMPILE_WITH_VULKAN_
 
+#include <atomic>
+#include <mutex>
+#include <utility>
 #include <vector>
 #include <unordered_map>
 
@@ -59,16 +63,57 @@ namespace irr
 		class CVulkanTexture;
 
 		//! The binding ranges of the convention above.
-		static const u32 VulkanComputeDescriptorSetIndex = 0;
 		static const u32 VulkanComputeSrvBindingBase = 0;
 		static const u32 VulkanComputeUavBindingBase = 16;
 		static const u32 VulkanComputeCbvBindingBase = 32;
 		static const u32 VulkanComputeSamplerBindingBase = 48;
-		//! One past the last binding number a compute shader may use here.
+		//! One past the last binding number that stands for a slot. A shader may use higher ones, and
+		//! any set: a register space does not change which slot a register names.
 		static const u32 VulkanComputeMaxBindings = 64;
+		//! Descriptor sets (register spaces) a compute shader may use, what every device guarantees.
+		static const u32 VulkanComputeMaxSets = 4;
 
-		//! Sets the pool holds before recycling. See allocateDescriptorSet().
+		//! Descriptor sets one pool of a CVulkanComputeArena holds.
 		static const u32 VulkanComputeMaxDescriptorSets = 64;
+
+		//! The descriptor sets and uniform ranges of the dispatches recorded into one command buffer.
+		//! Grows on demand and is only rewound by reset(), once that command buffer has executed, so
+		//! any number of dispatches can be in flight at once.
+		class CVulkanComputeArena
+		{
+		public:
+			explicit CVulkanComputeArena(const SVulkanContext& context) : Context(context) {}
+			~CVulkanComputeArena();
+			CVulkanComputeArena(const CVulkanComputeArena&) = delete;
+			CVulkanComputeArena& operator=(const CVulkanComputeArena&) = delete;
+
+			//! VK_NULL_HANDLE (logged) on failure.
+			VkDescriptorSet allocateSet(VkDescriptorSetLayout layout);
+
+			//! `size` bytes of mapped uniform memory in a single buffer, the start aligned for a
+			//! uniform descriptor. Null (logged) on failure.
+			u8* allocateUniform(VkDeviceSize size, VkBuffer& outBuffer, VkDeviceSize& outOffset);
+
+			void reset();
+
+		private:
+			bool addPool();
+
+			struct SChunk
+			{
+				VkBuffer Buffer = VK_NULL_HANDLE;
+				VkDeviceMemory Memory = VK_NULL_HANDLE;
+				u8* Mapped = nullptr;
+				VkDeviceSize Capacity = 0;
+			};
+
+			const SVulkanContext& Context;
+			std::vector<VkDescriptorPool> Pools;
+			size_t CurrentPool = 0;
+			std::vector<SChunk> Chunks;
+			size_t CurrentChunk = 0;
+			VkDeviceSize ChunkNext = 0;
+		};
 
 		//! A reflected block member: the Name -> {block, offset, size} table the setters look up in.
 		struct SVulkanComputeVariable
@@ -77,26 +122,41 @@ namespace irr
 			s32 Block = 0; //!< Index into CVulkanComputeMaterial::Blocks, not the SPIR-V binding.
 			u32 Offset = 0;
 			u32 Size = 0;
-			//! Only a 32-bit float 4x4 decorated RowMajor, what DXC emits for HLSL's default
+			//! Only a 32-bit float 4x4 or 4x3 decorated RowMajor, what DXC emits for HLSL's default
 			//! column_major and core::matrix4 wants transposed. A GLSL mat4 must NOT be.
-			bool TransposeOnSet = false;
+			u8 TransposeFloats = 0; // 16 for a float4x4, 12 for a float4x3
 		};
 
-		//! A reflected uniform block. Scratch is the CPU mirror the setters write into.
+		//! A reflected uniform block; its values are in the SVulkanComputeConstants of the driver that
+		//! dispatches.
 		struct SVulkanComputeUniformBlock
 		{
 			core::stringc Name;
 			u32 Set = 0;
 			u32 Binding = 0;
-			u32 Size = 0; //!< Bytes, == Scratch.size(); the std140 size the reflector computed.
-			std::vector<u8> Scratch;
+			u32 Size = 0; //!< Bytes; the std140 size the reflector computed.
+			//! Index in an array of blocks, each a block of its own here named "lights[i]".
+			u32 Element = 0;
+			bool PushConstant = false; //!< Travels in the command buffer, on no set or binding.
+		};
+
+		//! The CPU mirror of a kernel's uniform blocks, same indices as CVulkanComputeMaterial::Blocks.
+		//! One per recording driver, as SVulkanUserConstants is for the graphics stages.
+		struct SVulkanComputeConstants
+		{
+			std::vector<std::vector<u8>> Blocks;
 		};
 
 		//! One descriptor the shader declares, the unit the per-material layout is built from.
 		struct SVulkanComputeBinding
 		{
+			u32 Set = 0;
 			u32 Binding = 0;
+			u32 Count = 1; //!< Array length; the elements take consecutive slots, as D3D registers do.
 			VkDescriptorType Type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+			//! For an image, what it is declared as; MAX_ENUM when any view will do.
+			VkImageViewType ViewType = VK_IMAGE_VIEW_TYPE_MAX_ENUM;
+			VkFormat TexelFormat = VK_FORMAT_UNDEFINED; //!< For a texel buffer.
 			core::stringc Name; //!< Diagnostic only: a binding number says nothing in a log.
 			//! Set on the hidden counter DXC emits for an HLSL Append/ConsumeStructuredBuffer (named
 			//! "counter.var.<buffer>", one uint, its own binding number): the name of the buffer it
@@ -105,37 +165,80 @@ namespace irr
 			core::stringc CounterOf;
 		};
 
+		//! A texture per kind of view, indexed by VkImageViewType, for descriptors nothing suitable is
+		//! bound to: zeros to sample, a texel to write into. Null where the device has no such view.
+		struct SVulkanNullTextures
+		{
+			static const u32 Count = VK_IMAGE_VIEW_TYPE_CUBE_ARRAY + 1;
+			CVulkanTexture* Sampled[Count] = {};
+			CVulkanTexture* Storage[Count] = {};
+
+			CVulkanTexture* getSampled(VkImageViewType type) const
+			{
+				return Sampled[(u32)type < Count ? type : VK_IMAGE_VIEW_TYPE_2D];
+			}
+			CVulkanTexture* getStorage(VkImageViewType type) const
+			{
+				return Storage[(u32)type < Count ? type : VK_IMAGE_VIEW_TYPE_2D];
+			}
+		};
+
 		//! What a dispatch binds, indexed by BINDING NUMBER (not by slot): the driver translates its
-		//! SRV/UAV slots into this table with the bases above. A storage buffer the shader declares
-		//! and this table leaves empty gets a null buffer, which reads as zeros and swallows writes --
-		//! the D3D11 semantics of an unbound slot, which callers rely on ("unbound reads 0"). A
-		//! missing texture still fails the dispatch.
+		//! SRV/UAV slots into this table with the bases above. What the shader declares and this table
+		//! leaves empty reads as zeros and swallows writes -- the D3D11 semantics of an unbound slot,
+		//! which callers rely on ("unbound reads 0").
 		struct SVulkanComputeResources
 		{
 			struct SEntry
 			{
 				CVulkanHardwareBuffer* Buffer = nullptr;
 				CVulkanTexture* Texture = nullptr;
+				u32 Mip = 0; //!< the level a storage image binding writes
 			};
 			SEntry ByBinding[VulkanComputeMaxBindings];
+			//! What s# uses, the sampler of the material's layer # as on D3D11. Null falls back to the
+			//! one of the texture in slot t#.
+			VkSampler Samplers[VulkanComputeUavBindingBase] = {};
 
 			void setBuffer(u32 binding, CVulkanHardwareBuffer* buffer)
 			{
 				if (binding < VulkanComputeMaxBindings)
 				{
+					ByBinding[binding] = SEntry();
 					ByBinding[binding].Buffer = buffer;
-					ByBinding[binding].Texture = nullptr;
 				}
 			}
 
-			void setTexture(u32 binding, CVulkanTexture* texture)
+			void setTexture(u32 binding, CVulkanTexture* texture, u32 mip = 0)
 			{
 				if (binding < VulkanComputeMaxBindings)
 				{
-					ByBinding[binding].Buffer = nullptr;
+					ByBinding[binding] = SEntry();
 					ByBinding[binding].Texture = texture;
+					ByBinding[binding].Mip = mip;
 				}
 			}
+
+			//! For one declaration whatever its number, which the ordinal dispatches go by.
+			void setDeclared(const SVulkanComputeBinding* declaration, const SEntry& entry)
+			{
+				Declared.push_back(std::make_pair(declaration, entry));
+			}
+
+			//! What element `element` of `declaration` gets. An array does not run on from the t# range
+			//! into the u# one.
+			SEntry get(const SVulkanComputeBinding& declaration, u32 element) const
+			{
+				for (size_t i = 0; i < Declared.size(); ++i)
+					if (Declared[i].first == &declaration)
+						return element == 0 ? Declared[i].second : SEntry();
+				const u32 rangeEnd = (declaration.Binding / VulkanComputeUavBindingBase + 1) * VulkanComputeUavBindingBase;
+				const u32 binding = declaration.Binding + element;
+				return (binding < rangeEnd && binding < VulkanComputeMaxBindings) ? ByBinding[binding] : SEntry();
+			}
+
+		private:
+			std::vector<std::pair<const SVulkanComputeBinding*, SEntry> > Declared;
 		};
 
 		//! A compute material: one VkShaderModule, its reflected uniform blocks and descriptor
@@ -148,15 +251,18 @@ namespace irr
 			//! Owned: the driver must drop() its compute materials before the device goes.
 			VkShaderModule Module = VK_NULL_HANDLE;
 
-			//! Every uniform block the shader declares, each with its own scratch mirror.
+			//! Every uniform block the shader declares, read-only once registered.
 			std::vector<SVulkanComputeUniformBlock> Blocks;
 			std::vector<SVulkanComputeVariable> Variables;
-			//! Every descriptor, uniform blocks included, sorted by binding number.
+			//! Every descriptor, uniform blocks included, sorted by set and binding number.
 			std::vector<SVulkanComputeBinding> Bindings;
+			u32 SetCount = 0;         //!< One past the highest set declared.
+			u32 PushConstantSize = 0; //!< Bytes, 0 without a push constant block.
+			bool UsesSamplers = false; //!< Declares a sampler of its own or a combined one.
 
 			//! Built lazily by CVulkanCompute::ensurePipeline() from Bindings; owned here so they die
 			//! with the module they were built for.
-			VkDescriptorSetLayout SetLayout = VK_NULL_HANDLE;
+			VkDescriptorSetLayout SetLayouts[VulkanComputeMaxSets] = {};
 			VkPipelineLayout PipelineLayout = VK_NULL_HANDLE;
 			VkPipeline Pipeline = VK_NULL_HANDLE;
 
@@ -179,41 +285,44 @@ namespace irr
 
 			const c8* getEntryPointName() const;
 
-			//! The declared descriptor at this binding number, or 0.
-			const SVulkanComputeBinding* findBinding(u32 binding) const;
+			//! The descriptor declared there, or 0.
+			const SVulkanComputeBinding* findBinding(u32 set, u32 binding) const;
 
 			//! The declared descriptor with this (source) name, or 0.
 			const SVulkanComputeBinding* findBindingByName(const c8* name) const;
 
-			//! The reflected block bound at `binding`, or 0.
-			const SVulkanComputeUniformBlock* findBlock(u32 binding) const;
+			//! Index into Blocks of the block behind one element of a uniform descriptor, or -1.
+			s32 findBlock(const SVulkanComputeBinding& binding, u32 element) const;
 
 			s32 getConstantBufferID(const c8* name) const; //!< Index into Blocks, or -1.
 
-			bool setConstantBuffer(s32 id, const void* data, size_t dataSizeBytes);
+			void initConstants(SVulkanComputeConstants& constants) const; //!< Every block, zeroed.
+
+			bool setConstantBuffer(SVulkanComputeConstants& constants, s32 id, const void* data,
+				size_t dataSizeBytes) const;
 
 			s32 getVariableID(const c8* name) const; //!< Index into Variables, or -1.
 
-			//! Writes at the variable's offset, transposing when TransposeOnSet says so, truncating
+			//! Writes at the variable's offset, transposing when TransposeFloats says so, truncating
 			//! rather than overflowing.
-			bool setVariable(s32 id, const f32* floats, int count);
-			bool setVariable(s32 id, const s32* ints, int count);
-			bool setVariable(const c8* name, const f32* floats, int count);
-			bool setVariable(const c8* name, const s32* ints, int count);
+			bool setVariable(SVulkanComputeConstants& constants, s32 id, const f32* floats, int count) const;
+			bool setVariable(SVulkanComputeConstants& constants, s32 id, const s32* ints, int count) const;
 
 			//! Width-agnostic sibling of the above, which assume 4-byte elements. Never transposes.
-			bool setVariableRaw(s32 id, const void* data, u32 byteCount);
+			bool setVariableRaw(SVulkanComputeConstants& constants, s32 id, const void* data, u32 byteCount) const;
 
 		private:
 			//! Appends the module's descriptors, uniform blocks and members; false (logged) on a bad
-			//! module, a descriptor outside set 0, or a binding number past VulkanComputeMaxBindings.
+			//! module, a set past VulkanComputeMaxSets, or two resources on one binding.
 			bool reflectSpirv(const std::vector<u32>& spirv);
 
 			VkDevice Device = VK_NULL_HANDLE; //!< Captured so the destructor needs no context.
 		};
 
-		//! The compute half of the driver: a descriptor pool, a uniform staging buffer and the
-		//! per-material layouts/pipelines it creates on demand. One per driver, not thread safe.
+		//! The compute half of the driver: the per-material layouts/pipelines, created on demand, and
+		//! the recording of a dispatch. One per device, shared by the immediate driver and its deferred
+		//! contexts: what a dispatch allocates comes from the arena of the command buffer it is recorded
+		//! into, the constants from the driver recording it, and pipeline creation takes a lock.
 		class CVulkanCompute
 		{
 		public:
@@ -221,15 +330,23 @@ namespace irr
 
 			~CVulkanCompute(); //!< Calls clear(); the device must already be idle.
 
-			//! Builds the pool and the pipeline cache, once at start-up. False (logged) only stops
-			//! the dispatches below, as a failed compute root signature does on D3D12.
+			//! Builds the shared objects, once at start-up. False (logged) only stops the dispatches
+			//! below, as a failed compute root signature does on D3D12.
 			bool init();
 
-			void clear(); //!< Destroys the pool and the buffer. Idempotent.
+			void clear(); //!< Destroys the shared objects. Idempotent.
 
-			//! The material's set layout, pipeline layout and pipeline, created on the first ask
-			//! (blocking). False (logged) on a binding table the layout cannot express -- two
-			//! resources on one binding number, a texel buffer, a descriptor array.
+			//! What a storage buffer descriptor nothing is bound to points at, for the graphics stages
+			//! too: zeros in the t# range, a scratch in the u# one.
+			VkBuffer getNullBuffer(bool unorderedAccess) const { return unorderedAccess ? NullWriteBuffer : NullReadBuffer; }
+
+			//! The same for a texel buffer descriptor; null (logged) for a format the device cannot use.
+			VkBufferView getNullTexelView(VkFormat format, bool unorderedAccess);
+			//! And for an image. The driver's own, which outlives this object.
+			void setNullTextures(const SVulkanNullTextures* textures) { NullTextures = textures; }
+
+			//! The material's set layouts, pipeline layout and pipeline, created on the first ask
+			//! (blocking). False (logged) when the device refuses one.
 			bool ensurePipeline(CVulkanComputeMaterial* material);
 
 			//! Records one dispatch with every declared binding filled from `resources`: pipeline,
@@ -237,20 +354,23 @@ namespace irr
 			//! vkCmdDispatch -- or vkCmdDispatchIndirect when `indirectBuffer` is given, the group
 			//! count being read from it at `indirectOffset`. `cmd` must be recording and NOT inside a
 			//! rendering instance; the buffer barriers around it are the caller's.
-			bool dispatchBound(VkCommandBuffer cmd, CVulkanComputeMaterial* material,
+			bool dispatchBound(VkCommandBuffer cmd, CVulkanComputeArena& arena, CVulkanComputeMaterial* material,
+				const SVulkanComputeConstants& constants,
 				const SVulkanComputeResources& resources, const core::vector3d<u32>& groupCount,
 				VkBuffer indirectBuffer = VK_NULL_HANDLE, VkDeviceSize indirectOffset = 0);
 
 			//! The two-buffer form, ordinal as the file header explains: `src` on the lowest storage
 			//! buffer binding, `dst` on the next.
-			bool dispatch(VkCommandBuffer cmd, CVulkanComputeMaterial* material,
+			bool dispatch(VkCommandBuffer cmd, CVulkanComputeArena& arena, CVulkanComputeMaterial* material,
+				const SVulkanComputeConstants& constants,
 				CVulkanHardwareBuffer* src, CVulkanHardwareBuffer* dst,
 				const core::vector3d<u32>& groupCount);
 
 			//! Same with the output in a texture bound as a storage image, for a result sampled by
 			//! later draws rather than read back. Leaves the image in VK_IMAGE_LAYOUT_GENERAL; the
 			//! caller moves it back with barrierImageToShaderRead().
-			bool dispatchToTexture(VkCommandBuffer cmd, CVulkanComputeMaterial* material,
+			bool dispatchToTexture(VkCommandBuffer cmd, CVulkanComputeArena& arena, CVulkanComputeMaterial* material,
+				const SVulkanComputeConstants& constants,
 				CVulkanHardwareBuffer* src, CVulkanTexture* dst,
 				const core::vector3d<u32>& groupCount);
 
@@ -283,26 +403,27 @@ namespace irr
 			//! The other half: back to SHADER_READ_ONLY_OPTIMAL, so the next draw can sample it.
 			static void barrierImageToShaderRead(VkCommandBuffer cmd, CVulkanTexture* texture);
 
-			bool isReady() const { return Pool != VK_NULL_HANDLE; }
+			bool isReady() const { return Ready; }
 
 		private:
-			//! One set of `layout` from Pool. A dry pool is reset and retried once, safe only because
-			//! a dispatch is submitted and waited on before the next -- as the D3D12 dispatch path
-			//! also is.
-			VkDescriptorSet allocateDescriptorSet(VkDescriptorSetLayout layout);
-
-			//! Grows the host-visible uniform buffer past `size` bytes, keeping it mapped.
-			bool ensureUniformCapacity(VkDeviceSize size);
-
-			//! Copies every block's scratch into the uniform buffer, one aligned range per block, and
-			//! fills `outOffsets` (Blocks order). False on an allocation failure only; a material
-			//! without blocks succeeds with an empty table.
-			bool uploadUniformBlocks(CVulkanComputeMaterial* material, std::vector<VkDeviceSize>& outOffsets);
+			//! Copies every block's scratch into one uniform buffer of `arena`, an aligned range per
+			//! block, and fills `outOffsets` (Blocks order). False on an allocation failure only; a
+			//! material without blocks succeeds with an empty table.
+			bool uploadUniformBlocks(CVulkanComputeArena& arena, const CVulkanComputeMaterial* material,
+				const SVulkanComputeConstants& constants,
+				VkBuffer& outBuffer, std::vector<VkDeviceSize>& outOffsets);
 
 			//! The lowest-numbered storage buffer bindings and the first storage image, for the
 			//! ordinal dispatches.
-			void findOrdinalBindings(const CVulkanComputeMaterial* material, u32& outFirstBuffer,
-				u32& outSecondBuffer, u32& outImage) const;
+			void findOrdinalBindings(const CVulkanComputeMaterial* material,
+				const SVulkanComputeBinding*& outFirstBuffer, const SVulkanComputeBinding*& outSecondBuffer,
+				const SVulkanComputeBinding*& outImage) const;
+
+			//! Whether `texture` can back a descriptor of that declaration.
+			static bool isUsable(const CVulkanTexture* texture, const SVulkanComputeBinding& binding);
+			//! Once per device: a dispatch goes ahead as on D3D11, but nothing bound is usually a mistake.
+			void warnUnbound(const SVulkanComputeBinding& binding, u32 element);
+			std::atomic<bool> WarnedUnbound{ false };
 
 			//! The two stand-ins for a declared-but-unbound storage buffer: a zero-filled one for the
 			//! SRV range (reads give 0, as a null D3D11 SRV does) and a scratch one for the UAV range
@@ -311,20 +432,23 @@ namespace irr
 
 			const SVulkanContext& Context;
 
-			VkDescriptorPool Pool = VK_NULL_HANDLE;
-			VkPipelineCache PipelineCache = VK_NULL_HANDLE; //!< Shares compilation work; not serialized.
-
-			// Host-visible, permanently mapped, grown on demand: one dispatch's blocks at a time.
-			VkBuffer UniformBuffer = VK_NULL_HANDLE;
-			VkDeviceMemory UniformMemory = VK_NULL_HANDLE;
-			void* UniformMapped = nullptr;
-			VkDeviceSize UniformCapacity = 0;
+			bool Ready = false;
+			std::mutex PipelineMutex; //!< ensurePipeline(): two drivers may dispatch a new kernel at once.
 
 			static const VkDeviceSize NullBufferSize = 1024 * 1024;
 			VkBuffer NullReadBuffer = VK_NULL_HANDLE;
 			VkDeviceMemory NullReadMemory = VK_NULL_HANDLE;
 			VkBuffer NullWriteBuffer = VK_NULL_HANDLE;
 			VkDeviceMemory NullWriteMemory = VK_NULL_HANDLE;
+			struct SNullTexelView
+			{
+				VkFormat Format;
+				bool UnorderedAccess;
+				VkBufferView View;
+			};
+			std::vector<SNullTexelView> NullTexelViews;
+			std::mutex NullTexelViewMutex;
+			const SVulkanNullTextures* NullTextures = nullptr;
 		};
 
 	} // end namespace video

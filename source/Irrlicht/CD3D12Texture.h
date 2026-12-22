@@ -80,6 +80,7 @@
 #include <vector>
 #include <irrArray.h>
 #include "ITexture.h"
+#include "CD3D12Helpers.h"
 #include "IImage.h"
 
 namespace irr
@@ -95,7 +96,7 @@ namespace irr
 		//! (and logs an error) for formats not currently supported.
 		DXGI_FORMAT getD3D12ColorFormat(ECOLOR_FORMAT format);
 
-		class CD3D12Texture : public ITexture
+		class CD3D12Texture : public ITexture, private IDeviceObject
 		{
 		public:
 			//! Standard texture, created from an image (normal loading path).
@@ -175,7 +176,13 @@ namespace irr
 			//! updates CurrentState. No-op if the requested state is already current.
 			void transitionTo(ID3D12GraphicsCommandList* cmdList, D3D12_RESOURCE_STATES newState);
 
+			//! To call before a pending or upload scope that moves this to `newState`: submits what the
+			//! open scene recorded with it when that has to run first (see CD3D12Driver::orderAfterScene()).
+			void orderAfterScene(D3D12_RESOURCE_STATES newState);
+
 			D3D12_RESOURCE_STATES getCurrentState() const { return CurrentState; }
+			//! The state a deferred recording leaves the texture in, once it is submitted.
+			void setSubmittedState(D3D12_RESOURCE_STATES state) { CurrentState = state; }
 
 			bool hasRenderTargetView() const { return HasRTV; }
 			D3D12_CPU_DESCRIPTOR_HANDLE getRenderTargetView() const { return RTVHandle; }
@@ -274,8 +281,11 @@ namespace irr
 			void generateMips(UINT firstSlice, UINT sliceCount);
 
 			CD3D12Driver* Driver;
+			void releaseDeviceObjects() _IRR_OVERRIDE_;
+			CLiveDeviceObjects::CLink Link{ getLiveObjects(Driver), *this };
 			ComPtr<ID3D12Resource> Resource;
 			D3D12_RESOURCE_STATES CurrentState = D3D12_RESOURCE_STATE_COMMON;
+			SD3D12SceneUse SceneUse;
 			DXGI_FORMAT DxgiFormat = DXGI_FORMAT_UNKNOWN;
 			//! 1 if no mipmaps, otherwise computeMipLevels(Size.Width, Size.Height).
 			//! Determines desc.MipLevels at creation (createResource()) and the number of

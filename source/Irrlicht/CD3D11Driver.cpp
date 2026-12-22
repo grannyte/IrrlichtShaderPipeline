@@ -179,6 +179,8 @@ namespace irr
 
 			if (DefaultBackBuffer)
 				DefaultBackBuffer->Release();
+			if (MultisampledBackBuffer)
+				MultisampledBackBuffer->Release();
 
 			if (Output)
 				Output->Release();
@@ -365,17 +367,15 @@ namespace irr
 				// a specific video card?
 				if (Params.DisplayAdapter)
 				{
-					FARPROC pfnFunc = GetProcAddress(D3DLibrary, "CreateDXGIFactory");
-					if (!pfnFunc)
+					// d3d11.dll depends on dxgi.dll, so it is loaded already.
+					typedef HRESULT(__stdcall* pICFUNC)(const IID&, void**);
+					const HMODULE dxgi = GetModuleHandle(__TEXT("dxgi.dll"));
+					const pICFUNC CreateDXGIFactoryFunc = dxgi ? (pICFUNC)GetProcAddress(dxgi, "CreateDXGIFactory1") : NULL;
+					if (!CreateDXGIFactoryFunc)
 					{
-						os::Printer::log("Could not get CreateDXGIFactory function.", ELL_ERROR);
+						os::Printer::log("Could not get CreateDXGIFactory1 function.", ELL_ERROR);
 						return false;
 					}
-
-					typedef HRESULT(__stdcall* pICFUNC)(const IID&, void**);
-
-					pICFUNC CreateDXGIFactoryFunc;
-					CreateDXGIFactoryFunc = pICFUNC(pfnFunc);
 
 					IDXGIFactory* pFactory;
 					hr = CreateDXGIFactoryFunc(__uuidof(IDXGIFactory), (void**)(&pFactory));
@@ -413,19 +413,20 @@ namespace irr
 
 				const u32 featureLevelSize = sizeof(RequestedLevels) / sizeof(RequestedLevels[0]);
 
-				hr = CreateDeviceFunc(Adapter, DriverType, NULL, deviceFlags, RequestedLevels, featureLevelSize, D3D11_SDK_VERSION, &Device, &FeatureLevel, &Context);
+				hr = CreateDeviceFunc(Adapter, Adapter ? D3D_DRIVER_TYPE_UNKNOWN : DriverType, NULL, deviceFlags, RequestedLevels, featureLevelSize, D3D11_SDK_VERSION, &Device, &FeatureLevel, &Context);
 				if (FAILED(hr) && (deviceFlags & D3D11_CREATE_DEVICE_DEBUG))
 				{
 					// SDK layers missing: retry unvalidated rather than dropping to WARP.
 					os::Printer::log("D3D11 debug layer unavailable, creating device without it.", ELL_WARNING);
 					deviceFlags &= ~D3D11_CREATE_DEVICE_DEBUG;
-					hr = CreateDeviceFunc(Adapter, DriverType, NULL, deviceFlags, RequestedLevels, featureLevelSize, D3D11_SDK_VERSION, &Device, &FeatureLevel, &Context);
+					hr = CreateDeviceFunc(Adapter, Adapter ? D3D_DRIVER_TYPE_UNKNOWN : DriverType, NULL, deviceFlags, RequestedLevels, featureLevelSize, D3D11_SDK_VERSION, &Device, &FeatureLevel, &Context);
 				}
-				if (FAILED(hr))
+				// An adapter asked for by number is not silently replaced.
+				if (FAILED(hr) && !Adapter)
 				{
 					// Try creating warp device
 					DriverType = D3D_DRIVER_TYPE_WARP;
-					hr = CreateDeviceFunc(Adapter, DriverType, NULL, deviceFlags, RequestedLevels, featureLevelSize, D3D11_SDK_VERSION, &Device, &FeatureLevel, &Context);
+					hr = CreateDeviceFunc(Adapter, Adapter ? D3D_DRIVER_TYPE_UNKNOWN : DriverType, NULL, deviceFlags, RequestedLevels, featureLevelSize, D3D11_SDK_VERSION, &Device, &FeatureLevel, &Context);
 
 					if (FAILED(hr))
 					{
@@ -435,6 +436,11 @@ namespace irr
 					}
 
 					Name += "WARP ";
+				}
+				if (FAILED(hr))
+				{
+					logFormatError(hr, "Could not create a device on the display adapter");
+					return false;
 				}
 				Name += "11 Feature:";
 
@@ -469,6 +475,9 @@ namespace irr
 			// Get adapter used by this device and query informations
 			IDXGIDevice4* DXGIDevice = NULL;
 			Device->QueryInterface(__uuidof(IDXGIDevice4), reinterpret_cast<void**>(&DXGIDevice));
+			if (Adapter)
+				Adapter->Release();
+			Adapter = NULL;
 			if (SUCCEEDED(DXGIDevice->GetAdapter(&Adapter)))
 			{
 				DXGI_ADAPTER_DESC adapDesc;
@@ -504,17 +513,14 @@ namespace irr
 			}
 
 			// get DXGI output used (the monitor)
-			hr = Adapter->EnumOutputs(0, &Output);
-			if (FAILED(hr))
-			{
-				logFormatError(hr, "Could not get monitor");
-
-				return false;
-			}
+			// None on the software adapter or a second card without a monitor: it can still present.
+			if (FAILED(Adapter->EnumOutputs(0, &Output)))
+				Output = NULL;
 
 			// Preparing for swap chain creation
 			::ZeroMemory(&present, sizeof(DXGI_SWAP_CHAIN_DESC));
-			present.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+			// Not FLIP_DISCARD: createScreenShot() reads the presented buffer back.
+			present.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
 			present.BufferCount = 2;
 			// Not D3DColorFormat, which render targets of unspecified format also use.
 			present.BufferDesc.Format = getSwapchainBufferFormat(ESCS_SRGB_NONLINEAR);
@@ -542,9 +548,15 @@ namespace irr
 			if (TearingSupported)
 				present.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
 
-			// DXGI refuses multisampled buffers in a flip-model swapchain.
-			if (Params.AntiAlias > 1)
-				os::Printer::log("CD3D11Driver: the back buffer is not multisampled, anti-aliasing needs a multisampled render target", ELL_WARNING);
+			// The largest supported count not above the one asked for, colour and depth alike.
+			EvaluateBestDepthFormat();
+			for (UINT samples = 2; samples <= 32 && samples <= Params.AntiAlias; samples *= 2)
+			{
+				UINT colorLevels = 0, depthLevels = 0;
+				if (SUCCEEDED(Device->CheckMultisampleQualityLevels(present.BufferDesc.Format, samples, &colorLevels)) && colorLevels &&
+					SUCCEEDED(Device->CheckMultisampleQualityLevels(DepthStencilFormat, samples, &depthLevels)) && depthLevels)
+					BackBufferSamples = samples;
+			}
 
 			// Create swap chain
 			hr = DXGIFactory->CreateSwapChain(DXGIDevice, &present, &SwapChain);
@@ -575,10 +587,8 @@ namespace irr
 			ExposedData.D3D11.SwapChain = SwapChain;
 			ExposedData.D3D11.HWnd = hwnd;
 
-			EvaluateBestDepthFormat();
-
 			// creating depth buffer
-			DefaultDepthBuffer = createDepthStencilView(ScreenSize, getColorFormatFromD3DFormat(DepthStencilFormat));
+			DefaultDepthBuffer = createDepthStencilView(ScreenSize, getColorFormatFromD3DFormat(DepthStencilFormat), BackBufferSamples);
 
 			if (!BridgeCalls)
 				BridgeCalls = new CD3D11CallBridge(Device, this);
@@ -629,9 +639,12 @@ namespace irr
 			DriverAttributes->setAttribute("ShaderLanguageVersion", Params.DriverType == EDT_DIRECT3D11 ? 50 : 40);
 			// The D3D11.x additions, see doc/d3d11-feature-api.md.
 			DriverAttributes->setAttribute("LogicOpOnUnorm", queryFeature(EVDF_LOGIC_OP) && formatSupportsLogicOp(D3DColorFormat));
+			D3D11_FEATURE_DATA_DOUBLES doubles = {};
+			DriverAttributes->setAttribute("ShaderFloat64", SUCCEEDED(Device->CheckFeatureSupport(D3D11_FEATURE_DOUBLES,
+				&doubles, sizeof(doubles))) && doubles.DoublePrecisionFloatShaderOps);
 			DriverAttributes->setAttribute("TiledResourcesTier", (s32)FeatureOptions2.TiledResourcesTier);
 			DriverAttributes->setAttribute("ConservativeRasterizationTier", (s32)FeatureOptions2.ConservativeRasterizationTier);
-			DriverAttributes->setAttribute("AntiAlias", Params.AntiAlias);
+			DriverAttributes->setAttribute("AntiAlias", BackBufferSamples > 1 ? (s32)BackBufferSamples : 0);
 
 			// clear textures
 			disableTextures();
@@ -1131,6 +1144,16 @@ namespace irr
 
 			HRESULT hr = S_OK;
 
+			if (MultisampledBackBuffer)
+			{
+				ID3D11Texture2D* buffer = NULL;
+				if (SUCCEEDED(SwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&buffer))))
+				{
+					Context->ResolveSubresource(buffer, 0, MultisampledBackBuffer, 0, getSwapchainBufferFormat(SwapchainColorSpace));
+					buffer->Release();
+				}
+			}
+
 			const u64 presentStart = profile::on() ? profile::nowNs() : 0;
 			hr = SwapChain->Present(Params.Vsync ? 1 : 0,
 				(TearingSupported && !Params.Vsync) ? DXGI_PRESENT_ALLOW_TEARING : 0);
@@ -1156,6 +1179,7 @@ namespace irr
 				logFormatError(Device->GetDeviceRemovedReason(), "device removed because");
 				return false;
 			}
+			HasPresentedFrame = true;
 			compactHardwareBuffers(HardwareBuffer);
 			if (ResizePending)
 			{
@@ -1397,7 +1421,8 @@ namespace irr
 
 			BridgeCalls->setInputLayout(mb->getVertexDescriptor(), getRendererFor(Material.MaterialType));
 			// draw
-			renderArray(drawVertexCount, indexBuff->getIndexCount(), mb->getPrimitiveType(), instanceVertexCount);
+			renderArray(drawVertexCount, indexBuff->getIndexCount(), mb->getPrimitiveType(), instanceVertexCount,
+				mb->getVertexBuffer(0)->getBufferType() == scene::EBT_STREAM);
 
 			for (u32 i = 0; i < mb->getVertexBufferCount(); ++i)
 			{
@@ -1526,6 +1551,7 @@ namespace irr
 			Context->CSSetUnorderedAccessViews(0, 1, ppUAVNull, NULL);
 			ID3D11ShaderResourceView* ppSRVNull[1] = { NULL };
 			Context->CSSetShaderResources(0, 1, ppSRVNull);
+			BridgeCalls->forgetComputeTextures(1);
 		}
 
 		void CD3D11Driver::dispatchComputeShaderToTexture(const core::vector3d<u32>& groupCount, scene::IComputeBuffer* Src, ITexture* Dst)
@@ -1553,6 +1579,7 @@ namespace irr
 			Context->CSSetUnorderedAccessViews(0, 1, ppUAVNull, NULL);
 			ID3D11ShaderResourceView* ppSRVNull[1] = { NULL };
 			Context->CSSetShaderResources(0, 1, ppSRVNull);
+			BridgeCalls->forgetComputeTextures(1);
 
 			// The UAV bind above kicked Dst out of every SRV slot it was in, so drop the cached
 			// binding too or the next material set sees no change and never rebinds it.
@@ -1646,7 +1673,10 @@ namespace irr
 				return;
 
 			if (ComputeSRVCount)
+			{
 				Context->CSSetShaderResources(0, ComputeSRVCount, ComputeSRV);
+				BridgeCalls->forgetComputeTextures(ComputeSRVCount);
+			}
 			if (ComputeUAVCount)
 				Context->CSSetUnorderedAccessViews(0, ComputeUAVCount, ComputeUAV, ComputeUAVInitialCounts);
 
@@ -1673,7 +1703,10 @@ namespace irr
 				return;
 
 			if (ComputeSRVCount)
+			{
 				Context->CSSetShaderResources(0, ComputeSRVCount, ComputeSRV);
+				BridgeCalls->forgetComputeTextures(ComputeSRVCount);
+			}
 			if (ComputeUAVCount)
 				Context->CSSetUnorderedAccessViews(0, ComputeUAVCount, ComputeUAV, ComputeUAVInitialCounts);
 
@@ -1892,6 +1925,23 @@ namespace irr
 			HardwareBuffer.clear();
 		}
 
+		void CD3D11Driver::noteOutputTextures(ITexture* const* colors, u32 count, ITexture* depth)
+		{
+			// D3D11 unbinds the new outputs from every SRV slot, and it bound null for each SRV of the
+			// previous outputs set while they were current: neither is what the bridge has cached.
+			for (u32 i = 0; i < OutputTextures.size(); ++i)
+				BridgeCalls->invalidateTextureBinding(OutputTextures[i]);
+
+			OutputTextures.set_used(0);
+			for (u32 i = 0; i < count; ++i)
+				OutputTextures.push_back(colors[i]);
+			if (depth)
+				OutputTextures.push_back(depth);
+
+			for (u32 i = 0; i < OutputTextures.size(); ++i)
+				BridgeCalls->invalidateTextureBinding(OutputTextures[i]);
+		}
+
 		bool CD3D11Driver::setRenderTargetSlice(video::ITexture* texture, u32 arraySlice,
 			bool clearTarget, SColor color)
 		{
@@ -1910,8 +1960,7 @@ namespace irr
 			CurrentDepthBuffer = 0;
 			MrtBlendActive = false;
 			Context->OMSetRenderTargets(1, &view, NULL);
-			// Binding the RTV unbound the texture from every SRV slot.
-			BridgeCalls->invalidateTextureBinding(texture);
+			noteOutputTextures(&texture, 1, 0);
 			// Shaders sizing in pixels read getCurrentRenderTargetSize(); D3D12 already sets it here.
 			CurrentRendertargetSize = texture->getSize();
 
@@ -1971,6 +2020,7 @@ namespace irr
 
 				//os::Printer::log("DefaultDepthBufferSet", irr::ELL_INFORMATION);
 				Context->OMSetRenderTargets(1, &CurrentBackBuffer, dsview);
+				noteOutputTextures(0, 0, dsview ? CurrentDepthBuffer : 0);
 				CurrentRendertargetSize = core::dimension2d<u32>(0, 0);
 			}
 			else
@@ -1978,6 +2028,7 @@ namespace irr
 				CurrentBackBuffer = tex->getRenderTargetView();
 
 				Context->OMSetRenderTargets(1, &CurrentBackBuffer, dsview);
+				noteOutputTextures(&texture, 1, dsview ? CurrentDepthBuffer : 0);
 				CurrentRendertargetSize = tex->getSize();
 			}
 
@@ -2170,6 +2221,10 @@ namespace irr
 
 			// set targets
 			Context->OMSetRenderTargets(maxMultipleRTTs, RTViews, CurrentDepthBuffer->dsView);
+			ITexture* outputs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+			for (i = 0; i < maxMultipleRTTs; ++i)
+				outputs[i] = targets[i].RenderTexture;
+			noteOutputTextures(outputs, maxMultipleRTTs, CurrentDepthBuffer);
 
 			// don't forget to set viewport
 			if (tex && CurrentRendertargetSize != tex->getSize())
@@ -2224,7 +2279,7 @@ namespace irr
 			}
 			return texture;
 		}
-		void CD3D11Driver::renderArray(u32 vertexCount, u32 indexCount, scene::E_PRIMITIVE_TYPE pType, u32 numInstances)
+		void CD3D11Driver::renderArray(u32 vertexCount, u32 indexCount, scene::E_PRIMITIVE_TYPE pType, u32 numInstances, bool streamOutput)
 		{
 			// Bind depth-stencil view
 			BridgeCalls->setDepthStencilState(DepthStencilDesc);
@@ -2257,7 +2312,14 @@ namespace irr
 				if (pType == scene::EPT_POINTS || pType == scene::EPT_POINT_SPRITES)
 					Context->Draw(vertexCount, 0);
 				else if (indexCount == 0)
-					Context->DrawAuto();
+				{
+					// DrawAuto() takes its count from what stream output wrote: on any other buffer it is
+					// invalid, and some drivers answer by removing the device.
+					if (streamOutput)
+						Context->DrawAuto();
+					else
+						Context->Draw(vertexCount, 0);
+				}
 				else {
 					Context->DrawIndexed(indexCount, 0, 0);
 				}
@@ -2266,8 +2328,8 @@ namespace irr
 			{
 				if (pType == scene::EPT_POINTS || pType == scene::EPT_POINT_SPRITES)
 					Context->DrawInstanced(vertexCount, numInstances, 0, 0);
-				else if (vertexCount == 0)
-					Context->DrawAuto();
+				else if (indexCount == 0)
+					Context->DrawInstanced(vertexCount, numInstances, 0, 0);
 				else
 					Context->DrawIndexedInstanced(indexCount, numInstances, 0, 0, 0);
 			}
@@ -3037,6 +3099,7 @@ namespace irr
 				ResetRenderStates = true;
 			}
 
+			takeMaterialRenderers();
 			//if (ResetRenderStates || LastMaterial != Material)
 			{
 				// unset old material
@@ -3082,7 +3145,8 @@ namespace irr
 				ResetRenderStates = true;
 			}
 
-			if (ResetRenderStates || LastMaterial != Material)
+			const bool taken = takeMaterialRenderers();
+			if (taken || ResetRenderStates || LastMaterial != Material)
 			{
 				// unset old material
 				if (CurrentRenderMode == ERM_3D &&
@@ -3115,7 +3179,8 @@ namespace irr
 			if (!Device)
 				return;
 
-			if (CurrentRenderMode != ERM_2D || Transformation3DChanged)
+			// The size as well: a resize or another target between two 2D draws changes the projection.
+			if (CurrentRenderMode != ERM_2D || Transformation3DChanged || Projection2DSize != getCurrentRenderTargetSize())
 			{
 				// unset last 3d material
 				if (CurrentRenderMode == ERM_3D)
@@ -3154,10 +3219,12 @@ namespace irr
 				m.buildProjectionMatrixOrthoLH(f32(renderTargetSize.Width), f32(-(s32)(renderTargetSize.Height)), -1.0, 1.0);
 				m.setTranslation(core::vector3df(-1, 1, 0));
 				setTransform(ETS_PROJECTION, m);
+				Projection2DSize = renderTargetSize;
 
 				Transformation3DChanged = false;
 			}
 
+			takeMaterialRenderers();
 			if (OverrideMaterial2DEnabled)
 			{
 				OverrideMaterial2D.Lighting = false;
@@ -3176,6 +3243,8 @@ namespace irr
 				BlendDesc.RenderTarget[0].BlendEnable = true;
 				BlendDesc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
 				BlendDesc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+				// The alpha drawn goes to the target, as without blending and as EMT_TRANSPARENT_ALPHA_CHANNEL.
+				BlendDesc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
 			}
 			else
 			{
@@ -3201,7 +3270,10 @@ namespace irr
 		void CD3D11Driver::setBasicRenderStates(const SMaterial& material, const SMaterial& lastMaterial,
 			bool resetAllRenderstates)
 		{
-			if (resetAllRenderstates)
+			// Always from the defaults, whatever the caller asks for: the descriptions are compared as a
+			// whole before anything reaches the device, and what a material leaves unset must not depend
+			// on the one drawn before it.
+			resetAllRenderstates = true;
 			{
 				// init states description
 				BlendDesc.reset();
@@ -3393,7 +3465,10 @@ namespace irr
 				// Min/max reduction (11.2): the D3D11_FILTER_MINIMUM_* / MAXIMUM_* values are the base
 				// filter with bits 8 (and 7) set, so the reduction is added on top of the choice above.
 				SamplerDesc[st].Filter = static_cast<D3D11_FILTER>(SamplerDesc[st].Filter & 0x7F);
-				if (material.TextureLayer[st].MinMaxFilter != ETMINF_AVERAGE)
+				SamplerDesc[st].ComparisonFunc = getDepthFunction((E_COMPARISON_FUNC)material.TextureLayer[st].CompareFunc);
+				if (material.TextureLayer[st].CompareFunc)
+					SamplerDesc[st].Filter = static_cast<D3D11_FILTER>(SamplerDesc[st].Filter | 0x80); // D3D11_FILTER_COMPARISON_*
+				else if (material.TextureLayer[st].MinMaxFilter != ETMINF_AVERAGE)
 				{
 					if (queryFeature(EVDF_MINMAX_FILTER))
 						SamplerDesc[st].Filter = static_cast<D3D11_FILTER>(SamplerDesc[st].Filter |
@@ -3406,6 +3481,12 @@ namespace irr
 				}
 				// SMaterialLayer::MinLod: the finest mip the sampler may reach.
 				SamplerDesc[st].MinLOD = material.TextureLayer[st].MinLod;
+
+				const SColorf border(material.TextureLayer[st].BorderColor);
+				SamplerDesc[st].BorderColor[0] = border.r;
+				SamplerDesc[st].BorderColor[1] = border.g;
+				SamplerDesc[st].BorderColor[2] = border.b;
+				SamplerDesc[st].BorderColor[3] = border.a;
 			}
 		}
 
@@ -3544,7 +3625,7 @@ namespace irr
 		{
 			UINT quality = 0;
 			if (SUCCEEDED(Device->CheckMultisampleQualityLevels(this->getD3DFormatFromColorFormat(format),
-				4, &quality)))
+				numSamples, &quality)))
 			{
 				return quality;
 			}
@@ -3630,22 +3711,19 @@ namespace irr
 
 			if (format == video::ECF_UNKNOWN)
 				format = video::ECF_A8R8G8B8;
-			if (!DefaultBackBuffer)
-				return NULL;
-
-			// The back buffer's own size and format: a bound RTT's differ, and CopyResource needs both to match.
-			ID3D11Resource* backBuffer = 0;
-			DefaultBackBuffer->GetResource(&backBuffer);
-			ID3D11Texture2D* backTexture = 0;
-			if (!backBuffer || FAILED(backBuffer->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&backTexture))))
+			if (!HasPresentedFrame)
 			{
-				if (backBuffer)
-					backBuffer->Release();
+				os::Printer::log("createScreenShot: no frame presented yet (call after endScene())", ELL_WARNING);
 				return NULL;
 			}
+
+			// Present() rotates the buffers: the frame just shown is the last one, and buffer 0 the
+			// next to draw into.
+			ID3D11Texture2D* backBuffer = 0;
+			if (FAILED(SwapChain->GetBuffer(present.BufferCount - 1, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&backBuffer))))
+				return NULL;
 			D3D11_TEXTURE2D_DESC desc;
-			backTexture->GetDesc(&desc);
-			backTexture->Release();
+			backBuffer->GetDesc(&desc);
 
 			const bool bgra = desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
 			const bool rgba = desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM || desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
@@ -4500,6 +4578,7 @@ namespace irr
 
 		void CD3D11Driver::resizeBackBuffers(const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space)
 		{
+			HasPresentedFrame = false;
 			const HRESULT hr = resizeSwapchainBuffers(SwapChain, present.BufferCount, size, SwapChainFlags, space, SwapchainColorSpace);
 			if (FAILED(hr))
 				logFormatError(hr, "Could not resize back buffer");
@@ -4541,6 +4620,31 @@ namespace irr
 			if (outDesc)
 				*outDesc = desc;
 
+			if (BackBufferSamples > 1)
+			{
+				desc.Format = getSwapchainResolveSourceFormat(SwapchainColorSpace);
+				desc.SampleDesc.Count = BackBufferSamples;
+				desc.SampleDesc.Quality = 0;
+				desc.Usage = D3D11_USAGE_DEFAULT;
+				desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+				desc.CPUAccessFlags = 0;
+				desc.MiscFlags = 0;
+				hr = Device->CreateTexture2D(&desc, NULL, &MultisampledBackBuffer);
+				if (SUCCEEDED(hr))
+				{
+					backBuffer->Release();
+					backBuffer = MultisampledBackBuffer;
+					backBuffer->AddRef();
+				}
+				else
+				{
+					logFormatError(hr, "Could not create the multisampled back buffer");
+					MultisampledBackBuffer = NULL;
+					BackBufferSamples = 1;
+					desc.SampleDesc.Count = 1;
+				}
+			}
+
 			// The view format differs from the buffer's for ESCS_SRGB_LINEAR.
 			D3D11_RENDER_TARGET_VIEW_DESC viewDesc;
 			::ZeroMemory(&viewDesc, sizeof(viewDesc));
@@ -4581,6 +4685,9 @@ namespace irr
 			if (DefaultBackBuffer)
 				DefaultBackBuffer->Release();
 			DefaultBackBuffer = NULL;
+			if (MultisampledBackBuffer)
+				MultisampledBackBuffer->Release();
+			MultisampledBackBuffer = NULL;
 			if (DefaultDepthBuffer)
 				DefaultDepthBuffer->drop();
 			DefaultDepthBuffer = NULL;
@@ -4595,7 +4702,7 @@ namespace irr
 				return;
 			// create depth buffer
 
-			DefaultDepthBuffer = createDepthStencilView(core::dimension2du(tdesc.Width, tdesc.Height), getColorFormatFromD3DFormat(DepthStencilFormat));
+			DefaultDepthBuffer = createDepthStencilView(core::dimension2du(tdesc.Width, tdesc.Height), getColorFormatFromD3DFormat(DepthStencilFormat), BackBufferSamples);
 			// Pooled DepthBuffers are sized by their RTTs, not the window, and RTTs hold them by pointer.
 			// Set render targets
 			Context->OMSetRenderTargets(1, &DefaultBackBuffer, DefaultDepthBuffer->dsView);

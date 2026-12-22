@@ -77,6 +77,8 @@ namespace irr
 			virtual bool setSwapchainColorSpace(E_SWAPCHAIN_COLOR_SPACE space) override { return false; }
 			virtual E_SWAPCHAIN_COLOR_SPACE getSwapchainColorSpace() const override { return ImmediateDriver->getSwapchainColorSpace(); }
 			virtual bool getDisplayColorInfo(SDisplayColorInfo& out) const override { return ImmediateDriver->getDisplayColorInfo(out); }
+			virtual bool setVsync(bool enabled) override { return false; }
+			virtual bool getVsync() const override { return ImmediateDriver->getVsync(); }
 
 			// Same table as getRendererFor() below -- this object's own count is always 0.
 			virtual u32 getMaterialRendererCount() const override
@@ -109,6 +111,10 @@ namespace irr
 			virtual IMaterialRenderer* getRendererFor(u32 materialType) override
 			{
 				return ImmediateDriver->getMaterialRenderer(materialType);
+			}
+			virtual std::atomic<const CD3D11Driver*>& materialOwner() override
+			{
+				return ImmediateDriver->MaterialOwner;
 			}
 
 		private:

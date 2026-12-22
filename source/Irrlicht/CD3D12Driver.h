@@ -32,6 +32,7 @@
 #include "CD3D12HardwareBuffer.h"
 #include "CD3D12Texture.h"
 #include "CD3D12PSOCache.h"
+#include "CD3D12PipelineLibrary.h"
 #include "CD3D12MaterialRenderer.h"
 #include "CD3D12DefaultShaders.h"
 #include "SMaterial.h"
@@ -289,6 +290,8 @@ namespace irr
 			virtual void OnResize(const core::dimension2d<u32>& size) _IRR_OVERRIDE_;
 			virtual bool setSwapchainColorSpace(E_SWAPCHAIN_COLOR_SPACE space) _IRR_OVERRIDE_;
 			virtual E_SWAPCHAIN_COLOR_SPACE getSwapchainColorSpace() const _IRR_OVERRIDE_ { return SwapchainColorSpace; }
+			virtual bool setVsync(bool enabled) _IRR_OVERRIDE_ { Params.Vsync = enabled; return true; }
+			virtual bool getVsync() const _IRR_OVERRIDE_ { return Params.Vsync; }
 			virtual bool getDisplayColorInfo(SDisplayColorInfo& out) const _IRR_OVERRIDE_;
 
 			// --- IVideoDriver: vertex/index buffers ---
@@ -319,9 +322,9 @@ namespace irr
 
 			//! The multi-slot compute path CD3D11Driver offers: buffers and textures bound to
 			//! numbered t#/u# registers, then one dispatch (direct or indirect) against the active
-			//! compute material. Every dispatch is synchronous on its own command list, like the two
-			//! above; the SRV/UAV/CBV descriptor tables live in a dedicated shader-visible heap
-			//! (ComputeDescriptorHeap) so a dispatch mid-scene never disturbs the frame's heap.
+			//! compute material. Nothing waits: the immediate driver records on its pending list, with
+			//! tables from a dedicated shader-visible heap (ComputeDescriptorHeap) so a dispatch
+			//! mid-scene never disturbs the frame's heap; a deferred context records on its own list.
 			virtual void bindComputeBuffer(u32 slot, scene::IComputeBuffer* buffer,
 				E_HARDWARE_BUFFER_TYPE binding) _IRR_OVERRIDE_;
 			virtual void bindComputeTexture(u32 slot, ITexture* texture, bool asUAV, u32 mipSlice = 0) _IRR_OVERRIDE_;
@@ -736,10 +739,8 @@ namespace irr
 			//! (texture loading at startup, streaming...), CommandList (owned by the current frame)
 			//! cannot be reused. A dedicated allocator + command list, executed immediately and waited
 			//! on via the same Fence as endScene().
-			//! Synchronous by design (blocks the CPU until the transfer finishes) -- fine for startup
-			//! loading, not for hitch-free hot streaming. A true asynchronous copy queue
-			//! (D3D12_COMMAND_LIST_TYPE_COPY, on its own thread) would be the natural next step if
-			//! profiling calls for it.
+			//! Synchronous (blocks the CPU until the transfer finishes): only for readbacks. An upload
+			//! goes through PendingComputeScope below, which does not wait.
 			//!
 			//! ALWAYS go through UploadScope below, never call beginUpload()/endUploadAndWait() by hand.
 			//!
@@ -779,26 +780,36 @@ namespace irr
 				u32 Site;
 			};
 
-			//! Records GPU-only compute work (dispatches, compute-buffer copies) on the owner's pending
-			//! compute list, without submitting or waiting. The list goes to the queue ahead of anything
-			//! else submitted after it -- an UploadScope, a frame or deferred-context list, a fence
-			//! signal -- so ordering matches an UploadScope's, minus the per-call CPU wait.
+			//! Records GPU work that needs no CPU wait (dispatches, uploads, mip blits) on the owner's
+			//! pending list. The list goes to the queue ahead of anything else submitted after it -- an
+			//! UploadScope, a frame or deferred-context list, a fence signal -- so ordering matches an
+			//! UploadScope's, minus the per-call wait. It also runs ahead of what the open scene recorded:
+			//! see orderAfterScene(), to call before opening the scope.
 			class PendingComputeScope
 			{
 			public:
 				explicit PendingComputeScope(CD3D12Driver* driver);
+				//! Submits the list early once it holds a lot of upload memory.
+				~PendingComputeScope();
 				PendingComputeScope(const PendingComputeScope&) = delete;
 				PendingComputeScope& operator=(const PendingComputeScope&) = delete;
 
 				//! nullptr if the list could not be opened: record nothing.
 				ID3D12GraphicsCommandList* commandList() const { return CmdList; }
 
+				//! Keeps a resource alive until the GPU has run the list (staging of a recorded copy).
+				void keep(ComPtr<ID3D12Resource> resource);
+				//! ComputeDescriptorsPerDispatch slots of a shader-visible CBV/SRV/UAV heap, valid for this
+				//! list, and binds that heap. May submit the list: call it first, then commandList().
+				bool allocateDescriptors(D3D12_CPU_DESCRIPTOR_HANDLE& cpu, D3D12_GPU_DESCRIPTOR_HANDLE& gpu);
+
 			private:
+				CD3D12Driver* Owner;
 				std::unique_lock<std::mutex> Lock;
 				ID3D12GraphicsCommandList* CmdList;
 			};
 
-			//! CommandList in a scene; outside one a synchronous UploadScope list, so clears and barriers still land.
+			//! CommandList in a scene; outside one the pending list, so clears and barriers still land.
 			class StateRecorder
 			{
 			public:
@@ -810,13 +821,30 @@ namespace irr
 				ID3D12GraphicsCommandList* commandList() const { return List; }
 
 			private:
-				std::unique_ptr<UploadScope> Scope;
+				std::unique_ptr<PendingComputeScope> Scope;
 				ID3D12GraphicsCommandList* List;
 			};
 
 			//! Submits the pending compute list, if anything is recorded on it; `wait` also blocks until
 			//! the GPU has run it. Takes UploadMutex.
 			void flushPendingCompute(bool wait = false);
+
+			//! The list an open scene records on.
+			ID3D12GraphicsCommandList* getSceneCommandList() const { return CommandList.Get(); }
+			//! Notes that `list`, if it is the open scene's, uses a resource in `state`.
+			void noteSceneUse(SD3D12SceneUse& use, ID3D12GraphicsCommandList* list, D3D12_RESOURCE_STATES state) const;
+			//! Before recording work on a resource outside the scene's list: submits the scene so far, without
+			//! waiting, when it already used the resource and this work writes it, needs it in another
+			//! state (`changesState`), or reads what the scene wrote.
+			void orderAfterScene(const SD3D12SceneUse& use, bool changesState, bool writes);
+			//! Whether the use of `resource` in `state` on `list` needs a barrier, from `before`. Receives and
+			//! updates `current`, the resource's own state, unless a deferred context records `list`.
+			bool changeState(ID3D12GraphicsCommandList* list, const void* resource, CD3D12Texture* texture,
+				D3D12_RESOURCE_STATES state, D3D12_RESOURCE_STATES& current, D3D12_RESOURCE_STATES& before);
+			//! A texture or buffer being destroyed.
+			void forgetRecordedStates(const void* resource);
+			//! A texture being destroyed: it no longer counts as a bound output.
+			void forgetOutput(const CD3D12Texture* texture);
 
 		private:
 			ID3D12GraphicsCommandList* beginUpload();
@@ -830,6 +858,20 @@ namespace irr
 			//! Needed by CD3D12HardwareBuffer/CD3D12Texture to create their ID3D12Resource objects and
 			//! allocate their descriptors.
 			ID3D12Device2* getDevice() const { return Device.Get(); }
+
+			//! CPU mirror of a material's cbuffer, zeros at first: the constant setters write into it
+			//! and each draw or dispatch copies it into the constant ring. Per driver, so that a
+			//! deferred context and the immediate driver can use one material from two threads.
+			std::vector<u8>& getConstants(const SD3D12UserShaderCBuffer& buffer)
+			{
+				std::vector<u8>& bytes = Constants[&buffer];
+				if (bytes.size() != buffer.Size)
+					bytes.assign(buffer.Size, 0);
+				return bytes;
+			}
+
+			//! Textures and buffers register here, see CLiveDeviceObjects.
+			const std::shared_ptr<CLiveDeviceObjects>& getLiveObjects() const { return LiveObjects; }
 			CD3D12DescriptorHeapAllocator& getRTVHeap() { return RTVHeap; }
 			CD3D12DescriptorHeapAllocator& getSRVHeap() { return CBVSRVUAVHeap; }
 			//! Needed by CD3D12Texture for the DSV of a depth render-target-texture
@@ -885,9 +927,9 @@ namespace irr
 			//! queue would race ahead of them and read the texture as it was BEFORE the render. This is
 			//! what made the engine's screenshot capture unreadable.
 			//!
-			//! Expensive (full CPU/GPU synchronization): reserved for readbacks, not to be called every
-			//! frame. No-op outside beginScene()/endScene() (nothing recorded to submit).
-			void flushCommandList();
+			//! With `wait` false the GPU is not waited for: what is submitted next runs after it.
+			//! No-op outside beginScene()/endScene() (nothing recorded to submit).
+			void flushCommandList(bool wait = true);
 
 			UINT getCurrentFrameIndex() const { return CurrentFrameIndex; }
 			UINT getFrameCount() const { return NativeFrameCount; }
@@ -914,9 +956,6 @@ namespace irr
 			//! this simple blit doesn't need.
 			ID3D12RootSignature* getMipGenRootSignature() const { return MipGenRootSignature.Get(); }
 			ID3D12PipelineState* getOrCreateMipGenPSO(DXGI_FORMAT rtvFormat);
-			ID3D12DescriptorHeap* getMipGenSRVHeap() const { return MipGenSRVHeap.Get(); }
-			D3D12_CPU_DESCRIPTOR_HANDLE getMipGenSRVHeapCPU() const { return MipGenSRVHeapCPU; }
-			D3D12_GPU_DESCRIPTOR_HANDLE getMipGenSRVHeapGPU() const { return MipGenSRVHeapGPU; }
 
 			// --- Material renderers + arbitrary input layout ---
 			// Covers EMT_SOLID, EMT_TRANSPARENT_ALPHA_CHANNEL, EMT_TRANSPARENT_ADD_COLOR,
@@ -1121,9 +1160,8 @@ namespace irr
 			//! CD3D12DefaultShaders.h -- full-screen triangle from SV_VertexID, bilinear sampling of the
 			//! parent mip acting as an implicit 2x2 box filter) and creates its dedicated root signature
 			//! (one SRV t0 table + a static linear/clamp sampler, pixel-shader visible only -- no
-			//! b0/b1/b2: this blit has no transform or clip planes to apply), plus the 1-descriptor
-			//! shader-visible SRV heap reused sequentially by CD3D12Texture::generateMips() (synchronous
-			//! beginUpload()/endUploadAndWait() path, never two generations in flight at once). Called
+			//! b0/b1/b2: this blit has no transform or clip planes to apply), the blits
+			//! taking their SRV from the pending list's descriptors. Called
 			//! once from initDriver(), after createRootSignature(). Non-fatal on failure (like
 			//! createStreamOutputResources()): only regenerateMipMapLevels()/texture loading with
 			//! ETCF_CREATE_MIP_MAPS active are affected, not the rest of the driver.
@@ -1547,7 +1585,8 @@ namespace irr
 			ID3D12PipelineState* getOrCreateAuxPSO(const SPSOKey& key);
 
 			//! Occlusion query resources (see OcclusionQueries below).
-			bool createOcclusionQueryResources();
+			//! Adds OcclusionBlockSize free query slots.
+			bool addOcclusionQueryBlock();
 
 			irr::SIrrlichtCreationParameters Params;
 			core::stringw Name;
@@ -1560,6 +1599,8 @@ namespace irr
 			//! D3D12_FEATURE_D3D12_OPTIONS of Device, queried once in initDriver(): logic ops,
 			//! conservative rasterization tier, ROVs, pixel-shader stencil ref, tiled resources tier.
 			D3D12_FEATURE_DATA_D3D12_OPTIONS FeatureOptions = {};
+			//! How user shaders compile, see SIrrlichtCreationParameters::PreferShaderModel6.
+			SD3D12DxilSupport Dxil;
 			//! One-time warnings for a material asking for what the device lacks (const key builder).
 			mutable bool WarnedNoLogicOp = false;
 			mutable bool WarnedLogicOpFormat = false;
@@ -1628,7 +1669,7 @@ namespace irr
 			//! allocateSamplerTableSlot()), value = index of the first of the 9 contiguous slots (s0) in
 			//! ShaderVisibleSamplerHeap (s1..s8 are always slot+1..slot+8). Since the table covers
 			//! s0..s8 together, all 9 slots must be reserved/created as a single unit, not independently.
-			std::map<std::array<UINT64, MaxUserShaderTextureSlots>, UINT> SamplerCombinationCache;
+			std::map<std::array<std::pair<UINT64, u32>, MaxUserShaderTextureSlots>, UINT> SamplerCombinationCache;
 
 			// Depth/stencil: a single resource shared across frames (unlike the back buffers). Unlike
 			// the back buffer, it doesn't need to be distinct per frame-in-flight: it's fully replayed
@@ -1764,6 +1805,29 @@ namespace irr
 			bool acquireRecorderSlot(UINT& slot, ComPtr<ID3D12Fence>& fence, UINT64& value);
 			void releaseRecorderSlot(UINT slot, UINT64 value);
 
+			//! Resource states of one deferred recording, by slot. A resource's own CurrentState follows the
+			//! order of submission and cannot describe a list that runs at some later execute().
+			struct SRecordedStates
+			{
+				struct SEntry
+				{
+					CD3D12Texture* Texture;			//!< Null for a buffer, which every list finds in COMMON.
+					D3D12_RESOURCE_STATES First;	//!< What the recording expects when it starts.
+					D3D12_RESOURCE_STATES Last;
+				};
+				std::atomic<ID3D12GraphicsCommandList*> List{ nullptr };
+				std::mutex Mutex;	//!< Recorded on one thread, resources may be destroyed on another.
+				std::unordered_map<const void*, SEntry> Entries;
+			};
+			SRecordedStates RecordedStates[MaxRecorderSlots];
+			std::atomic<u32> RecordedListCount{ 0 };
+
+			//! Has every texture of the recording in `slot` moved to the state it starts from; recorded right
+			//! before the list is submitted (owner only).
+			void openRecordedStates(UINT slot, ID3D12GraphicsCommandList* list);
+			//! The recording is submitted, or discarded (`submitted` false) (owner only).
+			void closeRecordedStates(UINT slot, bool submitted);
+
 			bool TearingSupported = false;
 			core::dimension2d<u32> WindowSize;
 			//! An OnResize() arriving with a scene open, applied at the end of endScene().
@@ -1775,6 +1839,19 @@ namespace irr
 			//! Back-buffer RTVs live in these slots for the driver's lifetime; a resize rewrites them.
 			bool BackBufferRTVsAllocated = false;
 
+			//! SIrrlichtCreationParameters::AntiAlias: a flip-model swap chain has no multisampled buffers, so
+			//! the default target is this texture, resolved into the back buffer by endScene(). It rests in
+			//! RENDER_TARGET, and is null with a sample count of one.
+			ComPtr<ID3D12Resource> MultisampledBackBuffer;
+			CD3DX12_CPU_DESCRIPTOR_HANDLE MultisampledRTV = {};
+			UINT BackBufferSamples = 1;
+			void chooseBackBufferSamples();
+			void createMultisampledBackBuffer();
+			CD3DX12_CPU_DESCRIPTOR_HANDLE getBackBufferRTV() const
+			{
+				return MultisampledBackBuffer ? MultisampledRTV : Frames[CurrentFrameIndex].RTVHandle;
+			}
+
 			//! True between beginScene() and endScene(), i.e. exactly when CommandList is open (Reset()
 			//! done, Close() not yet called). Unlike the D3D11 immediate context, which is always
 			//! recording, a closed D3D12 command list ignores anything sent to it -- and submitting it
@@ -1783,6 +1860,30 @@ namespace irr
 			//! beginScene(), must be rejected here rather than taking down the whole device -- see
 			//! endScene().
 			bool SceneOpen = false;
+
+			//! Id of the part of the scene being recorded: a new one each time the list is submitted.
+			UINT64 SceneSegment = 1;
+			//! Segment holding the last GPU timer stamp: a dispatch must not run ahead of it.
+			UINT64 TimerSegment = 0;
+			//! The thread recording the scene, the only one allowed to submit it early.
+			DWORD SceneThread = 0;
+			//! While set, orderAfterScene() leaves the list alone: a query or a draw's bindings are open on it.
+			u32 SceneSplitLocks = 0;
+			struct SSceneSplitLock
+			{
+				u32& Count;
+				explicit SSceneSplitLock(u32& count) : Count(count) { ++Count; }
+				~SSceneSplitLock() { --Count; }
+			};
+			bool canSplitScene() const { return SceneOpen && !SceneSplitLocks && SceneThread == ::GetCurrentThreadId(); }
+
+			//! Textures behind the bound render targets, and behind the depth buffer when it is an explicit one.
+			std::array<CD3D12Texture*, 9> Outputs = {};
+			u32 OutputCount = 0;
+			void setOutputs(std::initializer_list<CD3D12Texture*> textures);
+			bool isBoundForOutput(const CD3D12Texture* texture) const;
+			//! Before a draw: outputs back in their write state, whatever a dispatch or copy left them in.
+			void prepareOutputs();
 			//! Sampled once per beginScene(): is a PIX or RenderDoc capturer loaded.
 			bool DebugEventsActive = false;
 
@@ -1806,7 +1907,11 @@ namespace irr
 			//! object instead of each creating its own -- see getOrCreateRootSignature(). Owns the
 			//! signatures; CD3D12MaterialRenderer::RootSignature is a counted reference into this.
 			std::unordered_map<u32, ComPtr<ID3D12RootSignature>> RootSignatureCache;
+			//! See getConstants(). Keyed by the reflected cbuffer, fixed once its material is registered.
+			std::unordered_map<const SD3D12UserShaderCBuffer*, std::vector<u8>> Constants;
 			CD3D12PSOCache PSOCache;
+			//! The immediate driver's is the one in use, see ResourceOwner.
+			CD3D12PipelineLibrary PipelineLibrary;
 
 			// --- Mipmap generation via pixel-shader blit (see createMipGenPipeline() and
 			// CD3D12Texture::generateMips()) -- reuses PSOCache above (distinct VS/PS hashes prevent any
@@ -1816,9 +1921,6 @@ namespace irr
 			ComPtr<ID3D12RootSignature> MipGenRootSignature;
 			ComPtr<ID3DBlob> MipGenVS;
 			ComPtr<ID3DBlob> MipGenPS;
-			ComPtr<ID3D12DescriptorHeap> MipGenSRVHeap;
-			D3D12_CPU_DESCRIPTOR_HANDLE MipGenSRVHeapCPU = {};
-			D3D12_GPU_DESCRIPTOR_HANDLE MipGenSRVHeapGPU = {};
 
 			// --- Geometry shader stream-output (see createStreamOutputResources()/
 			// resetStreamOutputCounter()/setStreamOutputBuffer()) ---
@@ -1835,6 +1937,7 @@ namespace irr
 			// pipeline's; a compute shader shares no state with a VS/PS.
 			ComPtr<ID3D12RootSignature> ComputeRootSignature;
 			std::unordered_map<size_t, ComPtr<ID3D12PipelineState>> ComputePSOCache;
+			std::mutex ComputePSOMutex;
 
 			//! The multi-slot bindings for dispatchComputeShaderBound(), valid until
 			//! unbindComputeResources(). A slot holds a buffer or a texture, never both.
@@ -1865,6 +1968,21 @@ namespace irr
 			static const UINT PendingComputeAllocatorCount = 8;
 			ComPtr<ID3D12CommandAllocator> PendingComputeAllocators[PendingComputeAllocatorCount];
 			UINT64 PendingComputeAllocatorFence[PendingComputeAllocatorCount] = {};
+			//! What the copies of each allocator slot's list read from, released once it has run.
+			struct SPendingKeep
+			{
+				std::vector<ComPtr<ID3D12Resource>> Resources;
+				UINT64 Bytes = 0;
+			};
+			SPendingKeep PendingKeeps[PendingComputeAllocatorCount];
+			static const UINT64 PendingKeepFlushBytes = 32ull << 20;	//!< submits the list early
+			static const UINT64 PendingKeepMaxBytes = 256ull << 20;	//!< waits for the oldest list
+			void keepForPendingLocked(ComPtr<ID3D12Resource> resource);
+			//! Releases what finished lists kept; waits for the oldest ones while more than PendingKeepMaxBytes stays.
+			std::shared_ptr<CLiveDeviceObjects> LiveObjects = std::make_shared<CLiveDeviceObjects>();
+			void releasePendingKeepsLocked();
+			//! Owner only, see PendingComputeScope::allocateDescriptors(). The list may be another one afterwards.
+			bool allocatePendingDescriptorsLocked(D3D12_CPU_DESCRIPTOR_HANDLE& cpu, D3D12_GPU_DESCRIPTOR_HANDLE& gpu);
 			UINT PendingComputeAllocatorIndex = 0;
 			ComPtr<ID3D12GraphicsCommandList> PendingComputeList;
 			bool PendingComputeOpen = false;
@@ -2030,12 +2148,10 @@ namespace irr
 			//! x R8G8B8A8_UNORM) in the constructor.
 			UINT CurrentRTVCount = 1;
 			DXGI_FORMAT CurrentRTVFormats[8] = {};
-			//! Sample count of the currently bound target (1 = back buffer or a single-sample RTT) --
+			//! Sample count of the currently bound target --
 			//! read by buildPSOKeyFromMaterial()/buildShadowVolumeStencilKey()/drawStencilShadow() so
 			//! that SPSOKey::SampleCount exactly matches what OMSetRenderTargets() bound, same reasoning
-			//! as CurrentRTVFormats above. The back buffer itself always stays single-sample in this
-			//! configuration (swapchain flip-model limitation) -- only render-target-textures can be
-			//! MSAA.
+			//! as CurrentRTVFormats above. BackBufferSamples for the back buffer.
 			UINT CurrentRTVSampleCount = 1;
 
 			//! The RTV handles actually passed to the last OMSetRenderTargets() -- remembered so the
@@ -2060,8 +2176,8 @@ namespace irr
 			SD3D12MrtBlend MrtBlend;
 
 			// --- Occlusion queries ---
-			// A single ID3D12QueryHeap (D3D12_QUERY_TYPE_BINARY_OCCLUSION) + one shared READBACK
-			// resource (no per-frame multi-buffering), mapped once. A runOcclusionQuery() result is only
+			// Blocks of one ID3D12QueryHeap + one READBACK buffer mapped for good, added as nodes are
+			// registered and never freed before the driver. A runOcclusionQuery() result is only
 			// reliable starting from the next beginScene() (no mid-frame flush/wait) -- see the comment
 			// on updateOcclusionQuery() in the .cpp. Sufficient for the normal usage pattern (run this
 			// frame, update the next), not for an update(block=true) in the same frame as the run.
@@ -2073,25 +2189,31 @@ namespace irr
 			};
 			std::unordered_map<std::shared_ptr<scene::ISceneNode>, SD3D12OcclusionQuery> OcclusionQueries;
 			std::vector<UINT> FreeOcclusionSlots;
-			ComPtr<ID3D12QueryHeap> OcclusionQueryHeap;
-			ComPtr<ID3D12Resource> OcclusionReadback;
-			void* OcclusionReadbackMapped = nullptr;
-			static const UINT OcclusionQueryCapacity = 256;
+			struct SD3D12OcclusionBlock
+			{
+				ComPtr<ID3D12QueryHeap> Heap;
+				ComPtr<ID3D12Resource> Readback;
+				const UINT64* Results = nullptr;
+			};
+			//! Slot s is query s % OcclusionBlockSize of block s / OcclusionBlockSize.
+			std::vector<SD3D12OcclusionBlock> OcclusionBlocks;
+			static const UINT OcclusionBlockSize = 256;
 
 			// --- GPU timers ---
-			// NativeFrameCount rings of GpuTimerCapacity begin/end pairs, one mapped READBACK
+			// GpuTimerRingSize rings of GpuTimerCapacity begin/end pairs, one mapped READBACK
 			// buffer of the same layout. Direct queue only; a ring is read once its fence passes.
+			static const UINT GpuTimerRingSize = 8;
 			struct SD3D12GpuTimer
 			{
 				UINT Slot = 0;
-				bool BeginIssued[NativeFrameCount] = {};
-				bool EndIssued[NativeFrameCount] = {};
+				bool BeginIssued[GpuTimerRingSize] = {};
+				bool EndIssued[GpuTimerRingSize] = {};
 			};
 			ComPtr<ID3D12QueryHeap> GpuTimerQueryHeap;
 			ComPtr<ID3D12Resource> GpuTimerReadback;
 			void* GpuTimerReadbackMapped = nullptr;
 			std::vector<UINT> FreeGpuTimerSlots;
-			UINT64 GpuTimerSlotFence[NativeFrameCount] = {}; // 0 = nothing resolvable in this ring
+			UINT64 GpuTimerSlotFence[GpuTimerRingSize] = {}; // 0 = nothing resolvable in this ring
 			UINT64 GpuTimerFrequency = 0;                    // GetTimestampFrequency(), ticks per second
 			UINT GpuTimerWriteSlot = 0;
 			static const UINT GpuTimerCapacity = 64;
@@ -2100,7 +2222,7 @@ namespace irr
 			//! EndQuery for a timer's begin, without beginGpuTimer()'s SceneOpen gate.
 			void stampGpuTimerBegin(const core::stringc& name);
 			UINT gpuTimerQueryIndex(UINT ring, UINT slot) const { return (ring * GpuTimerCapacity + slot) * 2; }
-			static const UINT GpuTimerQueryCount = GpuTimerCapacity * 2 * NativeFrameCount;
+			static const UINT GpuTimerQueryCount = GpuTimerCapacity * 2 * GpuTimerRingSize;
 
 			// --- Profiling only (profile::on()): pending compute list timestamps, Present classification ---
 			static const UINT ProfComputePairs = 64;

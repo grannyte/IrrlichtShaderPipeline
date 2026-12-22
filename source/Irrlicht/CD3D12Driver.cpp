@@ -6,6 +6,7 @@
 // management, pipeline state construction, and scene drawing.
 
 #include "CD3D12Driver.h"
+#include "C2DPrimitiveList.h"
 #ifdef _IRR_COMPILE_WITH_DIRECT3D_12_
 
 #include <cmath>
@@ -161,6 +162,11 @@ namespace irr
 			ClipPlanes.push_back(core::plane3df());
 		}
 
+		const std::shared_ptr<CLiveDeviceObjects>& getLiveObjects(const CD3D12Driver* driver)
+		{
+			return driver->getLiveObjects();
+		}
+
 		CD3D12Driver::~CD3D12Driver()
 		{
 			if (DirectQueue && Fence)
@@ -173,6 +179,7 @@ namespace irr
 					::WaitForSingleObject(FenceEvent, INFINITE);
 				}
 			}
+			PipelineLibrary.shutdown(); // does nothing on a deferred context, which never opened its own
 			// Only after the wait: the slot's next holder continues from FenceValue.
 			if (ResourceOwner != this)
 				ResourceOwner->releaseRecorderSlot(RecorderSlot, FenceValue);
@@ -190,6 +197,8 @@ namespace irr
 
 			deleteAllTextures();
 			NullTexture = nullptr;
+			// What the application still holds: it may well be dropped after this driver.
+			LiveObjects->releaseAll();
 
 			// The GPU is idle (waited for above): no in-flight command list can reference anything
 			// anymore -- drain the queue without consulting the fence, which permanently releases
@@ -218,9 +227,14 @@ namespace irr
 			if (!createDeviceAndQueue())
 				return false;
 
+			DXGI_ADAPTER_DESC1 adapterDesc = {};
+			Adapter->GetDesc1(&adapterDesc);
+			PipelineLibrary.init(Device.Get(), adapterDesc, Params.PipelineCacheDirectory);
+
 			if (!createDescriptorHeaps())
 				return false;
 
+			chooseBackBufferSamples();
 			if (!createSwapChain(hwnd, WindowSize.Width, WindowSize.Height))
 				return false;
 
@@ -403,39 +417,58 @@ namespace irr
 				D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
 			};
 
-			// Picks the hardware adapter with the most dedicated VRAM that supports at least
-			// D3D_FEATURE_LEVEL_11_0, remembering the highest level each one actually offers.
-			SIZE_T bestVRAM = 0;
+			auto probe = [](IDXGIAdapter1* adapter, D3D_FEATURE_LEVEL& level)
+			{
+				for (D3D_FEATURE_LEVEL candidateLevel : candidateLevels)
+				{
+					if (FAILED(D3D12CreateDevice(adapter, candidateLevel, _uuidof(ID3D12Device), nullptr)))
+						continue;
+					level = candidateLevel;
+					return true;
+				}
+				return false;
+			};
+
 			D3D_FEATURE_LEVEL bestFeatureLevel = D3D_FEATURE_LEVEL_11_0;
 			ComPtr<IDXGIAdapter1> candidate;
-			for (UINT i = 0; DXGIFactory->EnumAdapterByGpuPreference(i,
+			if (Params.DisplayAdapter)
+			{
+				// A specific one, numbered as on D3D11: the plain DXGI order, software adapter included.
+				hr = DXGIFactory->EnumAdapters1(Params.DisplayAdapter, &candidate);
+				if (FAILED(hr) || !probe(candidate.Get(), bestFeatureLevel))
+				{
+					os::Printer::log("CD3D12Driver: display adapter missing or without D3D12 support",
+						core::stringc(Params.DisplayAdapter).c_str(), ELL_ERROR);
+					return false;
+				}
+				candidate.As(&Adapter);
+			}
+
+			// Otherwise the hardware adapter with the most dedicated VRAM that supports at least
+			// D3D_FEATURE_LEVEL_11_0, remembering the highest level each one actually offers.
+			SIZE_T bestVRAM = 0;
+			for (UINT i = 0; !Params.DisplayAdapter && DXGIFactory->EnumAdapterByGpuPreference(i,
 				DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&candidate)) != DXGI_ERROR_NOT_FOUND; ++i)
 			{
 				DXGI_ADAPTER_DESC1 desc;
 				candidate->GetDesc1(&desc);
-				if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)
-					continue;
-
 				D3D_FEATURE_LEVEL supportedLevel = D3D_FEATURE_LEVEL_11_0;
-				bool supported = false;
-				for (D3D_FEATURE_LEVEL level : candidateLevels)
-				{
-					if (SUCCEEDED(D3D12CreateDevice(candidate.Get(), level, _uuidof(ID3D12Device), nullptr)))
-					{
-						supportedLevel = level;
-						supported = true;
-						break;
-					}
-				}
-				if (!supported)
+				if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) || !probe(candidate.Get(), supportedLevel))
 					continue;
 
-				if (desc.DedicatedVideoMemory > bestVRAM)
+				// An integrated GPU may report no dedicated memory at all.
+				if (!Adapter || desc.DedicatedVideoMemory > bestVRAM)
 				{
 					bestVRAM = desc.DedicatedVideoMemory;
 					bestFeatureLevel = supportedLevel;
 					candidate.As(&Adapter);
 				}
+			}
+			if (!Adapter && SUCCEEDED(DXGIFactory->EnumWarpAdapter(IID_PPV_ARGS(&candidate))) &&
+				probe(candidate.Get(), bestFeatureLevel))
+			{
+				os::Printer::log("CD3D12Driver: no hardware adapter supports D3D12, using the software one (WARP)", ELL_WARNING);
+				candidate.As(&Adapter);
 			}
 			if (!Adapter)
 			{
@@ -452,6 +485,7 @@ namespace irr
 			{
 				DXGI_ADAPTER_DESC1 adapterDesc = {};
 				Adapter->GetDesc1(&adapterDesc);
+				os::Printer::log(core::stringc(adapterDesc.Description).c_str(), ELL_INFORMATION);
 				switch (adapterDesc.VendorId)
 				{
 				case 0x1002: VendorName = "Advanced Micro Devices, inc."; break;
@@ -466,6 +500,20 @@ namespace irr
 			if (FAILED(Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &FeatureOptions, sizeof(FeatureOptions))))
 				::ZeroMemory(&FeatureOptions, sizeof(FeatureOptions));
 			// The D3D11.x additions, see doc/d3d11-feature-api.md.
+			DriverAttributes->setAttribute("ShaderFloat64", FeatureOptions.DoublePrecisionFloatShaderOps != 0);
+			if (Params.PreferShaderModel6)
+			{
+				core::stringc reason;
+				Dxil = CD3D12DxilCompiler::probe(Device.Get(), reason);
+				if (Dxil.isEnabled())
+				{
+					DriverAttributes->setAttribute("ShaderInt64", Dxil.Int64);
+					DriverAttributes->setAttribute("ShaderInt16", Dxil.Native16Bit);
+					os::Printer::log("CD3D12Driver: user shaders compile as shader model 6", core::stringc(Dxil.Model - 1).c_str(), ELL_INFORMATION);
+				}
+				else
+					os::Printer::log("CD3D12Driver: PreferShaderModel6 has no effect, user shaders compile with FXC: ", reason.c_str(), ELL_WARNING);
+			}
 			DriverAttributes->setAttribute("LogicOpOnUnorm", FeatureOptions.OutputMergerLogicOp != 0 &&
 				formatSupportsLogicOp(DXGI_FORMAT_R8G8B8A8_UNORM));
 			DriverAttributes->setAttribute("TiledResourcesTier", (s32)FeatureOptions.TiledResourcesTier);
@@ -652,6 +700,66 @@ namespace irr
 				Device->CreateRenderTargetView(Frames[i].BackBuffer.Get(), &viewDesc, Frames[i].RTVHandle);
 			}
 			BackBufferRTVsAllocated = true;
+			createMultisampledBackBuffer();
+		}
+
+		void CD3D12Driver::chooseBackBufferSamples()
+		{
+			// The largest supported count not above the one asked for, colour and depth alike.
+			for (UINT samples = 2; samples <= 32 && samples <= Params.AntiAlias; samples *= 2)
+			{
+				bool supported = true;
+				const DXGI_FORMAT formats[2] = { getSwapchainBufferFormat(ESCS_SRGB_NONLINEAR), DepthStencilFormat };
+				for (DXGI_FORMAT format : formats)
+				{
+					D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS levels = {};
+					levels.Format = format;
+					levels.SampleCount = samples;
+					supported = supported && SUCCEEDED(Device->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS,
+						&levels, sizeof(levels))) && levels.NumQualityLevels;
+				}
+				if (supported)
+					BackBufferSamples = samples;
+			}
+		}
+
+		void CD3D12Driver::createMultisampledBackBuffer()
+		{
+			const bool first = !MultisampledRTV.ptr;
+			MultisampledBackBuffer.Reset();
+			if (BackBufferSamples > 1)
+			{
+				D3D12_HEAP_PROPERTIES heapProps = {};
+				heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
+				D3D12_RESOURCE_DESC desc = Frames[0].BackBuffer->GetDesc();
+				desc.Alignment = 0;
+				desc.Format = getSwapchainResolveSourceFormat(SwapchainColorSpace);
+				desc.SampleDesc = { BackBufferSamples, 0 };
+				desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+				desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+				D3D12_CLEAR_VALUE clearValue = {};
+				clearValue.Format = getSwapchainViewFormat(SwapchainColorSpace);
+
+				UINT rtvIndex;
+				const HRESULT hr = Device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc,
+					D3D12_RESOURCE_STATE_RENDER_TARGET, &clearValue, IID_PPV_ARGS(&MultisampledBackBuffer));
+				if (FAILED(hr) || (first && !RTVHeap.allocate(rtvIndex, MultisampledRTV)))
+				{
+					logD3D12Failure("CD3D12Driver: multisampled back buffer", hr, Device.Get());
+					MultisampledBackBuffer.Reset();
+					BackBufferSamples = 1;
+				}
+				else
+				{
+					D3D12_RENDER_TARGET_VIEW_DESC viewDesc = {};
+					viewDesc.Format = clearValue.Format;
+					viewDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMS;
+					Device->CreateRenderTargetView(MultisampledBackBuffer.Get(), &viewDesc, MultisampledRTV);
+				}
+			}
+			if (!CurrentRenderTarget)
+				CurrentRTVSampleCount = BackBufferSamples;
+			DriverAttributes->setAttribute("AntiAlias", BackBufferSamples > 1 ? (s32)BackBufferSamples : 0);
 		}
 
 		bool CD3D12Driver::createDepthStencilBuffer(UINT width, UINT height)
@@ -669,7 +777,7 @@ namespace irr
 			desc.DepthOrArraySize = 1;
 			desc.MipLevels = 1;
 			desc.Format = DepthStencilFormat;
-			desc.SampleDesc = { 1, 0 };
+			desc.SampleDesc = { BackBufferSamples, 0 };
 			desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
 			desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
 
@@ -706,7 +814,7 @@ namespace irr
 
 			D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc = {};
 			dsvDesc.Format = DepthStencilFormat;
-			dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+			dsvDesc.ViewDimension = BackBufferSamples > 1 ? D3D12_DSV_DIMENSION_TEXTURE2DMS : D3D12_DSV_DIMENSION_TEXTURE2D;
 			Device->CreateDepthStencilView(DepthStencilBuffer.Get(), &dsvDesc, DSVHandle);
 
 			HasDepthStencilBuffer = true;
@@ -1075,6 +1183,7 @@ namespace irr
 				return nullptr;
 			}
 
+			CD3D12PipelineLibrary::identify(rootSignature.Get(), serialized.Get());
 			ID3D12RootSignature* raw = rootSignature.Get();
 			RootSignatureCache[layoutKey] = std::move(rootSignature);
 			return raw;
@@ -1208,6 +1317,7 @@ namespace irr
 				os::Printer::log("CD3D12Driver: CreateRootSignature (mipgen) a echoue", ELL_ERROR);
 				return false;
 			}
+			CD3D12PipelineLibrary::identify(MipGenRootSignature.Get(), serialized.Get());
 
 			UINT compileFlags = 0;
 #ifdef _DEBUG
@@ -1236,24 +1346,6 @@ namespace irr
 						static_cast<const char*>(compileErrors->GetBufferPointer()), ELL_ERROR);
 				return false;
 			}
-
-			// Dedicated shader-visible SRV heap, only 1 descriptor: CD3D12Texture::generateMips()
-			// copies into it (CopyDescriptorsSimple) the transient SRV of the current source mip on each
-			// iteration of its loop; the path is synchronous (beginUpload()/endUploadAndWait()), so
-			// never two mip levels being generated at the same time -- no need for a
-			// ring like ShaderVisibleSRVHeap (per frame, phase 5).
-			D3D12_DESCRIPTOR_HEAP_DESC heapDesc = {};
-			heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-			heapDesc.NumDescriptors = 1;
-			heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-			hr = Device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&MipGenSRVHeap));
-			if (FAILED(hr))
-			{
-				os::Printer::log("CD3D12Driver: CreateDescriptorHeap (mipgen SRV) a echoue", ELL_ERROR);
-				return false;
-			}
-			MipGenSRVHeapCPU = MipGenSRVHeap->GetCPUDescriptorHandleForHeapStart();
-			MipGenSRVHeapGPU = MipGenSRVHeap->GetGPUDescriptorHandleForHeapStart();
 
 			return true;
 		}
@@ -1286,8 +1378,11 @@ namespace irr
 			// but leaving this at 0 would make the key claim a root signature it does not use.
 			key.RootSignatureHash = std::hash<void*>()(MipGenRootSignature.Get());
 
-			return PSOCache.getOrCreate(Device.Get(), MipGenRootSignature.Get(), key,
-				MipGenVS.Get(), MipGenPS.Get(), nullptr, 0);
+			SD3D12PipelineInputs inputs;
+			inputs.RootSignature = MipGenRootSignature.Get();
+			inputs.VS = MipGenVS.Get();
+			inputs.PS = MipGenPS.Get();
+			return PSOCache.getOrCreate(ResourceOwner->PipelineLibrary, key, inputs);
 		}
 
 		bool CD3D12Driver::createComputeRootSignature()
@@ -1351,8 +1446,20 @@ namespace irr
 			desc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
 			desc.Desc_1_1.NumParameters = _countof(rootParams);
 			desc.Desc_1_1.pParameters = rootParams;
-			desc.Desc_1_1.NumStaticSamplers = 0;
-			desc.Desc_1_1.pStaticSamplers = nullptr;
+			// s0..s15 sample as a default SMaterialLayer does (bilinear, repeat); without them no
+			// compute shader using a sampler could be created. The layers of the material are not looked at.
+			D3D12_STATIC_SAMPLER_DESC samplers[MATERIAL_MAX_TEXTURES] = {};
+			for (UINT i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
+			{
+				samplers[i].Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+				samplers[i].AddressU = samplers[i].AddressV = samplers[i].AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+				samplers[i].ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+				samplers[i].MaxLOD = D3D12_FLOAT32_MAX;
+				samplers[i].ShaderRegister = i;
+				samplers[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+			}
+			desc.Desc_1_1.NumStaticSamplers = MATERIAL_MAX_TEXTURES;
+			desc.Desc_1_1.pStaticSamplers = samplers;
 			desc.Desc_1_1.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE; // no input assembler/rasterizer for compute
 
 			ComPtr<ID3DBlob> serialized, errors;
@@ -1374,31 +1481,28 @@ namespace irr
 				os::Printer::log("CD3D12Driver: CreateRootSignature (compute) a echoue", ELL_ERROR);
 				return false;
 			}
+			CD3D12PipelineLibrary::identify(ComputeRootSignature.Get(), serialized.Get());
 
 			return true;
 		}
 
 		ID3D12PipelineState* CD3D12Driver::getOrCreateComputePSO(ID3DBlob* computeShader)
 		{
+			// The owner's for every context, which may ask from their own threads.
+			if (ResourceOwner != this)
+				return ResourceOwner->getOrCreateComputePSO(computeShader);
 			if (!computeShader || !ComputeRootSignature)
 				return nullptr;
+			std::lock_guard<std::mutex> lock(ComputePSOMutex);
 
 			size_t hash = std::hash<void*>()(computeShader);
 			auto it = ComputePSOCache.find(hash);
 			if (it != ComputePSOCache.end())
 				return it->second.Get();
 
-			D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {};
-			desc.pRootSignature = ComputeRootSignature.Get();
-			desc.CS = { computeShader->GetBufferPointer(), computeShader->GetBufferSize() };
-
-			ComPtr<ID3D12PipelineState> pso;
-			HRESULT hr = Device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pso));
-			if (FAILED(hr))
-			{
-				os::Printer::log("CD3D12Driver::getOrCreateComputePSO: CreateComputePipelineState a echoue", ELL_ERROR);
+			ComPtr<ID3D12PipelineState> pso = PipelineLibrary.getCompute(ComputeRootSignature.Get(), computeShader);
+			if (!pso)
 				return nullptr;
-			}
 
 			ID3D12PipelineState* raw = pso.Get();
 			ComputePSOCache[hash] = std::move(pso);
@@ -1878,14 +1982,24 @@ namespace irr
 			// This material's OWN root signature (see CD3D12MaterialRenderer::RootSignature). Same
 			// rootSignatureForRenderer() buildPSOKeyFromMaterial() hashed into key.RootSignatureHash
 			// just above -- the cache would otherwise hand back a PSO built against another layout.
-			return PSOCache.getOrCreate(Device.Get(), rootSignatureForRenderer(renderer), key,
-				chooseVertexShaderForMaterial(material, descriptor), choosePixelShaderForMaterial(material, descriptor),
-				layoutElements, layoutCount,
-				gs,
-				hasStreamOutput ? soEntries.data() : nullptr, hasStreamOutput ? static_cast<UINT>(soEntries.size()) : 0,
-				hasStreamOutput ? soStrides.data() : nullptr, hasStreamOutput ? static_cast<UINT>(soStrides.size()) : 0,
-				hasStreamOutput,
-				hs, ds);
+			SD3D12PipelineInputs inputs;
+			inputs.RootSignature = rootSignatureForRenderer(renderer);
+			inputs.VS = chooseVertexShaderForMaterial(material, descriptor);
+			inputs.PS = choosePixelShaderForMaterial(material, descriptor);
+			inputs.GS = gs;
+			inputs.HS = hs;
+			inputs.DS = ds;
+			inputs.InputElements = layoutElements;
+			inputs.InputElementCount = layoutCount;
+			if (hasStreamOutput)
+			{
+				inputs.SOEntries = soEntries.data();
+				inputs.SOEntryCount = static_cast<UINT>(soEntries.size());
+				inputs.SOStrides = soStrides.data();
+				inputs.SOStrideCount = static_cast<UINT>(soStrides.size());
+				inputs.DisableRasterization = true;
+			}
+			return PSOCache.getOrCreate(ResourceOwner->PipelineLibrary, key, inputs);
 		}
 
 		namespace
@@ -2202,7 +2316,7 @@ namespace irr
 			ShaderVisibleSamplerHeapStartCPU = ShaderVisibleSamplerHeap->GetCPUDescriptorHandleForHeapStart();
 			ShaderVisibleSamplerHeapStartGPU = ShaderVisibleSamplerHeap->GetGPUDescriptorHandleForHeapStart();
 
-			return createOcclusionQueryResources() && createGpuTimerResources();
+			return addOcclusionQueryBlock() && createGpuTimerResources();
 		}
 
 		bool CD3D12Driver::createGpuTimerResources()
@@ -2261,12 +2375,13 @@ namespace irr
 			return true;
 		}
 
-		bool CD3D12Driver::createOcclusionQueryResources()
+		bool CD3D12Driver::addOcclusionQueryBlock()
 		{
+			SD3D12OcclusionBlock block;
 			D3D12_QUERY_HEAP_DESC heapDesc = {};
 			heapDesc.Type = D3D12_QUERY_HEAP_TYPE_OCCLUSION; // covers OCCLUSION and BINARY_OCCLUSION
-			heapDesc.Count = OcclusionQueryCapacity;
-			HRESULT hr = Device->CreateQueryHeap(&heapDesc, IID_PPV_ARGS(&OcclusionQueryHeap));
+			heapDesc.Count = OcclusionBlockSize;
+			HRESULT hr = Device->CreateQueryHeap(&heapDesc, IID_PPV_ARGS(&block.Heap));
 			if (FAILED(hr))
 			{
 				os::Printer::log("CD3D12Driver: CreateQueryHeap (occlusion) a echoue", ELL_ERROR);
@@ -2278,7 +2393,7 @@ namespace irr
 
 			D3D12_RESOURCE_DESC readbackDesc = {};
 			readbackDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-			readbackDesc.Width = static_cast<UINT64>(OcclusionQueryCapacity) * sizeof(UINT64);
+			readbackDesc.Width = static_cast<UINT64>(OcclusionBlockSize) * sizeof(UINT64);
 			readbackDesc.Height = 1;
 			readbackDesc.DepthOrArraySize = 1;
 			readbackDesc.MipLevels = 1;
@@ -2287,7 +2402,7 @@ namespace irr
 			readbackDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
 
 			hr = Device->CreateCommittedResource(&readbackHeapProps, D3D12_HEAP_FLAG_NONE, &readbackDesc,
-				D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&OcclusionReadback));
+				D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&block.Readback));
 			if (FAILED(hr))
 			{
 				os::Printer::log("CD3D12Driver: CreateCommittedResource (occlusion readback) a echoue", ELL_ERROR);
@@ -2298,17 +2413,19 @@ namespace irr
 			// that the ResolveQueryData which produced each slot has actually been executed by the GPU --
 			// see updateOcclusionQuery(). No restricted read D3D12_RANGE here because
 			// the valid interval changes dynamically per slot.
-			hr = OcclusionReadback->Map(0, nullptr, &OcclusionReadbackMapped);
+			void* mapped = nullptr;
+			hr = block.Readback->Map(0, nullptr, &mapped);
 			if (FAILED(hr))
 			{
 				os::Printer::log("CD3D12Driver: Map (occlusion readback) a echoue", ELL_ERROR);
 				return false;
 			}
 
-			FreeOcclusionSlots.clear();
-			FreeOcclusionSlots.reserve(OcclusionQueryCapacity);
-			for (UINT i = 0; i < OcclusionQueryCapacity; ++i)
-				FreeOcclusionSlots.push_back(OcclusionQueryCapacity - 1 - i);
+			block.Results = static_cast<const UINT64*>(mapped);
+			const UINT firstSlot = static_cast<UINT>(OcclusionBlocks.size()) * OcclusionBlockSize;
+			OcclusionBlocks.push_back(block);
+			for (UINT i = OcclusionBlockSize; i-- > 0;)
+				FreeOcclusionSlots.push_back(firstSlot + i);
 
 			return true;
 		}
@@ -2385,17 +2502,15 @@ namespace irr
 			D3D12_HEAP_PROPERTIES defaultHeapProps = {};
 			defaultHeapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
 
-			// Chosen resting state = STREAM_OUT (the one resetStreamOutputCounter()/
-			// setStreamOutputBuffer() leave it in once bound) to avoid a needless transition
-			// on the very first call.
+			// Buffers are always created in COMMON, whatever is asked for.
 			hr = Device->CreateCommittedResource(&defaultHeapProps, D3D12_HEAP_FLAG_NONE,
-				&counterDesc, D3D12_RESOURCE_STATE_STREAM_OUT, nullptr, IID_PPV_ARGS(&StreamOutputCounter));
+				&counterDesc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&StreamOutputCounter));
 			if (FAILED(hr))
 			{
 				os::Printer::log("CD3D12Driver: CreateCommittedResource (StreamOutputCounter) a echoue", ELL_ERROR);
 				return false;
 			}
-			StreamOutputCounterState = D3D12_RESOURCE_STATE_STREAM_OUT;
+			StreamOutputCounterState = D3D12_RESOURCE_STATE_COMMON;
 
 			return true;
 		}
@@ -2474,6 +2589,10 @@ namespace irr
 					"ressource GPU (voir IVertexBuffer::setBufferType() / CD3D12HardwareBuffer)", ELL_ERROR);
 				return false;
 			}
+
+			// The immediate driver has its counter from initDriver(), a deferred context from here.
+			if (!StreamOutputCounter && !createStreamOutputResources())
+				return false;
 
 			CD3D12HardwareBuffer* nativeBuffer = static_cast<CD3D12HardwareBuffer*>(hwBuff.get());
 			if (SceneOpen)
@@ -2792,7 +2911,16 @@ namespace irr
 			{
 				CD3D12Texture*& tex = textures[i];
 				if (tex && tex->hasShaderResourceView())
+				{
+					if (!isBoundForOutput(tex))
+						continue;
+					// Bound for output: reads zero, as D3D11 does by unbinding the view.
+					const D3D12_SRV_DIMENSION declared = renderer ? renderer->TextureDimensions[i] : D3D12_SRV_DIMENSION_UNKNOWN;
+					typedNull[i] = (declared == D3D12_SRV_DIMENSION_UNKNOWN || declared == D3D12_SRV_DIMENSION_BUFFER) ?
+						D3D12_SRV_DIMENSION_TEXTURE2D : declared;
+					tex = nullptr;
 					continue;
+				}
 				tex = nullptr;
 				if (renderer)
 				{
@@ -2923,12 +3051,13 @@ namespace irr
 				}
 
 				D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc = {};
-				if (match && !match->Scratch.empty())
+				if (match && match->Size)
 				{
-					D3D12_GPU_VIRTUAL_ADDRESS va = allocateConstant(match->Scratch.data(), match->Scratch.size());
+					const std::vector<u8>& constants = getConstants(*match);
+					D3D12_GPU_VIRTUAL_ADDRESS va = allocateConstant(constants.data(), constants.size());
 					const UINT64 alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
 					cbvDesc.BufferLocation = va;
-					cbvDesc.SizeInBytes = static_cast<UINT>((match->Scratch.size() + alignment - 1) & ~(alignment - 1));
+					cbvDesc.SizeInBytes = static_cast<UINT>((constants.size() + alignment - 1) & ~(alignment - 1));
 				}
 				// match == nullptr (register not declared by this shader): cbvDesc stays {0, 0},
 				// a valid null CBV (see D3D12_CONSTANT_BUFFER_VIEW_DESC) -- the entire table must
@@ -2993,13 +3122,19 @@ namespace irr
 		//! hardware, same semantics as D3DTEXF_NONE on D3D8/D3D9 (D3D11 doesn't read it either,
 		//! same debt this driver had before this change).
 		static D3D12_SAMPLER_DESC buildD3D12SamplerDesc(const SMaterialLayer& layer, D3D12_TEXTURE_ADDRESS_MODE wrapU,
-			D3D12_TEXTURE_ADDRESS_MODE wrapV, bool useMipMaps, u8 anisotropyLimit, UINT64& outKey)
+			D3D12_TEXTURE_ADDRESS_MODE wrapV, bool useMipMaps, u8 anisotropyLimit, D3D12_COMPARISON_FUNC compareFunc,
+			std::pair<UINT64, u32>& outKey)
 		{
 			D3D12_SAMPLER_DESC desc = {};
 			desc.AddressU = wrapU;
 			desc.AddressV = wrapV;
 			desc.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP; // SMaterialLayer has no W wrap; CD3D11 leaves W at WRAP.
-			desc.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+			desc.ComparisonFunc = compareFunc;
+			const SColorf border(layer.BorderColor);
+			desc.BorderColor[0] = border.r;
+			desc.BorderColor[1] = border.g;
+			desc.BorderColor[2] = border.b;
+			desc.BorderColor[3] = border.a;
 			desc.MinLOD = 0.0f;
 			desc.MaxLOD = useMipMaps ? D3D12_FLOAT32_MAX : 0.0f;
 			desc.MipLODBias = layer.LODBias * 0.125f; // same factor as CD3D11Driver::setBasicRenderStates()
@@ -3030,7 +3165,9 @@ namespace irr
 
 			// Min/max reduction (SMaterialLayer::MinMaxFilter): the reduction type sits in bits 7..8
 			// of D3D12_FILTER on top of the base filter. Every D3D12 device supports it.
-			if (layer.MinMaxFilter == ETMINF_MINIMUM)
+			if (layer.CompareFunc)
+				desc.Filter = static_cast<D3D12_FILTER>(desc.Filter | (D3D12_FILTER_REDUCTION_TYPE_COMPARISON << D3D12_FILTER_REDUCTION_TYPE_SHIFT));
+			else if (layer.MinMaxFilter == ETMINF_MINIMUM)
 				desc.Filter = static_cast<D3D12_FILTER>(desc.Filter | (D3D12_FILTER_REDUCTION_TYPE_MINIMUM << D3D12_FILTER_REDUCTION_TYPE_SHIFT));
 			else if (layer.MinMaxFilter == ETMINF_MAXIMUM)
 				desc.Filter = static_cast<D3D12_FILTER>(desc.Filter | (D3D12_FILTER_REDUCTION_TYPE_MAXIMUM << D3D12_FILTER_REDUCTION_TYPE_SHIFT));
@@ -3043,14 +3180,17 @@ namespace irr
 			// MaxAnisotropy/truncated MipLODBias/useMipMaps) fit in 64 bits -- no need to hash
 			// the whole struct like CD3D11's SamplerMap (core::map<SD3D11_SAMPLER_DESC, ...>). Bit
 			// 48 (beyond Filter's range, which occupies bit 32 and above) for useMipMaps, bits 49..55
-			// for MinLOD in eighths of a level (the reduction type is part of Filter already).
+			// for MinLOD in eighths of a level (the reduction type is part of Filter already), 56 and up
+			// for the comparison. The border colour takes the second half.
 			const UINT64 minLodEighths = static_cast<UINT64>(core::min_(desc.MinLOD * 8.f, 127.f));
-			outKey = (static_cast<UINT64>(desc.Filter) << 32) |
+			outKey.second = layer.BorderColor.color;
+			outKey.first = (static_cast<UINT64>(desc.Filter) << 32) |
 				(static_cast<UINT64>(desc.AddressU) << 24) |
 				(static_cast<UINT64>(desc.AddressV) << 16) |
 				(static_cast<UINT64>(desc.MaxAnisotropy) << 8) |
 				(useMipMaps ? (UINT64(1) << 48) : 0) |
 				(minLodEighths << 49) |
+				(static_cast<UINT64>(layer.CompareFunc) << 56) |
 				static_cast<UINT64>(static_cast<u8>(layer.LODBias));
 			return desc;
 		}
@@ -3058,12 +3198,13 @@ namespace irr
 		D3D12_GPU_DESCRIPTOR_HANDLE CD3D12Driver::allocateSamplerTableSlot(const std::array<SMaterialLayer, MaxUserShaderTextureSlots>& layers, bool useMipMaps)
 		{
 			std::array<D3D12_SAMPLER_DESC, MaxUserShaderTextureSlots> descs;
-			std::array<UINT64, MaxUserShaderTextureSlots> keys;
+			std::array<std::pair<UINT64, u32>, MaxUserShaderTextureSlots> keys;
 			const u8 anisotropyLimit = getAnisotropyLimit();
 			for (UINT i = 0; i < MaxUserShaderTextureSlots; ++i)
 			{
 				descs[i] = buildD3D12SamplerDesc(layers[i],
-					getD3D12TextureWrapMode(layers[i].TextureWrapU), getD3D12TextureWrapMode(layers[i].TextureWrapV), useMipMaps, anisotropyLimit, keys[i]);
+					getD3D12TextureWrapMode(layers[i].TextureWrapU), getD3D12TextureWrapMode(layers[i].TextureWrapV), useMipMaps, anisotropyLimit,
+					layers[i].CompareFunc ? getD3D12DepthFunc((E_COMPARISON_FUNC)layers[i].CompareFunc) : D3D12_COMPARISON_FUNC_NEVER, keys[i]);
 			}
 
 			D3D12_GPU_DESCRIPTOR_HANDLE nullHandle = {};
@@ -3400,6 +3541,8 @@ namespace irr
 				}
 				return false;
 			}
+			const SSceneSplitLock splitLock(SceneSplitLocks);
+			prepareOutputs();
 
 			ID3D12PipelineState* pso = getPSOForMaterial(material, descriptor, primitiveType);
 			if (!pso)
@@ -3492,8 +3635,7 @@ namespace irr
 
 			// Upload + bind of the CBV b0..b7 tables -- after bindTransformsAndTexture() since the
 			// content was just written into the scratch buffers by OnSetConstants() above
-			// (setVertexShaderConstant() etc. memcpy into CD3D12MaterialRenderer::VSBuffers/
-			// PSBuffers[i].Scratch, see further below).
+			// (setVertexShaderConstant() etc. memcpy into getConstants(), see further below).
 			//
 			// EXACTLY the tables this material's root signature declares, no more: UserCBVTables holds
 			// one entry per (stage, register space) pair its shaders reflect a cbuffer at, in root
@@ -3728,8 +3870,13 @@ namespace irr
 			SPSOKey auxKey = key;
 			auxKey.RootSignatureHash = std::hash<void*>()(RootSignature.Get());
 
-			return PSOCache.getOrCreate(Device.Get(), RootSignature.Get(), auxKey,
-				getSolidVertexShader(), getSolidPixelShader(), kS3DVertexInputLayout, _countof(kS3DVertexInputLayout));
+			SD3D12PipelineInputs inputs;
+			inputs.RootSignature = RootSignature.Get();
+			inputs.VS = getSolidVertexShader();
+			inputs.PS = getSolidPixelShader();
+			inputs.InputElements = kS3DVertexInputLayout;
+			inputs.InputElementCount = _countof(kS3DVertexInputLayout);
+			return PSOCache.getOrCreate(ResourceOwner->PipelineLibrary, auxKey, inputs);
 		}
 
 		void CD3D12Driver::setTransform(E_TRANSFORMATION_STATE state, const core::matrix4& mat)
@@ -3806,6 +3953,8 @@ namespace irr
 		{
 			if (!mb || mb->getVertexBufferCount() == 0)
 				return;
+
+			CNullDriver::drawMeshBuffer(mb); // counts the primitives
 
 			const u32 vbCount = mb->getVertexBufferCount();
 			if (vbCount > D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT)
@@ -4091,6 +4240,8 @@ namespace irr
 			// CD3D11Driver::clearZBuffer(), which already clears to 0.0f.
 			if (CurrentDSVHandle.ptr == 0)
 				return;
+			if (SceneOpen)
+				prepareOutputs();
 			StateRecorder recorder(this);
 			if (ID3D12GraphicsCommandList* cmd = recorder.commandList())
 				cmd->ClearDepthStencilView(CurrentDSVHandle,
@@ -4122,7 +4273,8 @@ namespace irr
 				CurrentRenderTarget = texture;
 			}
 
-			// Outside a scene only the clears and barriers record (upload list); beginScene() re-binds.
+			// Outside a scene only the clears and barriers record (pending list); beginScene() re-binds.
+			setOutputs({});
 			StateRecorder recorder(this);
 			ID3D12GraphicsCommandList* cmd = recorder.commandList();
 			if (!cmd)
@@ -4138,6 +4290,7 @@ namespace irr
 				CD3D12Texture* d3dTex = static_cast<CD3D12Texture*>(CurrentRenderTarget);
 				d3dTex->transitionTo(cmd, D3D12_RESOURCE_STATE_RENDER_TARGET);
 				rtv = d3dTex->getRenderTargetView();
+				setOutputs({ d3dTex });
 				CurrentRTVCount = 1;
 				CurrentRTVFormats[0] = d3dTex->getDxgiFormat();
 				CurrentRTVSampleCount = d3dTex->getSampleCount();
@@ -4152,6 +4305,7 @@ namespace irr
 				if (explicitDepth && explicitDepth->hasDepthStencilView())
 				{
 					explicitDepth->transitionTo(cmd, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+					setOutputs({ d3dTex, explicitDepth });
 					CurrentDSVHandle = explicitDepth->getDepthStencilView();
 					// The PSO's format must match THIS texture, not DepthStencilFormat -- see
 					// CurrentDSVFormat.
@@ -4214,15 +4368,10 @@ namespace irr
 			}
 			else
 			{
-				rtv = Frames[CurrentFrameIndex].RTVHandle;
+				rtv = getBackBufferRTV();
 				CurrentRTVCount = 1;
 				CurrentRTVFormats[0] = getSwapchainViewFormat(SwapchainColorSpace);
-				// The back buffer always stays single-sample in this pass (see the
-				// CurrentRTVSampleCount comment) -- without this explicit reset, returning to the back
-				// buffer after drawing into an MSAA RTT would leave CurrentRTVSampleCount > 1,
-				// throwing off the next buildPSOKeyFromMaterial() (PSO SampleDesc.Count != 1 while
-				// the back buffer itself is 1).
-				CurrentRTVSampleCount = 1;
+				CurrentRTVSampleCount = BackBufferSamples;
 				CurrentDSVHandle = DSVHandle;
 				CurrentDSVFormat = DepthStencilFormat; // the back buffer's depth buffer
 				if (HasDepthStencilBuffer) // see the comment above (RTT branch)
@@ -4302,6 +4451,7 @@ namespace irr
 			CurrentRenderTarget = texture;
 			CurrentRenderTargetSize = texture->getSize();
 			d3dTex->transitionTo(cmd, D3D12_RESOURCE_STATE_RENDER_TARGET);
+			setOutputs({ d3dTex });
 			CurrentRTVCount = 1;
 			CurrentRTVFormats[0] = d3dTex->getDxgiFormat();
 			CurrentRTVSampleCount = d3dTex->getSampleCount();
@@ -4439,8 +4589,10 @@ namespace irr
 			}
 
 			D3D12_CPU_DESCRIPTOR_HANDLE rtvs[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
+			setOutputs({});
 			for (u32 i = 0; i < count; ++i)
 			{
+				Outputs[OutputCount++] = static_cast<CD3D12Texture*>(targets[i].RenderTexture);
 				CD3D12Texture* d3dTex = static_cast<CD3D12Texture*>(targets[i].RenderTexture);
 				d3dTex->transitionTo(cmd, D3D12_RESOURCE_STATE_RENDER_TARGET);
 				rtvs[i] = d3dTex->getRenderTargetView();
@@ -4466,6 +4618,7 @@ namespace irr
 			if (explicitDepth && explicitDepth->hasDepthStencilView())
 			{
 				explicitDepth->transitionTo(cmd, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+				Outputs[OutputCount++] = explicitDepth;
 				CurrentDSVHandle = explicitDepth->getDepthStencilView();
 				// The PSO's format must match THIS texture, not DepthStencilFormat -- see
 				// CurrentDSVFormat. This is where it mattered most: the G-buffer's depth is
@@ -4808,61 +4961,26 @@ namespace irr
 		void CD3D12Driver::draw2DVertexPrimitiveList(const void* vertices, u32 vertexCount,
 			const void* indexList, u32 primCount, E_VERTEX_TYPE vType, scene::E_PRIMITIVE_TYPE pType, E_INDEX_TYPE iType)
 		{
-			if (!vertices || !vertexCount || !primCount)
+			CNullDriver::draw2DVertexPrimitiveList(vertices, vertexCount, indexList, primCount, vType, pType, iType);
+
+			core::array<S3DVertex> stream;
+			scene::E_PRIMITIVE_TYPE type = pType;
+			if (!build2DPrimitiveList(stream, type, vertices, vertexCount, indexList, primCount, vType, pType, iType, false))
 				return;
-			if (vType != EVT_STANDARD)
+
+			D3D_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+			switch (type)
 			{
-				os::Printer::log("CD3D12Driver::draw2DVertexPrimitiveList: seul EVT_STANDARD est"
-					" supporte dans cette passe", ELL_WARNING);
-				return;
+			case scene::EPT_POINTS:         topology = D3D_PRIMITIVE_TOPOLOGY_POINTLIST; break;
+			case scene::EPT_LINE_STRIP:     topology = D3D_PRIMITIVE_TOPOLOGY_LINESTRIP; break;
+			case scene::EPT_LINES:          topology = D3D_PRIMITIVE_TOPOLOGY_LINELIST; break;
+			case scene::EPT_TRIANGLE_STRIP: topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP; break;
+			default: break;
 			}
 
-			D3D_PRIMITIVE_TOPOLOGY topology;
-			u32 verticesToDraw;
-			switch (pType)
-			{
-			case scene::EPT_POINTS:         topology = D3D_PRIMITIVE_TOPOLOGY_POINTLIST;     verticesToDraw = primCount; break;
-			case scene::EPT_LINE_STRIP:     topology = D3D_PRIMITIVE_TOPOLOGY_LINESTRIP;     verticesToDraw = primCount + 1; break;
-			case scene::EPT_LINES:          topology = D3D_PRIMITIVE_TOPOLOGY_LINELIST;      verticesToDraw = primCount * 2; break;
-			case scene::EPT_TRIANGLE_STRIP: topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP; verticesToDraw = primCount + 2; break;
-			case scene::EPT_TRIANGLES:      topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;  verticesToDraw = primCount * 3; break;
-			default:
-				os::Printer::log("CD3D12Driver::draw2DVertexPrimitiveList: E_PRIMITIVE_TYPE non"
-					" supporte dans cette passe (seuls POINTS/LINES/LINE_STRIP/TRIANGLES/"
-					"TRIANGLE_STRIP le sont)", ELL_WARNING);
-				return;
-			}
-
-			const S3DVertex* srcVertices = static_cast<const S3DVertex*>(vertices);
-			std::vector<S3DVertex> flattened;
-			const S3DVertex* toDraw = srcVertices;
-			u32 countToDraw = verticesToDraw;
-
-			if (indexList)
-			{
-				flattened.resize(verticesToDraw);
-				if (iType == EIT_32BIT)
-				{
-					const u32* idx = static_cast<const u32*>(indexList);
-					for (u32 i = 0; i < verticesToDraw; ++i)
-						flattened[i] = srcVertices[idx[i]];
-				}
-				else
-				{
-					const u16* idx = static_cast<const u16*>(indexList);
-					for (u32 i = 0; i < verticesToDraw; ++i)
-						flattened[i] = srcVertices[idx[i]];
-				}
-				toDraw = flattened.data();
-			}
-			else if (verticesToDraw > vertexCount)
-			{
-				countToDraw = vertexCount; // safety: no indexList, don't read past the provided array
-			}
-
-			SMaterial m = build2DMaterial(false, Material.getTexture(0));
+			const SMaterial m = build2DMaterial(is2DBlendMaterial(Material.MaterialType), Material.getTexture(0));
 			setScissorFromClip(nullptr);
-			drawImmediate(toDraw, countToDraw, topology, m,
+			drawImmediate(stream.const_pointer(), stream.size(), topology, m,
 				core::IdentityMatrix, core::IdentityMatrix, build2DProjection());
 		}
 
@@ -4881,6 +4999,7 @@ namespace irr
 			const u32 count = triangles.size();
 			if (!count || !SceneOpen)
 				return; // records straight onto CommandList, closed outside a scene
+			prepareOutputs();
 
 			std::vector<S3DVertex> verts(count);
 			for (u32 i = 0; i < count; ++i)
@@ -4927,6 +5046,7 @@ namespace irr
 		{
 			if (!SceneOpen)
 				return; // records straight onto CommandList, closed outside a scene
+			prepareOutputs();
 			core::rect<s32> full(0, 0, static_cast<s32>(CurrentRenderTargetSize.Width), static_cast<s32>(CurrentRenderTargetSize.Height));
 			S3DVertex verts[6];
 			buildQuadVertices(verts, full, core::rect<f32>(0, 0, 1, 1), leftUpEdge, rightUpEdge, leftDownEdge, rightDownEdge);
@@ -4987,10 +5107,8 @@ namespace irr
 			if (OcclusionQueries.find(node) != OcclusionQueries.end())
 				return; // already registered
 
-			if (FreeOcclusionSlots.empty())
+			if (FreeOcclusionSlots.empty() && !addOcclusionQueryBlock())
 			{
-				os::Printer::log("CD3D12Driver::addOcclusionQuery: capacite d'occlusion queries"
-					" atteinte (voir OcclusionQueryCapacity)", ELL_WARNING);
 				CNullDriver::removeOcclusionQuery(node);
 				return;
 			}
@@ -5052,7 +5170,10 @@ namespace irr
 			Matrices[ETS_WORLD] = node->getAbsoluteTransformation();
 
 			// OCCLUSION, not BINARY_OCCLUSION: callers scale an intensity by the visible pixel count.
-			CommandList->BeginQuery(OcclusionQueryHeap.Get(), D3D12_QUERY_TYPE_OCCLUSION, q.Slot);
+			const SD3D12OcclusionBlock& block = OcclusionBlocks[q.Slot / OcclusionBlockSize];
+			const UINT query = q.Slot % OcclusionBlockSize;
+			++SceneSplitLocks; // begin and end have to be on one list
+			CommandList->BeginQuery(block.Heap.Get(), D3D12_QUERY_TYPE_OCCLUSION, query);
 			for (u32 i = 0; i < mesh->getMeshBufferCount(); ++i)
 			{
 				const scene::IMeshBuffer* buffer = mesh->getMeshBuffer(i);
@@ -5064,11 +5185,12 @@ namespace irr
 					Material = occlusionMaterial;
 				drawMeshBuffer(buffer);
 			}
-			CommandList->EndQuery(OcclusionQueryHeap.Get(), D3D12_QUERY_TYPE_OCCLUSION, q.Slot);
+			CommandList->EndQuery(block.Heap.Get(), D3D12_QUERY_TYPE_OCCLUSION, query);
+			--SceneSplitLocks;
 			Material = savedMaterial;
 			Matrices[ETS_WORLD] = savedWorld;
-			CommandList->ResolveQueryData(OcclusionQueryHeap.Get(), D3D12_QUERY_TYPE_OCCLUSION, q.Slot, 1,
-				OcclusionReadback.Get(), static_cast<UINT64>(q.Slot) * sizeof(UINT64));
+			CommandList->ResolveQueryData(block.Heap.Get(), D3D12_QUERY_TYPE_OCCLUSION, query, 1,
+				block.Readback.Get(), static_cast<UINT64>(query) * sizeof(UINT64));
 
 			// Only valid once THIS frame (the one containing this ResolveQueryData) has been
 			// executed by the GPU -- the current frame's endScene() will signal Fence with this
@@ -5098,12 +5220,19 @@ namespace irr
 			{
 				if (!block)
 					return; // "Update might not occur in this case" -- documented in IVideoDriver.h
+				if (q.PendingFenceValue > FenceValue)
+				{
+					// Run in the scene still being recorded: submit it first, as GetData() does on D3D11.
+					// A deferred context cannot, its recording belongs to execute().
+					if (!canSplitScene())
+						return;
+					flushCommandList(false);
+				}
 				Fence->SetEventOnCompletion(q.PendingFenceValue, FenceEvent);
 				::WaitForSingleObject(FenceEvent, INFINITE);
 			}
 
-			const UINT64* results = static_cast<const UINT64*>(OcclusionReadbackMapped);
-			q.LastResult = static_cast<u32>(results[q.Slot]);
+			q.LastResult = static_cast<u32>(OcclusionBlocks[q.Slot / OcclusionBlockSize].Results[q.Slot % OcclusionBlockSize]);
 			q.PendingFenceValue = 0;
 		}
 
@@ -5172,6 +5301,7 @@ namespace irr
 				return;
 			CommandList->EndQuery(GpuTimerQueryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
 				gpuTimerQueryIndex(GpuTimerWriteSlot, data->Slot));
+			TimerSegment = SceneSegment;
 			data->BeginIssued[GpuTimerWriteSlot] = true;
 			data->EndIssued[GpuTimerWriteSlot] = false;
 		}
@@ -5199,6 +5329,7 @@ namespace irr
 			CommandList->EndQuery(GpuTimerQueryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, base + 1);
 			CommandList->ResolveQueryData(GpuTimerQueryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, base, 2,
 				GpuTimerReadback.Get(), static_cast<UINT64>(base) * sizeof(UINT64));
+			TimerSegment = SceneSegment;
 			data->EndIssued[GpuTimerWriteSlot] = true;
 		}
 
@@ -5255,27 +5386,20 @@ namespace irr
 			SD3D12GpuTimer* data = reinterpret_cast<SD3D12GpuTimer*>(GpuTimers[index].PID);
 			if (!data)
 				return;
-			for (UINT i = 0; i < NativeFrameCount; ++i)
+			// Oldest ring first, so Result ends on the newest frame read.
+			for (UINT n = 1; n <= GpuTimerRingSize; ++n)
 			{
-				if (data->BeginIssued[i] && data->EndIssued[i])
-					drainGpuTimerSlot(i, block);
+				const UINT ring = (GpuTimerWriteSlot + n) % GpuTimerRingSize;
+				if (data->BeginIssued[ring] && data->EndIssued[ring])
+					drainGpuTimerSlot(ring, block);
 			}
 		}
 
 		//! Update all GPU timers, retrieving results from GPU.
 		void CD3D12Driver::updateAllGpuTimers(bool block)
 		{
-			UINT order[NativeFrameCount];
-			for (UINT i = 0; i < NativeFrameCount; ++i)
-				order[i] = i;
-			// Profiling: oldest ring first, so Result ends on the newest frame read.
-			if (profile::on())
-				for (UINT i = 1; i < NativeFrameCount; ++i)
-					for (UINT j = i; j > 0 && GpuTimerSlotFence[order[j]] && (!GpuTimerSlotFence[order[j - 1]]
-						|| GpuTimerSlotFence[order[j]] < GpuTimerSlotFence[order[j - 1]]); --j)
-						std::swap(order[j], order[j - 1]);
-			for (UINT i = 0; i < NativeFrameCount; ++i)
-				drainGpuTimerSlot(order[i], block);
+			for (UINT n = 1; n <= GpuTimerRingSize; ++n)
+				drainGpuTimerSlot((GpuTimerWriteSlot + n) % GpuTimerRingSize, block);
 		}
 
 		//! Return timer result, in milliseconds of GPU time.
@@ -5382,6 +5506,7 @@ namespace irr
 				return;
 			}
 
+			std::lock_guard<std::mutex> lock(OwnedRetireMutex);
 			SRetiredResource retired;
 			// FenceValue + 1 = la PROCHAINE valeur que signalFence() emettra. La ressource peut
 			// encore etre referencee par la command list en cours d'enregistrement (pas encore
@@ -5389,8 +5514,6 @@ namespace irr
 			// couvre a la fois le deja-soumis et l'en-cours.
 			retired.FenceValue = FenceValue + 1;
 			retired.Resource = std::move(resource);
-
-			std::lock_guard<std::mutex> lock(OwnedRetireMutex);
 			OwnedRetiredResources.push_back(std::move(retired));
 		}
 
@@ -5405,11 +5528,10 @@ namespace irr
 				return;
 			}
 
+			std::lock_guard<std::mutex> lock(OwnedRetireMutex);
 			SRetiredResource retired;
 			retired.FenceValue = FenceValue + 1;
 			retired.DescriptorHeapResource = std::move(heap);
-
-			std::lock_guard<std::mutex> lock(OwnedRetireMutex);
 			OwnedRetiredResources.push_back(std::move(retired));
 		}
 
@@ -5421,12 +5543,11 @@ namespace irr
 				return;
 			}
 
+			std::lock_guard<std::mutex> lock(OwnedRetireMutex);
 			SRetiredResource retired;
 			retired.FenceValue = FenceValue + 1;
 			retired.Heap = &heap;
 			retired.DescriptorIndex = index;
-
-			std::lock_guard<std::mutex> lock(OwnedRetireMutex);
 			OwnedRetiredResources.push_back(std::move(retired));
 		}
 
@@ -5461,8 +5582,13 @@ namespace irr
 		UINT64 CD3D12Driver::signalFence()
 		{
 			// Retired resources are stamped with this value; pending compute may still read them.
+			// Numbered first: what another thread retires from here on waits for the next value.
+			UINT64 value;
+			{
+				std::lock_guard<std::mutex> lock(OwnedRetireMutex);
+				value = ++FenceValue;
+			}
 			flushPendingCompute();
-			UINT64 value = ++FenceValue;
 			DirectQueue->Signal(Fence.Get(), value);
 			return value;
 		}
@@ -5521,6 +5647,67 @@ namespace irr
 			std::lock_guard<std::mutex> lock(RecorderSlotMutex);
 			RecorderFenceLast[slot] = value;
 			RecorderSlotBusy[slot] = false;
+			if (RecordedStates[slot].List.exchange(nullptr))
+				--RecordedListCount;
+			closeRecordedStates(slot, false);
+		}
+
+		bool CD3D12Driver::changeState(ID3D12GraphicsCommandList* list, const void* resource, CD3D12Texture* texture,
+			D3D12_RESOURCE_STATES state, D3D12_RESOURCE_STATES& current, D3D12_RESOURCE_STATES& before)
+		{
+			CD3D12Driver& owner = *ResourceOwner;
+			for (UINT slot = 1; owner.RecordedListCount.load() && slot < MaxRecorderSlots; ++slot)
+			{
+				SRecordedStates& recorded = owner.RecordedStates[slot];
+				if (recorded.List.load() != list)
+					continue;
+				std::lock_guard<std::mutex> lock(recorded.Mutex);
+				const SRecordedStates::SEntry fresh = { texture, state, state };
+				const auto found = recorded.Entries.emplace(resource, fresh);
+				if (found.second || found.first->second.Last == state)
+					return false;
+				before = found.first->second.Last;
+				found.first->second.Last = state;
+				return true;
+			}
+			if (current == state)
+				return false;
+			before = current;
+			current = state;
+			return true;
+		}
+
+		void CD3D12Driver::openRecordedStates(UINT slot, ID3D12GraphicsCommandList* list)
+		{
+			if (slot >= MaxRecorderSlots || !list)
+				return;
+			std::lock_guard<std::mutex> lock(RecordedStates[slot].Mutex);
+			for (const auto& entry : RecordedStates[slot].Entries)
+				if (entry.second.Texture)
+					entry.second.Texture->transitionTo(list, entry.second.First);
+		}
+
+		void CD3D12Driver::closeRecordedStates(UINT slot, bool submitted)
+		{
+			if (slot >= MaxRecorderSlots)
+				return;
+			std::lock_guard<std::mutex> lock(RecordedStates[slot].Mutex);
+			for (const auto& entry : RecordedStates[slot].Entries)
+				if (submitted && entry.second.Texture)
+					entry.second.Texture->setSubmittedState(entry.second.Last);
+			RecordedStates[slot].Entries.clear();
+		}
+
+		void CD3D12Driver::forgetRecordedStates(const void* resource)
+		{
+			CD3D12Driver& owner = *ResourceOwner;
+			for (UINT slot = 1; owner.RecordedListCount.load() && slot < MaxRecorderSlots; ++slot)
+			{
+				if (!owner.RecordedStates[slot].List.load())
+					continue;
+				std::lock_guard<std::mutex> lock(owner.RecordedStates[slot].Mutex);
+				owner.RecordedStates[slot].Entries.erase(resource);
+			}
 		}
 
 		void CD3D12Driver::waitForFrame(UINT frameIndex)
@@ -5546,7 +5733,7 @@ namespace irr
 		// que la precedente avait lie (heaps shader-visibles, render targets, viewport, scissor,
 		// stream-output), il faut donc tout reposer -- exactement les memes bindings que beginScene()
 		// pose en debut de frame.
-		void CD3D12Driver::flushCommandList()
+		void CD3D12Driver::flushCommandList(bool wait)
 		{
 			if (!SceneOpen)
 				return; // command list fermee : rien d'enregistre, rien a soumettre
@@ -5556,9 +5743,11 @@ namespace irr
 			ID3D12CommandList* lists[] = { CommandList.Get() };
 			DirectQueue->ExecuteCommandLists(1, lists);
 
+			++SceneSegment;
+
 			const UINT64 target = signalFence();
-			const u64 t0 = profile::on() ? profile::nowNs() : 0;
-			if (Fence->GetCompletedValue() < target)
+			const u64 t0 = (wait && profile::on()) ? profile::nowNs() : 0;
+			if (wait && Fence->GetCompletedValue() < target)
 			{
 				Fence->SetEventOnCompletion(target, FenceEvent);
 				::WaitForSingleObject(FenceEvent, INFINITE);
@@ -5611,9 +5800,11 @@ namespace irr
 
 			DebugEventsActive = GetModuleHandleW(L"WinPixGpuCapturer.dll") || GetModuleHandleW(L"renderdoc.dll");
 
-			// Compute recorded between scenes took its constants from this frame's ring, reset below.
-			flushPendingCompute(true);
+			flushPendingCompute();
 			waitForFrame(CurrentFrameIndex);
+			++SceneSegment;
+			SceneThread = ::GetCurrentThreadId();
+			setOutputs({});
 
 			// La frame qui vient de se terminer sur le GPU libere ses ressources retirees. C'est le
 			// seul endroit ou une ID3D12Resource/un slot de descripteur est reellement relache --
@@ -5631,7 +5822,7 @@ namespace irr
 			CurrentRenderTargetSize = WindowSize;
 			CurrentRTVCount = 1;
 			CurrentRTVFormats[0] = getSwapchainViewFormat(SwapchainColorSpace);
-			CurrentRTVSampleCount = 1; // voir le commentaire de CurrentRTVSampleCount
+			CurrentRTVSampleCount = BackBufferSamples;
 			CurrentDSVHandle = DSVHandle;
 			CurrentDSVFormat = DepthStencilFormat; // une frame reprend sur le depth buffer du back buffer
 
@@ -5639,8 +5830,9 @@ namespace irr
 			frame.CommandAllocator->Reset();
 			CommandList->Reset(frame.CommandAllocator.Get(), nullptr);
 
-			// Stamped ahead of the clears, as CD3D11Driver does; waitForFrame() already retired this ring.
-			GpuTimerWriteSlot = (GpuTimerWriteSlot + 1) % NativeFrameCount;
+			// Stamped ahead of the clears, as CD3D11Driver does. The ring is longer than the frames in
+			// flight, so waitForFrame() already retired this slot and the call does not block.
+			GpuTimerWriteSlot = (GpuTimerWriteSlot + 1) % GpuTimerRingSize;
 			drainGpuTimerSlot(GpuTimerWriteSlot, true);
 			stampGpuTimerBegin(GPU_TIMER_WHOLE_FRAME);
 
@@ -5689,20 +5881,23 @@ namespace irr
 			CurrentSceneHasBackBuffer = backBuffer;
 			if (backBuffer)
 			{
-				CD3DX12_RESOURCE_BARRIER toRT = CD3DX12_RESOURCE_BARRIER::Transition(
-					frame.BackBuffer.Get(),
-					D3D12_RESOURCE_STATE_PRESENT,
-					D3D12_RESOURCE_STATE_RENDER_TARGET);
-				CommandList->ResourceBarrier(1, &toRT);
+				if (!MultisampledBackBuffer) // which stays in RENDER_TARGET, the back buffer in PRESENT until endScene()
+				{
+					CD3DX12_RESOURCE_BARRIER toRT = CD3DX12_RESOURCE_BARRIER::Transition(
+						frame.BackBuffer.Get(),
+						D3D12_RESOURCE_STATE_PRESENT,
+						D3D12_RESOURCE_STATE_RENDER_TARGET);
+					CommandList->ResourceBarrier(1, &toRT);
+				}
 
 				FLOAT clearColor[4] = {
 					color.getRed() / 255.0f, color.getGreen() / 255.0f,
 					color.getBlue() / 255.0f, color.getAlpha() / 255.0f
 				};
-				CommandList->ClearRenderTargetView(frame.RTVHandle, clearColor, 0, nullptr);
-				CommandList->OMSetRenderTargets(1, &static_cast<D3D12_CPU_DESCRIPTOR_HANDLE&>(frame.RTVHandle),
-					FALSE, dsvPtr);
-				CurrentRTVHandles[0] = frame.RTVHandle; // pour re-lier apres un flushCommandList()
+				const D3D12_CPU_DESCRIPTOR_HANDLE rtv = getBackBufferRTV();
+				CommandList->ClearRenderTargetView(rtv, clearColor, 0, nullptr);
+				CommandList->OMSetRenderTargets(1, &rtv, FALSE, dsvPtr);
+				CurrentRTVHandles[0] = rtv; // pour re-lier apres un flushCommandList()
 			}
 			else if (dsvPtr)
 			{
@@ -5769,7 +5964,24 @@ namespace irr
 			// scene (e.g. a pure stream-output pass) never left PRESENT, and transitioning
 			// "from RENDER_TARGET" here would be a barrier from a state the resource isn't
 			// actually in.
-			if (CurrentSceneHasBackBuffer)
+			if (CurrentSceneHasBackBuffer && MultisampledBackBuffer)
+			{
+				const CD3DX12_RESOURCE_BARRIER before[2] = {
+					CD3DX12_RESOURCE_BARRIER::Transition(MultisampledBackBuffer.Get(),
+						D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_SOURCE),
+					CD3DX12_RESOURCE_BARRIER::Transition(frame.BackBuffer.Get(),
+						D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RESOLVE_DEST) };
+				const CD3DX12_RESOURCE_BARRIER after[2] = {
+					CD3DX12_RESOURCE_BARRIER::Transition(MultisampledBackBuffer.Get(),
+						D3D12_RESOURCE_STATE_RESOLVE_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+					CD3DX12_RESOURCE_BARRIER::Transition(frame.BackBuffer.Get(),
+						D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_PRESENT) };
+				CommandList->ResourceBarrier(2, before);
+				CommandList->ResolveSubresource(frame.BackBuffer.Get(), 0, MultisampledBackBuffer.Get(), 0,
+					getSwapchainBufferFormat(SwapchainColorSpace));
+				CommandList->ResourceBarrier(2, after);
+			}
+			else if (CurrentSceneHasBackBuffer)
 			{
 				CD3DX12_RESOURCE_BARRIER toPresent = CD3DX12_RESOURCE_BARRIER::Transition(
 					frame.BackBuffer.Get(),
@@ -5895,6 +6107,8 @@ namespace irr
 				return FeatureOptions.PSSpecifiedStencilRefSupported != 0;
 			case EVDF_RASTERIZER_ORDERED_VIEWS:
 				return FeatureOptions.ROVsSupported != 0;
+			case EVDF_SHADER_MODEL_6:
+				return Dxil.isEnabled();
 			case EVDF_NATIVE_DEFERRED_CONTEXT:
 			case EVDF_MULTIPLE_VIEWPORTS:	// SV_ViewportArrayIndex from a geometry shader, always on FL 11
 			case EVDF_MINMAX_FILTER:		// D3D12_FILTER_REDUCTION_TYPE_MINIMUM/MAXIMUM, required of every D3D12 device
@@ -6404,8 +6618,11 @@ namespace irr
 				return;
 			}
 			ID3D12PipelineState* pso = getOrCreateComputePSO(renderer->CS.Get());
-			if (!pso || !ensureComputeDescriptorHeap())
-				return;
+			{
+				std::lock_guard<std::mutex> lock(UploadMutex);
+				if (!pso || !ResourceOwner->ensureComputeDescriptorHeap())
+					return;
+			}
 			if (indirectArgs && !ensureCommandSignatures())
 				return;
 			if (!indirectArgs && (groupCount.X == 0 || groupCount.Y == 0 || groupCount.Z == 0))
@@ -6457,47 +6674,67 @@ namespace irr
 				}
 			}
 
-			// The immediate driver records on the pending compute list: no submit, no wait. Every
-			// readback goes through an UploadScope, which submits that list first. A deferred
-			// context keeps the synchronous upload list.
-			const bool pending = ResourceOwner == this;
-			std::unique_ptr<UploadScope> upload;
-			std::unique_lock<std::mutex> pendingLock;
-			if (pending)
-				pendingLock = std::unique_lock<std::mutex>(UploadMutex);
+			// A deferred context records on its own list, with its frame's descriptors and constants.
+			// The immediate driver records on the pending list, ahead of the scene's, so what the scene
+			// did with these resources, or a timer it stamped, is submitted first.
+			const bool onOwnList = ResourceOwner != this && SceneOpen;
+			if (!onOwnList)
+			{
+				if (TimerSegment == SceneSegment && canSplitScene())
+					flushCommandList(false);
+				const D3D12_RESOURCE_STATES sampled = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+				for (CD3D12HardwareBuffer* buffer : srvBuffers)
+					if (buffer)
+						buffer->orderAfterScene(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+				for (CD3D12Texture* texture : srvTextures)
+					if (texture)
+						texture->orderAfterScene(sampled);
+				for (CD3D12HardwareBuffer* buffer : uavBuffers)
+					if (buffer)
+						buffer->orderAfterScene(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+				for (CD3D12Texture* texture : uavTextures)
+					if (texture)
+						texture->orderAfterScene(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+				if (indirectArgs)
+					indirectArgs->orderAfterScene(D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+			}
+
+			std::unique_ptr<PendingComputeScope> pending;
+			ID3D12GraphicsCommandList* cmdList = nullptr;
+			D3D12_CPU_DESCRIPTOR_HANDLE destCPU = {};
+			D3D12_GPU_DESCRIPTOR_HANDLE srvTable = {};
+			if (onOwnList)
+			{
+				if (!reserveShaderVisibleSRVDescriptors(Frames[CurrentFrameIndex], ComputeDescriptorsPerDispatch))
+					return;
+				SD3D12FrameContext& frame = Frames[CurrentFrameIndex];
+				destCPU = frame.ShaderVisibleSRVHeapStartCPU;
+				destCPU.ptr += static_cast<SIZE_T>(frame.ShaderVisibleSRVNext) * CBVSRVUAVDescriptorSize;
+				srvTable = frame.ShaderVisibleSRVHeapStartGPU;
+				srvTable.ptr += static_cast<UINT64>(frame.ShaderVisibleSRVNext) * CBVSRVUAVDescriptorSize;
+				frame.ShaderVisibleSRVNext += ComputeDescriptorsPerDispatch;
+				cmdList = CommandList.Get();
+			}
 			else
-				upload.reset(new UploadScope(this));
-
-			// A block of the dedicated heap, reused only once its last reader has completed.
-			if (ComputeDescriptorNext + ComputeDescriptorsPerDispatch > ComputeDescriptorsPerDispatch * ComputeDescriptorBlocks)
-				ComputeDescriptorNext = 0;
-			const UINT baseSlot = ComputeDescriptorNext;
-			ComputeDescriptorNext += ComputeDescriptorsPerDispatch;
-			const UINT block = baseSlot / ComputeDescriptorsPerDispatch;
-			if (pending)
 			{
-				if (ComputeDescriptorBlockFence[block] == PendingBlockFence)
-					flushPendingComputeLocked();
-				waitUploadFenceLocked(ComputeDescriptorBlockFence[block]);
-				ComputeDescriptorBlockFence[block] = 0;
+				pending.reset(new PendingComputeScope(this));
+				if (!pending->allocateDescriptors(destCPU, srvTable))
+					return;
+				cmdList = pending->commandList();
 			}
 
-			ID3D12GraphicsCommandList* cmdList = pending ? beginPendingComputeLocked() : upload->commandList();
-			if (!cmdList)
-				return;
-			if (pending)
-			{
-				ComputeDescriptorBlockFence[block] = PendingBlockFence;
-				PendingComputeBlocks.push_back(block);
-			}
+			// States other recordings expect to find these in: restored below on a deferred context's
+			// list, which runs later than it is recorded.
+			D3D12_RESOURCE_STATES srvBufferStates[EMCS_MAX_COMPUTE_SRV_SLOTS] = {};
+			D3D12_RESOURCE_STATES uavBufferStates[EMCS_MAX_COMPUTE_UAV_SLOTS] = {};
+			for (u32 s = 0; s < EMCS_MAX_COMPUTE_SRV_SLOTS; ++s)
+				if (srvBuffers[s])
+					srvBufferStates[s] = srvBuffers[s]->getCurrentState();
+			for (u32 u = 0; u < EMCS_MAX_COMPUTE_UAV_SLOTS; ++u)
+				if (uavBuffers[u])
+					uavBufferStates[u] = uavBuffers[u]->getCurrentState();
+			const D3D12_RESOURCE_STATES argsState = indirectArgs ? indirectArgs->getCurrentState() : D3D12_RESOURCE_STATE_COMMON;
 
-			ID3D12DescriptorHeap* heaps[] = { ComputeDescriptorHeap.Get() };
-			cmdList->SetDescriptorHeaps(1, heaps);
-
-			D3D12_CPU_DESCRIPTOR_HANDLE destCPU = ComputeDescriptorHeapStartCPU;
-			destCPU.ptr += static_cast<SIZE_T>(baseSlot) * CBVSRVUAVDescriptorSize;
-			D3D12_GPU_DESCRIPTOR_HANDLE srvTable = ComputeDescriptorHeapStartGPU;
-			srvTable.ptr += static_cast<UINT64>(baseSlot) * CBVSRVUAVDescriptorSize;
 			D3D12_GPU_DESCRIPTOR_HANDLE uavTable = srvTable;
 			uavTable.ptr += static_cast<UINT64>(EMCS_MAX_COMPUTE_SRV_SLOTS) * CBVSRVUAVDescriptorSize;
 			D3D12_GPU_DESCRIPTOR_HANDLE cbvTable = uavTable;
@@ -6506,7 +6743,7 @@ namespace irr
 			// SRV slots: state, then descriptor (a null view for an empty slot).
 			for (u32 s = 0; s < EMCS_MAX_COMPUTE_SRV_SLOTS; ++s)
 			{
-				D3D12_CPU_DESCRIPTOR_HANDLE source = NullBufferSRV;
+				D3D12_CPU_DESCRIPTOR_HANDLE source = ResourceOwner->NullBufferSRV;
 				if (srvBuffers[s])
 				{
 					srvBuffers[s]->transitionTo(cmdList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -6514,9 +6751,18 @@ namespace irr
 				}
 				else if (srvTextures[s])
 				{
+					srvTextures[s]->resolveIfNeeded(cmdList);
 					srvTextures[s]->transitionTo(cmdList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
 						D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 					source = srvTextures[s]->getShaderResourceView();
+				}
+				else if (s < renderer->TextureDimensions.size() &&
+					renderer->TextureDimensions[s] > D3D12_SRV_DIMENSION_BUFFER)
+				{
+					const D3D12_SHADER_RESOURCE_VIEW_DESC nullDesc = makeNullSRVDesc(renderer->TextureDimensions[s]);
+					Device->CreateShaderResourceView(nullptr, &nullDesc, destCPU);
+					destCPU.ptr += CBVSRVUAVDescriptorSize;
+					continue;
 				}
 				Device->CopyDescriptorsSimple(1, destCPU, source, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 				destCPU.ptr += CBVSRVUAVDescriptorSize;
@@ -6525,7 +6771,7 @@ namespace irr
 			// UAV slots, the append counters along with their buffers.
 			for (u32 u = 0; u < EMCS_MAX_COMPUTE_UAV_SLOTS; ++u)
 			{
-				D3D12_CPU_DESCRIPTOR_HANDLE source = NullBufferUAV;
+				D3D12_CPU_DESCRIPTOR_HANDLE source = ResourceOwner->NullBufferUAV;
 				if (uavBuffers[u])
 				{
 					uavBuffers[u]->transitionTo(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -6537,6 +6783,22 @@ namespace irr
 					uavTextures[u]->transitionTo(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 					source = uavTextures[u]->getUnorderedAccessView(ComputeUAV[u].Mip);
 				}
+				else if (u < renderer->UAVTextureDimensions.size() &&
+					renderer->UAVTextureDimensions[u] > D3D12_UAV_DIMENSION_BUFFER)
+				{
+					D3D12_UNORDERED_ACCESS_VIEW_DESC nullDesc = {};
+					nullDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+					nullDesc.ViewDimension = renderer->UAVTextureDimensions[u];
+					if (nullDesc.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE1DARRAY)
+						nullDesc.Texture1DArray.ArraySize = 1;
+					else if (nullDesc.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2DARRAY)
+						nullDesc.Texture2DArray.ArraySize = 1;
+					else if (nullDesc.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE3D)
+						nullDesc.Texture3D.WSize = 1;
+					Device->CreateUnorderedAccessView(nullptr, nullptr, &nullDesc, destCPU);
+					destCPU.ptr += CBVSRVUAVDescriptorSize;
+					continue;
+				}
 				Device->CopyDescriptorsSimple(1, destCPU, source, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 				destCPU.ptr += CBVSRVUAVDescriptorSize;
 			}
@@ -6544,7 +6806,7 @@ namespace irr
 			if (indirectArgs)
 				indirectArgs->transitionTo(cmdList, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
 
-			cmdList->SetComputeRootSignature(ComputeRootSignature.Get());
+			cmdList->SetComputeRootSignature(ResourceOwner->ComputeRootSignature.Get());
 			cmdList->SetPipelineState(pso);
 
 			// Same convention as bindDrawState(): ActiveMaterialRendererIndex is set before the
@@ -6573,12 +6835,32 @@ namespace irr
 				}
 
 				D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc = {};
-				if (match && !match->Scratch.empty())
+				if (match && match->Size)
 				{
-					const D3D12_GPU_VIRTUAL_ADDRESS va = allocateConstant(match->Scratch.data(), match->Scratch.size());
+					const std::vector<u8>& constants = getConstants(*match);
 					const UINT64 alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
+					D3D12_GPU_VIRTUAL_ADDRESS va = 0;
+					if (onOwnList)
+						va = allocateConstant(constants.data(), constants.size());
+					else
+					{
+						ID3D12Resource* ring = nullptr;
+						UINT64 offset = 0;
+						u8* mapped = nullptr;
+						if (allocatePendingUploadLocked((constants.size() + alignment - 1) & ~(alignment - 1), ring, offset, mapped))
+						{
+							memcpy(mapped, constants.data(), constants.size());
+							va = ring->GetGPUVirtualAddress() + offset;
+						}
+					}
+					if (!va)
+					{
+						os::Printer::log("CD3D12Driver::dispatchComputeShaderBound: no memory for the constants", ELL_ERROR);
+						ActiveMaterialRendererIndex = -1;
+						return;
+					}
 					cbvDesc.BufferLocation = va;
-					cbvDesc.SizeInBytes = static_cast<UINT>((match->Scratch.size() + alignment - 1) & ~(alignment - 1));
+					cbvDesc.SizeInBytes = static_cast<UINT>((constants.size() + alignment - 1) & ~(alignment - 1));
 				}
 				Device->CreateConstantBufferView(&cbvDesc, destCPU);
 				destCPU.ptr += CBVSRVUAVDescriptorSize;
@@ -6615,8 +6897,17 @@ namespace irr
 				if (uavTextures[u])
 					uavTextures[u]->transitionTo(cmdList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
-			if (upload)
-				upload->endAndWait();
+			if (onOwnList)
+			{
+				for (u32 s = 0; s < EMCS_MAX_COMPUTE_SRV_SLOTS; ++s)
+					if (srvBuffers[s])
+						srvBuffers[s]->transitionTo(cmdList, srvBufferStates[s]);
+				for (u32 u = 0; u < EMCS_MAX_COMPUTE_UAV_SLOTS; ++u)
+					if (uavBuffers[u])
+						uavBuffers[u]->transitionTo(cmdList, uavBufferStates[u]);
+				if (indirectArgs)
+					indirectArgs->transitionTo(cmdList, argsState);
+			}
 			ActiveMaterialRendererIndex = -1;
 		}
 
@@ -6672,6 +6963,8 @@ namespace irr
 				return;
 			}
 
+			srcHardware->orderAfterScene(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+			dstHardware->orderAfterScene(D3D12_RESOURCE_STATE_COPY_DEST);
 			// Queue order puts it after every earlier dispatch and before any later reader, no wait.
 			PendingComputeScope pending(this);
 			ID3D12GraphicsCommandList* cmdList = pending.commandList();
@@ -6891,7 +7184,7 @@ namespace irr
 				List = driver->CommandList.Get();
 				return;
 			}
-			Scope = std::make_unique<UploadScope>(driver);
+			Scope = std::make_unique<PendingComputeScope>(driver);
 			List = Scope->commandList();
 		}
 
@@ -6941,11 +7234,150 @@ namespace irr
 		}
 
 		CD3D12Driver::PendingComputeScope::PendingComputeScope(CD3D12Driver* driver)
-			: Lock(driver->ResourceOwner->UploadMutex, std::defer_lock)
+			: Owner(driver->ResourceOwner)
+			, Lock(driver->ResourceOwner->UploadMutex, std::defer_lock)
 			, CmdList(nullptr)
 		{
 			profile::lockTimed(Lock);
-			CmdList = driver->ResourceOwner->beginPendingComputeLocked();
+			CmdList = Owner->beginPendingComputeLocked();
+		}
+
+		CD3D12Driver::PendingComputeScope::~PendingComputeScope()
+		{
+			if (Owner->PendingKeeps[Owner->PendingComputeAllocatorIndex].Bytes >= PendingKeepFlushBytes)
+				Owner->flushPendingComputeLocked();
+		}
+
+		void CD3D12Driver::PendingComputeScope::keep(ComPtr<ID3D12Resource> resource)
+		{
+			Owner->keepForPendingLocked(std::move(resource));
+		}
+
+		bool CD3D12Driver::PendingComputeScope::allocateDescriptors(D3D12_CPU_DESCRIPTOR_HANDLE& cpu,
+			D3D12_GPU_DESCRIPTOR_HANDLE& gpu)
+		{
+			if (!CmdList || !Owner->allocatePendingDescriptorsLocked(cpu, gpu))
+				return false;
+			CmdList = Owner->beginPendingComputeLocked();
+			if (!CmdList)
+				return false;
+			ID3D12DescriptorHeap* heaps[] = { Owner->ComputeDescriptorHeap.Get() };
+			CmdList->SetDescriptorHeaps(1, heaps);
+			return true;
+		}
+
+		bool CD3D12Driver::allocatePendingDescriptorsLocked(D3D12_CPU_DESCRIPTOR_HANDLE& cpu, D3D12_GPU_DESCRIPTOR_HANDLE& gpu)
+		{
+			if (!ensureComputeDescriptorHeap())
+				return false;
+			// A block of the dedicated heap, reused only once its last reader has completed.
+			if (ComputeDescriptorNext + ComputeDescriptorsPerDispatch > ComputeDescriptorsPerDispatch * ComputeDescriptorBlocks)
+				ComputeDescriptorNext = 0;
+			const UINT baseSlot = ComputeDescriptorNext;
+			ComputeDescriptorNext += ComputeDescriptorsPerDispatch;
+			const UINT block = baseSlot / ComputeDescriptorsPerDispatch;
+			if (ComputeDescriptorBlockFence[block] == PendingBlockFence)
+				flushPendingComputeLocked();
+			waitUploadFenceLocked(ComputeDescriptorBlockFence[block]);
+			ComputeDescriptorBlockFence[block] = 0;
+			if (!beginPendingComputeLocked())
+				return false;
+			ComputeDescriptorBlockFence[block] = PendingBlockFence;
+			PendingComputeBlocks.push_back(block);
+			cpu = ComputeDescriptorHeapStartCPU;
+			cpu.ptr += static_cast<SIZE_T>(baseSlot) * CBVSRVUAVDescriptorSize;
+			gpu = ComputeDescriptorHeapStartGPU;
+			gpu.ptr += static_cast<UINT64>(baseSlot) * CBVSRVUAVDescriptorSize;
+			return true;
+		}
+
+		void CD3D12Driver::keepForPendingLocked(ComPtr<ID3D12Resource> resource)
+		{
+			if (!resource)
+				return;
+			SPendingKeep& keep = PendingKeeps[PendingComputeAllocatorIndex];
+			const D3D12_RESOURCE_DESC desc = resource->GetDesc();
+			if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+				keep.Bytes += desc.Width;
+			keep.Resources.push_back(std::move(resource));
+		}
+
+		void CD3D12Driver::releasePendingKeepsLocked()
+		{
+			UINT64 inFlight = 0;
+			for (UINT i = 0; i < PendingComputeAllocatorCount; ++i)
+				inFlight += PendingKeeps[i].Bytes;
+			// Oldest first: the slot after the current one was submitted the longest ago.
+			for (UINT i = 1; i <= PendingComputeAllocatorCount; ++i)
+			{
+				const UINT slot = (PendingComputeAllocatorIndex + i) % PendingComputeAllocatorCount;
+				SPendingKeep& keep = PendingKeeps[slot];
+				if (keep.Resources.empty() || (PendingComputeOpen && slot == PendingComputeAllocatorIndex))
+					continue;
+				if (inFlight > PendingKeepMaxBytes)
+					waitUploadFenceLocked(PendingComputeAllocatorFence[slot]);
+				if (UploadFence->GetCompletedValue() < PendingComputeAllocatorFence[slot])
+					continue;
+				inFlight -= keep.Bytes;
+				keep.Resources.clear();
+				keep.Bytes = 0;
+			}
+		}
+
+		void CD3D12Driver::noteSceneUse(SD3D12SceneUse& use, ID3D12GraphicsCommandList* list, D3D12_RESOURCE_STATES state) const
+		{
+			if (!SceneOpen || list != CommandList.Get())
+				return;
+			const D3D12_RESOURCE_STATES writes = D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_DEPTH_WRITE |
+				D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_STREAM_OUT |
+				D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_RESOLVE_DEST;
+			use.Used = SceneSegment;
+			if (state & writes)
+				use.Written = SceneSegment;
+		}
+
+		void CD3D12Driver::orderAfterScene(const SD3D12SceneUse& use, bool changesState, bool writes)
+		{
+			if (use.Used != SceneSegment || !canSplitScene())
+				return;
+			if (writes || changesState || use.Written == SceneSegment)
+				flushCommandList(false);
+		}
+
+		void CD3D12Driver::setOutputs(std::initializer_list<CD3D12Texture*> textures)
+		{
+			OutputCount = 0;
+			for (CD3D12Texture* texture : textures)
+				if (texture && OutputCount < Outputs.size())
+					Outputs[OutputCount++] = texture;
+		}
+
+		void CD3D12Driver::forgetOutput(const CD3D12Texture* texture)
+		{
+			for (u32 i = 0; i < OutputCount; )
+			{
+				if (Outputs[i] == texture)
+					Outputs[i] = Outputs[--OutputCount];
+				else
+					++i;
+			}
+		}
+
+		bool CD3D12Driver::isBoundForOutput(const CD3D12Texture* texture) const
+		{
+			for (u32 i = 0; i < OutputCount; ++i)
+				if (Outputs[i] == texture)
+					return true;
+			return false;
+		}
+
+		void CD3D12Driver::prepareOutputs()
+		{
+			for (u32 i = 0; i < OutputCount; ++i)
+				Outputs[i]->transitionTo(CommandList.Get(), Outputs[i]->isDepthTexture() ?
+					D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET);
+			if (CurrentStreamOutputBuffer)
+				CurrentStreamOutputBuffer->transitionTo(CommandList.Get(), D3D12_RESOURCE_STATE_STREAM_OUT);
 		}
 
 		ID3D12GraphicsCommandList* CD3D12Driver::beginPendingComputeLocked()
@@ -6968,6 +7400,7 @@ namespace irr
 				}
 			}
 			waitUploadFenceLocked(PendingComputeAllocatorFence[slot]);
+			releasePendingKeepsLocked();
 			allocator->Reset();
 			PendingComputeUploads[slot].Used = 0;
 
@@ -7172,7 +7605,7 @@ namespace irr
 					D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&buffer)))
 					|| FAILED(buffer->Map(0, &noRead, &map)) || !map)
 					return false;
-				retireResource(std::move(ring.Buffer));
+				keepForPendingLocked(std::move(ring.Buffer));
 				ring.Buffer = buffer;
 				ring.Mapped = static_cast<u8*>(map);
 				ring.Size = grown;
@@ -7449,7 +7882,19 @@ namespace irr
 			// Same lock as MaterialRenderers: user shaders register from several threads at once.
 			std::lock_guard<std::shared_mutex> lck(shaderArrayLock);
 			NativeRenderers.resize(MaterialRenderers.size(), nullptr);
-			NativeRenderers[index] = dynamic_cast<CD3D12MaterialRenderer*>(renderer);
+			CD3D12MaterialRenderer* const native = dynamic_cast<CD3D12MaterialRenderer*>(renderer);
+			NativeRenderers[index] = native;
+			// Its pipelines of the previous run, ahead of the first draw.
+			if (native && native->CS)
+				PipelineLibrary.prepareCompute(ComputeRootSignature.Get(), native->CS.Get());
+			else if (native)
+			{
+				ID3DBlob* const hs = native->DS ? native->HS.Get() : nullptr;
+				PipelineLibrary.prepare(native->RootSignature.Get(), native->VS.Get(), native->PS.Get(),
+					native->GS.Get(), hs, hs ? native->DS.Get() : nullptr);
+				if (native->VS2TCoords && native->PS2TCoords)
+					PipelineLibrary.prepare(native->RootSignature.Get(), native->VS2TCoords.Get(), native->PS2TCoords.Get());
+			}
 			return index;
 		}
 
@@ -7719,7 +8164,7 @@ namespace irr
 				geometryShaderProgram, geometryShaderEntryPointName, gsCompileTarget,
 				hullShaderProgram, hullShaderEntryPointName, hsCompileTarget,
 				domainShaderProgram, domainShaderEntryPointName, dsCompileTarget,
-				FileSystem))
+				FileSystem, Dxil))
 			{
 				renderer->drop();
 				return -1;
@@ -7938,7 +8383,7 @@ namespace irr
 			// compile+reflechit (CD3D12MaterialRenderer::compileComputeFromHLSL()), le driver
 			// orchestre juste callback/enregistrement.
 			CD3D12MaterialRenderer* renderer = new CD3D12MaterialRenderer();
-			if (!renderer->compileComputeFromHLSL(computeShaderProgram, computeShaderEntryPointName, csCompileTarget, FileSystem))
+			if (!renderer->compileComputeFromHLSL(computeShaderProgram, computeShaderEntryPointName, csCompileTarget, FileSystem, Dxil))
 			{
 				renderer->drop();
 				return -1;
@@ -8046,14 +8491,14 @@ namespace irr
 
 		namespace
 		{
-			//! Ecrit `count` floats dans le miroir CPU (Scratch) du cbuffer auquel appartient la
+			//! Ecrit `count` floats dans le miroir CPU (getConstants()) du cbuffer auquel appartient la
 			//! variable `index`, en TRANSPOSANT si c'est un float4x4 column-major (voir
-			//! SD3D12UserShaderVariable::TransposeOnSet) -- meme regle que
+			//! SD3D12UserShaderVariable::TransposeFloats) -- meme regle que
 			//! CD3D11MaterialRenderer::setVariable(), dont dependent tous les shaders du moteur.
 			//! Factorise les six setters (VS/PS/GS/HS/DS/CS), qui n'avaient que ce corps en commun.
 			//! Width-aware sibling of writeUserShaderConstant: the typed one assumes 4-byte elements,
 			//! so a 64-bit type set through it would copy only half its bytes.
-			bool writeUserShaderConstantRaw(std::vector<SD3D12UserShaderCBuffer>& buffers,
+			bool writeUserShaderConstantRaw(CD3D12Driver& driver, const std::vector<SD3D12UserShaderCBuffer>& buffers,
 				const std::vector<SD3D12UserShaderVariable>& vars, s32 index, const void* data, u32 byteCount)
 			{
 				if (!data || byteCount == 0)
@@ -8063,7 +8508,7 @@ namespace irr
 				const SD3D12UserShaderVariable& var = vars[index];
 				if (var.Buffer < 0 || static_cast<size_t>(var.Buffer) >= buffers.size())
 					return false;
-				std::vector<u8>& scratch = buffers[var.Buffer].Scratch;
+				std::vector<u8>& scratch = driver.getConstants(buffers[var.Buffer]);
 				if (var.Offset >= scratch.size())
 					return false;
 
@@ -8076,7 +8521,7 @@ namespace irr
 				return true;
 			}
 
-			bool writeUserShaderConstant(std::vector<SD3D12UserShaderCBuffer>& buffers,
+			bool writeUserShaderConstant(CD3D12Driver& driver, const std::vector<SD3D12UserShaderCBuffer>& buffers,
 				const std::vector<SD3D12UserShaderVariable>& vars, s32 index, const f32* floats, int count)
 			{
 				if (!floats || count <= 0)
@@ -8086,7 +8531,7 @@ namespace irr
 				const SD3D12UserShaderVariable& var = vars[index];
 				if (var.Buffer < 0 || static_cast<size_t>(var.Buffer) >= buffers.size())
 					return false;
-				std::vector<u8>& scratch = buffers[var.Buffer].Scratch;
+				std::vector<u8>& scratch = driver.getConstants(buffers[var.Buffer]);
 				if (var.Offset >= scratch.size())
 					return false;
 
@@ -8095,15 +8540,14 @@ namespace irr
 				if (bytes > avail)
 					bytes = avail;
 
-				if (var.TransposeOnSet && count >= 16 && bytes >= sizeof(f32) * 16)
+				if (var.TransposeFloats && count >= var.TransposeFloats && bytes >= sizeof(f32) * var.TransposeFloats)
 				{
-					// Transposition dans une copie locale, PAS sur place : CD3D11MaterialRenderer
-					// reecrit le tableau de l'appelant ("*m = m->getTransposed()"), ce qui corrompt
-					// silencieusement la matrice de l'appelant s'il la reutilise apres coup.
+					// Transposed in a local copy: the caller may use its matrix again. It is a whole
+					// core::matrix4 for a float4x3 as well, as on D3D11.
 					core::matrix4 m;
 					memcpy(m.pointer(), floats, sizeof(f32) * 16);
 					const core::matrix4 transposed = m.getTransposed();
-					memcpy(scratch.data() + var.Offset, transposed.pointer(), sizeof(f32) * 16);
+					memcpy(scratch.data() + var.Offset, transposed.pointer(), sizeof(f32) * var.TransposeFloats);
 					return true;
 				}
 
@@ -8119,7 +8563,7 @@ namespace irr
 			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
 			if (!renderer)
 				return false;
-			return writeUserShaderConstant(renderer->GSBuffers, renderer->GSVariables, index, floats, count);
+			return writeUserShaderConstant(*this, renderer->GSBuffers, renderer->GSVariables, index, floats, count);
 		}
 
 		s32 CD3D12Driver::getHullShaderConstantID(const c8* name)
@@ -8143,7 +8587,7 @@ namespace irr
 			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
 			if (!renderer)
 				return false;
-			return writeUserShaderConstant(renderer->HSBuffers, renderer->HSVariables, index, floats, count);
+			return writeUserShaderConstant(*this, renderer->HSBuffers, renderer->HSVariables, index, floats, count);
 		}
 
 		s32 CD3D12Driver::getDomainShaderConstantID(const c8* name)
@@ -8167,7 +8611,7 @@ namespace irr
 			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
 			if (!renderer)
 				return false;
-			return writeUserShaderConstant(renderer->DSBuffers, renderer->DSVariables, index, floats, count);
+			return writeUserShaderConstant(*this, renderer->DSBuffers, renderer->DSVariables, index, floats, count);
 		}
 
 		s32 CD3D12Driver::getComputeShaderConstantID(const c8* name)
@@ -8191,7 +8635,7 @@ namespace irr
 			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
 			if (!renderer)
 				return false;
-			return writeUserShaderConstant(renderer->CSBuffers, renderer->CSVariables, index, floats, count);
+			return writeUserShaderConstant(*this, renderer->CSBuffers, renderer->CSVariables, index, floats, count);
 		}
 
 		bool CD3D12Driver::setVertexShaderConstant(s32 index, const u32* uints, int count)
@@ -8201,7 +8645,7 @@ namespace irr
 			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
 			if (!renderer)
 				return false;
-			return writeUserShaderConstantRaw(renderer->VSBuffers, renderer->VSVariables, index, uints, (u32)(count * sizeof(u32)));
+			return writeUserShaderConstantRaw(*this, renderer->VSBuffers, renderer->VSVariables, index, uints, (u32)(count * sizeof(u32)));
 		}
 
 		bool CD3D12Driver::setVertexShaderConstant(s32 index, const f64* doubles, int count)
@@ -8211,7 +8655,7 @@ namespace irr
 			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
 			if (!renderer)
 				return false;
-			return writeUserShaderConstantRaw(renderer->VSBuffers, renderer->VSVariables, index, doubles, (u32)(count * sizeof(f64)));
+			return writeUserShaderConstantRaw(*this, renderer->VSBuffers, renderer->VSVariables, index, doubles, (u32)(count * sizeof(f64)));
 		}
 
 		bool CD3D12Driver::setVertexShaderConstant(s32 index, const s64* longs, int count)
@@ -8221,7 +8665,7 @@ namespace irr
 			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
 			if (!renderer)
 				return false;
-			return writeUserShaderConstantRaw(renderer->VSBuffers, renderer->VSVariables, index, longs, (u32)(count * sizeof(s64)));
+			return writeUserShaderConstantRaw(*this, renderer->VSBuffers, renderer->VSVariables, index, longs, (u32)(count * sizeof(s64)));
 		}
 
 		bool CD3D12Driver::setVertexShaderConstant(s32 index, const u64* ulongs, int count)
@@ -8231,7 +8675,7 @@ namespace irr
 			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
 			if (!renderer)
 				return false;
-			return writeUserShaderConstantRaw(renderer->VSBuffers, renderer->VSVariables, index, ulongs, (u32)(count * sizeof(u64)));
+			return writeUserShaderConstantRaw(*this, renderer->VSBuffers, renderer->VSVariables, index, ulongs, (u32)(count * sizeof(u64)));
 		}
 
 		bool CD3D12Driver::setPixelShaderConstant(s32 index, const u32* uints, int count)
@@ -8241,7 +8685,7 @@ namespace irr
 			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
 			if (!renderer)
 				return false;
-			return writeUserShaderConstantRaw(renderer->PSBuffers, renderer->PSVariables, index, uints, (u32)(count * sizeof(u32)));
+			return writeUserShaderConstantRaw(*this, renderer->PSBuffers, renderer->PSVariables, index, uints, (u32)(count * sizeof(u32)));
 		}
 
 		bool CD3D12Driver::setPixelShaderConstant(s32 index, const f64* doubles, int count)
@@ -8251,7 +8695,7 @@ namespace irr
 			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
 			if (!renderer)
 				return false;
-			return writeUserShaderConstantRaw(renderer->PSBuffers, renderer->PSVariables, index, doubles, (u32)(count * sizeof(f64)));
+			return writeUserShaderConstantRaw(*this, renderer->PSBuffers, renderer->PSVariables, index, doubles, (u32)(count * sizeof(f64)));
 		}
 
 		bool CD3D12Driver::setPixelShaderConstant(s32 index, const s64* longs, int count)
@@ -8261,7 +8705,7 @@ namespace irr
 			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
 			if (!renderer)
 				return false;
-			return writeUserShaderConstantRaw(renderer->PSBuffers, renderer->PSVariables, index, longs, (u32)(count * sizeof(s64)));
+			return writeUserShaderConstantRaw(*this, renderer->PSBuffers, renderer->PSVariables, index, longs, (u32)(count * sizeof(s64)));
 		}
 
 		bool CD3D12Driver::setPixelShaderConstant(s32 index, const u64* ulongs, int count)
@@ -8271,7 +8715,7 @@ namespace irr
 			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
 			if (!renderer)
 				return false;
-			return writeUserShaderConstantRaw(renderer->PSBuffers, renderer->PSVariables, index, ulongs, (u32)(count * sizeof(u64)));
+			return writeUserShaderConstantRaw(*this, renderer->PSBuffers, renderer->PSVariables, index, ulongs, (u32)(count * sizeof(u64)));
 		}
 
 		bool CD3D12Driver::setGeometryShaderConstant(s32 index, const u32* uints, int count)
@@ -8281,7 +8725,7 @@ namespace irr
 			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
 			if (!renderer)
 				return false;
-			return writeUserShaderConstantRaw(renderer->GSBuffers, renderer->GSVariables, index, uints, (u32)(count * sizeof(u32)));
+			return writeUserShaderConstantRaw(*this, renderer->GSBuffers, renderer->GSVariables, index, uints, (u32)(count * sizeof(u32)));
 		}
 
 		bool CD3D12Driver::setGeometryShaderConstant(s32 index, const f64* doubles, int count)
@@ -8291,7 +8735,7 @@ namespace irr
 			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
 			if (!renderer)
 				return false;
-			return writeUserShaderConstantRaw(renderer->GSBuffers, renderer->GSVariables, index, doubles, (u32)(count * sizeof(f64)));
+			return writeUserShaderConstantRaw(*this, renderer->GSBuffers, renderer->GSVariables, index, doubles, (u32)(count * sizeof(f64)));
 		}
 
 		bool CD3D12Driver::setGeometryShaderConstant(s32 index, const s64* longs, int count)
@@ -8301,7 +8745,7 @@ namespace irr
 			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
 			if (!renderer)
 				return false;
-			return writeUserShaderConstantRaw(renderer->GSBuffers, renderer->GSVariables, index, longs, (u32)(count * sizeof(s64)));
+			return writeUserShaderConstantRaw(*this, renderer->GSBuffers, renderer->GSVariables, index, longs, (u32)(count * sizeof(s64)));
 		}
 
 		bool CD3D12Driver::setGeometryShaderConstant(s32 index, const u64* ulongs, int count)
@@ -8311,7 +8755,7 @@ namespace irr
 			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
 			if (!renderer)
 				return false;
-			return writeUserShaderConstantRaw(renderer->GSBuffers, renderer->GSVariables, index, ulongs, (u32)(count * sizeof(u64)));
+			return writeUserShaderConstantRaw(*this, renderer->GSBuffers, renderer->GSVariables, index, ulongs, (u32)(count * sizeof(u64)));
 		}
 
 		bool CD3D12Driver::setHullShaderConstant(s32 index, const u32* uints, int count)
@@ -8321,7 +8765,7 @@ namespace irr
 			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
 			if (!renderer)
 				return false;
-			return writeUserShaderConstantRaw(renderer->HSBuffers, renderer->HSVariables, index, uints, (u32)(count * sizeof(u32)));
+			return writeUserShaderConstantRaw(*this, renderer->HSBuffers, renderer->HSVariables, index, uints, (u32)(count * sizeof(u32)));
 		}
 
 		bool CD3D12Driver::setHullShaderConstant(s32 index, const f64* doubles, int count)
@@ -8331,7 +8775,7 @@ namespace irr
 			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
 			if (!renderer)
 				return false;
-			return writeUserShaderConstantRaw(renderer->HSBuffers, renderer->HSVariables, index, doubles, (u32)(count * sizeof(f64)));
+			return writeUserShaderConstantRaw(*this, renderer->HSBuffers, renderer->HSVariables, index, doubles, (u32)(count * sizeof(f64)));
 		}
 
 		bool CD3D12Driver::setHullShaderConstant(s32 index, const s64* longs, int count)
@@ -8341,7 +8785,7 @@ namespace irr
 			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
 			if (!renderer)
 				return false;
-			return writeUserShaderConstantRaw(renderer->HSBuffers, renderer->HSVariables, index, longs, (u32)(count * sizeof(s64)));
+			return writeUserShaderConstantRaw(*this, renderer->HSBuffers, renderer->HSVariables, index, longs, (u32)(count * sizeof(s64)));
 		}
 
 		bool CD3D12Driver::setHullShaderConstant(s32 index, const u64* ulongs, int count)
@@ -8351,7 +8795,7 @@ namespace irr
 			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
 			if (!renderer)
 				return false;
-			return writeUserShaderConstantRaw(renderer->HSBuffers, renderer->HSVariables, index, ulongs, (u32)(count * sizeof(u64)));
+			return writeUserShaderConstantRaw(*this, renderer->HSBuffers, renderer->HSVariables, index, ulongs, (u32)(count * sizeof(u64)));
 		}
 
 		bool CD3D12Driver::setDomainShaderConstant(s32 index, const u32* uints, int count)
@@ -8361,7 +8805,7 @@ namespace irr
 			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
 			if (!renderer)
 				return false;
-			return writeUserShaderConstantRaw(renderer->DSBuffers, renderer->DSVariables, index, uints, (u32)(count * sizeof(u32)));
+			return writeUserShaderConstantRaw(*this, renderer->DSBuffers, renderer->DSVariables, index, uints, (u32)(count * sizeof(u32)));
 		}
 
 		bool CD3D12Driver::setDomainShaderConstant(s32 index, const f64* doubles, int count)
@@ -8371,7 +8815,7 @@ namespace irr
 			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
 			if (!renderer)
 				return false;
-			return writeUserShaderConstantRaw(renderer->DSBuffers, renderer->DSVariables, index, doubles, (u32)(count * sizeof(f64)));
+			return writeUserShaderConstantRaw(*this, renderer->DSBuffers, renderer->DSVariables, index, doubles, (u32)(count * sizeof(f64)));
 		}
 
 		bool CD3D12Driver::setDomainShaderConstant(s32 index, const s64* longs, int count)
@@ -8381,7 +8825,7 @@ namespace irr
 			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
 			if (!renderer)
 				return false;
-			return writeUserShaderConstantRaw(renderer->DSBuffers, renderer->DSVariables, index, longs, (u32)(count * sizeof(s64)));
+			return writeUserShaderConstantRaw(*this, renderer->DSBuffers, renderer->DSVariables, index, longs, (u32)(count * sizeof(s64)));
 		}
 
 		bool CD3D12Driver::setDomainShaderConstant(s32 index, const u64* ulongs, int count)
@@ -8391,7 +8835,7 @@ namespace irr
 			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
 			if (!renderer)
 				return false;
-			return writeUserShaderConstantRaw(renderer->DSBuffers, renderer->DSVariables, index, ulongs, (u32)(count * sizeof(u64)));
+			return writeUserShaderConstantRaw(*this, renderer->DSBuffers, renderer->DSVariables, index, ulongs, (u32)(count * sizeof(u64)));
 		}
 
 		bool CD3D12Driver::setComputeShaderConstant(s32 index, const u32* uints, int count)
@@ -8401,7 +8845,7 @@ namespace irr
 			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
 			if (!renderer)
 				return false;
-			return writeUserShaderConstantRaw(renderer->CSBuffers, renderer->CSVariables, index, uints, (u32)(count * sizeof(u32)));
+			return writeUserShaderConstantRaw(*this, renderer->CSBuffers, renderer->CSVariables, index, uints, (u32)(count * sizeof(u32)));
 		}
 
 		bool CD3D12Driver::setComputeShaderConstant(s32 index, const f64* doubles, int count)
@@ -8411,7 +8855,7 @@ namespace irr
 			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
 			if (!renderer)
 				return false;
-			return writeUserShaderConstantRaw(renderer->CSBuffers, renderer->CSVariables, index, doubles, (u32)(count * sizeof(f64)));
+			return writeUserShaderConstantRaw(*this, renderer->CSBuffers, renderer->CSVariables, index, doubles, (u32)(count * sizeof(f64)));
 		}
 
 		bool CD3D12Driver::setComputeShaderConstant(s32 index, const s64* longs, int count)
@@ -8421,7 +8865,7 @@ namespace irr
 			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
 			if (!renderer)
 				return false;
-			return writeUserShaderConstantRaw(renderer->CSBuffers, renderer->CSVariables, index, longs, (u32)(count * sizeof(s64)));
+			return writeUserShaderConstantRaw(*this, renderer->CSBuffers, renderer->CSVariables, index, longs, (u32)(count * sizeof(s64)));
 		}
 
 		bool CD3D12Driver::setComputeShaderConstant(s32 index, const u64* ulongs, int count)
@@ -8431,7 +8875,7 @@ namespace irr
 			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
 			if (!renderer)
 				return false;
-			return writeUserShaderConstantRaw(renderer->CSBuffers, renderer->CSVariables, index, ulongs, (u32)(count * sizeof(u64)));
+			return writeUserShaderConstantRaw(*this, renderer->CSBuffers, renderer->CSVariables, index, ulongs, (u32)(count * sizeof(u64)));
 		}
 
 		bool CD3D12Driver::setComputeShaderConstant(s32 index, const s32* ints, int count)
@@ -8466,7 +8910,7 @@ namespace irr
 			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
 			if (!renderer)
 				return false;
-			return writeUserShaderConstant(renderer->VSBuffers, renderer->VSVariables, index, floats, count);
+			return writeUserShaderConstant(*this, renderer->VSBuffers, renderer->VSVariables, index, floats, count);
 		}
 
 		bool CD3D12Driver::setVertexShaderConstant(s32 index, const s32* ints, int count)
@@ -8481,7 +8925,7 @@ namespace irr
 			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
 			if (!renderer)
 				return false;
-			return writeUserShaderConstant(renderer->PSBuffers, renderer->PSVariables, index, floats, count);
+			return writeUserShaderConstant(*this, renderer->PSBuffers, renderer->PSVariables, index, floats, count);
 		}
 
 		bool CD3D12Driver::setPixelShaderConstant(s32 index, const s32* ints, int count)

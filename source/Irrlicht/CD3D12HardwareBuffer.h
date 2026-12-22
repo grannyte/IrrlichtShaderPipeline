@@ -53,7 +53,7 @@ namespace irr
 		//! Recorders (the immediate driver plus live deferred contexts) a dynamic buffer version tracks draws from.
 		static const UINT MaxRecorderSlots = 16;
 
-		class CD3D12HardwareBuffer : public IHardwareBuffer
+		class CD3D12HardwareBuffer : public IHardwareBuffer, private IDeviceObject
 		{
 		public:
 			//! Generic construction (also used for EHBT_CONSTANTS in the future).
@@ -125,6 +125,11 @@ namespace irr
 			//! target buffer to D3D12_RESOURCE_STATE_STREAM_OUT and, once detached, back to
 			//! VERTEX_AND_CONSTANT_BUFFER so a later draw can read what the geometry shader wrote.
 			void transitionTo(ID3D12GraphicsCommandList* cmdList, D3D12_RESOURCE_STATES newState);
+
+			//! To call before a pending or upload scope that moves this to `newState`: submits what the
+			//! open scene recorded with it when that has to run first (see CD3D12Driver::orderAfterScene()).
+			void orderAfterScene(D3D12_RESOURCE_STATES newState);
+			D3D12_RESOURCE_STATES getCurrentState() const { return CurrentState; }
 
 			//! Rewrites CurrentState WITHOUT emitting a barrier -- reserved for cases where the
 			//! caller knows, by construction, that the real GPU state is already trueState due to
@@ -214,6 +219,8 @@ namespace irr
 
 			//! Always the owning immediate driver; the recording driver is passed per draw.
 			CD3D12Driver* Driver;
+			void releaseDeviceObjects() _IRR_OVERRIDE_;
+			CLiveDeviceObjects::CLink Link{ getLiveObjects(Driver), *this };
 			//! Default-heap path only: its single resource.
 			std::vector<ComPtr<ID3D12Resource>> Resources;
 			std::vector<SVersionBlock> Blocks; // back() is the active block
@@ -227,6 +234,7 @@ namespace irr
 
 			//! Current state of Resources[0] -- only kept up to date on the default-heap path.
 			D3D12_RESOURCE_STATES CurrentState = D3D12_RESOURCE_STATE_COMMON;
+			SD3D12SceneUse SceneUse;
 
 			bool HasUAV = false;
 			CD3DX12_CPU_DESCRIPTOR_HANDLE UAVHandle;

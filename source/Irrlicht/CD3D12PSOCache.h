@@ -166,8 +166,7 @@ namespace irr
 					SlopeScaledDepthBias == other.SlopeScaledDepthBias;
 			}
 
-			//! Combines all fields into the cache key. Colliding keys would incorrectly share a
-			//! PSO; there is no collision handling, see CD3D12PSOCache::getOrCreate().
+			//! Combines all fields; equal keys have equal hashes, the caches compare the keys themselves.
 			size_t computeHash() const
 			{
 				size_t h = VSHash;
@@ -228,31 +227,38 @@ namespace irr
 			}
 		};
 
-		//! Hashes an input layout for SPSOKey::InputLayoutHash: format/slot/offset/instancing of
-		//! each element, not the text of SemanticName.
+		//! Hashes an input layout for SPSOKey::InputLayoutHash.
 		size_t hashInputLayout(const D3D12_INPUT_ELEMENT_DESC* elements, UINT count);
 
-		//! PSO cache. One per driver, not per frame - PSOs are immutable and expensive to create.
+		class CD3D12PipelineLibrary;
+		struct SD3D12PipelineInputs;
+
+		//! The full description of the pipeline `key` stands for. Points into `inputs`.
+		void fillD3D12PipelineDesc(D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, const SPSOKey& key,
+			const SD3D12PipelineInputs& inputs);
+
+		//! The PSOs one context draws with, looked up on every draw without a lock. Whatever is missing
+		//! comes from the CD3D12PipelineLibrary all contexts share.
 		class CD3D12PSOCache
 		{
 		public:
-			//! Returns the existing PSO for this key, or creates one (blocking - can take several
-			//! milliseconds). Returns nullptr on failure (already logged). The geometry, stream
-			//! output and tessellation parameters are optional.
-			ID3D12PipelineState* getOrCreate(ID3D12Device* device, ID3D12RootSignature* rootSignature,
-				const SPSOKey& key, ID3DBlob* vertexShader, ID3DBlob* pixelShader,
-				const D3D12_INPUT_ELEMENT_DESC* inputElements, UINT inputElementCount,
-				ID3DBlob* geometryShader = nullptr,
-				const D3D12_SO_DECLARATION_ENTRY* soEntries = nullptr, UINT soEntryCount = 0,
-				const UINT* soStrides = nullptr, UINT soStrideCount = 0,
-				bool disableRasterization = false,
-				ID3DBlob* hullShader = nullptr, ID3DBlob* domainShader = nullptr);
+			//! Returns the existing PSO for this key, or gets one from the library (blocking when it has
+			//! to be compiled). Returns nullptr on failure (already logged).
+			ID3D12PipelineState* getOrCreate(CD3D12PipelineLibrary& library, const SPSOKey& key,
+				const SD3D12PipelineInputs& inputs);
 
 			void clear() { Cache.clear(); }
 			size_t size() const { return Cache.size(); }
 
 		private:
-			std::unordered_map<size_t, ComPtr<ID3D12PipelineState>> Cache;
+			struct SEntry
+			{
+				SPSOKey Key;
+				std::vector<D3D12_INPUT_ELEMENT_DESC> Layout; //!< SemanticName is the caller's static string.
+				ComPtr<ID3D12PipelineState> PSO;
+			};
+			//! By SPSOKey::computeHash(); more than one entry only when two keys collide.
+			std::unordered_map<size_t, std::vector<SEntry>> Cache;
 		};
 
 	}

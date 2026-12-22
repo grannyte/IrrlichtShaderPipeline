@@ -7,6 +7,7 @@
 
 #include "matrix4.h"
 #include "irrAllocator.h"
+#include "SColor.h"
 
 namespace irr
 {
@@ -67,6 +68,8 @@ namespace video
 				AnisotropicFilter(16),
 				LODBias(0),
 				MinLod(0.f),
+				CompareFunc(0),
+				BorderColor(0),
 				TextureMatrix(0)
 			{}
 
@@ -89,6 +92,8 @@ namespace video
 			AnisotropicFilter(other.AnisotropicFilter),
 			LODBias(other.LODBias),
 			MinLod(other.MinLod),
+			CompareFunc(other.CompareFunc),
+			BorderColor(other.BorderColor),
 			TextureMatrix(other.TextureMatrix)
 		{
 				other.Texture = nullptr;
@@ -140,6 +145,8 @@ namespace video
 			AnisotropicFilter = other.AnisotropicFilter;
 			LODBias = other.LODBias;
 			MinLod = other.MinLod;
+			CompareFunc = other.CompareFunc;
+			BorderColor = other.BorderColor;
 
 			return *this;
 		}
@@ -164,6 +171,8 @@ namespace video
 			AnisotropicFilter = other.AnisotropicFilter;
 			LODBias = other.LODBias;
 			MinLod = other.MinLod;
+			CompareFunc = other.CompareFunc;
+			BorderColor = other.BorderColor;
 
 			return *this;
 		}
@@ -223,7 +232,9 @@ namespace video
 				MinMaxFilter != b.MinMaxFilter ||
 				AnisotropicFilter != b.AnisotropicFilter ||
 				LODBias != b.LODBias ||
-				MinLod != b.MinLod;
+				MinLod != b.MinLod ||
+				CompareFunc != b.CompareFunc ||
+				BorderColor != b.BorderColor;
 			if (different)
 				return true;
 			else
@@ -280,6 +291,17 @@ namespace video
 		mips that are. Fractional values are honoured. Needs EVDF_MINMAX_FILTER (the same
 		sampler generation), ignored elsewhere. */
 		f32 MinLod;
+
+		//! Turns the layer into a comparison sampler, values from E_COMPARISON_FUNC. Default: 0, off
+		/** For a SamplerComparisonState (SampleCmp): the result is the filtered share of texels that
+		pass "reference func texel". A shader that samples the layer without comparing must leave it
+		at 0. MinMaxFilter is ignored then. */
+		u8 CompareFunc;
+
+		//! Colour read outside the texture with ETC_CLAMP_TO_BORDER. Default: transparent black
+		/** A Vulkan device without custom border colours uses the nearest of transparent black,
+		opaque black and opaque white. */
+		SColor BorderColor;
 
 	private:
 		friend class SMaterial;

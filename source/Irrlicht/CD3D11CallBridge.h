@@ -9,6 +9,8 @@
 
 #include "CD3D11MaterialRenderer.h"
 #include "irrMap.h"
+#include <map>
+#include <utility>
 #include <d3d11_3.h>
 
 struct ID3D11DeviceContext;
@@ -195,6 +197,8 @@ namespace irr
 				MipLODBias = 0;
 				MaxAnisotropy = 16;
 				ComparisonFunc = D3D11_COMPARISON_NEVER;
+				for (u32 i = 0; i < 4; ++i)
+					BorderColor[i] = 0.0f;
 				MinLOD = 0.0f;
 				MaxLOD = D3D11_FLOAT32_MAX;
 			}
@@ -243,6 +247,10 @@ namespace irr
 
 			ID3D11SamplerState* getSamplerState(u32 idx);
 
+			//! Compute shader resources were set on the context directly, over the material's: the next
+			//! compute material binds its own again.
+			void forgetComputeTextures(u32 count);
+
 			void setViewPort(const core::rect<s32>& vp);
 
 			//! Drop every cached binding so the next setter re-issues its D3D call. Use after
@@ -257,6 +265,11 @@ namespace irr
 			//! cache pretend detenir des etats que le device n'a jamais recus).
 			void applyInitialStates();
 
+			//! Binds what a stage does not have yet out of the given slots of the current textures and
+			//! samplers. Every stage has bindings of its own, and one without a shader gets none, so what
+			//! changed since the last material says nothing about what a stage still holds.
+			void bindResources(E_SHADER_TYPE stage, u32 textures, u32 samplers);
+
 			ID3D11DeviceContext* Context;
 			ID3D11Device* Device;
 			//! Device1 creates the logic-op blend states, Device3 the conservative rasterizer
@@ -267,8 +280,9 @@ namespace irr
 
 			SShader* shaders[EST_COUNT];
 
-			u32 samplersChanged;
-			u32 texturesChanged;
+			//! What the context has in each stage. UnknownTexture: changed behind this cache.
+			ITexture* StageTextures[EST_COUNT][MATERIAL_MAX_TEXTURES];
+			ID3D11SamplerState* StageSamplers[EST_COUNT][MATERIAL_MAX_TEXTURES];
 
 			SD3D11_DEPTH_STENCIL_DESC DepthStencilDesc;
 			core::map<SD3D11_DEPTH_STENCIL_DESC, ID3D11DepthStencilState*> DepthStencilMap;
@@ -289,7 +303,8 @@ namespace irr
 			D3D11_PRIMITIVE_TOPOLOGY Topology;
 
 			IVertexDescriptor* VtxDescriptor;
-			core::map<size_t, ID3D11InputLayout*> LayoutMap;
+			//! By vertex descriptor and shader byte code: a layout holds the offsets of one vertex type.
+			std::map<std::pair<IVertexDescriptor*, void*>, ID3D11InputLayout*> LayoutMap;
 			void* ShaderByteCode;
 			size_t ShaderByteCodeSize;
 

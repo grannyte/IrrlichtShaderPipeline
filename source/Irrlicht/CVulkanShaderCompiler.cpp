@@ -15,6 +15,7 @@
 //   copy in the Windows SDK has no SPIR-V back end and fails on -spirv.
 
 #include "CVulkanShaderCompiler.h"
+#include "CVulkanHelpers.h"
 #ifdef _IRR_COMPILE_WITH_VULKAN_
 
 #include <string.h>
@@ -31,10 +32,7 @@
 #endif
 
 #ifdef _IRR_COMPILE_WITH_VULKAN_DXC_
-#include <windows.h>
-#include <dxcapi.h>
-#include <mutex>
-#include <string>
+#include "CDxcLibrary.h"
 #include "CVulkanHlslLegacy.h"
 #endif
 
@@ -193,62 +191,6 @@ namespace irr
 #endif // _IRR_COMPILE_WITH_VULKAN_GLSLANG_
 
 #ifdef _IRR_COMPILE_WITH_VULKAN_DXC_
-			//! dxcompiler.dll is resolved at run time rather than linked, so a build with this macro
-			//! on still starts on a machine without DXC -- the shader compile fails, nothing else.
-			HMODULE DxcLibrary = 0;
-			DxcCreateInstanceProc DxcCreateInstanceFn = 0;
-			//! Shader materials are registered from several threads at once.
-			std::mutex DxcLibraryMutex;
-
-			//! The copy the build puts beside this module first: a test host's executable sits elsewhere.
-			HMODULE loadDxcBesideModule()
-			{
-				HMODULE self = 0;
-				if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-					reinterpret_cast<LPCWSTR>(&loadDxcBesideModule), &self))
-					return 0;
-				wchar_t path[MAX_PATH];
-				const DWORD length = GetModuleFileNameW(self, path, MAX_PATH);
-				if (length == 0 || length >= MAX_PATH)
-					return 0;
-				std::wstring directory(path, length);
-				const size_t slash = directory.find_last_of(L"\\/");
-				if (slash == std::wstring::npos)
-					return 0;
-				directory.resize(slash + 1);
-				// Altered search path: its dxil.dll is resolved from the same directory.
-				return LoadLibraryExW((directory + L"dxcompiler.dll").c_str(), 0, LOAD_WITH_ALTERED_SEARCH_PATH);
-			}
-
-			bool loadDxcLibrary(core::stringc& outError)
-			{
-				std::lock_guard<std::mutex> lock(DxcLibraryMutex);
-				if (DxcCreateInstanceFn)
-					return true;
-
-				DxcLibrary = loadDxcBesideModule();
-				if (!DxcLibrary)
-					DxcLibrary = LoadLibraryA("dxcompiler.dll");
-
-				if (!DxcLibrary)
-				{
-					outError = "dxcompiler.dll could not be loaded; HLSL shaders cannot be compiled.";
-					return false;
-				}
-
-				DxcCreateInstanceFn = (DxcCreateInstanceProc)GetProcAddress(DxcLibrary, "DxcCreateInstance");
-
-				if (!DxcCreateInstanceFn)
-				{
-					FreeLibrary(DxcLibrary);
-					DxcLibrary = 0;
-					outError = "dxcompiler.dll exports no DxcCreateInstance; it is not a DXC library.";
-					return false;
-				}
-
-				return true;
-			}
-
 			//! E_SHADER_TYPE -> DXC target profile. Shader Model 6.0 throughout: the lowest model the
 			//! DXIL-era compiler accepts, and the SPIR-V back end ignores the number anyway.
 			const wchar_t* dxcTargetProfile(E_SHADER_TYPE stage)
@@ -264,158 +206,6 @@ namespace irr
 				default: return 0;
 				}
 			}
-
-			//! DXC takes wide strings only, and the entry point arrives as c8*.
-			std::wstring widen(const c8* text)
-			{
-				const int needed = MultiByteToWideChar(CP_UTF8, 0, text, -1, 0, 0);
-
-				if (needed <= 1)
-					return std::wstring();
-
-				std::wstring result((size_t)(needed - 1), L'\0');
-				MultiByteToWideChar(CP_UTF8, 0, text, -1, &result[0], needed);
-				return result;
-			}
-
-			core::stringc narrow(const wchar_t* text)
-			{
-				const int needed = WideCharToMultiByte(CP_UTF8, 0, text, -1, 0, 0, 0, 0);
-				if (needed <= 1)
-					return core::stringc();
-
-				std::string result((size_t)(needed - 1), '\0');
-				WideCharToMultiByte(CP_UTF8, 0, text, -1, &result[0], needed, 0, 0);
-				return core::stringc(result.c_str());
-			}
-
-			//! Resolves an HLSL `#include "x"` the way CD3D12ShaderInclude does, through the engine's
-			//! file system (so an archive-mounted shader tree works too): the including file's own
-			//! directory first, then the name as written, then media/shaders/. Without a file system
-			//! the same candidates go through fopen().
-			class CIrrDxcIncludeHandler : public IDxcIncludeHandler
-			{
-			public:
-				CIrrDxcIncludeHandler(IDxcUtils* utils, io::IFileSystem* fileSystem, const c8* baseDirectory,
-					CVulkanHlslLegacyRewriter* rewriter = 0)
-					: Utils(utils), FileSystem(fileSystem), BaseDirectory(baseDirectory ? baseDirectory : ""),
-					Rewriter(rewriter), RefCount(1)
-				{
-					if (BaseDirectory.size() && BaseDirectory.lastChar() != '/' && BaseDirectory.lastChar() != '\\')
-						BaseDirectory += '/';
-				}
-
-				HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override
-				{
-					if (!ppvObject)
-						return E_POINTER;
-					if (riid == __uuidof(IUnknown) || riid == __uuidof(IDxcIncludeHandler))
-					{
-						*ppvObject = static_cast<IDxcIncludeHandler*>(this);
-						AddRef();
-						return S_OK;
-					}
-					*ppvObject = 0;
-					return E_NOINTERFACE;
-				}
-
-				ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&RefCount); }
-
-				ULONG STDMETHODCALLTYPE Release() override
-				{
-					// Stack-allocated by the caller, which holds the initial reference: never deleted here.
-					return (ULONG)InterlockedDecrement(&RefCount);
-				}
-
-				HRESULT STDMETHODCALLTYPE LoadSource(LPCWSTR pFilename, IDxcBlob** ppIncludeSource) override
-				{
-					if (!ppIncludeSource)
-						return E_POINTER;
-					*ppIncludeSource = 0;
-
-					// DXC hands over "./name" for a quoted include and may have joined it with its own
-					// notion of the current directory; only the name the shader wrote matters here.
-					core::stringc name = narrow(pFilename);
-					name.replace('\\', '/');
-					while (name.size() > 2 && name[0] == '.' && name[1] == '/')
-						name = name.subString(2, (s32)name.size() - 2);
-					core::stringc baseName = name;
-					const s32 slash = name.findLast('/');
-					if (slash >= 0)
-						baseName = name.subString(slash + 1, (s32)name.size() - slash - 1);
-
-					// CD3D11's include handler looks in media/shaders/ only, so the full name is tried there too.
-					core::stringc candidates[5];
-					candidates[0] = BaseDirectory + baseName;
-					candidates[1] = name;
-					candidates[2] = core::stringc("media/shaders/") + name;
-					candidates[3] = core::stringc("media/shaders/") + baseName;
-					candidates[4] = BaseDirectory + name;
-
-					std::vector<c8> bytes;
-					for (u32 i = 0; i < 5; ++i)
-					{
-						if (candidates[i].size() == 0 || !readFile(candidates[i], bytes))
-							continue;
-
-						std::string text(bytes.begin(), bytes.end());
-						if (Rewriter)
-							Rewriter->rewriteInclude(text);
-						IDxcBlobEncoding* blob = 0;
-						if (FAILED(Utils->CreateBlob(text.data(), (UINT32)text.size(), DXC_CP_UTF8, &blob)) || !blob)
-							return E_OUTOFMEMORY;
-						*ppIncludeSource = blob;
-						return S_OK;
-					}
-
-					os::Printer::log("CVulkanShaderCompiler: could not open included shader file", name.c_str(), ELL_ERROR);
-					return E_FAIL;
-				}
-
-			private:
-				bool readFile(const core::stringc& path, std::vector<c8>& out)
-				{
-					out.clear();
-					if (FileSystem)
-					{
-						if (!FileSystem->existFile(io::path(path.c_str())))
-							return false;
-						io::IReadFile* file = FileSystem->createAndOpenFile(io::path(path.c_str()));
-						if (!file)
-							return false;
-						const long size = file->getSize();
-						if (size > 0)
-						{
-							out.resize((size_t)size);
-							if (file->read(out.data(), (u32)size) != (s32)size)
-								out.clear();
-						}
-						file->drop();
-						return size >= 0;
-					}
-
-					FILE* file = fopen(path.c_str(), "rb");
-					if (!file)
-						return false;
-					fseek(file, 0, SEEK_END);
-					const long size = ftell(file);
-					fseek(file, 0, SEEK_SET);
-					if (size > 0)
-					{
-						out.resize((size_t)size);
-						if (fread(out.data(), 1, (size_t)size, file) != (size_t)size)
-							out.clear();
-					}
-					fclose(file);
-					return true;
-				}
-
-				IDxcUtils* Utils;
-				io::IFileSystem* FileSystem;
-				core::stringc BaseDirectory;
-				CVulkanHlslLegacyRewriter* Rewriter;
-				LONG RefCount;
-			};
 
 			//! One DXC run: the SPIR-V words, or the compiler's own diagnostics untouched.
 			bool runDxc(IDxcCompiler3* compiler, const std::string& text, const std::vector<const wchar_t*>& arguments,
@@ -489,6 +279,77 @@ namespace irr
 				return text.find(what) != std::string::npos;
 			}
 
+#ifndef _DEBUG
+			//! What FXC does with AVOID_FLOW_CONTROL/PREFER_FLOW_CONTROL, which DXC ignores for SPIR-V: a
+			//! hint on every branch without a [branch] or [flatten] of its own. As with FXC, a branch
+			//! around a loop or a side effect is not asked to be flattened.
+			void hintSelections(std::vector<u32>& spirv, bool preferFlowControl)
+			{
+				const u32 headerWords = SpirvHeaderSize / 4, flatten = 1, dontFlatten = 2;
+				if (spirv.size() < headerWords)
+					return;
+				std::vector<bool> local(spirv[3], false); // pointers to memory of the invocation alone
+				struct SOpenSelection { size_t Control; u32 Merge; bool Movable; };
+				std::vector<SOpenSelection> open;
+				u32 words = 0;
+				for (size_t i = headerWords; i < spirv.size(); i += words)
+				{
+					const u32* const op = &spirv[i];
+					words = op[0] >> 16;
+					if (!words || i + words > spirv.size())
+						return;
+					bool fixed = false;
+					switch (op[0] & 0xffff)
+					{
+					case 59: // OpVariable: Private or Function
+						if (words >= 4 && op[2] < local.size())
+							local[op[2]] = op[3] == 6 || op[3] == 7;
+						break;
+					case 65: case 66: // OpAccessChain, OpInBoundsAccessChain
+						if (words >= 4 && op[2] < local.size() && op[3] < local.size())
+							local[op[2]] = local[op[3]];
+						break;
+					case 62: case 63: // OpStore, OpCopyMemory
+						fixed = op[1] >= local.size() || !local[op[1]];
+						break;
+					case 57: case 99: // OpFunctionCall, OpImageWrite
+					case 218: case 219: case 220: case 221: // geometry stream
+					case 224: case 225: // barriers
+					case 246: case 251: case 252: // OpLoopMerge, OpSwitch, OpKill
+					case 4416: case 5364: case 5365: case 5380: // terminate, interlock, demote
+						fixed = true;
+						break;
+					case 247: // OpSelectionMerge
+						if (words >= 3 && !op[2])
+						{
+							if (preferFlowControl)
+								spirv[i + 2] = dontFlatten;
+							else
+							{
+								const SOpenSelection selection = { i + 2, op[1], true };
+								open.push_back(selection);
+							}
+						}
+						break;
+					case 248: // OpLabel
+					case 56: // OpFunctionEnd
+						while (!open.empty() && ((op[0] & 0xffff) == 56 || open.back().Merge == op[1]))
+						{
+							if (open.back().Movable)
+								spirv[open.back().Control] = flatten;
+							open.pop_back();
+						}
+						break;
+					default:
+						fixed = (op[0] & 0xffff) >= 227 && (op[0] & 0xffff) <= 242; // atomics
+						break;
+					}
+					for (size_t s = 0; fixed && s < open.size(); ++s)
+						open[s].Movable = false;
+				}
+			}
+#endif
+
 			bool compileHlslWithDxc(const c8* source, u32 length, const c8* entryPoint,
 				E_SHADER_TYPE stage, std::vector<u32>& outSpirv, core::stringc& outError,
 				io::IFileSystem* includeFileSystem, const c8* includeDirectory, bool reflectSemantics,
@@ -501,7 +362,8 @@ namespace irr
 					return false;
 				}
 
-				if (!loadDxcLibrary(outError))
+				const DxcCreateInstanceProc DxcCreateInstanceFn = loadDxcLibrary(outError);
+				if (!DxcCreateInstanceFn)
 					return false;
 
 				IDxcCompiler3* compiler = 0;
@@ -521,7 +383,8 @@ namespace irr
 				CVulkanHlslLegacyRewriter rewriter(stage, entryPoint);
 				if (graphics)
 					rewriter.rewriteMain(text, options ? options->SourceName : 0);
-				CIrrDxcIncludeHandler includeHandler(utils, includeFileSystem, includeDirectory, graphics ? &rewriter : 0);
+				CIrrDxcIncludeHandler includeHandler(utils, includeFileSystem, includeDirectory,
+					graphics ? [&rewriter](std::string& text) { rewriter.rewriteInclude(text); } : std::function<void(std::string&)>());
 
 				const std::wstring entry = widen(entryPoint);
 				const std::wstring maxTextures = L"MAX_TEXTURES=" + std::to_wstring(_IRR_MATERIAL_MAX_TEXTURES_);
@@ -547,10 +410,12 @@ namespace irr
 				}
 				if (options && options->InvertY)
 					arguments.push_back(L"-fvk-invert-y");
+				if (options && options->DirectXLayout)
+					arguments.push_back(L"-fvk-use-dx-layout");
 				if (reflectSemantics)
 					arguments.push_back(L"-fspv-reflect");
 
-				// The FXC flags of CD3D11MaterialRenderer::init(); DXC's SPIR-V back end ignores -Gfa/-Gfp.
+				// The FXC flags of CD3D11MaterialRenderer::init(); for -Gfa/-Gfp see hintSelections().
 #ifdef _DEBUG
 				const size_t optimization = arguments.size();
 				arguments.push_back(rewriter.usesLegacySamplers() ? L"-O1" : L"-Od");
@@ -559,11 +424,14 @@ namespace irr
 				const bool preferFlowControl = graphics ? (options && options->PreferFlowControl) :
 					containsText(source, length, "PREFER_FLOW_CONTROL");
 				arguments.push_back(L"-O3");
-				arguments.push_back(preferFlowControl ? L"-Gfp" : L"-Gfa");
 #endif
 				// IEEE_STRICT, as on D3D11/D3D12: no contraction, so a CPU twin can match the shader bit for bit.
 				if (graphics ? (options && options->IeeeStrict) : containsText(source, length, "IEEE_STRICT"))
 					arguments.push_back(L"-Gis");
+
+				const bool formatless = options && options->FormatlessStorage;
+				if (formatless)
+					arguments.push_back(L"-fspv-use-unknown-image-format");
 
 				bool compiled = runDxc(compiler, text, arguments, utils ? &includeHandler : 0, outSpirv, outError);
 #ifdef _DEBUG
@@ -574,9 +442,21 @@ namespace irr
 					compiled = runDxc(compiler, text, arguments, utils ? &includeHandler : 0, outSpirv, outError);
 				}
 #endif
+				// An atomic on a storage image is the one access that needs a format; DXC's validator says so.
+				// The view of a Buffer<T> is chosen by the declared format, which the flag drops as well.
+				if (formatless && (compiled ? hasFormatlessTexelBuffer(outSpirv) :
+					outError.find("OpImageTexelPointer") >= 0))
+				{
+					arguments.pop_back();
+					compiled = runDxc(compiler, text, arguments, utils ? &includeHandler : 0, outSpirv, outError);
+				}
 				if (utils)
 					utils->Release();
 				compiler->Release();
+#ifndef _DEBUG
+				if (compiled)
+					hintSelections(outSpirv, preferFlowControl);
+#endif
 				return compiled;
 			}
 #endif // _IRR_COMPILE_WITH_VULKAN_DXC_
@@ -726,16 +606,6 @@ namespace irr
 			{
 				glslang::FinalizeProcess();
 				GlslangInitialised = false;
-			}
-#endif
-
-#ifdef _IRR_COMPILE_WITH_VULKAN_DXC_
-			std::lock_guard<std::mutex> lock(DxcLibraryMutex);
-			if (DxcLibrary)
-			{
-				FreeLibrary(DxcLibrary);
-				DxcLibrary = 0;
-				DxcCreateInstanceFn = 0;
 			}
 #endif
 		}

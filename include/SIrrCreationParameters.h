@@ -10,6 +10,7 @@
 #include "dimension2d.h"
 #include "ILogger.h"
 #include "position2d.h"
+#include "path.h"
 
 namespace irr
 {
@@ -114,6 +115,7 @@ namespace irr
 			ColorSpace = other.ColorSpace;
 			PreferShaderModel6 = other.PreferShaderModel6;
 			WindowMode = other.WindowMode;
+			PipelineCacheDirectory = other.PipelineCacheDirectory;
 			return *this;
 		}
 
@@ -341,12 +343,24 @@ namespace irr
 
 		//! D3D12 only: compile user shaders as shader model 6 through DXC when dxcompiler.dll
 		//! (and dxil.dll) sit next to the executable; FXC / SM 5.1 otherwise.
-		/** Off = FXC always, today's behaviour. EVDF_SHADER_MODEL_6 reports whether it took. */
+		/** Off = FXC always, today's behaviour. EVDF_SHADER_MODEL_6 reports whether it took.
+		A material whose stages DXC does not all accept (Direct3D 9 style samplers, for one) is
+		compiled with FXC as a whole, with a warning; so is one without a pixel shader. A source
+		that names float16_t, int16_t or uint16_t gets native 16 bit types where the device has them,
+		which also makes its `half` 16 bits wide. */
 		bool PreferShaderModel6;
 
 		//! Window mode at creation; IrrlichtDevice::setWindowMode() changes it at run time.
 		/** Fullscreen == true is read as EWM_FULLSCREEN. Default: EWM_WINDOWED. */
 		E_WINDOW_MODE WindowMode;
+
+		//! Directory the driver keeps its compiled pipelines in between two runs (D3D12, Vulkan).
+		/** Created if missing; one file per API and adapter, read at creation and written when the
+		device closes. D3D12 also creates the pipelines a shader was used for in the previous run
+		on background threads, as soon as the shader is added; a debug build then leaves the debug
+		information of the shaders out of them. Safe to delete at any time.
+		Default: empty, nothing is read or written. */
+		io::path PipelineCacheDirectory;
 
 		//! Don't use or change this parameter.
 		/** Always set it to IRRLICHT_SDK_VERSION, which is done by default.

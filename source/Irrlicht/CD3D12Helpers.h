@@ -14,11 +14,23 @@
 #include <stdio.h>
 #include <vector>
 #include "os.h"
+#include "CLiveDeviceObjects.h"
 
 namespace irr
 {
 	namespace video
 	{
+
+		class CD3D12Driver;
+		//! For the headers that only see a forward declaration of the driver.
+		const std::shared_ptr<CLiveDeviceObjects>& getLiveObjects(const CD3D12Driver* driver);
+
+		//! When the open scene's command list last touched a resource, as CD3D12Driver scene segments.
+		struct SD3D12SceneUse
+		{
+			UINT64 Used = 0;
+			UINT64 Written = 0;
+		};
 
 		struct CD3DX12_DEFAULT {};
 		struct CD3DX12_CPU_DESCRIPTOR_HANDLE : public D3D12_CPU_DESCRIPTOR_HANDLE
