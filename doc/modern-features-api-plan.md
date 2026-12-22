@@ -1,7 +1,8 @@
 # API plan for the features the engine does not expose
 
 Proposal of 2026-12-22. Phases 0 and 1 are implemented, with two fields nobody honors yet: the depth bounds and the
-shading rate. So is shader model 6 on Vulkan, of phase 4. The rest is not. It says how the public headers would grow to cover
+shading rate. So are the draws of section 4: `SDrawRange`, `SIndirectDraw`, step rates, primitives and stream output,
+and of phase 4 shader model 6 on Vulkan and the tickets of section 6. The rest is not. It says how the public headers would grow to cover
 the gaps listed in `unexposed-features.md`. The conventions of `d3d11-feature-api.md` stay in force; the
 signatures below are drafts to be settled when each phase starts.
 
@@ -152,7 +153,7 @@ struct SDrawRange
 	u32 ElementCount = 0;		// indices, or vertices without an index buffer; 0: all
 	u32 FirstElement = 0;
 	s32 BaseVertex = 0;
-	u32 InstanceCount = 0;		// 0: as drawMeshBuffer() decides
+	u32 InstanceCount = 0;		// 0: what the per-instance buffers hold from FirstInstance on
 	u32 FirstInstance = 0;
 };
 virtual bool drawMeshBufferRange(const scene::IMeshBuffer* mb, const SDrawRange& range) { return false; }
@@ -166,7 +167,7 @@ struct SIndirectDraw
 	scene::IComputeBuffer* Count = 0;	// 0: exactly MaxDrawCount draws
 	u32 CountOffset = 0;
 	scene::IComputeBuffer* InstanceBuffer = 0;	// as drawMeshBufferInstancedIndirect()
-	u32 InstanceStride = 0;
+	u32 InstanceStride = 0;		// the size the vertex descriptor gives
 };
 virtual bool drawMeshBufferIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw) { return false; }
 
@@ -193,14 +194,24 @@ void setElementFormat(video::ECOLOR_FORMAT format);
 - **Draw identity.** The APIs disagree on whether an instance ID includes `FirstInstance`. The portable
   way is a per-instance vertex stream holding 0, 1, 2 and so on: `FirstInstance` then selects the draw's
   number. It works on the three drivers, and also inside a multi-draw.
+  In HLSL the drivers do agree: D3D leaves `StartVertexLocation`, `BaseVertexLocation` and
+  `StartInstanceLocation` out of `SV_VertexID` and `SV_InstanceID`. Vulkan's `VertexIndex` and `InstanceIndex`
+  include them, so DXC is told to subtract them, which needs `shaderDrawParameters`. `EVDF_DRAW_RANGE` is
+  false without it. GLSL shaders see Vulkan's values.
+- **Checks.** A range past the end of the indices, the vertices or the per-instance records is refused, and so
+  is an argument buffer that is too short. What the indices and the arguments say is not checked.
 - **Multi-draw on D3D11** is a loop over `MaxDrawCount`. A count buffer can't be honored, so unused
-  draws need an instance count of 0.
+  draws need an instance count of 0. A draw with a count buffer is refused there.
 - **Primitives.** `E_PRIMITIVE_TYPE` gains the four adjacency types and `EPT_PATCHES_1` to `EPT_PATCHES_32`.
   `EPT_CONTROL_POINT` stays a patch of 3.
 - **Vertex formats.** `E_VERTEX_ATTRIBUTE_TYPE` gains half float, packed 10:10:10:2, normalized 16 bit
-  and integer 8 bit. `IVertexDescriptor` gains a getter for the instance step rate it already stores.
-- **Stream output.** `setStreamOutputBuffers(buffers, count)`, and `getStreamOutputResult()` with the
-  written and needed counts.
+  and integer 8 bit.
+- **Step rate.** `IVertexDescriptor::getInstancesPerRecord()` returns the rate of a per-instance buffer, 1 by default.
+- **Stream output.** `setStreamOutputBuffers(core::array<IVertexBuffer*>)`, empty to end, and
+  `getStreamOutputResult(result, stream, wait)` with the written and needed counts of the last capture that
+  has finished. The output descriptor of the material says which attributes go into which buffer, and
+  `IVertexDescriptor::setOutputStream(buffer, stream)` which stream fills a buffer. With more than one stream the
+  geometry shader puts out points only, a rule of all three APIs. Deferred contexts capture but don't count.
 
 ## 5. Textures
 
@@ -344,9 +355,10 @@ Appended before `EVDF_COUNT`:
 | Phase | Flags |
 |---|---|
 | 1 | `EVDF_STENCIL_STATE`, `EVDF_DEPTH_CLAMP`, `EVDF_SCISSOR` |
-| 2 | `EVDF_GRAPHICS_BUFFERS`, `EVDF_TYPED_BUFFERS`, `EVDF_DRAW_RANGE`, `EVDF_TEXTURE_REGIONS` |
+| 2 | `EVDF_GRAPHICS_BUFFERS`, `EVDF_TYPED_BUFFERS`, `EVDF_DRAW_RANGE`, `EVDF_INSTANCE_STEP_RATE`, `EVDF_TEXTURE_REGIONS` |
 | 3 | `EVDF_RENDER_PASS`, `EVDF_READ_ONLY_DEPTH`, `EVDF_TEXTURE_VIEWS`, `EVDF_MULTISAMPLE_TEXTURES`, `EVDF_LAYERED_RENDERING`, `EVDF_LAYER_FROM_VERTEX_SHADER` |
 | 4 | `EVDF_MULTI_DRAW_INDIRECT`, `EVDF_INDIRECT_COUNT`, `EVDF_FENCES`, `EVDF_ASYNC_COMPUTE`, `EVDF_BINDLESS` |
+| any | `EVDF_TESSELLATION`, `EVDF_STREAM_OUTPUT_BUFFERS` |
 | 5 | `EVDF_MESH_SHADER`, `EVDF_RAY_QUERY`, `EVDF_VARIABLE_RATE_SHADING`, `EVDF_MULTIVIEW`, `EVDF_DEPTH_BOUNDS`, `EVDF_SAMPLE_POSITIONS` |
 
 ## 9. Phases
@@ -355,12 +367,12 @@ Appended before `EVDF_COUNT`:
 |---|---|---|
 | 0 (done) | Correct capability flags, and the test that checks them | nothing |
 | 1 (done) | All new material and layer fields in one header change; stencil, blend, bias, clamp, scissor, W address | 0 |
-| 2 | Integer and packed formats, buffers in graphics shaders, draw ranges, texture updates and readback | 1 |
+| 2 | Integer and packed formats, buffers in graphics shaders, draw ranges (done), texture updates and readback | 1 |
 | 3 | Render passes, texture views, multisampled textures, layered rendering on Vulkan, read-only depth | 1 |
-| 4 | Vulkan shader model 6, tickets and async compute, multi-draw indirect, bindless | 2 |
+| 4 | Vulkan shader model 6, tickets and async compute, multi-draw indirect (done), bindless | 2 |
 | 5 | Multiview, variable rate shading, mesh shaders, ray queries | 3 and 4 |
 
-Vertex formats, adjacency, larger patches, stream output, frame latency, HDR metadata, the memory budget
+Adjacency, larger patches and stream output are done. Vertex formats, frame latency, HDR metadata, the memory budget
 and transient targets depend on little else and can fill gaps from phase 2 on.
 
 Each phase ends with:

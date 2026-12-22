@@ -170,7 +170,10 @@ namespace irr
 			extern PFN_vkCmdBindIndexBuffer CmdBindIndexBuffer;
 			extern PFN_vkCmdDraw CmdDraw;
 			extern PFN_vkCmdDrawIndexed CmdDrawIndexed;
+			extern PFN_vkCmdDrawIndirect CmdDrawIndirect;
 			extern PFN_vkCmdDrawIndexedIndirect CmdDrawIndexedIndirect;
+			extern PFN_vkCmdDrawIndirectCountKHR CmdDrawIndirectCountKHR;	// null without VK_KHR_draw_indirect_count
+			extern PFN_vkCmdDrawIndexedIndirectCountKHR CmdDrawIndexedIndirectCountKHR;
 			extern PFN_vkCmdDispatch CmdDispatch;
 			extern PFN_vkCmdDispatchIndirect CmdDispatchIndirect;
 			extern PFN_vkCmdSetViewport CmdSetViewport;
@@ -220,6 +223,8 @@ namespace irr
 			extern PFN_vkCmdBeginTransformFeedbackEXT CmdBeginTransformFeedbackEXT;
 			extern PFN_vkCmdEndTransformFeedbackEXT CmdEndTransformFeedbackEXT;
 			extern PFN_vkCmdDrawIndirectByteCountEXT CmdDrawIndirectByteCountEXT;
+			extern PFN_vkCmdBeginQueryIndexedEXT CmdBeginQueryIndexedEXT;
+			extern PFN_vkCmdEndQueryIndexedEXT CmdEndQueryIndexedEXT;
 		}
 
 		//! Opens the Vulkan loader and resolves the global entry points. Returns false (logged) if
@@ -290,6 +295,13 @@ namespace irr
 			//! VK_EXT_transform_feedback with its transformFeedback feature enabled: what
 			//! setStreamOutputBuffer() and the stream-output geometry materials run on.
 			bool HasTransformFeedback = false;
+			//! Transform feedback with 4 buffers, 4 streams and queries that count: setStreamOutputBuffers()
+			bool HasStreamOutputBuffers = false;
+			bool HasDrawParameters = false;		//!< shaderDrawParameters: SV_VertexID and SV_InstanceID without the first values
+			bool HasInstanceDivisor = false;	//!< vertexAttributeInstanceRateDivisor: instance step rates above 1
+			bool HasTessellation = false;		//!< tessellationShader feature
+			bool HasIndirectFirstInstance = false;	//!< drawIndirectFirstInstance feature
+			bool HasMultiDrawIndirect = false;	//!< multiDrawIndirect feature; without it the driver loops
 
 			// The D3D11.x additions (doc/d3d11-feature-api.md), each a device feature or extension
 			// enabled by createLogicalDevice(); the pipeline cache and queryFeature() read them.

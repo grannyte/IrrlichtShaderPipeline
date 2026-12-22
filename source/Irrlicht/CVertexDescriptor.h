@@ -83,8 +83,16 @@ namespace video
 
 		virtual void removeAllAttribute();
 
+		virtual u32 getInstancesPerRecord(u32 bufferID) const;
+
+		virtual void setOutputStream(u32 bufferID, u32 stream);
+
+		virtual u32 getOutputStream(u32 bufferID) const;
+
 	protected:
 		u32 ID;
+
+		u8 OutputStreams[4] = {};
 
 		core::stringc Name;
 

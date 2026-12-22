@@ -1883,6 +1883,8 @@ namespace irr
 				case scene::EPT_LINES:
 				case scene::EPT_LINE_LOOP:
 				case scene::EPT_LINE_STRIP:
+				case scene::EPT_LINES_ADJACENCY:
+				case scene::EPT_LINE_STRIP_ADJACENCY:
 					key.TopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
 					break;
 				case scene::EPT_CONTROL_POINT:
@@ -2205,7 +2207,7 @@ namespace irr
 					continue;
 
 				D3D12_SO_DECLARATION_ENTRY entry = {};
-				entry.Stream = 0;
+				entry.Stream = descriptor->getOutputStream(attr->getBufferID());
 				entry.SemanticName = getStreamOutputSemanticName(attr->getSemantic());
 
 				E_VERTEX_ATTRIBUTE_SEMANTIC semantic = attr->getSemantic();
@@ -2285,7 +2287,7 @@ namespace irr
 				else
 				{
 					desc.InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA;
-					desc.InstanceDataStepRate = 1;
+					desc.InstanceDataStepRate = descriptor->getInstancesPerRecord(attr->getBufferID());
 				}
 
 				outElements.push_back(desc);
@@ -2547,14 +2549,14 @@ namespace irr
 		bool CD3D12Driver::createStreamOutputResources()
 		{
 			// StreamOutputCounterUpload: upload heap, mapped once for its entire lifetime
-			// (same scheme as ConstantRing/VertexRing) -- permanently holds a UINT64 = 0,
+			// (same scheme as ConstantRing/VertexRing) -- permanently holds a UINT64 = 0 per target,
 			// the source for the reset-to-zero copied in resetStreamOutputCounter().
 			D3D12_HEAP_PROPERTIES uploadHeapProps = {};
 			uploadHeapProps.Type = D3D12_HEAP_TYPE_UPLOAD;
 
 			D3D12_RESOURCE_DESC counterDesc = {};
 			counterDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-			counterDesc.Width = sizeof(UINT64);
+			counterDesc.Width = D3D12_SO_BUFFER_SLOT_COUNT * sizeof(UINT64);
 			counterDesc.Height = 1;
 			counterDesc.DepthOrArraySize = 1;
 			counterDesc.MipLevels = 1;
@@ -2578,8 +2580,7 @@ namespace irr
 				os::Printer::log("CD3D12Driver: Map (StreamOutputCounterUpload) a echoue", ELL_ERROR);
 				return false;
 			}
-			const UINT64 zero = 0;
-			memcpy(mapped, &zero, sizeof(zero));
+			memset(mapped, 0, static_cast<size_t>(counterDesc.Width));
 			StreamOutputCounterUpload->Unmap(0, nullptr); // coherent by construction, its content never varies afterward
 
 			// StreamOutputCounter: default heap (VRAM), the only heap type that supports
@@ -2615,7 +2616,8 @@ namespace irr
 				StreamOutputCounterState = D3D12_RESOURCE_STATE_COPY_DEST;
 			}
 
-			CommandList->CopyBufferRegion(StreamOutputCounter.Get(), 0, StreamOutputCounterUpload.Get(), 0, sizeof(UINT64));
+			CommandList->CopyBufferRegion(StreamOutputCounter.Get(), 0, StreamOutputCounterUpload.Get(), 0,
+				D3D12_SO_BUFFER_SLOT_COUNT * sizeof(UINT64));
 
 			CD3DX12_RESOURCE_BARRIER toStreamOut = CD3DX12_RESOURCE_BARRIER::Transition(
 				StreamOutputCounter.Get(), StreamOutputCounterState, D3D12_RESOURCE_STATE_STREAM_OUT);
@@ -2625,78 +2627,185 @@ namespace irr
 
 		bool CD3D12Driver::setStreamOutputBuffer(scene::IVertexBuffer* buffer)
 		{
-			// Detach/re-transition the previous SO target first (if any), whether we're
-			// replacing buffer with another one or purely detaching (buffer == nullptr) -- in
-			// both cases it must become readable again as a normal vertex buffer so a later
-			// draw can read back what the GS wrote to it (the whole point of stream-output).
-			// CommandList is closed until the first beginScene() (see initDriver()): a caller may
-			// legally call setStreamOutputBuffer() before beginScene() (see
-			// VSGS_StreamOutput_ReadbackValidation) -- recording onto a closed command list here
-			// would crash, so only touch CommandList while a scene is actually open. beginScene()
-			// already re-establishes SOSetTargets/the STREAM_OUT transition for
-			// CurrentStreamOutputBuffer after its Reset() (see its own comment on that), so
-			// skipping these calls here just defers them to that resync.
-			if (CurrentStreamOutputBuffer)
-			{
-				if (SceneOpen)
-					CurrentStreamOutputBuffer->transitionTo(CommandList.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
-				CurrentStreamOutputBuffer = nullptr;
-			}
+			return bindStreamOutput(&buffer, buffer ? 1 : 0);
+		}
 
-			if (!buffer)
-			{
-				if (SceneOpen)
-					CommandList->SOSetTargets(0, 0, nullptr);
+		bool CD3D12Driver::bindStreamOutput(scene::IVertexBuffer* const* buffers, u32 count)
+		{
+			endStreamPiece();
+			CountingStreamOutput = false;
+
+			// The previous targets become readable again as vertex buffers. CommandList is closed outside a
+			// scene (see initDriver()), and a caller may call this before beginScene(), which records the
+			// targets then.
+			for (u32 i = 0; SceneOpen && i < StreamOutputCount; ++i)
+				StreamOutputBuffers[i]->transitionTo(CommandList.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+			if (SceneOpen && StreamOutputCount && !count)
+				CommandList->SOSetTargets(0, D3D12_SO_BUFFER_SLOT_COUNT, nullptr);
+			StreamOutputCount = 0;
+			if (!count)
 				return true;
+
+			// Only the buffer type decides (scene::EBT_STREAM), not the mapping hint: it is what puts the buffer
+			// on the default heap, which STREAM_OUT needs. EHM_DYNAMIC suits one the CPU reads back.
+			CD3D12HardwareBuffer* natives[D3D12_SO_BUFFER_SLOT_COUNT];
+			for (u32 i = 0; i < count; ++i)
+			{
+				auto hwBuff = buffers[i]->getHardwareBuffer();
+				if (!hwBuff)
+				{
+					createHardwareBuffer(buffers[i]);
+					hwBuff = buffers[i]->getHardwareBuffer();
+				}
+				if (!hwBuff || hwBuff->getDriverType() != EDT_DIRECT3D12)
+				{
+					os::Printer::log("CD3D12Driver::setStreamOutputBuffer: buffer nul ou pas cree par ce driver", ELL_ERROR);
+					return false;
+				}
+				if (hwBuff->getType() != EHBT_STREAM_OUTPUT)
+				{
+					os::Printer::log("CD3D12Driver::setStreamOutputBuffer: le buffer cible doit avoir ete "
+						"declare avec setBufferType(scene::EBT_STREAM) avant sa premiere creation de "
+						"ressource GPU (voir IVertexBuffer::setBufferType() / CD3D12HardwareBuffer)", ELL_ERROR);
+					return false;
+				}
+				natives[i] = static_cast<CD3D12HardwareBuffer*>(hwBuff.get());
 			}
 
-			// Parity with CD3D11Driver::setStreamOutputBuffer() -- the mapping hint
-			// (EHM_STATIC/EHM_DYNAMIC/...) no longer determines stream-output eligibility, only
-			// the buffer type matters (scene::EBT_STREAM -> EHBT_STREAM_OUTPUT, see
-			// CD3D12HardwareBuffer(scene::IVertexBuffer*, ...) and ConvertBufferType() on the D3D11 side).
-			// It's the type that routes this buffer to the default-heap/GPU-writable path required
-			// to transition to D3D12_RESOURCE_STATE_STREAM_OUT -- EHM_DYNAMIC remains the
-			// natural hint for a buffer the GPU writes and the CPU later reads back
-			// (downloadFromGPU()), EHM_STATIC is no longer forced here.
-			auto hwBuff = buffer->getHardwareBuffer();
-			if (!hwBuff)
-			{
-				createHardwareBuffer(buffer);
-				hwBuff = buffer->getHardwareBuffer();
-			}
-			if (!hwBuff || hwBuff->getDriverType() != EDT_DIRECT3D12)
-			{
-				os::Printer::log("CD3D12Driver::setStreamOutputBuffer: buffer nul ou pas cree par ce driver", ELL_ERROR);
-				return false;
-			}
-			if (hwBuff->getType() != EHBT_STREAM_OUTPUT)
-			{
-				os::Printer::log("CD3D12Driver::setStreamOutputBuffer: le buffer cible doit avoir ete "
-					"declare avec setBufferType(scene::EBT_STREAM) avant sa premiere creation de "
-					"ressource GPU (voir IVertexBuffer::setBufferType() / CD3D12HardwareBuffer)", ELL_ERROR);
-				return false;
-			}
-
-			// The immediate driver has its counter from initDriver(), a deferred context from here.
+			// The immediate driver has its counters from initDriver(), a deferred context from here.
 			if (!StreamOutputCounter && !createStreamOutputResources())
 				return false;
 
-			CD3D12HardwareBuffer* nativeBuffer = static_cast<CD3D12HardwareBuffer*>(hwBuff.get());
+			std::copy(natives, natives + count, StreamOutputBuffers);
+			StreamOutputCount = count;
 			if (SceneOpen)
-			{
-				nativeBuffer->transitionTo(CommandList.Get(), D3D12_RESOURCE_STATE_STREAM_OUT);
-
-				resetStreamOutputCounter();
-
-				D3D12_STREAM_OUTPUT_BUFFER_VIEW soView = {};
-				soView.BufferLocation = nativeBuffer->getResource()->GetGPUVirtualAddress();
-				soView.SizeInBytes = nativeBuffer->getResource()->GetDesc().Width;
-				soView.BufferFilledSizeLocation = StreamOutputCounter->GetGPUVirtualAddress();
-
-				CommandList->SOSetTargets(0, 1, &soView);
-			}
-			CurrentStreamOutputBuffer = nativeBuffer;
+				recordStreamOutput(true);
 			return true;
+		}
+
+		void CD3D12Driver::recordStreamOutput(bool restart)
+		{
+			D3D12_STREAM_OUTPUT_BUFFER_VIEW views[D3D12_SO_BUFFER_SLOT_COUNT] = {};
+			for (u32 i = 0; i < StreamOutputCount; ++i)
+			{
+				StreamOutputBuffers[i]->transitionTo(CommandList.Get(), D3D12_RESOURCE_STATE_STREAM_OUT);
+				views[i].BufferLocation = StreamOutputBuffers[i]->getResource()->GetGPUVirtualAddress();
+				views[i].SizeInBytes = StreamOutputBuffers[i]->getResource()->GetDesc().Width;
+				views[i].BufferFilledSizeLocation = StreamOutputCounter->GetGPUVirtualAddress() + i * sizeof(UINT64);
+			}
+			if (restart)
+				resetStreamOutputCounter();
+			else
+			{
+				const CD3DX12_RESOURCE_BARRIER toStreamOut = CD3DX12_RESOURCE_BARRIER::Transition(
+					StreamOutputCounter.Get(), StreamOutputCounterState, D3D12_RESOURCE_STATE_STREAM_OUT);
+				CommandList->ResourceBarrier(1, &toStreamOut);
+				StreamOutputCounterState = D3D12_RESOURCE_STATE_STREAM_OUT;
+			}
+			CommandList->SOSetTargets(0, D3D12_SO_BUFFER_SLOT_COUNT, views);
+		}
+
+		bool CD3D12Driver::setStreamOutputBuffers(const core::array<scene::IVertexBuffer*>& buffers)
+		{
+			if (!resolveStreamOutput(buffers) || !bindStreamOutput(buffers.const_pointer(), buffers.size()))
+			{
+				bindStreamOutput(nullptr, 0);
+				return false;
+			}
+			if (buffers.empty() || ResourceOwner != this || !createStreamCountResources())
+				return true;
+
+			readStreamCaptures(false);
+			StreamCaptures.emplace_back();
+			CountingStreamOutput = true;
+			beginStreamPiece();
+			return true;
+		}
+
+		void CD3D12Driver::beginStreamPiece()
+		{
+			if (!SceneOpen || !CountingStreamOutput || StreamPieceOpen)
+				return;
+			// Nobody reads the results: the oldest capture is given up.
+			while (FreeStreamPieces.empty() && StreamCaptures.size() > 1)
+			{
+				FreeStreamPieces = StreamCaptures.front().Pieces;
+				StreamCaptures.pop_front();
+			}
+			if (FreeStreamPieces.empty())
+				return;
+			SStreamCapture& capture = StreamCaptures.back();
+			capture.Pieces.push_back(FreeStreamPieces.back());
+			FreeStreamPieces.pop_back();
+			for (UINT i = 0; i < D3D12_SO_STREAM_COUNT; ++i)
+				CommandList->BeginQuery(StreamCountHeap.Get(), D3D12_QUERY_TYPE(D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 + i),
+					capture.Pieces.back() * D3D12_SO_STREAM_COUNT + i);
+			StreamPieceOpen = true;
+		}
+
+		void CD3D12Driver::endStreamPiece()
+		{
+			if (!StreamPieceOpen)
+				return;
+			StreamPieceOpen = false;
+			SStreamCapture& capture = StreamCaptures.back();
+			for (UINT i = 0; i < D3D12_SO_STREAM_COUNT; ++i)
+			{
+				const D3D12_QUERY_TYPE type = D3D12_QUERY_TYPE(D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 + i);
+				const UINT index = capture.Pieces.back() * D3D12_SO_STREAM_COUNT + i;
+				CommandList->EndQuery(StreamCountHeap.Get(), type, index);
+				CommandList->ResolveQueryData(StreamCountHeap.Get(), type, index, 1, StreamCountReadback.Get(),
+					index * sizeof(D3D12_QUERY_DATA_SO_STATISTICS));
+			}
+			capture.FenceValue = FenceValue + 1; // of the submission this list goes with
+		}
+
+		void CD3D12Driver::readStreamCaptures(bool wait)
+		{
+			while (StreamCaptures.size() > (CountingStreamOutput ? 1u : 0u))
+			{
+				const SStreamCapture& capture = StreamCaptures.front();
+				if (Fence->GetCompletedValue() < capture.FenceValue)
+				{
+					if (!wait)
+						return;
+					if (capture.FenceValue > FenceValue)
+					{
+						if (!canSplitScene())
+							return;
+						flushCommandList(false);
+					}
+					Fence->SetEventOnCompletion(capture.FenceValue, FenceEvent);
+					::WaitForSingleObject(FenceEvent, INFINITE);
+				}
+				for (u32 stream = 0; stream < 4; ++stream)
+				{
+					StreamCounts[stream] = SStreamOutputResult();
+					for (UINT piece : capture.Pieces)
+					{
+						const D3D12_QUERY_DATA_SO_STATISTICS& counted = StreamCountResults[piece * D3D12_SO_STREAM_COUNT + stream];
+						StreamCounts[stream].PrimitivesWritten += counted.NumPrimitivesWritten;
+						StreamCounts[stream].PrimitivesNeeded += counted.PrimitivesStorageNeeded;
+					}
+				}
+				HasStreamCounts = true;
+				FreeStreamPieces.insert(FreeStreamPieces.end(), capture.Pieces.begin(), capture.Pieces.end());
+				StreamCaptures.pop_front();
+			}
+		}
+
+		bool CD3D12Driver::getStreamOutputResult(SStreamOutputResult& out, u32 stream, bool wait)
+		{
+			const c8* const call = "getStreamOutputResult";
+			if (stream >= 4)
+				return refuse(call, "no such stream");
+			if (ResourceOwner != this)
+				return refuse(call, "a deferred context has no results");
+
+			readStreamCaptures(wait);
+			if (HasStreamCounts)
+				out = StreamCounts[stream];
+			return HasStreamCounts;
 		}
 
 		// All the functions below follow the same pattern: create a bigger resource, put it in
@@ -4080,47 +4189,37 @@ namespace irr
 				// the same (exact parity -- the geometry isn't identical to a real fan, but
 				// it's the behavior the rest of the engine has come to expect from the D3D11 driver).
 				case scene::EPT_TRIANGLE_FAN:   return D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
-				case scene::EPT_CONTROL_POINT:  return D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST;
-				default:                        return D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+				case scene::EPT_LINES_ADJACENCY:          return D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ;
+				case scene::EPT_LINE_STRIP_ADJACENCY:     return D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ;
+				case scene::EPT_TRIANGLES_ADJACENCY:      return D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ;
+				case scene::EPT_TRIANGLE_STRIP_ADJACENCY: return D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ;
+				default:
+					if (const u32 points = scene::getPatchControlPoints(primitiveType))
+						return D3D_PRIMITIVE_TOPOLOGY(D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST + points - 1);
+					return D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
 				}
 			}
 		}
 
-		void CD3D12Driver::drawMeshBuffer(const scene::IMeshBuffer* mb)
+		bool CD3D12Driver::bindMeshBuffer(const scene::IMeshBuffer* mb, const D3D12_VERTEX_BUFFER_VIEW* instances)
 		{
-			if (!mb || mb->getVertexBufferCount() == 0)
-				return;
-
-			CNullDriver::drawMeshBuffer(mb); // counts the primitives
-
 			const u32 vbCount = mb->getVertexBufferCount();
 			if (vbCount > D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT)
-			{
-				os::Printer::log("CD3D12Driver::drawMeshBuffer: trop de vertex buffers pour l'IA D3D12"
-					" (limite 32)", ELL_WARNING);
-				return;
-			}
+				return refuse("draw", "more vertex buffers than the input assembler has slots");
 
-			// Multi-stream (IASetVertexBuffers across every slot, not just slot 0) and
-			// instancing -- same logic as CD3D11Driver::drawMeshBuffer()/renderArray(): each
-			// vertex buffer is classified via mb->getVertexDescriptor()->getInstanceDataStepRate(bufferID)
-			// (see buildInputLayoutDescription() further below -- the corresponding PER_VERTEX_
-			// DATA/PER_INSTANCE_DATA layout already existed, only this call site wasn't using it)
-			// ; the EIDSR_PER_VERTEX buffer(s) give drawVertexCount (non-indexed path), the
-			// EIDSR_PER_INSTANCE buffer(s) give instanceVertexCount. instanceVertexCount==0 => a
-			// non-instanced draw, rendered identically to before via InstanceCount=1 (D3D12 has only
-			// one family of Draw*Instanced calls, unlike D3D11 which distinguishes Draw/
-			// DrawInstanced).
+			// Every upload comes before bindDrawState(): one may submit the list, which forgets what is bound.
 			IVertexDescriptor* descriptor = mb->getVertexDescriptor();
-			D3D12_VERTEX_BUFFER_VIEW vbViews[D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
-			u32 drawVertexCount = 0;
-			u32 instanceVertexCount = 0;
-
+			D3D12_VERTEX_BUFFER_VIEW vbViews[D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT] = {};
 			for (u32 i = 0; i < vbCount; ++i)
 			{
+				if (instances && descriptor->getInstanceDataStepRate(i) == EIDSR_PER_INSTANCE)
+				{
+					vbViews[i] = *instances;
+					continue;
+				}
 				scene::IVertexBuffer* streamVb = mb->getVertexBuffer(i);
 				if (!streamVb || streamVb->getVertexCount() == 0)
-					return;
+					continue; // an indirect draw whose shader makes the vertices
 
 				auto streamHardware = streamVb->getHardwareBuffer();
 				if (!streamHardware || streamHardware->getDriverType() != EDT_DIRECT3D12)
@@ -4129,70 +4228,14 @@ namespace irr
 					streamHardware->update(streamVb->getHardwareMappingHint(),
 						streamVb->getVertexCount() * streamVb->getVertexSize(), streamVb->getVertices());
 				if (!streamHardware)
-					return;
-
+					return false;
 				vbViews[i] = static_cast<CD3D12HardwareBuffer*>(streamHardware.get())->getVertexBufferView(this);
-
-				if (descriptor && descriptor->getInstanceDataStepRate(i) == EIDSR_PER_INSTANCE)
-					instanceVertexCount = streamVb->getVertexCount();
-				else
-					drawVertexCount = streamVb->getVertexCount();
 			}
 
-			// The mesh buffer's native topology determines both what's submitted to
-			// IASetPrimitiveTopology further below AND (via bindDrawState()/buildPSOKeyFromMaterial())
-			// the PSO's D3D12_PRIMITIVE_TOPOLOGY_TYPE -- the two must match (see the
-			// comment on buildPSOKeyFromMaterial()). A GS expecting a point/line input
-			// primitive (stream-output, see setStreamOutputBuffer()) doesn't execute otherwise.
-			D3D_PRIMITIVE_TOPOLOGY meshTopology = mapMeshPrimitiveTypeToTopology(mb->getPrimitiveType());
-			if (meshTopology == D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)
+			D3D12_INDEX_BUFFER_VIEW ibView = {};
+			if (isIndexed(mb))
 			{
-				os::Printer::log("CD3D12Driver::drawMeshBuffer: unsupported E_PRIMITIVE_TYPE", ELL_WARNING);
-				return;
-			}
-
-			// bindDrawState(): PSO/root signature/CBV b0-b1 (World/View+Proj, transposed before
-			// upload -- see CD3D12DefaultShaders.h: core::matrix4 is row-major/row-vector,
-			// v' = v*M, whereas an HLSL float4x4 not annotated "row_major" is packed
-			// column-major; transposing before upload makes mul(vector, M) on the shader side
-			// reproduce v*M, same convention as CD3D11FixedPipelineRenderer) and the t0 SRV table.
-			// Shared with all the immediate-drawing functions (see drawImmediate()).
-			// descriptor determines the PSO's real input layout, including the
-			// PER_INSTANCE_DATA slots -- see resolveInputLayout()/buildInputLayoutDescription().
-			// mb->getPrimitiveType() determines key.TopologyType -- see
-			// buildPSOKeyFromMaterial().
-			if (!bindDrawState(Material, Matrices[ETS_WORLD], Matrices[ETS_VIEW], Matrices[ETS_PROJECTION],
-				descriptor, mb->getPrimitiveType()))
-				return;
-
-			// Milestone C: a material with HS/DS (see buildPSOKeyFromMaterial()/
-			// TopologyType==PATCH) must draw as a patch-list, not triangle-list -- the PSO bound by
-			// bindDrawState() was built for that and would reject any other input
-			// topology. 3 control points: only EPT_TRIANGLES is reinterpreted this way (one
-			// 3-point patch per existing triangle, without touching the vertex/index buffers) --
-			// an HS combined with another native topology (POINTS/LINES/...) is not handled.
-			const CD3D12MaterialRenderer* activeRenderer = (ActiveMaterialRendererIndex >= 0) ?
-				getNativeRenderer(ActiveMaterialRendererIndex) : nullptr;
-			// HS *and* DS, same condition as when building key.TopologyType (buildPSOKeyFromMaterial()):
-			// the two must stay in agreement, otherwise the PSO and the submitted topology contradict each other.
-			D3D_PRIMITIVE_TOPOLOGY topology = (activeRenderer && activeRenderer->HS && activeRenderer->DS) ?
-				D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST : meshTopology;
-			// SMaterial::PointCloud (see buildPSOKeyFromMaterial(), which already switches the PSO to
-			// D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT in this case): the topology actually submitted to
-			// the IA must match the same PSO type, otherwise D3D12 executes nothing.
-			if (Material.PointCloud && !(activeRenderer && activeRenderer->HS))
-				topology = D3D_PRIMITIVE_TOPOLOGY_POINTLIST;
-			CommandList->IASetPrimitiveTopology(topology);
-
-			CommandList->IASetVertexBuffers(0, vbCount, vbViews);
-
-			// instanceVertexCount==0 (no EIDSR_PER_INSTANCE buffer in the descriptor)
-			// => InstanceCount=1, non-instanced draw identical to the previous behavior.
-			const UINT drawInstanceCount = instanceVertexCount ? instanceVertexCount : 1;
-
-			scene::IIndexBuffer* ib = mb->getIndexBuffer();
-			if (ib && ib->getIndexCount() > 0)
-			{
+				scene::IIndexBuffer* ib = mb->getIndexBuffer();
 				auto ibHardware = ib->getHardwareBuffer();
 				if (!ibHardware || ibHardware->getDriverType() != EDT_DIRECT3D12)
 					ibHardware = createHardwareBuffer(ib);
@@ -4202,18 +4245,82 @@ namespace irr
 					ibHardware->update(ib->getHardwareMappingHint(), ib->getIndexCount() * indexSize, ib->getIndices());
 				}
 				if (!ibHardware)
-					return;
+					return false;
+				ibView = static_cast<CD3D12HardwareBuffer*>(ibHardware.get())->getIndexBufferView(this);
+			}
 
-				D3D12_INDEX_BUFFER_VIEW ibView = static_cast<CD3D12HardwareBuffer*>(ibHardware.get())->getIndexBufferView(this);
+			// A material with HS *and* DS draws patches, of 3 control points unless the type says otherwise:
+			// EPT_TRIANGLES become one patch each. The PSO has the same condition, see buildPSOKeyFromMaterial().
+			const scene::E_PRIMITIVE_TYPE type = mb->getPrimitiveType();
+			const CD3D12MaterialRenderer* renderer = getNativeRenderer(Material.MaterialType);
+			const bool tessellated = renderer && renderer->HS && renderer->DS;
+			if (type >= scene::EPT_PATCHES_1 && !tessellated)
+				return refuse("draw", "patches need a hull and a domain shader");
+			D3D_PRIMITIVE_TOPOLOGY topology = mapMeshPrimitiveTypeToTopology(type);
+			if (tessellated && !scene::getPatchControlPoints(type))
+				topology = D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST;
+			// SMaterial::PointCloud: buildPSOKeyFromMaterial() has switched the PSO to points too.
+			else if (Material.PointCloud && !tessellated)
+				topology = D3D_PRIMITIVE_TOPOLOGY_POINTLIST;
+			if (topology == D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)
+				return refuse("draw", "unsupported E_PRIMITIVE_TYPE");
+
+			if (!bindDrawState(Material, Matrices[ETS_WORLD], Matrices[ETS_VIEW], Matrices[ETS_PROJECTION], descriptor, type))
+				return false;
+
+			CommandList->IASetPrimitiveTopology(topology);
+			if (vbCount)
+				CommandList->IASetVertexBuffers(0, vbCount, vbViews);
+			if (isIndexed(mb))
 				CommandList->IASetIndexBuffer(&ibView);
-				const SPredicatedDraw predicated(*this);
-				CommandList->DrawIndexedInstanced(ib->getIndexCount(), drawInstanceCount, 0, 0, 0);
-			}
-			else
+			return true;
+		}
+
+		void CD3D12Driver::drawMeshBuffer(const scene::IMeshBuffer* mb)
+		{
+			if (!mb || mb->getVertexBufferCount() == 0)
+				return;
+
+			CNullDriver::drawMeshBuffer(mb); // counts the primitives
+
+			// As CD3D11Driver::drawMeshBuffer(): the per-vertex buffers give the vertex count, the per-instance
+			// ones the instance count. Without any the draw has one instance.
+			IVertexDescriptor* descriptor = mb->getVertexDescriptor();
+			u32 vertexCount = 0;
+			u32 instanceCount = 1;
+			for (u32 i = 0; i < mb->getVertexBufferCount(); ++i)
 			{
-				const SPredicatedDraw predicated(*this);
-				CommandList->DrawInstanced(drawVertexCount, drawInstanceCount, 0, 0);
+				const u32 count = mb->getVertexBuffer(i) ? mb->getVertexBuffer(i)->getVertexCount() : 0;
+				if (!count)
+					return;
+				if (descriptor && descriptor->getInstanceDataStepRate(i) == EIDSR_PER_INSTANCE)
+					instanceCount = count * descriptor->getInstancesPerRecord(i);
+				else
+					vertexCount = count;
 			}
+
+			if (!bindMeshBuffer(mb))
+				return;
+			const SPredicatedDraw predicated(*this);
+			if (isIndexed(mb))
+				CommandList->DrawIndexedInstanced(mb->getIndexBuffer()->getIndexCount(), instanceCount, 0, 0, 0);
+			else
+				CommandList->DrawInstanced(vertexCount, instanceCount, 0, 0);
+		}
+
+		bool CD3D12Driver::drawMeshBufferRange(const scene::IMeshBuffer* mb, const SDrawRange& range)
+		{
+			SDrawRange draw = range;
+			if (!resolveDrawRange(mb, draw) || !bindMeshBuffer(mb))
+				return false;
+
+			countPrimitives(mb, draw);
+			const SPredicatedDraw predicated(*this);
+			if (isIndexed(mb))
+				CommandList->DrawIndexedInstanced(draw.ElementCount, draw.InstanceCount, draw.FirstElement, draw.BaseVertex, draw.FirstInstance);
+			else
+				CommandList->DrawInstanced(draw.ElementCount, draw.InstanceCount, draw.FirstElement, draw.FirstInstance);
+			return true;
 		}
 
 		void CD3D12Driver::drawMeshBufferNormals(const scene::IMeshBuffer* mb, f32 length, SColor color)
@@ -5678,6 +5785,36 @@ namespace irr
 			return true;
 		}
 
+		bool CD3D12Driver::createStreamCountResources()
+		{
+			if (StreamCountHeap || StreamCountsFailed)
+				return !StreamCountsFailed;
+			StreamCountsFailed = true;
+
+			D3D12_QUERY_HEAP_DESC heapDesc = {};
+			heapDesc.Type = D3D12_QUERY_HEAP_TYPE_SO_STATISTICS;
+			heapDesc.Count = MaxStreamPieces * D3D12_SO_STREAM_COUNT;
+			ComPtr<ID3D12QueryHeap> heap;
+			void* mapped = nullptr;
+			HRESULT hr = Device->CreateQueryHeap(&heapDesc, IID_PPV_ARGS(&heap));
+			if (SUCCEEDED(hr))
+				hr = createBuffer(Device.Get(), D3D12_HEAP_TYPE_READBACK, heapDesc.Count * sizeof(D3D12_QUERY_DATA_SO_STATISTICS),
+					D3D12_RESOURCE_STATE_COPY_DEST, StreamCountReadback);
+			if (SUCCEEDED(hr))
+				hr = StreamCountReadback->Map(0, nullptr, &mapped);
+			if (FAILED(hr))
+			{
+				logD3D12Failure("CD3D12Driver: stream output statistics", hr, Device.Get());
+				return false;
+			}
+			StreamCountResults = static_cast<const D3D12_QUERY_DATA_SO_STATISTICS*>(mapped);
+			StreamCountHeap = heap;
+			for (UINT i = 0; i < MaxStreamPieces; ++i)
+				FreeStreamPieces.push_back(i);
+			StreamCountsFailed = false;
+			return true;
+		}
+
 		void CD3D12Driver::beginStatistics()
 		{
 			// Only in a scene that opened with them: its first part would be missing otherwise.
@@ -6538,6 +6675,7 @@ namespace irr
 				return; // command list fermee : rien d'enregistre, rien a soumettre
 
 			endStatistics();
+			endStreamPiece();
 			finishPixelUAVs();
 			flushPendingCompute();
 			CommandList->Close();
@@ -6585,14 +6723,10 @@ namespace irr
 			setScissorFromClip(nullptr);
 
 			// Meme raison qu'apres le Reset() de beginScene() : SOSetTargets ne survit pas au reset.
-			if (CurrentStreamOutputBuffer)
-			{
-				D3D12_STREAM_OUTPUT_BUFFER_VIEW soView = {};
-				soView.BufferLocation = CurrentStreamOutputBuffer->getResource()->GetGPUVirtualAddress();
-				soView.SizeInBytes = CurrentStreamOutputBuffer->getResource()->GetDesc().Width;
-				soView.BufferFilledSizeLocation = StreamOutputCounter->GetGPUVirtualAddress();
-				CommandList->SOSetTargets(0, 1, &soView);
-			}
+			StreamOutputCounterState = D3D12_RESOURCE_STATE_COMMON;
+			if (StreamOutputCount)
+				recordStreamOutput(false);
+			beginStreamPiece();
 		}
 
 		bool CD3D12Driver::beginScene(bool backBuffer, bool zBuffer, SColor color,
@@ -6726,23 +6860,15 @@ namespace irr
 			// command list) — resyncCurrentState() le recale d'abord sur son seul etat de repos
 			// possible (VERTEX_AND_CONSTANT_BUFFER, voir setStreamOutputBuffer()) pour que le
 			// transitionTo() qui suit emette un vrai barrier plutot que de le sauter en pensant
-			// que le buffer y est deja. Meme raisonnement pour StreamOutputCounterState.
-			if (CurrentStreamOutputBuffer)
-			{
-				CurrentStreamOutputBuffer->resyncCurrentState(D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
-				CurrentStreamOutputBuffer->transitionTo(CommandList.Get(), D3D12_RESOURCE_STATE_STREAM_OUT);
-
-				StreamOutputCounterState = D3D12_RESOURCE_STATE_STREAM_OUT;
-				resetStreamOutputCounter();
-
-				D3D12_STREAM_OUTPUT_BUFFER_VIEW soView = {};
-				soView.BufferLocation = CurrentStreamOutputBuffer->getResource()->GetGPUVirtualAddress();
-				soView.SizeInBytes = CurrentStreamOutputBuffer->getResource()->GetDesc().Width;
-				soView.BufferFilledSizeLocation = StreamOutputCounter->GetGPUVirtualAddress();
-				CommandList->SOSetTargets(0, 1, &soView);
-			}
+			// que le buffer y est deja. Le compteur, lui, est retombe en COMMON a la soumission.
+			StreamOutputCounterState = D3D12_RESOURCE_STATE_COMMON;
+			for (u32 i = 0; i < StreamOutputCount; ++i)
+				StreamOutputBuffers[i]->resyncCurrentState(D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+			if (StreamOutputCount)
+				recordStreamOutput(true);
 
 			SceneOpen = true;
+			beginStreamPiece();
 			return true;
 		}
 
@@ -6761,6 +6887,7 @@ namespace irr
 				return false;
 			}
 			endGpuTimer(GPU_TIMER_WHOLE_FRAME);
+			endStreamPiece();
 			SceneOpen = false;
 
 			SD3D12FrameContext& frame = Frames[CurrentFrameIndex];
@@ -6949,6 +7076,12 @@ namespace irr
 			case EVDF_PREDICATION:
 			case EVDF_NATIVE_DEFERRED_CONTEXT:
 			case EVDF_MULTIPLE_VIEWPORTS:	// SV_ViewportArrayIndex from a geometry shader, always on FL 11
+			case EVDF_DRAW_RANGE:
+			case EVDF_INSTANCE_STEP_RATE:
+			case EVDF_TESSELLATION:
+			case EVDF_STREAM_OUTPUT_BUFFERS:
+			case EVDF_MULTI_DRAW_INDIRECT:
+			case EVDF_INDIRECT_COUNT:
 			case EVDF_MINMAX_FILTER:		// D3D12_FILTER_REDUCTION_TYPE_MINIMUM/MAXIMUM, required of every D3D12 device
 				return true;
 			default:
@@ -7327,14 +7460,13 @@ namespace irr
 
 		bool CD3D12Driver::ensureCommandSignatures()
 		{
-			if (DispatchIndirectSignature && DrawIndexedIndirectSignature)
+			if (DispatchIndirectSignature)
 				return true;
 			if (!Device)
 				return false;
 
-			// Neither signature changes root arguments, so no root signature is attached: the
-			// arguments are exactly D3D12_DISPATCH_ARGUMENTS / D3D12_DRAW_INDEXED_ARGUMENTS -- the
-			// three and five u32 IVideoDriver.h documents.
+			// It changes no root arguments, so no root signature is attached: the arguments are exactly
+			// D3D12_DISPATCH_ARGUMENTS, the three u32 IVideoDriver.h documents. Same for getDrawSignature().
 			if (!DispatchIndirectSignature)
 			{
 				D3D12_INDIRECT_ARGUMENT_DESC argument = {};
@@ -7351,23 +7483,28 @@ namespace irr
 					return false;
 				}
 			}
-			if (!DrawIndexedIndirectSignature)
-			{
-				D3D12_INDIRECT_ARGUMENT_DESC argument = {};
-				argument.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
-				D3D12_COMMAND_SIGNATURE_DESC desc = {};
-				desc.ByteStride = sizeof(D3D12_DRAW_INDEXED_ARGUMENTS);
-				desc.NumArgumentDescs = 1;
-				desc.pArgumentDescs = &argument;
-				HRESULT hr = Device->CreateCommandSignature(&desc, nullptr, IID_PPV_ARGS(&DrawIndexedIndirectSignature));
-				if (FAILED(hr))
-				{
-					logD3D12Failure("CD3D12Driver: CreateCommandSignature (draw indexed)", hr, Device.Get());
-					DrawIndexedIndirectSignature.Reset();
-					return false;
-				}
-			}
 			return true;
+		}
+
+		ID3D12CommandSignature* CD3D12Driver::getDrawSignature(bool indexed, u32 stride)
+		{
+			ComPtr<ID3D12CommandSignature>& signature = DrawSignatures[std::make_pair(indexed, stride)];
+			if (signature || !Device)
+				return signature.Get();
+
+			D3D12_INDIRECT_ARGUMENT_DESC argument = {};
+			argument.Type = indexed ? D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED : D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+			D3D12_COMMAND_SIGNATURE_DESC desc = {};
+			desc.ByteStride = stride;
+			desc.NumArgumentDescs = 1;
+			desc.pArgumentDescs = &argument;
+			const HRESULT hr = Device->CreateCommandSignature(&desc, nullptr, IID_PPV_ARGS(&signature));
+			if (FAILED(hr))
+			{
+				logD3D12Failure("CD3D12Driver: CreateCommandSignature (draw)", hr, Device.Get());
+				signature.Reset();
+			}
+			return signature.Get();
 		}
 
 		void CD3D12Driver::bindComputeBuffer(u32 slot, scene::IComputeBuffer* buffer, E_HARDWARE_BUFFER_TYPE binding)
@@ -7877,105 +8014,85 @@ namespace irr
 			scene::IComputeBuffer* instanceBuffer, u32 instanceStride,
 			scene::IComputeBuffer* argBuffer, u32 byteOffset)
 		{
-			if (!mb || !instanceBuffer || !argBuffer || !instanceStride)
+			if (!mb || !instanceBuffer || !argBuffer || !instanceStride || !mb->getVertexDescriptor() || !mb->getVertexBufferCount())
 				return;
-			if (!SceneOpen)
-				return; // bindDrawState() would only warn; the command list is not recording
-
-			IVertexDescriptor* descriptor = mb->getVertexDescriptor();
-			const u32 vbCount = mb->getVertexBufferCount();
-			if (!descriptor || vbCount == 0 || vbCount > D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT)
-				return;
-
-			CD3D12HardwareBuffer* instances = prepareComputeBuffer(instanceBuffer);
-			CD3D12HardwareBuffer* args = prepareComputeBuffer(argBuffer);
-			if (!instances || !args)
-			{
-				os::Printer::log("CD3D12Driver::drawMeshBufferInstancedIndirect: instance or args buffer "
-					"has no device buffer", ELL_ERROR);
-				return;
-			}
-			if (!(args->getFlags() & EHBF_DRAW_INDIRECT_ARGS) || byteOffset % 4 != 0 ||
-				byteOffset + sizeof(D3D12_DRAW_INDEXED_ARGUMENTS) > args->size())
-			{
-				os::Printer::log("CD3D12Driver::drawMeshBufferInstancedIndirect: the args buffer needs "
-					"EHBF_DRAW_INDIRECT_ARGS and five u32 at byteOffset", ELL_ERROR);
-				return;
-			}
-			if (!ensureCommandSignatures())
-				return;
-
-			scene::IIndexBuffer* ib = mb->getIndexBuffer();
-			if (!ib || ib->getIndexCount() == 0)
+			if (!isIndexed(mb))
 			{
 				os::Printer::log("CD3D12Driver::drawMeshBufferInstancedIndirect: an indexed mesh buffer "
 					"is required", ELL_ERROR);
 				return;
 			}
-
-			// The per-instance stream comes from `instanceBuffer`, every other one from the mesh, as
-			// in drawMeshBuffer().
-			D3D12_VERTEX_BUFFER_VIEW vbViews[D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT] = {};
-			for (u32 i = 0; i < vbCount; ++i)
+			if (!(argBuffer->getBufferFlags() & EHBF_DRAW_INDIRECT_ARGS) || byteOffset % 4 != 0 ||
+				byteOffset + sizeof(D3D12_DRAW_INDEXED_ARGUMENTS) > argBuffer->getBufferSize())
 			{
-				if (descriptor->getInstanceDataStepRate(i) == EIDSR_PER_INSTANCE)
-				{
-					vbViews[i].BufferLocation = instances->getResource()->GetGPUVirtualAddress();
-					vbViews[i].SizeInBytes = instances->size();
-					vbViews[i].StrideInBytes = instanceStride;
-					continue;
-				}
-
-				scene::IVertexBuffer* streamVb = mb->getVertexBuffer(i);
-				if (!streamVb || streamVb->getVertexCount() == 0)
-					return;
-
-				auto streamHardware = streamVb->getHardwareBuffer();
-				if (!streamHardware || streamHardware->getDriverType() != EDT_DIRECT3D12)
-					streamHardware = createHardwareBuffer(streamVb);
-				else if (streamHardware->isRequiredUpdate())
-					streamHardware->update(streamVb->getHardwareMappingHint(),
-						streamVb->getVertexCount() * streamVb->getVertexSize(), streamVb->getVertices());
-				if (!streamHardware)
-					return;
-				vbViews[i] = static_cast<CD3D12HardwareBuffer*>(streamHardware.get())->getVertexBufferView(this);
+				os::Printer::log("CD3D12Driver::drawMeshBufferInstancedIndirect: the args buffer needs "
+					"EHBF_DRAW_INDIRECT_ARGS and five u32 at byteOffset", ELL_ERROR);
+				return;
 			}
 
-			auto ibHardware = ib->getHardwareBuffer();
-			if (!ibHardware || ibHardware->getDriverType() != EDT_DIRECT3D12)
-				ibHardware = createHardwareBuffer(ib);
-			else if (ibHardware->isRequiredUpdate())
+			SIndirectDraw draw;
+			draw.Arguments = argBuffer;
+			draw.ArgumentOffset = byteOffset;
+			draw.ArgumentStride = sizeof(D3D12_DRAW_INDEXED_ARGUMENTS);
+			draw.InstanceBuffer = instanceBuffer;
+			draw.InstanceStride = instanceStride;
+			drawIndirect(mb, draw);
+		}
+
+		bool CD3D12Driver::drawMeshBufferIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw)
+		{
+			SIndirectDraw resolved = draw;
+			return resolveIndirectDraw(mb, resolved) && drawIndirect(mb, resolved);
+		}
+
+		bool CD3D12Driver::drawIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw)
+		{
+			if (!SceneOpen)
+				return false; // bindDrawState() would only warn; the command list is not recording
+
+			// What the GPU reads in this draw. One buffer may have several of the roles.
+			struct { scene::IComputeBuffer* Source; D3D12_RESOURCE_STATES State; CD3D12HardwareBuffer* Hardware; } reads[] = {
+				{ draw.Arguments, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, nullptr },
+				{ draw.Count, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, nullptr },
+				{ draw.InstanceBuffer, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, nullptr } };
+			for (auto& read : reads)
+				if (read.Source && !(read.Hardware = prepareComputeBuffer(read.Source)))
+					return refuse("drawMeshBufferIndirect", "a compute buffer has no device buffer");
+			ID3D12CommandSignature* const signature = getDrawSignature(isIndexed(mb), draw.ArgumentStride);
+			if (!signature)
+				return false;
+
+			D3D12_VERTEX_BUFFER_VIEW instances = {};
+			if (draw.InstanceBuffer)
 			{
-				const u32 indexSize = (ib->getType() == EIT_32BIT) ? 4 : 2;
-				ibHardware->update(ib->getHardwareMappingHint(), ib->getIndexCount() * indexSize, ib->getIndices());
+				instances.BufferLocation = reads[2].Hardware->getResource()->GetGPUVirtualAddress();
+				instances.SizeInBytes = reads[2].Hardware->size();
+				instances.StrideInBytes = draw.InstanceStride;
 			}
-			if (!ibHardware)
-				return;
+			if (!bindMeshBuffer(mb, draw.InstanceBuffer ? &instances : nullptr))
+				return false;
 
-			const D3D_PRIMITIVE_TOPOLOGY topology = mapMeshPrimitiveTypeToTopology(mb->getPrimitiveType());
-			if (topology == D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)
-				return;
-			if (!bindDrawState(Material, Matrices[ETS_WORLD], Matrices[ETS_VIEW], Matrices[ETS_PROJECTION],
-				descriptor, mb->getPrimitiveType()))
-				return;
-
-			// Both compute-written buffers step into the input assembler for this draw and are put
+			// Compute-written buffers step into their read state for this draw and are put
 			// straight back, so their tracked resting state stays true for the dispatches recorded
 			// on the upload list (which the GPU runs ahead of this frame's list).
-			instances->transitionTo(CommandList.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
-			args->transitionTo(CommandList.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-
-			CommandList->IASetPrimitiveTopology(Material.PointCloud ? D3D_PRIMITIVE_TOPOLOGY_POINTLIST : topology);
-			CommandList->IASetVertexBuffers(0, vbCount, vbViews);
-			D3D12_INDEX_BUFFER_VIEW ibView = static_cast<CD3D12HardwareBuffer*>(ibHardware.get())->getIndexBufferView(this);
-			CommandList->IASetIndexBuffer(&ibView);
+			for (auto& read : reads)
+			{
+				D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+				for (const auto& other : reads)
+					if (other.Hardware == read.Hardware)
+						state |= other.State;
+				if (read.Hardware)
+					read.Hardware->transitionTo(CommandList.Get(), state);
+			}
 			{
 				const SPredicatedDraw predicated(*this);
-				CommandList->ExecuteIndirect(DrawIndexedIndirectSignature.Get(), 1, args->getResource(), byteOffset, nullptr, 0);
+				CommandList->ExecuteIndirect(signature, draw.MaxDrawCount, reads[0].Hardware->getResource(), draw.ArgumentOffset,
+					draw.Count ? reads[1].Hardware->getResource() : nullptr, draw.CountOffset);
 			}
-
-			instances->transitionTo(CommandList.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-			args->transitionTo(CommandList.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+			for (auto& read : reads)
+				if (read.Hardware)
+					read.Hardware->transitionTo(CommandList.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+			return true;
 		}
 
 		// ================================ Phase 2 : textures ================================
@@ -8213,8 +8330,8 @@ namespace irr
 			for (u32 i = 0; i < OutputCount; ++i)
 				Outputs[i]->transitionTo(CommandList.Get(), Outputs[i]->isDepthTexture() ?
 					D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET);
-			if (CurrentStreamOutputBuffer)
-				CurrentStreamOutputBuffer->transitionTo(CommandList.Get(), D3D12_RESOURCE_STATE_STREAM_OUT);
+			for (u32 i = 0; i < StreamOutputCount; ++i)
+				StreamOutputBuffers[i]->transitionTo(CommandList.Get(), D3D12_RESOURCE_STATE_STREAM_OUT);
 		}
 
 		ID3D12GraphicsCommandList* CD3D12Driver::beginPendingComputeLocked()

@@ -168,8 +168,24 @@ namespace irr
 				//! No capture tool can attach to this driver.
 				virtual bool areDebugEventsActive() const override { return false; }
 		protected:
-			void refuseFence();
-			bool WarnedFence = false;
+			//! Checks a range against the mesh buffer and fills in the counts left at 0.
+			bool resolveDrawRange(const scene::IMeshBuffer* mb, SDrawRange& range);
+
+			//! Checks what every driver asks of an indirect draw and fills in the stride.
+			bool resolveIndirectDraw(const scene::IMeshBuffer* mb, SIndirectDraw& draw);
+
+			//! Checks the buffers of setStreamOutputBuffers(). An empty array is right.
+			bool resolveStreamOutput(const core::array<scene::IVertexBuffer*>& buffers);
+
+			static bool isIndexed(const scene::IMeshBuffer* mb)
+			{
+				return mb->getIndexBuffer() && mb->getIndexBuffer()->getIndexCount() > 0;
+			}
+
+			//! Logs why a call does nothing, each reason once. Always false.
+			bool refuse(const c8* call, const c8* reason);
+
+			std::vector<const c8*> LoggedRefusals;
 
 			core::rect<s32> ViewPort;
 			core::matrix4 TransformationMatrix;

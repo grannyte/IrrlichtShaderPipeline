@@ -842,6 +842,7 @@ namespace irr
 			options.SourceName = source.FileName;
 			options.FormatlessStorage = context.HasFormatlessStorage;
 			options.DirectXLayout = context.HasScalarBlockLayout;
+			options.DrawParameters = context.HasDrawParameters;
 			options.Target = context.HlslTarget;
 
 			if (!CVulkanShaderCompiler::compileToSpirv(source.Source, source.SourceLength, entryPoint,
@@ -859,6 +860,12 @@ namespace irr
 			if (streamOutput)
 			{
 				core::stringc patchError, patchWarnings;
+				for (u32 buffer = 0; buffer < 4; ++buffer)
+					if (StreamOutputLayout->getOutputStream(buffer) && !context.HasStreamOutputBuffers)
+					{
+						logStage(info.Name, "stream output: streams above 0 need EVDF_STREAM_OUTPUT_BUFFERS", nullptr, ELL_ERROR);
+						return false;
+					}
 				if (!decorateSpirvForStreamOutput(spirv, StreamOutputLayout, patchError, &patchWarnings))
 				{
 					logStage(info.Name, patchError.c_str(), nullptr, ELL_ERROR);

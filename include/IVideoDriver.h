@@ -25,6 +25,7 @@
 #include "IHardwareBuffer.h"
 #include "IComputebuffer.h"
 #include "ITilePool.h"
+#include "SDrawRange.h"
 
 namespace irr
 {
@@ -1917,6 +1918,34 @@ namespace irr
 			render target change.
 			\return false when nothing was changed. */
 			virtual bool setScissorRects(const core::array<core::rect<s32> >& rects) { return false; }
+
+			//! Draw a part of a mesh buffer, so that several meshes can share one vertex and one index buffer. EVDF_DRAW_RANGE.
+			/** Otherwise as drawMeshBuffer(). See SDrawRange for what SV_VertexID and SV_InstanceID are then.
+			\return false when nothing was drawn. A range past the end of the index buffer, the vertices or the
+			instances is refused; what the indices themselves point at is not checked. */
+			virtual bool drawMeshBufferRange(const scene::IMeshBuffer* mb, const SDrawRange& range) { return false; }
+
+			//! Draw with arguments the GPU reads from a buffer. EVDF_MULTI_DRAW_INDIRECT, with SIndirectDraw::Count also EVDF_INDIRECT_COUNT.
+			/** Indexed when the mesh buffer has indices. Vertex buffers may be empty for a vertex shader that
+			makes its vertices from SV_VertexID. Every draw uses the current material and transformations; a
+			first instance other than 0 picks its record in the per-instance buffers, which is how a shader
+			learns which draw it belongs to. D3D11 loops over the draws, and has no Count: unused draws need an
+			instance count of 0 there.
+			\return false when nothing was drawn. */
+			virtual bool drawMeshBufferIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw) { return false; }
+
+			//! setStreamOutputBuffer() with up to 4 buffers. EVDF_STREAM_OUTPUT_BUFFERS.
+			/** The n-th takes what the material's output descriptor has for its buffer n, from the stream given
+			by IVertexDescriptor::setOutputStream(). Each buffer once. An empty array ends the capture.
+			\return false when a buffer was refused; none is bound then. */
+			virtual bool setStreamOutputBuffers(const core::array<scene::IVertexBuffer*>& buffers) { return false; }
+
+			//! Primitives counted between setStreamOutputBuffers() and the next call that ends or replaces the capture.
+			/** Those of the last capture that has been counted: the GPU is some frames behind. EVDF_STREAM_OUTPUT_BUFFERS.
+			\param stream 0 to 3
+			\param wait Wait for the last capture that has ended. Not in a deferred context, which has no results.
+			\return false while there is no result. */
+			virtual bool getStreamOutputResult(SStreamOutputResult& out, u32 stream = 0, bool wait = false) { return false; }
 
 			//! A ticket for the end of everything issued so far on the GPU: draws, dispatches, copies. EVDF_FENCES.
 			/** Neither submits nor waits. Inside a scene the ticket may only be reached with the scene's end.

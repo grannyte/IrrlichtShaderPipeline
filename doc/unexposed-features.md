@@ -26,6 +26,11 @@ W address mode and the highest mip of a sampler have been added since: `SMateria
 `BlendConstant`, `setTargetBlend()`, `PolygonOffsetDepthBias` and its companions, `DepthClamp`, `SMaterialLayer::TextureWrapW` and
 `MaxLod`, `setScissorRects()` and `setViewPortRanges()`. They are no longer listed below.
 
+So have draws of a part of a mesh buffer, indirect draws without indices, many at a time and with a count from the GPU,
+instance step rates, patches of 1 to 32 control points, adjacency, and stream output into several buffers with its
+statistics: `drawMeshBufferRange()`, `drawMeshBufferIndirect()`, `setInstanceDataStepRate()`, `E_PRIMITIVE_TYPE`,
+`setStreamOutputBuffers()` and `getStreamOutputResult()`.
+
 Shader model 6 on Vulkan, native 16-bit types and models above 6.6 on D3D12 have been added too, behind
 `PreferShaderModel6`: `EVDF_SHADER_MODEL_6`, `EVDF_SHADER_16BIT_TYPES` and the `ShaderModel` driver attribute.
 So have fences the application can poll and wait for: `insertFence()`, `isTicketDone()` and `waitForTicket()`.
@@ -36,7 +41,6 @@ Partly exposed, or different from one driver to the next:
 |---|---|
 | Structured/raw buffers read by a graphics shader | Vulkan only, through `bindComputeBuffer(slot, buffer, EHBT_SHADER_RESOURCE)`. On D3D11 and D3D12 the graphics `t#` slots take textures only |
 | Layered rendering (`SV_RenderTargetArrayIndex`) | D3D11 and D3D12 bind every slice. Vulkan renders with `layerCount = 1` |
-| Instance step rate | `setInstanceDataStepRate()` takes a rate, but the D3D drivers always use 1 and Vulkan has no divisor extension enabled |
 | Deferred context drawing into the current frame | D3D11 only |
 | Multisampled render target arrays | D3D12 and Vulkan warn and create a single-sample array. D3D11 creates a multisampled one that only a `Texture2DMSArray` can read |
 
@@ -59,12 +63,6 @@ Partly exposed, or different from one driver to the next:
 
 | Feature | D3D11 | D3D12 | Vulkan | Today |
 |---|---|---|---|---|
-| Drawing part of a mesh buffer (first index, base vertex, first instance) | yes | yes | yes | Offsets are always 0 |
-| Indirect draw without an index buffer | yes | yes | yes | Only `drawMeshBufferInstancedIndirect()` (indexed) |
-| Patches of other than 3 control points | yes | yes | yes | Fixed at 3 |
-| Primitives with adjacency | yes | yes | yes | No such `EPT_*` value |
-| Several stream-output buffers or streams | yes | yes | opt | One buffer, stream 0 |
-| Stream-output statistics and overflow queries | yes | yes | opt | None |
 | Vertex formats: half float, 10:10:10:2, normalized 16 bit, integer 8 bit | yes | yes | yes | 8-bit is always normalized, 16-bit always integer |
 
 ### Textures, views and samplers
@@ -100,7 +98,6 @@ Formats without an `ECF_*` value: every UINT/SINT format, `R10G10B10A2`, `R11G11
 | Feature | D3D12 | Vulkan | Note |
 |---|---|---|---|
 | Async compute queue, copy queue | yes | opt | Both drivers use one graphics queue |
-| Multi-draw indirect, with a GPU-written count | yes | opt | `ExecuteIndirect` is called with a count of 1 |
 | Bindless resources | opt | opt | Needs a new root signature / descriptor indexing |
 | Mesh and amplification/task shaders | opt | opt | |
 | Ray tracing: pipelines and inline ray queries | opt | opt | |
@@ -139,5 +136,5 @@ Video decode/encode and protected content exist in all three families and are no
    ordinary rendering code.
 4. UINT/SINT and packed formats, starting with `R32_UINT`.
 5. Mip and slice targets, Vulkan layered rendering, partial texture updates and async texture readback.
-6. Draw ranges and multi-draw indirect, then async compute.
+6. Async compute. Draw ranges and multi-draw indirect: done.
 7. Bindless, mesh shaders, ray tracing and variable rate shading: large, and they need a use first.

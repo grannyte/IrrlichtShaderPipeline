@@ -1793,7 +1793,7 @@ namespace irr
 				if (!vertices)
 					continue;
 				if (mb->getVertexDescriptor() && mb->getVertexDescriptor()->getInstanceDataStepRate(i) == EIDSR_PER_INSTANCE)
-					instanceCount = vertices->getVertexCount();
+					instanceCount = vertices->getVertexCount() * mb->getVertexDescriptor()->getInstancesPerRecord(i);
 				else
 					vertexCount = vertices->getVertexCount();
 			}
@@ -1810,6 +1810,11 @@ namespace irr
 				drawHardwareBuffer(HWBuffer);
 			else
 				drawVertexPrimitiveList(mb->getVertexBuffer(), mb->getIndexBuffer(), mb->getVertexDescriptor(), mb->getIndexBuffer()->getIndexCount() / 3, scene::EPT_TRIANGLES);*/
+		}
+
+		void CNullDriver::countPrimitives(const scene::IMeshBuffer* mb, const SDrawRange& range)
+		{
+			PrimitivesDrawn += range.InstanceCount * scene::IMeshBuffer::getPrimitiveCount(mb->getPrimitiveType(), range.ElementCount);
 		}
 
 		//! Draws the normals of a mesh buffer
