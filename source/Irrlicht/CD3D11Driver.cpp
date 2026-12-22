@@ -1413,7 +1413,6 @@ namespace irr
 			case EVDF_HARDWARE_TL:
 			case EVDF_POLYGON_OFFSET:
 			case EVDF_STENCIL_STATE:
-			case EVDF_BLEND_STATE:
 			case EVDF_BLEND_OPERATIONS:
 			case EVDF_BLEND_SEPARATE:
 			case EVDF_SCISSOR:
@@ -2430,6 +2429,31 @@ namespace irr
 			return true;
 		}
 
+		//! A color factor is refused in an alpha slot, where its alpha counterpart means the same.
+		static D3D11_BLEND getD3D11Blend(E_BLEND_FACTOR factor, bool alpha)
+		{
+			switch (factor)
+			{
+			case EBF_ZERO: return D3D11_BLEND_ZERO;
+			case EBF_DST_COLOR: return alpha ? D3D11_BLEND_DEST_ALPHA : D3D11_BLEND_DEST_COLOR;
+			case EBF_ONE_MINUS_DST_COLOR: return alpha ? D3D11_BLEND_INV_DEST_ALPHA : D3D11_BLEND_INV_DEST_COLOR;
+			case EBF_SRC_COLOR: return alpha ? D3D11_BLEND_SRC_ALPHA : D3D11_BLEND_SRC_COLOR;
+			case EBF_ONE_MINUS_SRC_COLOR: return alpha ? D3D11_BLEND_INV_SRC_ALPHA : D3D11_BLEND_INV_SRC_COLOR;
+			case EBF_SRC_ALPHA: return D3D11_BLEND_SRC_ALPHA;
+			case EBF_ONE_MINUS_SRC_ALPHA: return D3D11_BLEND_INV_SRC_ALPHA;
+			case EBF_DST_ALPHA: return D3D11_BLEND_DEST_ALPHA;
+			case EBF_ONE_MINUS_DST_ALPHA: return D3D11_BLEND_INV_DEST_ALPHA;
+			case EBF_SRC_ALPHA_SATURATE: return D3D11_BLEND_SRC_ALPHA_SAT;
+			case EBF_SRC1_COLOR: return alpha ? D3D11_BLEND_SRC1_ALPHA : D3D11_BLEND_SRC1_COLOR;
+			case EBF_ONE_MINUS_SRC1_COLOR: return alpha ? D3D11_BLEND_INV_SRC1_ALPHA : D3D11_BLEND_INV_SRC1_COLOR;
+			case EBF_SRC1_ALPHA: return D3D11_BLEND_SRC1_ALPHA;
+			case EBF_ONE_MINUS_SRC1_ALPHA: return D3D11_BLEND_INV_SRC1_ALPHA;
+			case EBF_CONSTANT: return D3D11_BLEND_BLEND_FACTOR;
+			case EBF_ONE_MINUS_CONSTANT: return D3D11_BLEND_INV_BLEND_FACTOR;
+			default: return D3D11_BLEND_ONE;
+			}
+		}
+
 		bool CD3D11Driver::setRenderTarget(const core::array<video::IRenderTarget>& targets,
 			const core::array<bool>& clearBackBuffer, bool clearZBuffer, SColor color, video::ITexture* depthStencil)
 		{
@@ -2509,46 +2533,18 @@ namespace irr
 			for (i = 0; i < maxMultipleRTTs; ++i)
 			{
 				// The dual-source factors exist on slot 0 only; any other slot gets ONE and a warning.
-				auto toD3D11Blend = [&](E_BLEND_FACTOR blendFac) -> D3D11_BLEND
+				auto slotFactor = [&](E_BLEND_FACTOR factor) -> E_BLEND_FACTOR
 				{
-					switch (blendFac)
-					{
-					case EBF_ZERO: return D3D11_BLEND_ZERO;
-					case EBF_ONE: return D3D11_BLEND_ONE;
-					case EBF_DST_COLOR: return D3D11_BLEND_DEST_COLOR;
-					case EBF_ONE_MINUS_DST_COLOR: return D3D11_BLEND_INV_DEST_COLOR;
-					case EBF_SRC_COLOR: return D3D11_BLEND_SRC_COLOR;
-					case EBF_ONE_MINUS_SRC_COLOR: return D3D11_BLEND_INV_SRC_COLOR;
-					case EBF_SRC_ALPHA: return D3D11_BLEND_SRC_ALPHA;
-					case EBF_ONE_MINUS_SRC_ALPHA: return D3D11_BLEND_INV_SRC_ALPHA;
-					case EBF_DST_ALPHA: return D3D11_BLEND_DEST_ALPHA;
-					case EBF_ONE_MINUS_DST_ALPHA: return D3D11_BLEND_INV_DEST_ALPHA;
-					case EBF_SRC_ALPHA_SATURATE: return D3D11_BLEND_SRC_ALPHA_SAT;
-					case EBF_SRC1_COLOR:
-					case EBF_ONE_MINUS_SRC1_COLOR:
-					case EBF_SRC1_ALPHA:
-					case EBF_ONE_MINUS_SRC1_ALPHA:
-						if (i != 0)
-						{
-							if (!WarnedSrc1OnMrtSlot)
-								os::Printer::log("CD3D11Driver::setRenderTarget: EBF_SRC1_* is only valid on "
-									"render target 0, using EBF_ONE on the other slots", ELL_WARNING);
-							WarnedSrc1OnMrtSlot = true;
-							return D3D11_BLEND_ONE;
-						}
-						return blendFac == EBF_SRC1_COLOR ? D3D11_BLEND_SRC1_COLOR :
-							blendFac == EBF_ONE_MINUS_SRC1_COLOR ? D3D11_BLEND_INV_SRC1_COLOR :
-							blendFac == EBF_SRC1_ALPHA ? D3D11_BLEND_SRC1_ALPHA : D3D11_BLEND_INV_SRC1_ALPHA;
-					default: return D3D11_BLEND_ONE;
-					}
+					if (!i || !SMaterialBlend::isSecondSource(factor))
+						return factor;
+					warnSecondSource();
+					return EBF_ONE;
 				};
-
-				BlendDesc.RenderTarget[i].SrcBlend = BlendDesc.RenderTarget[i].SrcBlendAlpha =
-					toD3D11Blend(targets[i].BlendFuncSrc);
-
-				// set destination blend
-				BlendDesc.RenderTarget[i].DestBlend = BlendDesc.RenderTarget[i].DestBlendAlpha =
-					toD3D11Blend(targets[i].BlendFuncDst);
+				const E_BLEND_FACTOR source = slotFactor(targets[i].BlendFuncSrc), destination = slotFactor(targets[i].BlendFuncDst);
+				BlendDesc.RenderTarget[i].SrcBlend = getD3D11Blend(source, false);
+				BlendDesc.RenderTarget[i].SrcBlendAlpha = getD3D11Blend(source, true);
+				BlendDesc.RenderTarget[i].DestBlend = getD3D11Blend(destination, false);
+				BlendDesc.RenderTarget[i].DestBlendAlpha = getD3D11Blend(destination, true);
 
 				// set blend operation
 				BlendDesc.RenderTarget[i].BlendOp = D3D11_BLEND_OP_ADD;
@@ -3334,11 +3330,8 @@ namespace irr
 			fill.ZWriteEnable = false;
 			fill.ZBuffer = ECFN_DISABLED;
 			fill.BackfaceCulling = false;
-			fill.Blend.Enable = true;
-			fill.Blend.SrcColor = EBF_SRC_ALPHA;
-			fill.Blend.DstColor = EBF_ONE_MINUS_SRC_ALPHA;
-			fill.Blend.SrcAlpha = EBF_ONE;
-			fill.Blend.DstAlpha = EBF_ONE_MINUS_SRC_ALPHA;
+			fill.BlendOperation = EBO_ADD;
+			fill.BlendFactor = pack_textureBlendFuncSeparate(EBF_SRC_ALPHA, EBF_ONE_MINUS_SRC_ALPHA, EBF_ONE, EBF_ONE_MINUS_SRC_ALPHA);
 			// Where the volumes left something: 0 differs from the stored value.
 			fill.Stencil.Enable = true;
 			fill.Stencil.Front.Func = fill.Stencil.Back.Func = ECFN_NOTEQUAL;
@@ -3494,49 +3487,9 @@ namespace irr
 			return shaderOK;
 		}
 
-		void CD3D11Driver::applyBlendState(const SMaterial& material)
+		static void setD3D11Blend(D3D11_RENDER_TARGET_BLEND_DESC& target, const SMaterialBlend& blend)
 		{
-			SBlendState blend = material.Blend;
-			if (!blend.Enable)
-			{
-				// Without factors the operation alone leaves the blending of the material type.
-				if (material.BlendOperation == EBO_NONE || material.BlendFactor == 0.f)
-					return;
-				E_BLEND_FACTOR srcColor, dstColor, srcAlpha, dstAlpha;
-				E_MODULATE_FUNC modulate;
-				u32 alphaSource;
-				unpack_textureBlendFuncSeparate(srcColor, dstColor, srcAlpha, dstAlpha, modulate, alphaSource, material.BlendFactor);
-				blend.SrcColor = (u8)srcColor;
-				blend.DstColor = (u8)dstColor;
-				blend.SrcAlpha = (u8)srcAlpha;
-				blend.DstAlpha = (u8)dstAlpha;
-				blend.ColorOp = blend.AlphaOp = (u8)(material.BlendOperation & 0xf);
-			}
-			auto factor = [](u8 factor, bool alpha) -> D3D11_BLEND
-			{
-				switch (factor)
-				{
-				case EBF_ZERO: return D3D11_BLEND_ZERO;
-				// A color factor is refused in an alpha slot.
-				case EBF_DST_COLOR: return alpha ? D3D11_BLEND_DEST_ALPHA : D3D11_BLEND_DEST_COLOR;
-				case EBF_ONE_MINUS_DST_COLOR: return alpha ? D3D11_BLEND_INV_DEST_ALPHA : D3D11_BLEND_INV_DEST_COLOR;
-				case EBF_SRC_COLOR: return alpha ? D3D11_BLEND_SRC_ALPHA : D3D11_BLEND_SRC_COLOR;
-				case EBF_ONE_MINUS_SRC_COLOR: return alpha ? D3D11_BLEND_INV_SRC_ALPHA : D3D11_BLEND_INV_SRC_COLOR;
-				case EBF_SRC_ALPHA: return D3D11_BLEND_SRC_ALPHA;
-				case EBF_ONE_MINUS_SRC_ALPHA: return D3D11_BLEND_INV_SRC_ALPHA;
-				case EBF_DST_ALPHA: return D3D11_BLEND_DEST_ALPHA;
-				case EBF_ONE_MINUS_DST_ALPHA: return D3D11_BLEND_INV_DEST_ALPHA;
-				case EBF_SRC_ALPHA_SATURATE: return D3D11_BLEND_SRC_ALPHA_SAT;
-				case EBF_SRC1_COLOR: return alpha ? D3D11_BLEND_SRC1_ALPHA : D3D11_BLEND_SRC1_COLOR;
-				case EBF_ONE_MINUS_SRC1_COLOR: return alpha ? D3D11_BLEND_INV_SRC1_ALPHA : D3D11_BLEND_INV_SRC1_COLOR;
-				case EBF_SRC1_ALPHA: return D3D11_BLEND_SRC1_ALPHA;
-				case EBF_ONE_MINUS_SRC1_ALPHA: return D3D11_BLEND_INV_SRC1_ALPHA;
-				case EBF_CONSTANT: return D3D11_BLEND_BLEND_FACTOR;
-				case EBF_ONE_MINUS_CONSTANT: return D3D11_BLEND_INV_BLEND_FACTOR;
-				default: return D3D11_BLEND_ONE;
-				}
-			};
-			auto operation = [](u8 operation) -> D3D11_BLEND_OP
+			auto operation = [](E_BLEND_OPERATION operation) -> D3D11_BLEND_OP
 			{
 				switch (operation)
 				{
@@ -3547,16 +3500,59 @@ namespace irr
 				default: return D3D11_BLEND_OP_ADD;
 				}
 			};
-			D3D11_RENDER_TARGET_BLEND_DESC& target = BlendDesc.RenderTarget[0];
 			target.BlendEnable = TRUE;
-			target.SrcBlend = factor(blend.SrcColor, false);
-			target.DestBlend = factor(blend.DstColor, false);
+			target.SrcBlend = getD3D11Blend(blend.SrcColor, false);
+			target.DestBlend = getD3D11Blend(blend.DstColor, false);
 			target.BlendOp = operation(blend.ColorOp);
-			target.SrcBlendAlpha = factor(blend.SrcAlpha, true);
-			target.DestBlendAlpha = factor(blend.DstAlpha, true);
+			target.SrcBlendAlpha = getD3D11Blend(blend.SrcAlpha, true);
+			target.DestBlendAlpha = getD3D11Blend(blend.DstAlpha, true);
 			target.BlendOpAlpha = operation(blend.AlphaOp);
-			// Some material types write every channel whatever ColorMask says.
-			target.RenderTargetWriteMask = getColorWriteEnable((E_COLOR_PLANE)material.ColorMask);
+		}
+
+		void CD3D11Driver::applyBlendState(const SMaterial& material)
+		{
+			D3D11_RENDER_TARGET_BLEND_DESC& first = BlendDesc.RenderTarget[0];
+			SMaterialBlend blend;
+			// Without factors the operation alone leaves the blending of the material type.
+			if (blend.read(material, 0))
+			{
+				setD3D11Blend(first, blend);
+				// Some material types write every channel whatever ColorMask says.
+				first.RenderTargetWriteMask = getColorWriteEnable((E_COLOR_PLANE)material.ColorMask);
+			}
+
+			// The logic operation and a second pixel shader output don't go with blending per target.
+			if (!material.TargetBlendOperation || BlendDesc.LogicOpEnable || blendsWithSecondSource(first))
+				return;
+			for (u32 i = 1; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
+			{
+				if (!blend.read(material, i))
+					continue;
+				if (!BlendDesc.IndependentBlendEnable)
+				{
+					BlendDesc.IndependentBlendEnable = TRUE;
+					for (u32 other = 1; other < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++other)
+						BlendDesc.RenderTarget[other] = first;
+				}
+				setD3D11Blend(BlendDesc.RenderTarget[i], blend);
+				if (blend.BadSource)
+					warnSecondSource();
+			}
+		}
+
+		bool CD3D11Driver::blendsWithSecondSource(const D3D11_RENDER_TARGET_BLEND_DESC& target)
+		{
+			auto second = [](D3D11_BLEND factor) { return factor >= D3D11_BLEND_SRC1_COLOR; };
+			return target.BlendEnable && (second(target.SrcBlend) || second(target.DestBlend) ||
+				second(target.SrcBlendAlpha) || second(target.DestBlendAlpha));
+		}
+
+		void CD3D11Driver::warnSecondSource()
+		{
+			if (!WarnedSrc1OnMrtSlot)
+				os::Printer::log("CD3D11Driver: EBF_SRC1_* is only valid on render target 0, using EBF_ONE on the "
+					"other targets", ELL_WARNING);
+			WarnedSrc1OnMrtSlot = true;
 		}
 
 		void CD3D11Driver::setRenderStates2DMode(bool alpha, bool texture, bool alphaChannel)

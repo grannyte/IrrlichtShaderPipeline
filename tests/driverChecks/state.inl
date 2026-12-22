@@ -2,6 +2,9 @@
 // samplers), scissors and depth ranges. The drawing part runs on the driver and again in a deferred context.
 static const char* kState = VS_FLAT
 	"float4 psMain(VSOut i) : SV_Target { return i.col; }\n";
+static const char* kStateTargets = VS_FLAT
+	"struct Out { float4 a : SV_Target0; float4 b : SV_Target1; float4 c : SV_Target2; };\n"
+	"Out psMain(VSOut i) { Out o; o.a = o.b = o.c = i.col; return o; }\n";
 static const char* kStateViewports =
 	"struct VSIn { float3 pos : POSITION; float3 n : NORMAL; float4 col : COLOR; float2 uv : TEXCOORD0; };\n"
 	"struct GSIn { float4 pos : SV_Position; float4 col : COLOR0; };\n"
@@ -218,9 +221,9 @@ static void stateDrawing(SStateTest& t, s32 flatMat, s32 addMat, s32 viewportMat
 	auto blended = [&](u8 src, u8 dst, u8 op, u8 srcAlpha, u8 dstAlpha, u8 alphaOp)
 	{
 		SMaterial m = plain;
-		m.Blend.Enable = true;
-		m.Blend.SrcColor = src; m.Blend.DstColor = dst; m.Blend.ColorOp = op;
-		m.Blend.SrcAlpha = srcAlpha; m.Blend.DstAlpha = dstAlpha; m.Blend.AlphaOp = alphaOp;
+		m.BlendOperation = (E_BLEND_OPERATION)op;
+		m.BlendFactor = pack_textureBlendFuncSeparate((E_BLEND_FACTOR)src, (E_BLEND_FACTOR)dst, (E_BLEND_FACTOR)srcAlpha,
+			(E_BLEND_FACTOR)dstAlpha, EMFN_MODULATE_1X, EAS_TEXTURE, (E_BLEND_OPERATION)alphaOp);
 		return m;
 	};
 	t.frame(100, [&]
@@ -241,8 +244,9 @@ static void stateDrawing(SStateTest& t, s32 flatMat, s32 addMat, s32 viewportMat
 		{ { EBF_ONE, EBF_ONE, EBO_MIN, EBF_ONE, EBF_ONE, EBO_ADD }, 40, 160, "blend: minimum of the color, add the alpha" },
 		{ { EBF_ONE, EBF_ONE, EBO_REVSUBTRACT, EBF_ONE, EBF_ZERO, EBO_ADD }, 60, 60, "blend: target minus source" },
 		{ { EBF_ONE, EBF_ONE, EBO_SUBTRACT, EBF_ZERO, EBF_ONE, EBO_ADD }, 0, 100, "blend: source minus target, target alpha kept" },
-		{ { EBF_ONE, EBF_ZERO, EBO_NONE, EBF_SRC_COLOR, EBF_ZERO, EBO_NONE }, 40, 14, "blend: a color factor in an alpha slot" },
+		{ { EBF_ONE, EBF_ZERO, EBO_ADD, EBF_SRC_COLOR, EBF_ZERO, EBO_NONE }, 40, 14, "blend: a color factor in an alpha slot" },
 		{ { EBF_DST_COLOR, EBF_ZERO, EBO_ADD, EBF_ONE, EBF_ZERO, EBO_ADD }, 16, 60, "blend: times the target" },
+		{ { EBF_ONE, EBF_ONE, EBO_REVSUBTRACT, EBF_ONE, EBF_ONE, EBO_NONE }, 60, 40, "blend: the alpha takes the operation of the color" },
 	};
 	for (const auto& e : equations)
 	{
@@ -281,7 +285,7 @@ static void stateDrawing(SStateTest& t, s32 flatMat, s32 addMat, s32 viewportMat
 	odd.ColorMask = ECP_RED;
 	odd.PolygonOffsetDepthBias = 100;
 	SMaterial transparent = flat(addMat);
-	transparent.Blend.SrcColor = EBF_ZERO; // not enabled, so without effect
+	transparent.BlendFactor = pack_textureBlendFunc(EBF_ZERO, EBF_ONE); // no operation, so without effect
 	const SColor half(128, 200, 200, 200);
 	for (u32 kind = 0; kind < 3; ++kind)
 	{
@@ -522,9 +526,8 @@ static void stateShadows(SStateTest& t, s32 flatMat)
 				odd.Stencil.Ref = 7;
 				odd.Stencil.ReadMask = odd.Stencil.WriteMask = 0;
 				odd.Stencil.Front.Func = odd.Stencil.Back.Func = ECFN_EQUAL;
-				odd.Blend.Enable = true;
-				odd.Blend.ColorOp = odd.Blend.AlphaOp = EBO_MAX;
-				odd.Blend.SrcColor = EBF_CONSTANT;
+				odd.BlendOperation = EBO_MAX;
+				odd.BlendFactor = pack_textureBlendFunc(EBF_CONSTANT, EBF_ZERO);
 				t.rect(odd, 10);
 			}
 			t.D->drawStencilShadowVolume(round == 3 ? inFront : volume, round < 2);
@@ -538,11 +541,151 @@ static void stateShadows(SStateTest& t, s32 flatMat)
 	}
 	t.expect(seen[0][0], 100, "stencil shadow");
 	t.expect(seen[0][1], 200, "outside of the stencil shadow");
-	t.expect(seen[1][0], seen[0][0], "stencil shadow after a material with stencil, blend and depth clamp");
+	t.expect(seen[1][0], seen[0][0], "stencil shadow after a material with stencil, blending and depth clamp");
 	t.expect(seen[1][1], seen[0][1], "outside of it");
 	t.expect(seen[2][0], 200, "stencil shadow, depth pass: none by a volume behind the floor");
 	t.expect(seen[3][0], 100, "stencil shadow, depth pass");
 	t.expect(seen[3][1], 200, "outside of the depth pass shadow");
+}
+
+//! Materials that blend differently into the same three render targets.
+static void stateTargets(SStateTest& t, s32 mrtMat, s32 mrtAddMat, s32 flatMat)
+{
+	using namespace video;
+	const u32 L = 5, R = 26;
+	static ITexture* targets[3];
+	if (!t.Control)
+		for (u32 i = 0; i < 3; ++i)
+		{
+			char name[32];
+			sprintf_s(name, "stateMrt%u", i);
+			targets[i] = t.D->addRenderTargetTexture(core::dimension2d<u32>(32, 32), name, ECF_A8R8G8B8);
+		}
+	SStatePixels seen[3];
+	core::array<IRenderTarget> entries;
+	for (u32 i = 0; i < 3; ++i)
+		entries.push_back(IRenderTarget(targets[i]));
+	// All targets start at 100, with an alpha of 100.
+	auto frame = [&](const std::function<void()>& draw)
+	{
+		t.Used = 0;
+		t.Device->run();
+		t.D->beginScene(true, true, SColor(255, 0, 0, 0));
+		if (t.Control)
+			t.Control->beginRecording();
+		core::array<bool> clear;
+		clear.push_back(true);
+		t.On->setRenderTarget(entries, clear, true, SColor(100, 100, 100, 100));
+		draw();
+		t.On->setRenderTarget((ITexture*)0, false, false, SColor(0));
+		if (t.Control)
+			t.D->executeDeferredContext(t.Control);
+		for (u32 i = 0; i < 3; ++i)
+		{
+			const u8* p = static_cast<const u8*>(targets[i]->lock(ETLM_READ_ONLY));
+			for (u32 y = 0; p && y < 32; ++y)
+				memcpy(seen[i].Data[y], p + y * targets[i]->getPitch(), sizeof(seen[i].Data[y]));
+			targets[i]->unlock();
+		}
+		t.D->endScene();
+		if (t.Control)
+			t.Control->waitForCompletion();
+	};
+	auto expect = [&](u32 x, long a, long b, long c, const char* what)
+	{
+		const long want[3] = { a, b, c };
+		for (u32 i = 0; i < 3; ++i)
+		{
+			char text[128];
+			sprintf_s(text, "targets: %s, target %u", what, i);
+			t.expect(seen[i].at(x, 5), want[i], text);
+		}
+	};
+	const SMaterial plain = flat(mrtMat);
+	const f32 add = pack_textureBlendFunc(EBF_ONE, EBF_ONE), replace = pack_textureBlendFunc(EBF_ONE, EBF_ZERO);
+
+	for (u32 round = 0; round < 2; ++round) // the second time, every pipeline has been built once
+	{
+		frame([&]
+		{
+			SMaterial first = plain;
+			first.setTargetBlend(0, EBO_ADD, add);
+			first.setTargetBlend(1, EBO_REVSUBTRACT, add);
+			t.rect(first, 40, -1, 0);
+			SMaterial second = plain;
+			second.setTargetBlend(1, EBO_ADD, pack_textureBlendFuncSeparate(EBF_CONSTANT, EBF_ONE_MINUS_CONSTANT, EBF_ONE, EBF_ONE,
+				EMFN_MODULATE_1X, EAS_TEXTURE, EBO_MAX));
+			second.setTargetBlend(2, EBO_MAX, add);
+			second.BlendConstant = SColorf(.25f, .25f, .25f, .25f);
+			t.rect(second, 40, 0, 1, .5f, .5f, false, 60);
+		});
+		expect(L, 140, 60, 140, "add, subtract, and one that follows the first");
+		expect(R, 40, 85, 100, "none, by the constant, and maximum, by another material");
+		t.expect(seen[0].alpha(R, 5), 60, "targets: the alpha of target 0");
+		t.expect(seen[1].alpha(R, 5), 100, "targets: an operation for the alpha of target 1 alone");
+	}
+	frame([&]
+	{
+		SMaterial odd = plain;
+		odd.setTargetBlend(1, EBO_ADD, add);
+		odd.setTargetBlend(2, EBO_MIN, add);
+		t.rect(odd, 0);
+		t.rect(plain, 70, -1, 0);
+		SMaterial type = flat(mrtAddMat);
+		type.setTargetBlend(1, EBO_ADD, replace);
+		t.rect(type, 40, 0, 1);
+	});
+	expect(L, 70, 70, 70, "gone with the next material");
+	expect(R, 40, 40, 40, "one written plainly beside a transparent material type");
+	frame([&]
+	{
+		SMaterial mask = plain;
+		mask.ColorMask = ECP_ALPHA;
+		mask.setTargetBlend(1, EBO_ADD, add);
+		t.rect(mask, 40, -1, 0, .5f, .5f, false, 50);
+		SMaterial source = plain;
+		source.setTargetBlend(1, EBO_ADD, pack_textureBlendFunc(EBF_SRC1_COLOR, EBF_ONE));
+		t.rect(source, 40, 0, 1);
+	});
+	expect(L, 100, 100, 100, "the color mask still counts");
+	t.expect(seen[1].alpha(L, 5), 150, "targets: for the alpha too");
+	expect(R, 40, 140, 40, "a second shader output counts as one there");
+
+	// The entries of setRenderTarget() are for what the material leaves open, and only on demand.
+	entries[1] = IRenderTarget(targets[1], ECP_ALL, EBF_ONE, EBF_ONE, EBO_ADD);
+	entries[2] = IRenderTarget(targets[2], ECP_ALL, EBF_CONSTANT, EBF_ONE, EBO_ADD);
+	auto both = [&]
+	{
+		SMaterial open = plain;
+		open.BlendConstant = SColorf(.5f, .5f, .5f, .5f);
+		t.rect(open, 40, -1, 0);
+		SMaterial own = open;
+		own.setTargetBlend(1, EBO_REVSUBTRACT, add);
+		t.rect(own, 40, 0, 1);
+	};
+	frame(both);
+	expect(L, 40, 40, 40, "entries without setPerTargetBlend()");
+	expect(R, 40, 60, 40, "the material without setPerTargetBlend()");
+	t.On->setPerTargetBlend(true);
+	frame(both);
+	expect(L, 40, 140, 120, "entries with setPerTargetBlend()");
+	expect(R, 40, 60, 120, "the material wins over an entry");
+	entries[1] = IRenderTarget(targets[1], ECP_NONE);
+	frame(both);
+	expect(R, 40, 100, 120, "and leaves the color mask of the entry");
+	t.On->setPerTargetBlend(false);
+
+	// A single target after all that.
+	t.frame(100, [&]
+	{
+		SMaterial single = flat(flatMat);
+		single.setTargetBlend(1, EBO_ADD, add);
+		t.rect(single, 40, -1, 0);
+		single.setTargetBlend(0, EBO_ADD, add);
+		t.rect(single, 40, 0, 1);
+	});
+	t.expect(t.P.at(L, 5), 40, "targets: a single target ignores the others");
+	t.expect(t.P.at(R, 5), 140, "targets: and blends as the first");
 }
 
 static void stateValues(video::IVideoDriver* d)
@@ -558,13 +701,40 @@ static void stateValues(video::IVideoDriver* d)
 	all.Stencil.Back.Func = ECFN_NEVER;
 	all.Stencil.Back.FailOp = ESO_INVERT;
 	all.Stencil.Back.DepthFailOp = ESO_DECR;
-	all.Blend.Enable = true;
-	all.Blend.SrcColor = EBF_CONSTANT;
-	all.Blend.DstColor = EBF_ONE_MINUS_CONSTANT;
-	all.Blend.ColorOp = EBO_REVSUBTRACT;
-	all.Blend.SrcAlpha = EBF_DST_ALPHA;
-	all.Blend.DstAlpha = EBF_ONE;
-	all.Blend.AlphaOp = EBO_MAX;
+	all.BlendOperation = EBO_REVSUBTRACT;
+	all.BlendFactor = pack_textureBlendFuncSeparate(EBF_CONSTANT, EBF_ONE_MINUS_CONSTANT, EBF_DST_ALPHA, EBF_ONE,
+		EMFN_MODULATE_1X, EAS_TEXTURE, EBO_MAX_ALPHA);
+	all.setTargetBlend(1, EBO_ADD, pack_textureBlendFunc(EBF_ONE, EBF_ONE));
+	all.setTargetBlend(7, EBO_MAX_ALPHA, pack_textureBlendFunc(EBF_ONE_MINUS_CONSTANT, EBF_ZERO));
+	check(all.getTargetBlendOperation(0) == EBO_REVSUBTRACT && all.getTargetBlendFactor(0) == all.BlendFactor &&
+		all.getTargetBlendOperation(1) == EBO_ADD && all.getTargetBlendOperation(7) == EBO_MAX_ALPHA && all.hasTargetBlend(7) &&
+		!all.hasTargetBlend(2), "the blend of each target is kept apart");
+	SMaterial other = all;
+	other.setTargetBlend(7, EBO_MAX_ALPHA, pack_textureBlendFunc(EBF_ONE, EBF_ZERO));
+	check(other != all, "materials that differ in the factors of one target differ");
+	other = all;
+	other.setTargetBlend(7, EBO_NONE, all.getTargetBlendFactor(7));
+	check(other != all && !other.hasTargetBlend(7), "and in the operation of one target");
+	check(IR(pack_textureBlendFunc(EBF_SRC_ALPHA, EBF_ONE_MINUS_SRC_ALPHA)) == 0x00216767, "packed factors keep their old value");
+	bool kept = true;
+	for (u32 a = 0; a <= EBF_ONE_MINUS_CONSTANT; ++a)
+		for (u32 b = 0; b <= EBF_ONE_MINUS_CONSTANT; ++b)
+			for (u32 op = 0; op <= EBO_MAX_ALPHA; ++op)
+			{
+				const f32 packed = pack_textureBlendFuncSeparate((E_BLEND_FACTOR)a, (E_BLEND_FACTOR)b, (E_BLEND_FACTOR)b,
+					(E_BLEND_FACTOR)a, EMFN_MODULATE_4X, EAS_VERTEX_COLOR | EAS_TEXTURE, (E_BLEND_OPERATION)op);
+				E_BLEND_FACTOR f[4];
+				E_MODULATE_FUNC modulate;
+				u32 source;
+				unpack_textureBlendFuncSeparate(f[0], f[1], f[2], f[3], modulate, source, packed);
+				kept = kept && f[0] == (E_BLEND_FACTOR)a && f[1] == (E_BLEND_FACTOR)b && f[2] == (E_BLEND_FACTOR)b &&
+					f[3] == (E_BLEND_FACTOR)a && modulate == EMFN_MODULATE_4X && source == (EAS_VERTEX_COLOR | EAS_TEXTURE) &&
+					unpack_textureBlendAlphaOperation(packed) == (E_BLEND_OPERATION)op && packed == packed;
+			}
+	check(kept, "every factor and operation comes back from its packed form");
+	const IRenderTarget entry((ITexture*)0, ECP_ALL, EBF_ONE_MINUS_CONSTANT, EBF_DST_ALPHA, EBO_MAX_ALPHA);
+	check(entry.BlendFuncSrc == EBF_ONE_MINUS_CONSTANT && entry.BlendFuncDst == EBF_DST_ALPHA && entry.BlendOp == EBO_MAX_ALPHA,
+		"a render target entry keeps every factor and operation");
 	all.BlendConstant = SColorf(.25f, .5f, .75f, 1.f);
 	all.PolygonOffsetDepthBias = -12.5f;
 	all.PolygonOffsetSlopeScale = 1.5f;
@@ -585,7 +755,17 @@ static void stateValues(video::IVideoDriver* d)
 	const struct { u32 Flag; void (*Copy)(SMaterial&, const SMaterial&); const char* What; } overrides[] =
 	{
 		{ EMF_STENCIL, [](SMaterial& to, const SMaterial& from) { to.Stencil = from.Stencil; }, "an override of the stencil changes only that" },
-		{ EMF_BLEND_STATE, [](SMaterial& to, const SMaterial& from) { to.Blend = from.Blend; to.BlendConstant = from.BlendConstant; }, "an override of the blend state changes only that" },
+		{ EMF_BLEND_OPERATION, [](SMaterial& to, const SMaterial& from)
+			{
+				to.BlendOperation = from.BlendOperation;
+				to.TargetBlendOperation = from.TargetBlendOperation;
+			}, "an override of the blend operation changes only that" },
+		{ EMF_BLEND_FACTOR | EMF_BLEND_OPERATION, [](SMaterial& to, const SMaterial& from)
+			{
+				to.BlendConstant = from.BlendConstant;
+				for (u32 i = 0; i < MATERIAL_MAX_BLEND_TARGETS; ++i)
+					to.setTargetBlend(i, from.getTargetBlendOperation(i), from.getTargetBlendFactor(i));
+			}, "an override of the whole blending changes only that" },
 		{ EMF_DEPTH_CLAMP, [](SMaterial& to, const SMaterial& from) { to.DepthClamp = from.DepthClamp; }, "an override of the depth clamp changes only that" },
 	};
 	for (const auto& o : overrides)
@@ -626,7 +806,7 @@ static void stateChecks(video::E_DRIVER_TYPE type, bool multithreaded)
 	video::IGPUProgrammingServices* gpu = d->getGPUProgrammingServices();
 	if (type == video::EDT_DIRECT3D12)
 		d->getExposedVideoData().D3D12.D3DDev12->QueryInterface(__uuidof(ID3D12InfoQueue), (void**)&gQueue);
-	for (const u32 flag : { video::EVDF_STENCIL_STATE, video::EVDF_BLEND_STATE, video::EVDF_SCISSOR, video::EVDF_DEPTH_CLAMP })
+	for (const u32 flag : { video::EVDF_STENCIL_STATE, video::EVDF_MRT_BLEND, video::EVDF_SCISSOR, video::EVDF_DEPTH_CLAMP })
 		check(d->queryFeature((video::E_VIDEO_DRIVER_FEATURE)flag), "a feature every driver here has", flag);
 
 	const core::dimension2d<u32> size(32, 32);
@@ -651,6 +831,8 @@ static void stateChecks(video::E_DRIVER_TYPE type, bool multithreaded)
 	stateValues(d);
 	stateDrawing(test, flatMat, addMat, viewportMat);
 	stateShadows(test, flatMat);
+	const s32 mrtMat = material(kStateTargets, video::EMT_SOLID), mrtAddMat = material(kStateTargets, video::EMT_TRANSPARENT_ADD_COLOR);
+	stateTargets(test, mrtMat, mrtAddMat, flatMat);
 
 	// ---- samplers
 	core::array<video::IImage*> images;
@@ -699,6 +881,7 @@ static void stateChecks(video::E_DRIVER_TYPE type, bool multithreaded)
 		test.Control = ctx->getDeferredContextControl();
 		test.Prefix = "deferred: ";
 		stateDrawing(test, flatMat, addMat, viewportMat);
+		stateTargets(test, mrtMat, mrtAddMat, flatMat);
 		ctx->drop();
 	}
 

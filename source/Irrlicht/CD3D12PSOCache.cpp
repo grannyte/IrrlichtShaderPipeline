@@ -145,12 +145,8 @@ namespace irr
 			// Blend state - a single set of parameters, written to RenderTarget[0]. Four modes
 			// are covered (see the SPSOKey::EBlendMode comment); the rest of the
 			// E_MATERIAL_TYPE values fall back to None (opaque) via buildPSOKeyFromMaterial().
-			// IndependentBlendEnable stays FALSE, so D3D12 applies RenderTarget[0] to every
-			// active target (desc.NumRenderTargets above) - MRT draws automatically inherit
-			// the same blend everywhere without duplicating rtBlend across slots 1..N-1. No
-			// per-target independent blend in this path (unlike
-			// CD3D11Driver::setRenderTarget(), which reads BlendFuncSrc/BlendFuncDst per
-			// IRenderTarget).
+			// IndependentBlendEnable stays FALSE unless a target has a blend of its own (see below), so
+			// D3D12 applies RenderTarget[0] to every active target.
 			D3D12_RENDER_TARGET_BLEND_DESC& rtBlend = desc.BlendState.RenderTarget[0];
 			switch (key.BlendMode)
 			{
@@ -209,7 +205,7 @@ namespace irr
 
 			desc.BlendState.AlphaToCoverageEnable = key.AlphaToCoverage ? TRUE : FALSE;
 
-			// The per-target IRenderTarget overrides of setRenderTarget(array): with
+			// The targets with a blend of their own (SPSOKey::TargetOverrideMask): with
 			// IndependentBlendEnable all eight entries are validated, so every slot starts as a copy of
 			// RenderTarget[0] and only the overridden ones differ.
 			if (key.TargetOverrideMask)
@@ -221,28 +217,13 @@ namespace irr
 					slot = rtBlend;
 					if (!(key.TargetOverrideMask & (1u << i)))
 						continue;
-					// The "_COLOR" factors are rejected on the alpha slot; their alpha twins say
-					// the same thing there.
-					auto alphaSafe = [](D3D12_BLEND factor) -> D3D12_BLEND
-					{
-						switch (factor)
-						{
-						case D3D12_BLEND_SRC_COLOR: return D3D12_BLEND_SRC_ALPHA;
-						case D3D12_BLEND_INV_SRC_COLOR: return D3D12_BLEND_INV_SRC_ALPHA;
-						case D3D12_BLEND_DEST_COLOR: return D3D12_BLEND_DEST_ALPHA;
-						case D3D12_BLEND_INV_DEST_COLOR: return D3D12_BLEND_INV_DEST_ALPHA;
-						case D3D12_BLEND_SRC1_COLOR: return D3D12_BLEND_SRC1_ALPHA;
-						case D3D12_BLEND_INV_SRC1_COLOR: return D3D12_BLEND_INV_SRC1_ALPHA;
-						default: return factor;
-						}
-					};
 					slot.BlendEnable = key.LogicOpEnable ? FALSE : key.TargetBlendEnable[i];
 					slot.SrcBlend = key.TargetSrcBlend[i];
 					slot.DestBlend = key.TargetDestBlend[i];
-					slot.BlendOp = D3D12_BLEND_OP_ADD;
-					slot.SrcBlendAlpha = alphaSafe(key.TargetSrcBlend[i]);
-					slot.DestBlendAlpha = alphaSafe(key.TargetDestBlend[i]);
-					slot.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+					slot.BlendOp = key.TargetBlendOp[i];
+					slot.SrcBlendAlpha = key.TargetSrcBlendAlpha[i];
+					slot.DestBlendAlpha = key.TargetDestBlendAlpha[i];
+					slot.BlendOpAlpha = key.TargetBlendOpAlpha[i];
 					slot.RenderTargetWriteMask = key.TargetWriteMask[i];
 				}
 			}
