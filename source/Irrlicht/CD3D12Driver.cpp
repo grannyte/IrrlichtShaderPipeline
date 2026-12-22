@@ -24,6 +24,7 @@
 #include "CMeshManipulator.h"
 #include "coreutil.h"
 #include "CDriverProfile.h"
+#include "CDXGIFormats.h"
 #include "CDXGISwapchainColorSpace.h"
 #include "HDROutput.h"
 
@@ -2113,78 +2114,6 @@ namespace irr
 				default: return "POSITION";
 				}
 			}
-
-			// Same table as CD3D11VertexDescriptor::getFormat() -- DXGI_FORMAT is
-			// shared between D3D11 and D3D12 (dxgiformat.h), so the type/component-count
-			// -> format mapping is identical on the D3D12 side.
-			DXGI_FORMAT getD3D12VertexAttributeFormat(E_VERTEX_ATTRIBUTE_TYPE type, u32 count)
-			{
-				switch (type)
-				{
-				case EVAT_BYTE:
-					switch (count)
-					{
-					case 1: return DXGI_FORMAT_R8_SNORM;
-					case 2: return DXGI_FORMAT_R8G8_SNORM;
-					case 4: return DXGI_FORMAT_R8G8B8A8_SNORM;
-					default: return DXGI_FORMAT_UNKNOWN;
-					}
-				case EVAT_UBYTE:
-					switch (count)
-					{
-					case 1: return DXGI_FORMAT_R8_UNORM;
-					case 2: return DXGI_FORMAT_R8G8_UNORM;
-					case 4: return DXGI_FORMAT_R8G8B8A8_UNORM;
-					default: return DXGI_FORMAT_UNKNOWN;
-					}
-				case EVAT_SHORT:
-					switch (count)
-					{
-					case 1: return DXGI_FORMAT_R16_SINT;
-					case 2: return DXGI_FORMAT_R16G16_SINT;
-					case 4: return DXGI_FORMAT_R16G16B16A16_SINT;
-					default: return DXGI_FORMAT_UNKNOWN;
-					}
-				case EVAT_USHORT:
-					switch (count)
-					{
-					case 1: return DXGI_FORMAT_R16_UINT;
-					case 2: return DXGI_FORMAT_R16G16_UINT;
-					case 4: return DXGI_FORMAT_R16G16B16A16_UINT;
-					default: return DXGI_FORMAT_UNKNOWN;
-					}
-				case EVAT_INT:
-					switch (count)
-					{
-					case 1: return DXGI_FORMAT_R32_SINT;
-					case 2: return DXGI_FORMAT_R32G32_SINT;
-					case 3: return DXGI_FORMAT_R32G32B32_SINT;
-					case 4: return DXGI_FORMAT_R32G32B32A32_SINT;
-					default: return DXGI_FORMAT_UNKNOWN;
-					}
-				case EVAT_UINT:
-					switch (count)
-					{
-					case 1: return DXGI_FORMAT_R32_UINT;
-					case 2: return DXGI_FORMAT_R32G32_UINT;
-					case 3: return DXGI_FORMAT_R32G32B32_UINT;
-					case 4: return DXGI_FORMAT_R32G32B32A32_UINT;
-					default: return DXGI_FORMAT_UNKNOWN;
-					}
-				case EVAT_DOUBLE:
-				case EVAT_FLOAT:
-					switch (count)
-					{
-					case 1: return DXGI_FORMAT_R32_FLOAT;
-					case 2: return DXGI_FORMAT_R32G32_FLOAT;
-					case 3: return DXGI_FORMAT_R32G32B32_FLOAT;
-					case 4: return DXGI_FORMAT_R32G32B32A32_FLOAT;
-					default: return DXGI_FORMAT_UNKNOWN;
-					}
-				default:
-					return DXGI_FORMAT_UNKNOWN;
-				}
-			}
 		}
 
 		bool CD3D12Driver::buildStreamOutputDeclaration(IVertexDescriptor* descriptor,
@@ -2267,13 +2196,13 @@ namespace irr
 				E_VERTEX_ATTRIBUTE_SEMANTIC semantic = attr->getSemantic();
 				desc.SemanticIndex = (semantic >= EVAS_TEXCOORD0 && semantic <= EVAS_TEXCOORD15) ?
 					localIndex[EVAS_TEXCOORD0]++ : localIndex[semantic]++;
-				// No B8G8R8A8 "correction" for EVAS_COLOR: getD3D12VertexAttributeFormat() returns
-				// R8G8B8A8_UNORM for a UBYTE*4, exactly like CD3D11VertexDescriptor::getFormat(),
+				// No B8G8R8A8 "correction" for EVAS_COLOR: getVertexDXGIFormat() returns
+				// R8G8B8A8_UNORM for a UBYTE*4, as on D3D11,
 				// and that's the (shifted) convention all of the engine's content is written against
 				// -- the engine's shaders carry a ".bgra" on the vertex color to compensate
 				// (see CD3D12DefaultShaders.h and IrrRocketRenderer's RmlUI shader), never on
 				// textures. See also kS3DVertexInputLayout and getD3D12ColorFormat() (CD3D12Texture.cpp).
-				desc.Format = getD3D12VertexAttributeFormat(attr->getType(), attr->getElementCount());
+				desc.Format = getVertexDXGIFormat(attr->getType(), attr->getElementCount());
 				desc.InputSlot = attr->getBufferID();
 				desc.AlignedByteOffset = D3D12_APPEND_ALIGNED_ELEMENT;
 
@@ -4421,6 +4350,37 @@ namespace irr
 
 		// ============================ Phase 5: render target management ============================
 
+		bool CD3D12Driver::queryTextureFormat(ECOLOR_FORMAT format, u32 usage) const
+		{
+			if (format >= ECF_UNKNOWN || !Device)
+				return false;
+			const DXGI_FORMAT dxgi = getDXGIFormat(format);
+			auto query = [this](DXGI_FORMAT queried)
+			{
+				D3D12_FEATURE_DATA_FORMAT_SUPPORT data = { queried };
+				return SUCCEEDED(Device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &data, sizeof(data))) ?
+					static_cast<UINT>(data.Support1) : 0u;
+			};
+			UINT support;
+			if (IImage::isDepthFormat(format))
+			{
+				if (usage & (EFU_BLEND | EFU_UNORDERED_ACCESS))
+					return false;
+				support = (query(dxgi) & D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL ? D3D12_FORMAT_SUPPORT1_RENDER_TARGET : 0) |
+					(query(getDepthViewDXGIFormat(format)) & (D3D12_FORMAT_SUPPORT1_TEXTURE2D |
+						D3D12_FORMAT_SUPPORT1_SHADER_LOAD | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE));
+			}
+			else // only render targets are R8G8B8A8, see CD3D12Texture
+				support = query((usage & (EFU_RENDER_TARGET | EFU_BLEND)) ? dxgi : getSampledDXGIFormat(dxgi));
+
+			auto lacks = [&](u32 asked, UINT needed) { return (usage & asked) && (support & needed) != needed; };
+			return !(lacks(EFU_SAMPLE, D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_LOAD) ||
+				lacks(EFU_FILTER, D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE) ||
+				lacks(EFU_RENDER_TARGET, D3D12_FORMAT_SUPPORT1_RENDER_TARGET) ||
+				lacks(EFU_BLEND, D3D12_FORMAT_SUPPORT1_RENDER_TARGET | D3D12_FORMAT_SUPPORT1_BLENDABLE) ||
+				lacks(EFU_UNORDERED_ACCESS, D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW));
+		}
+
 		u32 CD3D12Driver::queryMultisampleLevels(ECOLOR_FORMAT format, u32 numSamples) const
 		{
 			// Same contract as CD3D11Driver::queryMultisampleLevels() -- 0 if numSamples
@@ -4511,6 +4471,19 @@ namespace irr
 			if (ID3D12GraphicsCommandList* cmd = recorder.commandList())
 				cmd->ClearDepthStencilView(CurrentDSVHandle,
 					D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0.0f, 0, 0, nullptr);
+		}
+
+		static void getClearColor(const ITexture* target, SColor color, FLOAT (&out)[4])
+		{
+			if (target && IImage::isIntegerFormat(target->getColorFormat()))
+			{
+				getIntegerClearColor(target->getColorFormat(), color, out);
+				return;
+			}
+			out[0] = color.getRed() / 255.0f;
+			out[1] = color.getGreen() / 255.0f;
+			out[2] = color.getBlue() / 255.0f;
+			out[3] = color.getAlpha() / 255.0f;
 		}
 
 		bool CD3D12Driver::setRenderTarget(video::ITexture* texture, bool clearBackBuffer,
@@ -4662,10 +4635,8 @@ namespace irr
 			// The back buffer rests in PRESENT outside a scene, so only a texture target can be cleared there.
 			if (clearBackBuffer && (CurrentRenderTarget || SceneOpen))
 			{
-				FLOAT clearColor[4] = {
-					color.getRed() / 255.0f, color.getGreen() / 255.0f,
-					color.getBlue() / 255.0f, color.getAlpha() / 255.0f
-				};
+				FLOAT clearColor[4];
+				getClearColor(CurrentRenderTarget, color, clearColor);
 				cmd->ClearRenderTargetView(rtv, clearColor, 0, nullptr);
 			}
 			CurrentRTVHandles[0] = rtv; // to re-bind after a flushCommandList()
@@ -4728,10 +4699,8 @@ namespace irr
 
 			if (clearTarget)
 			{
-				const FLOAT clearColor[4] = {
-					color.getRed() / 255.0f, color.getGreen() / 255.0f,
-					color.getBlue() / 255.0f, color.getAlpha() / 255.0f
-				};
+				FLOAT clearColor[4];
+				getClearColor(d3dTex, color, clearColor);
 				cmd->ClearRenderTargetView(rtv, clearColor, 0, nullptr);
 			}
 			CurrentRTVHandles[0] = rtv; // to re-bind after a flushCommandList()
@@ -4862,10 +4831,8 @@ namespace irr
 					clearBackBuffer[core::min_(i, clearBackBuffer.size() - 1)];
 				if (doClear)
 				{
-					FLOAT clearColor[4] = {
-						color.getRed() / 255.0f, color.getGreen() / 255.0f,
-						color.getBlue() / 255.0f, color.getAlpha() / 255.0f
-					};
+					FLOAT clearColor[4];
+					getClearColor(d3dTex, color, clearColor);
 					cmd->ClearRenderTargetView(rtvs[i], clearColor, 0, nullptr);
 				}
 			}
@@ -8687,35 +8654,6 @@ namespace irr
 		// createDeviceDependentTexture() ci-dessus et en gerant le cache (grab a l'insertion, drop
 		// a la sortie) -- c'est aussi ce qui fait qu'un echec de creation remonte desormais en
 		// nullptr a l'appelant au lieu d'une texture sans ressource GPU.
-		//
-		// addTexture(size, name, format) reste surcharge pour UNE raison : la garde
-		// IImage::isRenderTargetOnlyFormat() de CNullDriver. Malgre son nom, cette fonction ne
-		// teste rien du materiel -- elle renvoie `true` par DEFAUT pour tout format hors d'une
-		// petite liste historique (A1R5G5B5/R5G6B5/R8G8B8/A8R8G8B8 + les BC/DXT). Elle refuse donc
-		// TOUS les formats flottants : ECF_R16F, ECF_A16B16G16R16F, ECF_R32F, ECF_B32G32R32F,
-		// ECF_A32B32G32R32F... C'est une prudence heritee du vieil Irrlicht (ses convertisseurs
-		// CImage ne savent pas manipuler ces formats), pas une limite du GPU : D3D12 cree
-		// parfaitement une texture flottante normale et sait y uploader des donnees. Appliquer
-		// cette garde ici supprimerait une capacite reelle du driver (cf. le test
-		// TextureFormat_B32G32R32F_CreatesAndRoundTripsFloatData). Le reste du corps est celui de
-		// CNullDriver::addTexture().
-		ITexture* CD3D12Driver::addTexture(const core::dimension2d<u32>& size,
-			const io::path& name, ECOLOR_FORMAT format)
-		{
-			if (0 == name.size())
-				return nullptr;
-
-			IImage* image = new CImage(format, size);
-			ITexture* texture = createDeviceDependentTexture(image, name);
-			image->drop();
-
-			if (!texture)
-				return nullptr;
-
-			CNullDriver::addTexture(texture);
-			texture->drop();
-			return texture;
-		}
 
 		ITexture* CD3D12Driver::addRenderTargetTexture(const core::dimension2d<u32>& size,
 			const io::path& name, const ECOLOR_FORMAT format)
@@ -8745,6 +8683,9 @@ namespace irr
 				arraySlices = 1;
 			}
 
+			if (!checkRenderTargetFormat(format, sampleCount, mipLevels, name))
+				return nullptr;
+
 			CD3D12Texture* texture = new CD3D12Texture(ResourceOwner, size, name, format, true, sampleCount, sampleQuality, arraySlices, false, type, mipLevels);
 			if (!texture->hasDeviceResource())
 			{
@@ -8763,6 +8704,8 @@ namespace irr
 		ITexture* CD3D12Driver::addUAVTexture3D(const core::vector3d<u32>& size,
 			const io::path& name, const ECOLOR_FORMAT format, u32 mipLevels)
 		{
+			if (!checkTextureFormat(format, EFU_UNORDERED_ACCESS, name))
+				return nullptr;
 			CD3D12Texture* texture = new CD3D12Texture(ResourceOwner, size, name, format, mipLevels);
 			if (!texture->hasDeviceResource() || !texture->hasUnorderedAccessView())
 			{
@@ -8779,6 +8722,8 @@ namespace irr
 		ITexture* CD3D12Driver::addUAVTexture(const core::dimension2d<u32>& size,
 			const io::path& name, const ECOLOR_FORMAT format)
 		{
+			if (!checkTextureFormat(format, EFU_UNORDERED_ACCESS, name))
+				return nullptr;
 			CD3D12Texture* texture = new CD3D12Texture(ResourceOwner, size, name, format, false, 1, 0, 1, true);
 			if (!texture->hasDeviceResource() || !texture->hasUnorderedAccessView())
 			{

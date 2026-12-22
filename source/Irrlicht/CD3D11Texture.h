@@ -82,8 +82,8 @@ namespace irr
 			//! render target view for one array slice, created on first use
 			ID3D11RenderTargetView* getRenderTargetView(u32 arraySlice);
 
-			//! return shader resource view
-			ID3D11ShaderResourceView* getShaderResourceView() const;
+			//! return shader resource view; a multisampled target is resolved on this context
+			ID3D11ShaderResourceView* getShaderResourceView(ID3D11DeviceContext* context) const;
 
 			//! return unordered access view (compute-writable textures only, see IsUnorderedAccess)
 			ID3D11UnorderedAccessView* getUnorderedAccessView() const;

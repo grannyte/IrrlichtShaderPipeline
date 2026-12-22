@@ -43,6 +43,16 @@ namespace irr
 		class IImageLoader;
 		class IImageWriter;
 
+		//! A clear color for a render target of an integer format, see IVideoDriver::addRenderTargetTexture().
+		template<class T> inline void getIntegerClearColor(ECOLOR_FORMAT format, SColor color, T (&out)[4])
+		{
+			const u32 highest = format == ECF_R8_SINT || format == ECF_R8G8_SINT || format == ECF_R8G8B8A8_SINT ? 127 : 255;
+			out[0] = static_cast<T>(core::min_(color.getRed(), highest));
+			out[1] = static_cast<T>(core::min_(color.getGreen(), highest));
+			out[2] = static_cast<T>(core::min_(color.getBlue(), highest));
+			out[3] = static_cast<T>(core::min_(color.getAlpha(), highest));
+		}
+
 		class CNullDriver : public CNullDriverCommon
 		{
 		public:
@@ -847,6 +857,13 @@ namespace irr
 
 			//! For a graphics slot whose buffer is no Buffer<T> where the shader wants one, or the reverse.
 			void warnBufferKind(u32 slot);
+
+			//! queryTextureFormat() for a function about to create a texture: false is logged.
+			bool checkTextureFormat(ECOLOR_FORMAT format, u32 usage, const io::path& name) const;
+
+			//! The same for a render target. Takes the samples and mips from an integer one: only averaging
+			//! its texels could resolve or fill them.
+			bool checkRenderTargetFormat(ECOLOR_FORMAT format, u32& sampleCount, u32& mipLevels, const io::path& name) const;
 
 			//! deletes all textures
 			void deleteAllTextures();

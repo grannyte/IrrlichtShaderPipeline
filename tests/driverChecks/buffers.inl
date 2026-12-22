@@ -33,6 +33,11 @@ static const char* kBufStages = VS_IN
 #define BUF_PS(resources, body) VS_FLAT resources "\nfloat4 psMain(VSOut i) : SV_Target { " body " }\n"
 static const char* kBufOne = BUF_PS("StructuredBuffer<uint> values : register(t2);", "return (values[3] / 255.0).xxxx;");
 static const char* kBufTyped = BUF_PS("Buffer<float4> values : register(t2);", "return values[(uint)round(i.col.g * 255.0)];");
+// The green channel or, with one channel, the red.
+static const char* kBufUnsigned = BUF_PS("Buffer<uint4> values : register(t2);",
+	"uint4 v = values[(uint)round(i.col.g * 255.0)]; return (max(v.r, v.g) / 255.0).xxxx;");
+static const char* kBufSigned = BUF_PS("Buffer<int4> values : register(t2);",
+	"int4 v = values[(uint)round(i.col.g * 255.0)]; return (max(-v.r, -v.g) / 255.0).xxxx;");
 static const char* kBufTexture = BUF_PS("Texture2D tex : register(t2);", "return tex.Load(int3(1, 1, 0));");
 static const char* kBufMarks = BUF_PS("StructuredBuffer<uint> values : register(t2); RWStructuredBuffer<uint> marks : register(u1);",
 	"InterlockedMax(marks[4], 7u); return ((20 + values[3]) / 255.0).xxxx;");
@@ -66,6 +71,11 @@ static const char* kBufTypedAdd =
 	"RWBuffer<float> target : register(u0);\n"
 	"[numthreads(4, 1, 1)] void main(uint3 id : SV_DispatchThreadID) { target[id.x] = target[id.x] + 0.25; }\n";
 
+static const char* kBufIntegers =
+	"RWBuffer<uint4> bytes : register(u0); RWBuffer<uint> counter : register(u1); Buffer<int2> source : register(t0);\n"
+	"[numthreads(8, 1, 1)] void main(uint3 id : SV_DispatchThreadID)\n"
+	"{ InterlockedAdd(counter[1], 1 + id.x); if (id.x < 2) bytes[id.x] = uint4(1, 2, 3 + id.x, asuint(-source[id.x].y)); }\n";
+
 // Two element types a register class: SPIR-V has two image types here that differ by their format only.
 static const char* kBufTypedPairs =
 	"Buffer<float4> a : register(t0); Buffer<float> b : register(t1);\n"
@@ -89,7 +99,7 @@ static BufU32* bufMake(std::initializer_list<u32> values, u32 flags = video::EHB
 
 struct SBufferMaterials
 {
-	s32 Lights, Stages, One, Typed, Texture, Marks, Add, TypedCompute, TypedAdd, TypedPairs, FillStream, Indirect, Flat;
+	s32 Lights, Stages, One, Typed, Unsigned, Signed, Texture, Marks, Add, Integers, TypedCompute, TypedAdd, TypedPairs, FillStream, Indirect, Flat;
 	video::ITexture* Image; // grey 90
 	video::IVertexDescriptor* Instanced;
 };
@@ -374,6 +384,10 @@ static void bufferDrawing(SStateTest& t, const SBufferMaterials& m)
 			{ ECF_R32F, { 0x3f000000 }, true, "ECF_R32F" },
 			{ ECF_G32R32F, { 0, 0x3f000000 }, false, "ECF_G32R32F" },
 			{ ECF_A32B32G32R32F, { 0, 0x3f000000, 0, 0 }, false, "ECF_A32B32G32R32F" },
+			{ ECF_R16G16B16A16, { 0x80000000, 0 }, false, "ECF_R16G16B16A16" },
+			{ ECF_R16G16B16A16S, { 0x40000000, 0 }, false, "ECF_R16G16B16A16S" },
+			{ ECF_R10G10B10A2, { 0x200 << 10 }, false, "ECF_R10G10B10A2" },
+			{ ECF_R11G11B10F, { 0x380 << 11 }, false, "ECF_R11G11B10F" },
 		};
 		for (const auto& f : formats)
 		{
@@ -389,6 +403,54 @@ static void bufferDrawing(SStateTest& t, const SBufferMaterials& m)
 			t.expect(f.Red ? t.P.Data[5][L][0] + t.P.Data[5][L][2] : t.P.at(L, 5), 128, what); // red is first or third
 			buffer->drop();
 		}
+
+		// The second element of every integer format: 200 or -100, sign extended from its own size.
+		const struct { ECOLOR_FORMAT Format; u32 Data[8]; const char* What; } integers[] =
+		{
+			{ ECF_R8_UINT, { 200 << 8 }, "Buffer<uint4> of ECF_R8_UINT" },
+			{ ECF_R8G8_UINT, { 200u << 24 }, "Buffer<uint4> of ECF_R8G8_UINT" },
+			{ ECF_R8G8B8A8_UINT, { 0, 200 << 8 }, "Buffer<uint4> of ECF_R8G8B8A8_UINT" },
+			{ ECF_R16_UINT, { 200 << 16 }, "Buffer<uint4> of ECF_R16_UINT" },
+			{ ECF_R16G16_UINT, { 0, 200 << 16 }, "Buffer<uint4> of ECF_R16G16_UINT" },
+			{ ECF_R16G16B16A16_UINT, { 0, 0, 200 << 16 }, "Buffer<uint4> of ECF_R16G16B16A16_UINT" },
+			{ ECF_R32_UINT, { 0, 200 }, "Buffer<uint4> of ECF_R32_UINT" },
+			{ ECF_R32G32_UINT, { 0, 0, 0, 200 }, "Buffer<uint4> of ECF_R32G32_UINT" },
+			{ ECF_R32G32B32A32_UINT, { 0, 0, 0, 0, 0, 200 }, "Buffer<uint4> of ECF_R32G32B32A32_UINT" },
+			{ ECF_R8_SINT, { 0x9c00 }, "Buffer<int4> of ECF_R8_SINT" },
+			{ ECF_R8G8_SINT, { 0x9c000000 }, "Buffer<int4> of ECF_R8G8_SINT" },
+			{ ECF_R8G8B8A8_SINT, { 0, 0x9c00 }, "Buffer<int4> of ECF_R8G8B8A8_SINT" },
+			{ ECF_R16_SINT, { 0xff9c0000 }, "Buffer<int4> of ECF_R16_SINT" },
+			{ ECF_R16G16_SINT, { 0, 0xff9c0000 }, "Buffer<int4> of ECF_R16G16_SINT" },
+			{ ECF_R16G16B16A16_SINT, { 0, 0, 0xff9c0000 }, "Buffer<int4> of ECF_R16G16B16A16_SINT" },
+			{ ECF_R32_SINT, { 0, 0xffffff9c }, "Buffer<int4> of ECF_R32_SINT" },
+			{ ECF_R32G32_SINT, { 0, 0, 0, 0xffffff9c }, "Buffer<int4> of ECF_R32G32_SINT" },
+			{ ECF_R32G32B32A32_SINT, { 0, 0, 0, 0, 0, 0xffffff9c }, "Buffer<int4> of ECF_R32G32B32A32_SINT" },
+		};
+		for (const auto& f : integers)
+		{
+			const bool negative = IImage::isSignedIntegerFormat(f.Format);
+			BufU32* buffer = bufMake({ f.Data[0], f.Data[1], f.Data[2], f.Data[3], f.Data[4], f.Data[5], f.Data[6], f.Data[7] }, 0, f.Format);
+			t.frame(0, [&]
+			{
+				bind(2, buffer);
+				t.rect(flat(negative ? m.Signed : m.Unsigned), 1, -1, 0);
+				t.On->unbindGraphicsBuffers();
+			});
+			t.expect(t.P.at(L, 5), negative ? 100 : 200, f.What);
+			buffer->drop();
+		}
+
+		BufU32* bytes = bufMake({ 0, 0, 0x55555555 }, 0, ECF_R8G8B8A8_UINT);
+		BufU32* counter = bufMake({ 5, 5 }, 0, ECF_R32_UINT);
+		BufU32* source = bufMake({ 0xfffe0000, 0xfffd0000 }, 0, ECF_R16G16_SINT);
+		t.frame(0, [&] { compute(m.Integers, { bytes, counter }, source); });
+		bytes->downloadFromGPU();
+		counter->downloadFromGPU();
+		check(bytes->getElement(1) == 0x03040201 && bytes->getElement(2) == 0x55555555, "RWBuffer<uint4> of ECF_R8G8B8A8_UINT", bytes->getElement(1), 0x03040201);
+		check(counter->getElement(1) == 5 + 36 && counter->getElement(0) == 5, "RWBuffer<uint> of ECF_R32_UINT: InterlockedAdd()", counter->getElement(1), 41);
+		bytes->drop();
+		counter->drop();
+		source->drop();
 
 		BufU32* counts = bufMake({ 0, 0x3f000000, 0, 0 }, 0, ECF_R32F);
 		t.frame(0, [&]
@@ -497,6 +559,8 @@ static void bufferChecks(video::E_DRIVER_TYPE type, bool multithreaded)
 	m.Lights = material(kBufLights, kBufLights);
 	m.One = material(kBufOne, kBufOne);
 	m.Typed = material(kBufTyped, kBufTyped);
+	m.Unsigned = typed ? material(kBufUnsigned, kBufUnsigned) : -1;
+	m.Signed = typed ? material(kBufSigned, kBufSigned) : -1;
 	m.Texture = material(kBufTexture, kBufTexture);
 	m.Flat = material(kFlat, kFlat);
 	m.Marks = d->queryFeature(video::EVDF_PIXEL_SHADER_UAV) ? material(kBufMarks, kBufMarks) : -1;
@@ -507,6 +571,7 @@ static void bufferChecks(video::E_DRIVER_TYPE type, bool multithreaded)
 	m.TypedCompute = kernel(kBufTypedCompute);
 	m.TypedAdd = kernel(kBufTypedAdd);
 	m.TypedPairs = kernel(kBufTypedPairs);
+	m.Integers = kernel(kBufIntegers);
 	m.FillStream = kernel(kBufFillStream);
 	amount->drop();
 	m.Instanced = d->addVertexDescriptor("bufferInstanced");
@@ -517,7 +582,7 @@ static void bufferChecks(video::E_DRIVER_TYPE type, bool multithreaded)
 	m.Instanced->addAttribute("inPlace", 4, video::EVAS_CUSTOM, video::EVAT_FLOAT, 1);
 	m.Instanced->setInstanceDataStepRate(video::EIDSR_PER_INSTANCE, 1);
 	m.Indirect = material(kBufIndirect, kBufIndirect);
-	check(m.Lights >= 0 && m.One >= 0 && m.Typed >= 0 && m.Texture >= 0 && m.Flat >= 0 && m.Indirect >= 0 && (!typed || m.Stages >= 0), "materials");
+	check(m.Lights >= 0 && m.One >= 0 && m.Typed >= 0 && m.Texture >= 0 && m.Flat >= 0 && m.Indirect >= 0 && (!typed || (m.Stages >= 0 && m.Unsigned >= 0 && m.Signed >= 0 && m.Integers >= 0)), "materials");
 	d->setTextureCreationFlag(video::ETCF_CREATE_MIP_MAPS, false);
 	m.Image = d->addTexture(size, "bufferImage", video::ECF_A8R8G8B8);
 	setTexture(m.Image, 90);
@@ -569,7 +634,7 @@ static void bufferChecks(video::E_DRIVER_TYPE type, bool multithreaded)
 	check(small->getReferenceCount() == 1, "unbindGraphicsBuffers() releases it", small->getReferenceCount(), 1);
 
 	// A format that no buffer can have.
-	for (const video::ECOLOR_FORMAT format : { video::ECF_R5G6B5, video::ECF_DXT1, video::ECF_D32 })
+	for (const video::ECOLOR_FORMAT format : { video::ECF_R5G6B5, video::ECF_DXT1, video::ECF_D32, video::ECF_A8R8G8B8_SRGB, video::ECF_R9G9B9E5 })
 	{
 		BufU32* bad = bufMake({ 0xffffffff, 0xffffffff }, video::EHBF_COMPUTE_STRUCTURED, format);
 		check(d->createHardwareBuffer(bad) != 0, "an element format no buffer can have: a structured buffer instead", format);
