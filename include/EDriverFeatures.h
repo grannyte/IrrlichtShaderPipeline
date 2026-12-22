@@ -228,6 +228,18 @@ namespace video
 		//! setScissorRects() and setViewPortRanges().
 		EVDF_SCISSOR,
 
+		//! setRenderPass().
+		EVDF_RENDER_PASS,
+
+		//! SRenderPassTarget::SliceCount: a geometry shader writes SV_RenderTargetArrayIndex.
+		EVDF_LAYERED_RENDERING,
+
+		//! A vertex or domain shader may write SV_RenderTargetArrayIndex as well.
+		EVDF_LAYER_FROM_VERTEX_SHADER,
+
+		//! SRenderPassDesc::ReadOnlyDepth.
+		EVDF_READ_ONLY_DEPTH,
+
 		//! Only used for counting the elements of this enum
 		EVDF_COUNT
 	};

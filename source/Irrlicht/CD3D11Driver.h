@@ -302,6 +302,8 @@ namespace irr
 			virtual bool setRenderTargetSlice(video::ITexture* texture, u32 arraySlice,
 				bool clearTarget = true, SColor color = video::SColor(0, 0, 0, 0)) _IRR_OVERRIDE_;
 
+			virtual bool setRenderPass(const SRenderPassDesc& desc) _IRR_OVERRIDE_;
+
 			//! Sets multiple render targets
 			virtual bool setRenderTarget(const core::array<video::IRenderTarget>& targets,
 				const core::array<bool>& clearBackBuffer, bool clearZBuffer, SColor color, video::ITexture* depthStencil) _IRR_OVERRIDE_;
@@ -730,6 +732,7 @@ namespace irr
 			D3D11_FEATURE_DATA_D3D11_OPTIONS FeatureOptions = {};
 			D3D11_FEATURE_DATA_D3D11_OPTIONS1 FeatureOptions1 = {};
 			D3D11_FEATURE_DATA_D3D11_OPTIONS2 FeatureOptions2 = {};
+			D3D11_FEATURE_DATA_D3D11_OPTIONS3 FeatureOptions3 = {};
 			//! One-time warnings for a material asking for what the device lacks.
 			bool WarnedNoLogicOp = false;
 			bool WarnedLogicOpFormat = false;
@@ -751,13 +754,51 @@ namespace irr
 			UINT BackBufferSamples = 1;
 			CD3D11Texture* DefaultDepthBuffer;
 			ID3D11RenderTargetView* CurrentBackBuffer;
-			CD3D11Texture* CurrentDepthBuffer;
+			ID3D11DepthStencilView* CurrentDepthView = 0;
+			//! packColorMasks() of the bound targets.
+			u32 PassColorMask = 0xffffffff;
+			//! Sample count of a pass without a target, 0 for one sample or a pass with targets.
+			UINT PassForcedSamples = 0;
+
+			//! What bindPass() binds: every setRenderTarget() form and setRenderPass() fills one.
+			struct SD3D11Attachment
+			{
+				ITexture* Texture = 0;	//!< 0 for the back buffer
+				ID3D11View* View = 0;
+				bool Clear = false;
+				FLOAT ClearColor[4] = {};
+				void clear(const SColorf& color)
+				{
+					Clear = true;
+					ClearColor[0] = color.r;
+					ClearColor[1] = color.g;
+					ClearColor[2] = color.b;
+					ClearColor[3] = color.a;
+				}
+			};
+			struct SD3D11Pass
+			{
+				SD3D11Attachment Color[8];
+				u32 ColorCount = 0;
+				SD3D11Attachment Depth;		//!< No View: no depth buffer.
+				UINT ClearDepth = 0;		//!< D3D11_CLEAR_* flags
+				core::dimension2d<u32> Size;	//!< 0 for the back buffer
+				u32 ColorMask = 0xffffffff;
+				UINT ForcedSamples = 0;		//!< see PassForcedSamples
+			};
+			void bindPass(const SD3D11Pass& pass);
+			//! False, logged, when the texture has no such view.
+			static bool attachPart(SD3D11Attachment& attachment, ITexture* texture, u32 mip, u32 firstSlice, u32 sliceCount);
+			void attachDepth(SD3D11Pass& pass, ITexture* target, ITexture* depthStencil);
+			virtual STargetShape getTargetShape(const ITexture* texture) const _IRR_OVERRIDE_;
+			//! Before each draw: the depth, blend and rasterizer descriptions, with what the pass adds.
+			void bindRenderStates();
 
 			//! Textures of the current render targets and depth buffer. Only compared, never used: they may be gone.
 			core::array<ITexture*> OutputTextures;
 			//! To call after each OMSetRenderTargets(): makes the bridge bind these and the previous outputs
 			//! again, and binds the pixel-stage UAVs that call dropped.
-			void noteOutputTextures(ITexture* const* colors, u32 count, ITexture* depth);
+			void noteOutputTextures(const SD3D11Pass& pass);
 
 			// Buffers for dynamic data
 			ID3D11Buffer* DynVertexBuffer;

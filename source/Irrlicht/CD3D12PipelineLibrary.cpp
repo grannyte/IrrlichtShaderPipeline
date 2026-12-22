@@ -16,7 +16,7 @@ namespace irr
 		{
 			//! To be raised whenever SPSOKey or fillD3D12PipelineDesc() change meaning: a saved key
 			//! would otherwise name another pipeline.
-			const u32 PipelineFormat = (3u << 16) | (u32)sizeof(SPSOKey);
+			const u32 PipelineFormat = (4u << 16) | (u32)sizeof(SPSOKey);
 
 			//! A pipeline no run asked for in this many is forgotten.
 			const u32 MaxAge = 20;

@@ -197,6 +197,7 @@ namespace irr
 			removeAllGpuTimers();
 			for (u32 i = 0; i < MaxPixelUAVSlots; ++i)
 				setPixelUAV(i, nullptr, nullptr, "");
+			clearOutputs();
 
 			deleteAllTextures();
 			NullTexture = nullptr;
@@ -760,7 +761,7 @@ namespace irr
 					Device->CreateRenderTargetView(MultisampledBackBuffer.Get(), &viewDesc, MultisampledRTV);
 				}
 			}
-			if (!CurrentRenderTarget)
+			if (BackBufferBound)
 				CurrentRTVSampleCount = BackBufferSamples;
 			DriverAttributes->setAttribute("AntiAlias", BackBufferSamples > 1 ? (s32)BackBufferSamples : 0);
 		}
@@ -1903,9 +1904,7 @@ namespace irr
 			// -- necessary for the PSO to exactly match what OMSetRenderTargets() has
 			// actually bound (D3D12 requires NumRenderTargets/RTVFormats[] to be identical between the PSO
 			// and the current binding), and therefore for MRT (2+ targets) to work at all.
-			key.NumRenderTargets = CurrentRTVCount;
-			for (UINT i = 0; i < CurrentRTVCount && i < 8; ++i)
-				key.RTVFormats[i] = CurrentRTVFormats[i];
+			setTargetFormats(key);
 			// A PSO whose DSVFormat != UNKNOWN requires a DSV actually bound to the draw (see
 			// CurrentSceneHasDepthStencil, updated by beginScene()) -- otherwise D3D12 rejects the
 			// DrawIndexedInstanced/DrawInstanced ("A null depth stencil view may only be bound when
@@ -1933,11 +1932,6 @@ namespace irr
 					WarnedNoStencilPlane = true;
 				}
 			}
-			// See the CurrentRTVSampleCount comment -- same reasoning as
-			// NumRenderTargets/RTVFormats just above, D3D12 requires the PSO's SampleDesc.Count
-			// to exactly match that of the actually bound target(s).
-			key.SampleCount = CurrentRTVSampleCount;
-
 			// SMaterial::AntiAliasing & EAAM_ALPHA_TO_COVERAGE, as CD3D11Driver::setBasicRenderStates().
 			key.AlphaToCoverage = (material.AntiAliasing & EAAM_ALPHA_TO_COVERAGE) != 0;
 
@@ -1960,7 +1954,7 @@ namespace irr
 						os::Printer::log("CD3D12Driver: SMaterial::LogicOp needs EVDF_LOGIC_OP, ignored", ELL_WARNING);
 					WarnedNoLogicOp = true;
 				}
-				else if (!formatSupportsLogicOp(CurrentRTVFormats[0]))
+				else if (CurrentRTVCount && !formatSupportsLogicOp(CurrentRTVFormats[0]))
 				{
 					// The runtime refuses the PSO otherwise (UNORM targets on most hardware; see
 					// getDriverAttributes() "LogicOpOnUnorm").
@@ -3811,8 +3805,7 @@ namespace irr
 			// CurrentRTVFormats) -- so far always the back buffer in practice (no intent
 			// to draw shadow volumes into an RTT), but stays consistent with the
 			// real target rather than assuming a hardcoded R8G8B8A8_UNORM.
-			key.RTVFormats[0] = CurrentRTVFormats[0];
-			key.SampleCount = CurrentRTVSampleCount; // see buildPSOKeyFromMaterial()
+			setTargetFormats(key);
 			key.DSVFormat = CurrentDSVFormat; // same reason as buildPSOKeyFromMaterial(), see CurrentDSVFormat
 			key.StencilEnable = true;
 			// zpass fires op on depth-test success (StencilPassOp); zfail fires it on depth-test
@@ -4382,13 +4375,105 @@ namespace irr
 					D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0.0f, 0, 0, nullptr);
 		}
 
+		void CD3D12Driver::attachPart(SD3D12Attachment& attachment, CD3D12Texture* texture, u32 mip, u32 firstSlice, u32 sliceCount)
+		{
+			attachment.Texture = texture;
+			attachment.Range = texture->getTargetRange(mip, firstSlice, sliceCount);
+			attachment.View = texture->getTargetView(mip, firstSlice, sliceCount);
+			attachment.Format = texture->getDxgiFormat();
+		}
+
+		// The depth buffer that comes with a target set without one of its own: the texture the caller
+		// passed, or one of the pool, which has a single slice and so does not go with a layered target.
+		// It takes as many slices as the target has.
+		void CD3D12Driver::attachDepth(SD3D12Pass& pass, video::ITexture* depthStencil, u32 slices)
+		{
+			CD3D12Texture* const texture = static_cast<CD3D12Texture*>(depthStencil);
+			if (texture && texture->hasDepthStencilView())
+			{
+				if (texture->getArraySliceCount() >= slices)
+					attachPart(pass.Depth, texture, 0, 0, slices);
+				return;
+			}
+			if (texture && !WarnedDepthStencilWithoutDSV)
+			{
+				os::Printer::log("CD3D12Driver::setRenderTarget: la texture depthStencil fournie"
+					" n'a pas de DSV (creee avec un format non-profondeur ?), repli sur le depth"
+					" buffer auto-gere", ELL_WARNING);
+				WarnedDepthStencilWithoutDSV = true;
+			}
+			if (const SD3D12RTTDepthBuffer* pooled = slices > 1 ? nullptr : checkRTTDepthBuffer(pass.Size, pass.SampleCount))
+			{
+				pass.Depth.View = pooled->DSVHandle;
+				pass.Depth.Format = DepthStencilFormat; // the pool is always created in this format
+			}
+		}
+
+		bool CD3D12Driver::bindPass(const SD3D12Pass& pass)
+		{
+			// Outside a scene only the clears and barriers record (pending list); beginScene() re-binds.
+			StateRecorder recorder(this);
+			ID3D12GraphicsCommandList* cmd = recorder.commandList();
+			if (!cmd)
+				return false;
+
+			BackBufferBound = pass.BackBuffer;
+			CurrentRenderTargetSize = pass.Size;
+			CurrentRTVCount = pass.ColorCount;
+			CurrentRTVSampleCount = pass.SampleCount;
+			PassColorMask = pass.ColorMask;
+			MrtBlend.reset(); // per-target overrides belong to an IRenderTarget set only
+			clearOutputs();
+			for (u32 i = 0; i < pass.ColorCount; ++i)
+			{
+				CurrentRTVFormats[i] = pass.Color[i].Format;
+				CurrentRTVHandles[i] = pass.Color[i].View; // to re-bind after a flushCommandList()
+				addOutput(pass.Color[i].Texture, pass.Color[i].Range, D3D12_RESOURCE_STATE_RENDER_TARGET);
+			}
+			// The pipelines declare the format of the depth buffer that is bound, and none without one.
+			CurrentDSVHandle = pass.Depth.View;
+			CurrentDSVFormat = pass.Depth.Format;
+			CurrentSceneHasDepthStencil = pass.Depth.View.ptr != 0;
+			addOutput(pass.Depth.Texture, pass.Depth.Range, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+			for (u32 i = 0; i < OutputCount; ++i)
+				Outputs[i].Texture->transitionTo(cmd, Outputs[i].State, Outputs[i].Range);
+
+			// The back buffer rests in PRESENT outside a scene, so only a texture target can be cleared there.
+			for (u32 i = 0; i < pass.ColorCount; ++i)
+				if (pass.Color[i].Clear && (!pass.BackBuffer || SceneOpen))
+					cmd->ClearRenderTargetView(pass.Color[i].View, pass.Color[i].ClearColor, 0, nullptr);
+			if (CurrentSceneHasDepthStencil && pass.ClearDepth)
+				cmd->ClearDepthStencilView(CurrentDSVHandle, pass.ClearDepth, 0.0f, 0, 0, nullptr);
+
+			if (SceneOpen)
+				cmd->OMSetRenderTargets(CurrentRTVCount, CurrentRTVHandles, FALSE,
+					CurrentSceneHasDepthStencil ? &CurrentDSVHandle : nullptr);
+			// Other targets reset the viewport to all of them, as getViewPort() says from here on.
+			resetViewports(CurrentRenderTargetSize);
+			if (SceneOpen)
+				recordViewports();
+			setScissorFromClip(nullptr);
+			return true;
+		}
+
 		bool CD3D12Driver::setRenderTarget(video::ITexture* texture, bool clearBackBuffer,
 			bool clearZBufferFlag, SColor color, video::ITexture* depthStencil)
 		{
+			SD3D12Pass pass;
+			pass.ColorCount = 1;
+			if (clearZBufferFlag)
+				pass.ClearDepth = D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL;
 			if (!texture)
 			{
-				// Always back to the BACK BUFFER -- see the comment on CurrentRenderTarget.
-				CurrentRenderTarget = nullptr;
+				// Always back to the back buffer, see BackBufferBound.
+				pass.BackBuffer = true;
+				pass.Size = WindowSize;
+				pass.SampleCount = BackBufferSamples;
+				pass.Color[0].View = getBackBufferRTV();
+				pass.Color[0].Format = getSwapchainViewFormat(SwapchainColorSpace);
+				if (HasDepthStencilBuffer)
+					pass.Depth.View = DSVHandle;
+				pass.Depth.Format = DepthStencilFormat;
 			}
 			else
 			{
@@ -4404,152 +4489,14 @@ namespace irr
 						" (pas creee via addRenderTargetTexture())", ELL_ERROR);
 					return false;
 				}
-				CurrentRenderTarget = texture;
+				pass.Size = texture->getSize();
+				pass.SampleCount = d3dTex->getSampleCount();
+				attachPart(pass.Color[0], d3dTex, 0, 0, d3dTex->getArraySliceCount());
+				attachDepth(pass, depthStencil, d3dTex->getArraySliceCount());
 			}
-
-			// Outside a scene only the clears and barriers record (pending list); beginScene() re-binds.
-			setOutputs({});
-			StateRecorder recorder(this);
-			ID3D12GraphicsCommandList* cmd = recorder.commandList();
-			if (!cmd)
-				return false;
-
-			CurrentRenderTargetSize = CurrentRenderTarget ? CurrentRenderTarget->getSize() : WindowSize;
-			MrtBlend.reset(); // per-target overrides belong to an MRT set only
-
-			D3D12_CPU_DESCRIPTOR_HANDLE rtv;
-			D3D12_CPU_DESCRIPTOR_HANDLE* dsvPtr = nullptr;
-			if (CurrentRenderTarget)
-			{
-				CD3D12Texture* d3dTex = static_cast<CD3D12Texture*>(CurrentRenderTarget);
-				d3dTex->transitionTo(cmd, D3D12_RESOURCE_STATE_RENDER_TARGET);
-				rtv = d3dTex->getRenderTargetView();
-				setOutputs({ d3dTex });
-				CurrentRTVCount = 1;
-				CurrentRTVFormats[0] = d3dTex->getDxgiFormat();
-				CurrentRTVSampleCount = d3dTex->getSampleCount();
-
-				// Explicit depthStencil (post-process and deferred rendering paths do this on the
-				// D3D11 side): now actually honored -- a
-				// CD3D12Texture created with a depth format carries a real DSV (see
-				// CD3D12Texture::createDepthStencilView()). Previously, this parameter was ignored with a
-				// warning and the caller received the auto-managed depth buffer, which made it
-				// impossible to read back the G-buffer's depth.
-				CD3D12Texture* explicitDepth = static_cast<CD3D12Texture*>(depthStencil);
-				if (explicitDepth && explicitDepth->hasDepthStencilView())
-				{
-					explicitDepth->transitionTo(cmd, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-					setOutputs({ d3dTex, explicitDepth });
-					CurrentDSVHandle = explicitDepth->getDepthStencilView();
-					// The PSO's format must match THIS texture, not DepthStencilFormat -- see
-					// CurrentDSVFormat.
-					CurrentDSVFormat = explicitDepth->getDxgiFormat();
-					if (clearZBufferFlag)
-					{
-						cmd->ClearDepthStencilView(CurrentDSVHandle,
-							D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0.0f, 0, 0, nullptr);
-					}
-					dsvPtr = &CurrentDSVHandle;
-				}
-				else if (depthStencil && !WarnedDepthStencilWithoutDSV)
-				{
-					os::Printer::log("CD3D12Driver::setRenderTarget: la texture depthStencil fournie"
-						" n'a pas de DSV (creee avec un format non-profondeur ?), repli sur le depth"
-						" buffer auto-gere", ELL_WARNING);
-					WarnedDepthStencilWithoutDSV = true;
-				}
-
-				// checkRTTDepthBuffer() only pools single-slice buffers
-				// (DepthOrArraySize=1) -- binding them to an array RTV (D3D12_RTV_DIMENSION_
-				// TEXTURE2DARRAY, ArraySize=NumberOfArraySlices) would be a view-size mismatch
-				// that D3D12 rejects. Parity with CD3D11Driver::setRenderTarget(), which for the
-				// same reason binds no dsview when tex->getTextureType() == ETT_2D_ARRAY.
-				if (dsvPtr)
-				{
-					// already resolved from depthStencil above
-				}
-				else if (d3dTex->getTextureType() == ETT_2D_ARRAY)
-				{
-					CurrentDSVHandle = {};
-				}
-				else
-				{
-					// The DSV is always bound as soon as a depth buffer exists for this
-					// target -- clearZBufferFlag ONLY controls the clear (see
-					// CD3D11Driver::setRenderTarget(), which binds dsview unconditionally and
-					// only uses clearZBuffer to decide whether to call this->clearZBuffer()
-					// afterward). The old code before this pass only bound dsvPtr when
-					// clearZBufferFlag was true, which silently disabled the
-					// depth-test on every setRenderTarget(tex, ..., false, ...) call -- a parity
-					// gap with D3D11, fixed here.
-					SD3D12RTTDepthBuffer* rttDepth = checkRTTDepthBuffer(CurrentRenderTargetSize, CurrentRTVSampleCount);
-					if (rttDepth)
-					{
-						CurrentDSVHandle = rttDepth->DSVHandle;
-						CurrentDSVFormat = DepthStencilFormat; // the pool is always created in this format
-						if (clearZBufferFlag)
-						{
-							cmd->ClearDepthStencilView(CurrentDSVHandle,
-								D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0.0f, 0, 0, nullptr);
-						}
-						dsvPtr = &CurrentDSVHandle;
-					}
-					else
-					{
-						CurrentDSVHandle = {};
-					}
-				}
-			}
-			else
-			{
-				rtv = getBackBufferRTV();
-				CurrentRTVCount = 1;
-				CurrentRTVFormats[0] = getSwapchainViewFormat(SwapchainColorSpace);
-				CurrentRTVSampleCount = BackBufferSamples;
-				CurrentDSVHandle = DSVHandle;
-				CurrentDSVFormat = DepthStencilFormat; // the back buffer's depth buffer
-				if (HasDepthStencilBuffer) // see the comment above (RTT branch)
-				{
-					if (clearZBufferFlag)
-					{
-						cmd->ClearDepthStencilView(CurrentDSVHandle,
-							D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0.0f, 0, 0, nullptr);
-					}
-					dsvPtr = &CurrentDSVHandle;
-				}
-			}
-
-			// buildPSOKeyFromMaterial() must reflect what's ACTUALLY bound by the
-			// OMSetRenderTargets() below, not what beginScene() had decided at the start of the
-			// frame (see its own comment on CurrentSceneHasDepthStencil) -- without this, a
-			// draw following this setRenderTarget() onto a target with no depth buffer would build a PSO
-			// with DepthTestEnable/DSVFormat not UNKNOWN while no DSV is bound, rejected by
-			// D3D12 ("A null depth stencil view may only be bound when the pipeline state depth
-			// stencil format is UNKNOWN").
-			CurrentSceneHasDepthStencil = (dsvPtr != nullptr);
-
-			// The back buffer rests in PRESENT outside a scene, so only a texture target can be cleared there.
-			if (clearBackBuffer && (CurrentRenderTarget || SceneOpen))
-			{
-				FLOAT clearColor[4] = {
-					color.getRed() / 255.0f, color.getGreen() / 255.0f,
-					color.getBlue() / 255.0f, color.getAlpha() / 255.0f
-				};
-				cmd->ClearRenderTargetView(rtv, clearColor, 0, nullptr);
-			}
-			CurrentRTVHandles[0] = rtv; // to re-bind after a flushCommandList()
-			if (SceneOpen)
-			{
-				cmd->OMSetRenderTargets(1, &rtv, FALSE, dsvPtr);
-			}
-			// Keeps getViewPort() consistent with what's actually set on the rasterizer -- a
-			// different render target resets the viewport to full frame (see setViewPort()).
-			resetViewports(CurrentRenderTargetSize);
-			if (SceneOpen)
-				recordViewports();
-			setScissorFromClip(nullptr);
-
-			return true;
+			if (clearBackBuffer)
+				pass.Color[0].clear(SColorf(color));
+			return bindPass(pass);
 		}
 
 		bool CD3D12Driver::setRenderTargetSlice(video::ITexture* texture, u32 arraySlice,
@@ -4571,48 +4518,69 @@ namespace irr
 				os::Printer::log("CD3D12Driver::setRenderTargetSlice: slice out of range", ELL_ERROR);
 				return false;
 			}
-			const D3D12_CPU_DESCRIPTOR_HANDLE rtv = d3dTex->getRenderTargetView(arraySlice);
-			if (rtv.ptr == 0)
-				return false; // already logged
 
-			StateRecorder recorder(this);
-			ID3D12GraphicsCommandList* cmd = recorder.commandList();
-			if (!cmd)
+			// No depth: a slice is written by a full-screen blit.
+			SD3D12Pass pass;
+			pass.ColorCount = 1;
+			pass.Size = texture->getSize();
+			pass.SampleCount = d3dTex->getSampleCount();
+			attachPart(pass.Color[0], d3dTex, 0, arraySlice, 1);
+			if (!pass.Color[0].View.ptr)
+				return false; // already logged
+			if (clearTarget)
+				pass.Color[0].clear(SColorf(color));
+			return bindPass(pass);
+		}
+
+		CNullDriver::STargetShape CD3D12Driver::getTargetShape(const ITexture* texture) const
+		{
+			STargetShape shape;
+			const CD3D12Texture* const d3dTex = static_cast<const CD3D12Texture*>(texture);
+			if (!d3dTex->hasRenderTargetView() && !d3dTex->hasDepthStencilView())
+				return shape;
+			shape.MipLevels = d3dTex->getMipLevelCount();
+			shape.Slices = d3dTex->getArraySliceCount();
+			shape.Samples = d3dTex->getSampleCount();
+			shape.Owner = texture;
+			return shape;
+		}
+
+		bool CD3D12Driver::setRenderPass(const SRenderPassDesc& wanted)
+		{
+			if (!SceneOpen)
+			{
+				os::Printer::log("CD3D12Driver::setRenderPass: only valid between beginScene() and endScene()", ELL_ERROR);
+				return false;
+			}
+			SRenderPassDesc desc = wanted;
+			SD3D12Pass pass;
+			u32 slices;
+			if (!checkRenderPass(desc, pass.Size, pass.SampleCount, slices))
 				return false;
 
-			CurrentRenderTarget = texture;
-			CurrentRenderTargetSize = texture->getSize();
-			d3dTex->transitionTo(cmd, D3D12_RESOURCE_STATE_RENDER_TARGET);
-			setOutputs({ d3dTex });
-			CurrentRTVCount = 1;
-			CurrentRTVFormats[0] = d3dTex->getDxgiFormat();
-			CurrentRTVSampleCount = d3dTex->getSampleCount();
-			MrtBlend.reset();
-
-			// No depth, like the array branch of setRenderTarget(): the pooled depth buffers are
-			// single-slice, and a slice is written by a full-screen blit, never depth-tested. The PSO
-			// key follows CurrentSceneHasDepthStencil, so DSVFormat stays UNKNOWN for these draws.
-			CurrentDSVHandle = {};
-			CurrentSceneHasDepthStencil = false;
-
-			if (clearTarget)
+			pass.ColorCount = desc.Color.size();
+			pass.ColorMask = packColorMasks(desc.Color);
+			for (u32 i = 0; i < pass.ColorCount; ++i)
 			{
-				const FLOAT clearColor[4] = {
-					color.getRed() / 255.0f, color.getGreen() / 255.0f,
-					color.getBlue() / 255.0f, color.getAlpha() / 255.0f
-				};
-				cmd->ClearRenderTargetView(rtv, clearColor, 0, nullptr);
+				const SRenderPassTarget& target = desc.Color[i];
+				attachPart(pass.Color[i], static_cast<CD3D12Texture*>(target.Texture), target.MipLevel, target.FirstSlice, target.SliceCount);
+				if (!pass.Color[i].View.ptr)
+					return false; // already logged
+				if (target.Clear)
+					pass.Color[i].clear(target.ClearColor);
 			}
-			CurrentRTVHandles[0] = rtv; // to re-bind after a flushCommandList()
-			if (SceneOpen)
+			if (desc.DepthStencil.Texture)
 			{
-				cmd->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+				attachPart(pass.Depth, static_cast<CD3D12Texture*>(desc.DepthStencil.Texture), desc.DepthStencil.MipLevel,
+					desc.DepthStencil.FirstSlice, desc.DepthStencil.SliceCount);
+				if (!pass.Depth.View.ptr)
+					return false;
+				if (desc.ClearDepth)
+					pass.ClearDepth |= D3D12_CLEAR_FLAG_DEPTH;
+				if (desc.ClearStencil && pass.Depth.Texture->getStates().whole().PlaneCount > 1)
+					pass.ClearDepth |= D3D12_CLEAR_FLAG_STENCIL;
 			}
-			resetViewports(CurrentRenderTargetSize);
-			if (SceneOpen)
-				recordViewports();
-			setScissorFromClip(nullptr);
-			return true;
+			return bindPass(pass);
 		}
 
 		bool CD3D12Driver::setRenderTarget(const core::array<video::IRenderTarget>& targets,
@@ -4676,21 +4644,29 @@ namespace irr
 				return false;
 			}
 
-			StateRecorder recorder(this);
-			ID3D12GraphicsCommandList* cmd = recorder.commandList();
-			if (!cmd)
+			SD3D12Pass pass;
+			pass.ColorCount = count;
+			pass.Size = targets[0].RenderTexture->getSize();
+			pass.SampleCount = static_cast<CD3D12Texture*>(targets[0].RenderTexture)->getSampleCount();
+			if (clearZBufferFlag)
+				pass.ClearDepth = D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL;
+			u32 slices = 1;
+			for (u32 i = 0; i < count; ++i)
+			{
+				CD3D12Texture* d3dTex = static_cast<CD3D12Texture*>(targets[i].RenderTexture);
+				attachPart(pass.Color[i], d3dTex, 0, 0, d3dTex->getArraySliceCount());
+				if (clearBackBuffer.empty() || clearBackBuffer[core::min_(i, clearBackBuffer.size() - 1)])
+					pass.Color[i].clear(SColorf(color));
+				slices = core::max_(slices, d3dTex->getArraySliceCount());
+			}
+			attachDepth(pass, depthStencil, slices);
+			if (!bindPass(pass))
 				return false;
-
-			CurrentRenderTarget = targets[0].RenderTexture;
-			CurrentRenderTargetSize = CurrentRenderTarget->getSize();
-			CurrentRTVCount = count;
-			CurrentRTVSampleCount = static_cast<CD3D12Texture*>(targets[0].RenderTexture)->getSampleCount();
 
 			// The per-target blend and colour mask of the IRenderTarget entries, slots 1 and up,
 			// baked into the PSOs drawn while this set is bound (see buildPSOKeyFromMaterial). Slot 0
 			// follows the material, as CD3D11Driver::setBasicRenderStates() rewrites RenderTarget[0].
 			// Opt-in (setPerTargetBlend()): by default every target follows the material, as on D3D11.
-			MrtBlend.reset();
 			for (UINT i = 1; PerTargetBlend && i < count && i < 8; ++i)
 			{
 				const video::IRenderTarget& target = targets[i];
@@ -4716,101 +4692,6 @@ namespace irr
 					((target.ColorMask & ECP_BLUE) ? D3D12_COLOR_WRITE_ENABLE_BLUE : 0) |
 					((target.ColorMask & ECP_ALPHA) ? D3D12_COLOR_WRITE_ENABLE_ALPHA : 0);
 			}
-
-			D3D12_CPU_DESCRIPTOR_HANDLE rtvs[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
-			setOutputs({});
-			for (u32 i = 0; i < count; ++i)
-			{
-				Outputs[OutputCount++] = static_cast<CD3D12Texture*>(targets[i].RenderTexture);
-				CD3D12Texture* d3dTex = static_cast<CD3D12Texture*>(targets[i].RenderTexture);
-				d3dTex->transitionTo(cmd, D3D12_RESOURCE_STATE_RENDER_TARGET);
-				rtvs[i] = d3dTex->getRenderTargetView();
-				CurrentRTVFormats[i] = d3dTex->getDxgiFormat();
-
-				bool doClear = clearBackBuffer.empty() ? true :
-					clearBackBuffer[core::min_(i, clearBackBuffer.size() - 1)];
-				if (doClear)
-				{
-					FLOAT clearColor[4] = {
-						color.getRed() / 255.0f, color.getGreen() / 255.0f,
-						color.getBlue() / 255.0f, color.getAlpha() / 255.0f
-					};
-					cmd->ClearRenderTargetView(rtvs[i], clearColor, 0, nullptr);
-				}
-			}
-
-			// Explicit depthStencil: same handling as the single-target overload -- this is the
-			// central case for deferred rendering (the G-buffer writes its N color targets AND its depth, then
-			// the lighting pass reads that same depth back as an SRV).
-			D3D12_CPU_DESCRIPTOR_HANDLE* dsvPtr = nullptr;
-			CD3D12Texture* explicitDepth = static_cast<CD3D12Texture*>(depthStencil);
-			if (explicitDepth && explicitDepth->hasDepthStencilView())
-			{
-				explicitDepth->transitionTo(cmd, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-				Outputs[OutputCount++] = explicitDepth;
-				CurrentDSVHandle = explicitDepth->getDepthStencilView();
-				// The PSO's format must match THIS texture, not DepthStencilFormat -- see
-				// CurrentDSVFormat. This is where it mattered most: the G-buffer's depth is
-				// D32_FLOAT, while every PSO used to default to D24_UNORM_S8_UINT.
-				CurrentDSVFormat = explicitDepth->getDxgiFormat();
-				if (clearZBufferFlag)
-				{
-					cmd->ClearDepthStencilView(CurrentDSVHandle,
-						D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0.0f, 0, 0, nullptr);
-				}
-				dsvPtr = &CurrentDSVHandle;
-			}
-			else
-			{
-				if (depthStencil && !WarnedDepthStencilWithoutDSV)
-				{
-					os::Printer::log("CD3D12Driver::setRenderTarget: la texture depthStencil fournie"
-						" n'a pas de DSV (creee avec un format non-profondeur ?), repli sur le depth"
-						" buffer auto-gere", ELL_WARNING);
-					WarnedDepthStencilWithoutDSV = true;
-				}
-
-				// The pooled depth buffer is single-slice: an array target gets none, as in the single-target overload.
-				bool hasArrayTarget = false;
-				for (u32 i = 0; i < count; ++i)
-					hasArrayTarget = hasArrayTarget || targets[i].RenderTexture->getTextureType() == ETT_2D_ARRAY;
-
-				// Auto-managed depth/stencil (sized on targets[0], already verified to be the
-				// same size as the other targets above).
-				SD3D12RTTDepthBuffer* rttDepth = hasArrayTarget ? nullptr :
-					checkRTTDepthBuffer(CurrentRenderTargetSize, CurrentRTVSampleCount);
-				if (rttDepth)
-				{
-					CurrentDSVHandle = rttDepth->DSVHandle;
-					CurrentDSVFormat = DepthStencilFormat; // the pool is always created in this format
-					if (clearZBufferFlag)
-					{
-						cmd->ClearDepthStencilView(CurrentDSVHandle,
-							D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0.0f, 0, 0, nullptr);
-					}
-					dsvPtr = &CurrentDSVHandle;
-				}
-				else
-				{
-					CurrentDSVHandle = {};
-				}
-			}
-
-			// See the equivalent comment in the single-target overload.
-			CurrentSceneHasDepthStencil = (dsvPtr != nullptr);
-
-			for (UINT i = 0; i < count && i < 8; ++i)
-				CurrentRTVHandles[i] = rtvs[i]; // to re-bind after a flushCommandList()
-			if (SceneOpen)
-			{
-				cmd->OMSetRenderTargets(count, rtvs, FALSE, dsvPtr);
-			}
-			// Keeps getViewPort() consistent with what's actually set on the rasterizer -- a
-			// different render target resets the viewport to full frame (see setViewPort()).
-			resetViewports(CurrentRenderTargetSize);
-			if (SceneOpen)
-				recordViewports();
-			setScissorFromClip(nullptr);
 
 			return true;
 		}
@@ -5195,8 +5076,7 @@ namespace irr
 				key.CullMode = D3D12_CULL_MODE_NONE;
 				key.FillMode = D3D12_FILL_MODE_SOLID;
 				key.TopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-				key.RTVFormats[0] = CurrentRTVFormats[0]; // see buildShadowVolumeStencilKey()
-				key.SampleCount = CurrentRTVSampleCount; // same
+				setTargetFormats(key);
 				key.DSVFormat = CurrentDSVFormat; // same reason as buildPSOKeyFromMaterial(), see CurrentDSVFormat
 				key.StencilEnable = true;
 				// Only where the volume has marked the stencil (!= 0), which this pass leaves as it is.
@@ -5756,7 +5636,7 @@ namespace irr
 				return false;
 			}
 			// D3D11 shares one slot space between render targets and pixel-stage UAVs.
-			if ((buffer || texture) && slot < core::max_(1u, CurrentRTVCount))
+			if ((buffer || texture) && slot < CurrentRTVCount)
 			{
 				os::Printer::log(caller, "the slot must be at or above the number of bound render targets", ELL_ERROR);
 				return false;
@@ -6596,7 +6476,7 @@ namespace irr
 			waitForFrame(CurrentFrameIndex);
 			++SceneSegment;
 			SceneThread = ::GetCurrentThreadId();
-			setOutputs({});
+			clearOutputs();
 
 			// La frame qui vient de se terminer sur le GPU libere ses ressources retirees. C'est le
 			// seul endroit ou une ID3D12Resource/un slot de descripteur est reellement relache --
@@ -6610,7 +6490,8 @@ namespace irr
 			// derniere render-target-texture liee, faussant a la fois le viewport de cette
 			// fonction (rtSize, juste plus bas) et les PSO construits pendant la frame
 			// (buildPSOKeyFromMaterial() lit CurrentRTVCount/CurrentRTVFormats).
-			CurrentRenderTarget = nullptr;
+			BackBufferBound = true;
+			PassColorMask = 0xffffffff;
 			CurrentRenderTargetSize = WindowSize;
 			CurrentRTVCount = 1;
 			CurrentRTVFormats[0] = getSwapchainViewFormat(SwapchainColorSpace);
@@ -6861,7 +6742,11 @@ namespace irr
 			case EVDF_STENCIL_STATE:
 			case EVDF_DEPTH_CLAMP:
 			case EVDF_SCISSOR:
+			case EVDF_RENDER_PASS:
+			case EVDF_LAYERED_RENDERING:
 				return true;
+			case EVDF_LAYER_FROM_VERTEX_SHADER:
+				return FeatureOptions.VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation != FALSE;
 			// Always there on a feature level 11 device: setRenderTarget(array) with per-target
 			// IRenderTarget blend/mask (IndependentBlendEnable), AlphaToCoverageEnable, multisampled
 			// render target textures with an explicit resolve, geometry shaders.
@@ -7120,14 +7005,14 @@ namespace irr
 			HasPresentedFrame = false;
 
 			resizeBackBuffers(size, space);
-			if (!CurrentRenderTarget)
+			if (BackBufferBound)
 				CurrentRTVFormats[0] = getSwapchainViewFormat(SwapchainColorSpace);
 			DXGI_SWAP_CHAIN_DESC1 actual = {};
 			SwapChain->GetDesc1(&actual);
 			const core::dimension2d<u32> applied(actual.Width, actual.Height);
 			WindowSize = applied;
 			// A bound render-target texture keeps its own size.
-			if (!CurrentRenderTarget)
+			if (BackBufferBound)
 				CurrentRenderTargetSize = applied;
 			CNullDriver::OnResize(applied);
 			CurrentFrameIndex = SwapChain->GetCurrentBackBufferIndex();
@@ -8162,29 +8047,24 @@ namespace irr
 				flushCommandList(false);
 		}
 
-		void CD3D12Driver::setOutputs(std::initializer_list<CD3D12Texture*> textures)
+		void CD3D12Driver::addOutput(CD3D12Texture* texture, const SSubresourceRange& range, D3D12_RESOURCE_STATES state)
 		{
-			OutputCount = 0;
-			for (CD3D12Texture* texture : textures)
-				if (texture && OutputCount < Outputs.size())
-					Outputs[OutputCount++] = texture;
+			if (!texture || OutputCount >= Outputs.size())
+				return;
+			texture->grab();
+			Outputs[OutputCount++] = { texture, range, state };
 		}
 
-		void CD3D12Driver::forgetOutput(const CD3D12Texture* texture)
+		void CD3D12Driver::clearOutputs()
 		{
-			for (u32 i = 0; i < OutputCount; )
-			{
-				if (Outputs[i] == texture)
-					Outputs[i] = Outputs[--OutputCount];
-				else
-					++i;
-			}
+			while (OutputCount)
+				Outputs[--OutputCount].Texture->drop();
 		}
 
 		bool CD3D12Driver::isBoundForOutput(const CD3D12Texture* texture) const
 		{
 			for (u32 i = 0; i < OutputCount; ++i)
-				if (Outputs[i] == texture)
+				if (Outputs[i].Texture == texture)
 					return true;
 			for (u32 i = CurrentRTVCount; i < MaxPixelUAVSlots; ++i)
 				if (PixelUAV[i].Texture == texture)
@@ -8195,8 +8075,7 @@ namespace irr
 		void CD3D12Driver::prepareOutputs()
 		{
 			for (u32 i = 0; i < OutputCount; ++i)
-				Outputs[i]->transitionTo(CommandList.Get(), Outputs[i]->isDepthTexture() ?
-					D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET);
+				Outputs[i].Texture->transitionTo(CommandList.Get(), Outputs[i].State, Outputs[i].Range);
 			if (CurrentStreamOutputBuffer)
 				CurrentStreamOutputBuffer->transitionTo(CommandList.Get(), D3D12_RESOURCE_STATE_STREAM_OUT);
 		}
@@ -8566,6 +8445,11 @@ namespace irr
 			const io::path& name, const ECOLOR_FORMAT format,
 			u32 sampleCount, u32 sampleQuality, u32 arraySlices, E_TEXTURE_TYPE type, u32 mipLevels)
 		{
+			if (type == ETT_3D && (sampleCount > 1 || format == ECF_D16 || format == ECF_D32 || format == ECF_D24S8 || format == ECF_DF32S8))
+			{
+				os::Printer::log("CD3D12Driver::addRenderTargetTexture: a volume has a color format and one sample", name, ELL_ERROR);
+				return nullptr;
+			}
 			// MSAA+tableau reste hors scope (meme choix que CD3D11Texture, qui ne
 			// supporte pas non plus cette combinaison) -- repli sur une seule tranche plutot que
 			// d'echouer entierement (une appli qui ne demande pas vraiment arraySlices > 1 en

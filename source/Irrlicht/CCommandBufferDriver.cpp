@@ -307,6 +307,7 @@ void CCommandBufferDriver::makeNormalMapTexture(video::ITexture* texture, f32 am
 bool CCommandBufferDriver::setRenderTarget(video::ITexture* texture, bool clearBackBuffer, bool clearZBuffer, SColor color, video::ITexture* depthStencil)
 {
 	CurrentRenderTarget = texture;
+	CurrentPassSize = core::dimension2d<u32>();
 
 	if (texture) texture->grab();
 	if (depthStencil) depthStencil->grab();
@@ -331,6 +332,36 @@ bool CCommandBufferDriver::setRenderTarget(const core::array<video::IRenderTarge
 	deferedcalls.push([textureb = texture, clearBackBufferb = clearBackBuffer, clearZBuffer, color, depthStencil](IVideoDriver* driver) {
 		driver->setRenderTarget(textureb, clearBackBufferb, clearZBuffer, color, depthStencil);
 		if (depthStencil) depthStencil->drop();
+		});
+	return true;
+}
+
+bool CCommandBufferDriver::setRenderPass(const SRenderPassDesc& desc)
+{
+	if (!Driver->queryFeature(EVDF_RENDER_PASS))
+		return false;
+
+	core::array<ITexture*> textures;
+	for (u32 i = 0; i < desc.Color.size(); ++i)
+		textures.push_back(desc.Color[i].Texture);
+	textures.push_back(desc.DepthStencil.Texture);
+	textures.push_back(desc.ShadingRateImage);
+	for (u32 i = 0; i < textures.size(); ++i)
+		if (textures[i])
+			textures[i]->grab();
+
+	const SRenderPassTarget& first = desc.Color.empty() ? desc.DepthStencil : desc.Color[0];
+	CurrentRenderTarget = 0;
+	CurrentPassSize = first.Texture ? first.Texture->getSize() : desc.Size;
+	if (first.Texture)
+		CurrentPassSize.set(core::max_(CurrentPassSize.Width >> first.MipLevel, 1u), core::max_(CurrentPassSize.Height >> first.MipLevel, 1u));
+
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([desc, textures](IVideoDriver* driver) {
+		driver->setRenderPass(desc);
+		for (u32 i = 0; i < textures.size(); ++i)
+			if (textures[i])
+				textures[i]->drop();
 		});
 	return true;
 }
@@ -694,6 +725,8 @@ const core::dimension2d<u32>& CCommandBufferDriver::getScreenSize() const
 
 const core::dimension2d<u32>& CCommandBufferDriver::getCurrentRenderTargetSize() const
 {
+	if (CurrentPassSize.Width)
+		return CurrentPassSize;
 	if (CurrentRenderTarget)
 		return CurrentRenderTarget->getSize();
 	else

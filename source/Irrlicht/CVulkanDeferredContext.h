@@ -167,6 +167,7 @@ namespace irr
 			//! Binds Target (cleared to opaque black) with a depth buffer from the pool on the
 			//! current frame's command buffer, so the first draw of a recording has somewhere to go.
 			bool prepareRecordingState();
+			bool bindOwnTarget(bool clearColor, bool clearDepth, SColor color);
 		};
 	}
 }

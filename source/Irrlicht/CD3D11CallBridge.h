@@ -81,6 +81,8 @@ namespace irr
 		{
 			//! SMaterial::ConservativeRaster, through ID3D11Device3::CreateRasterizerState2.
 			BOOL ConservativeRaster;
+			//! Samples of a pass without a target, through the same call; 0 for those of the targets.
+			UINT ForcedSampleCount;
 
 			SD3D11_RASTERIZER_DESC()
 			{
@@ -105,6 +107,7 @@ namespace irr
 			inline void reset()
 			{
 				ConservativeRaster = FALSE;
+				ForcedSampleCount = 0;
 				FillMode = D3D11_FILL_SOLID;
 				CullMode = D3D11_CULL_BACK;
 				FrontCounterClockwise = false;

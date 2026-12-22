@@ -16,6 +16,7 @@
 #include "CTiledResourceHelpers.h"
 #include "CSubresourceStates.h"
 #include <memory>
+#include <mutex>
 #include <vector>
 
 namespace irr
@@ -32,7 +33,7 @@ namespace irr
 			//! Empty, render target or storage texture, single mip. A depth format gives a
 			//! depth/stencil attachment, anything else a color one; both stay sampled.
 			//! `arrayLayers` > 1 makes an ETT_2D_ARRAY whose layers are reachable one at a time
-			//! through getLayerView(); `storage` adds STORAGE usage for compute writes
+			//! as attachments; `storage` adds STORAGE usage for compute writes
 			//! (isUnorderedAccess()). `sampleCount` > 1 (a power of two the caller has checked
 			//! against the device) makes a multisampled colour target: the samples live in a second
 			//! image that is the attachment (getAttachmentView()) and is resolved into this one at the
@@ -45,10 +46,10 @@ namespace irr
 				u32 sampleCount = 1);
 
 			//! As above with the texture type asked for: ETT_CUBE (6 layers) and ETT_CUBE_ARRAY (a
-			//! multiple of 6) are honoured, anything else with layers falls back to ETT_2D_ARRAY.
-			//! `mipLevels` other than 1 (0 for the full chain) gives a single-sample colour render
-			//! target a chain for regenerateMipMapLevels(); passes render into level 0. It is ignored
-			//! for every other texture and for a format the device cannot blit.
+			//! multiple of 6) are honoured, ETT_3D makes a volume `arrayLayers` deep, anything else with
+			//! layers falls back to ETT_2D_ARRAY. `mipLevels` other than 1 (0 for the full chain) gives a
+			//! single-sample render target a chain for regenerateMipMapLevels(), which a format the device
+			//! cannot blit does without. A depth format or a volume gets one only for more than one level.
 			CVulkanTexture(const SVulkanContext& context, IVulkanUploadContext& upload,
 				const core::dimension2d<u32>& size, ECOLOR_FORMAT format,
 				bool renderTarget, const io::path& name, u32 arrayLayers, bool storage,
@@ -97,19 +98,19 @@ namespace irr
 			//! The view over every mip and layer: 2D, 2D_ARRAY, CUBE, CUBE_ARRAY or 3D per getTextureType().
 			VkImageView getImageView() const { return View; }
 			VkImageViewType getViewType() const { return ViewType; }
-			//! What a render pass attaches: the multisampled image's view for a multisampled colour
-			//! target (getSingleSampleView() is then the resolve destination), getSingleSampleView()
-			//! otherwise.
-			VkImageView getAttachmentView() const { return MsaaView != VK_NULL_HANDLE ? MsaaView : getSingleSampleView(); }
-			//! Mip 0 alone, never as a cube: an attachment allows neither a chain nor a cube view.
-			VkImageView getSingleSampleView() const { return TargetView != VK_NULL_HANDLE ? TargetView : View; }
+			//! One mip of some layers as an attachment, made on first use and kept. The slices of a volume
+			//! count as layers. A 2D view of one layer, a 2D array view of several; null when out of range.
+			VkImageView getTargetView(u32 mip, u32 firstLayer, u32 layerCount);
+			//! The part of the image that attachment covers, in terms of the tracked layouts.
+			SSubresourceRange getTargetRange(u32 mip, u32 firstLayer, u32 layerCount) const;
+			//! The samples of a multisampled colour target, resolved into getTargetView() when a pass ends;
+			//! null for every other texture.
+			VkImageView getMultisampleView() const { return MsaaView; }
 			//! Samples a pass rendering into this texture rasterizes at; 1 for everything but a
 			//! multisampled render target.
 			VkSampleCountFlagBits getSampleCount() const { return SampleCount; }
 			//! Layout barrier on the multisampled companion image, a no-op when there is none.
 			void transitionMultisampleTo(VkCommandBuffer commandBuffer, VkImageLayout newLayout);
-			//! A 2D view over mip 0 of one layer of a render target, for binding a slice as an attachment.
-			VkImageView getLayerView(u32 layer) const;
 			//! One mip of a storage texture, what a UAV binding writes; null past the last one.
 			VkImageView getStorageView(u32 mip) const;
 			VkSampler getSampler() const { return Sampler; }
@@ -149,8 +150,6 @@ namespace irr
 			bool createImageView();
 			bool createView(VkImage image, VkImageViewType type, VkImageAspectFlags aspect, u32 firstMip,
 				u32 mipCount, u32 firstLayer, u32 layerCount, VkImageView& view) const;
-			//! TargetView and LayerViews of a render target, where View cannot be attached itself.
-			bool createTargetViews();
 			//! Zeroes every mip and layer of a new image and leaves it in the sampled layout.
 			void clearNewImage();
 			//! The device can write this format from a shader; logged when it cannot.
@@ -195,11 +194,14 @@ namespace irr
 			VkDeviceMemory Memory = VK_NULL_HANDLE;
 			VkImageView View = VK_NULL_HANDLE;
 			VkImageViewType ViewType = VK_IMAGE_VIEW_TYPE_2D;
-			//! See getSingleSampleView(); null where View will do.
-			VkImageView TargetView = VK_NULL_HANDLE;
-			//! Per-layer 2D views of a layered render target, all made with it: contexts recording on
-			//! several threads may each bind a slice.
-			std::vector<VkImageView> LayerViews;
+			//! getTargetView(), behind a lock: contexts recording on several threads may each bind a slice.
+			struct STargetView
+			{
+				u32 Mip, FirstLayer, LayerCount;
+				VkImageView View;
+			};
+			std::vector<STargetView> TargetViews;
+			std::mutex TargetViewMutex;
 			//! Per-mip views of a storage texture with a chain.
 			std::vector<VkImageView> StorageViews;
 			VkSampler Sampler = VK_NULL_HANDLE;

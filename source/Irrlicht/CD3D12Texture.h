@@ -56,8 +56,8 @@
 //   need). The render-target-texture-array path (dimension2d<u32>& constructor below,
 //   renderTarget=true, arraySlices > 1) is covered separately, see below.
 // - The empty/render-target texture constructor (dimension2d<u32>&) accepts
-//   arraySlices > 1 (TextureType becomes ETT_2D_ARRAY, RTV = whole-array view via
-//   createRenderTargetView(), SRV whole-array handling already exists in
+//   arraySlices > 1 (TextureType becomes ETT_2D_ARRAY, RTV = whole-array view, see
+//   getTargetView(), SRV whole-array handling already exists in
 //   createShaderResourceView()'s ETT_2D_ARRAY branch). Intended use: a geometry shader
 //   writing SV_RenderTargetArrayIndex routes each primitive to its own slice in a single
 //   draw (stereo VR rendering, offline atlas baking). Combined with sampleCount > 1 this
@@ -66,7 +66,7 @@
 //   either). The auto-managed depth/stencil (checkRTTDepthBuffer()) stays single-slice:
 //   setRenderTarget() does not bind a DSV for an ETT_2D_ARRAY target (parity with
 //   CD3D11Driver::setRenderTarget(), which makes the same choice for the same reason).
-// - Depth formats are supported (IsDepth, typeless resource + DSV, see createDepthStencilView());
+// - Depth formats are supported (IsDepth, typeless resource + DSV, see getTargetView());
 //   the back buffer's depth and the pooled single-slice RTT depth stay driver-managed.
 
 #ifndef __C_DIRECTX12_TEXTURE_H_INCLUDED__
@@ -78,6 +78,7 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 #include <memory>
+#include <mutex>
 #include <vector>
 #include <irrArray.h>
 #include "ITexture.h"
@@ -113,7 +114,7 @@ namespace irr
 			//! is the plain single-sample case.
 			//! arraySlices > 1 => a real render-target-texture-array (TextureType becomes
 			//! ETT_2D_ARRAY, RTV = a view covering all N slices at once, see
-			//! createRenderTargetView()) so a geometry shader writing
+			//! getTargetView()) so a geometry shader writing
 			//! SV_RenderTargetArrayIndex can route each primitive to its own slice in a
 			//! single draw. Combined with sampleCount > 1 is unsupported (rejected upstream
 			//! by CD3D12Driver::addRenderTargetTexture()). arraySlices == 1 (default) is the
@@ -126,7 +127,8 @@ namespace irr
 			//! empty-texture case - transitionTo() moves it to UNORDERED_ACCESS on first
 			//! compute write.
 			//! mipLevels != 1 (0 = full chain) gives a single-sample colour render target a mip
-			//! chain, filled by regenerateMipMapLevels(); ignored otherwise.
+			//! chain, filled by regenerateMipMapLevels(). A depth buffer or a volume (type ETT_3D, its
+			//! depth in arraySlices) takes one above 1, filled by drawing to it.
 			CD3D12Texture(CD3D12Driver* driver, const core::dimension2d<u32>& size,
 				const io::path& name, ECOLOR_FORMAT format, bool renderTarget,
 				u32 sampleCount = 1, u32 sampleQuality = 0, u32 arraySlices = 1,
@@ -197,12 +199,12 @@ namespace irr
 			void setSubmittedState(D3D12_RESOURCE_STATES state, const SSubresourceRange& range) { States.set(range, state); }
 			const CSubresourceStates<D3D12_RESOURCE_STATES>& getStates() const { return States; }
 
-			bool hasRenderTargetView() const { return HasRTV; }
-			D3D12_CPU_DESCRIPTOR_HANDLE getRenderTargetView() const { return RTVHandle; }
-			//! RTV over one slice of a render-target array (mip 0), created on first use for
-			//! CD3D12Driver::setRenderTargetSlice(). Slice 0 of a single-slice texture is
-			//! getRenderTargetView() itself. A null handle (ptr == 0, logged) if the heap is full.
-			D3D12_CPU_DESCRIPTOR_HANDLE getRenderTargetView(u32 arraySlice);
+			bool hasRenderTargetView() const { return RTVHandle.ptr != 0; }
+			//! RTV over one mip and some slices (depth slices of a volume), or DSV of a depth texture,
+			//! kept as long as the texture. A null handle, logged, when the heap is full.
+			D3D12_CPU_DESCRIPTOR_HANDLE getTargetView(u32 mip, u32 firstSlice, u32 sliceCount);
+			//! What drawing to that part touches.
+			SSubresourceRange getTargetRange(u32 mip, u32 firstSlice, u32 sliceCount) const;
 			//! Slices of an array / faces of a cube; depth for ETT_3D. 1 for a plain 2D texture.
 			UINT getArraySliceCount() const { return NumberOfArraySlices; }
 
@@ -211,8 +213,7 @@ namespace irr
 			//! a texture binds as setRenderTarget()'s depth-stencil target, not as a color
 			//! target.
 			bool isDepthTexture() const { return IsDepth; }
-			bool hasDepthStencilView() const { return HasDSV; }
-			D3D12_CPU_DESCRIPTOR_HANDLE getDepthStencilView() const { return DSVHandle; }
+			bool hasDepthStencilView() const { return DSVHandle.ptr != 0; }
 			//! Actual DXGI format of the resource, needed so CD3D12Driver::setRenderTarget()
 			//! can fill SPSOKey::RTVFormats[] with the effective format of each bound target
 			//! (a render target texture can differ from DXGI_FORMAT_R8G8B8A8_UNORM, see
@@ -258,7 +259,6 @@ namespace irr
 			//! Takes over a resource DDSTextureLoader12 built and uploaded, then creates its SRV.
 			void adoptDDSResource(const SDDSTexture12Result& ddsResult, ECOLOR_FORMAT loaded);
 			bool createShaderResourceView();
-			bool createRenderTargetView();
 			//! Creates the UAV (same heap as SRV/CBV, see CD3D12Driver::getSRVHeap()) for a
 			//! texture created with unorderedAccess=true. Only called from createResource().
 			bool createUnorderedAccessView();
@@ -321,30 +321,23 @@ namespace irr
 			std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> MipUAVHandles;
 			std::vector<UINT> MipUAVHeapIndices;
 
-			bool HasRTV = false;
+			//! Over every slice of mip 0, the first entry of TargetViews.
 			D3D12_CPU_DESCRIPTOR_HANDLE RTVHandle = {};
-			UINT RTVHeapIndex = 0;
 
-			//! Per-slice RTVs of a render-target array, see getRenderTargetView(u32). Empty until
-			//! a slice is asked for; an entry stays Valid == false if its allocation failed.
-			struct SSliceRTV
+			//! See getTargetView(): RTVs, or DSVs of a depth texture.
+			struct STargetView
 			{
-				bool Valid = false;
-				UINT HeapIndex = 0;
-				D3D12_CPU_DESCRIPTOR_HANDLE Handle = {};
+				u32 Mip, FirstSlice, SliceCount;
+				UINT HeapIndex;
+				D3D12_CPU_DESCRIPTOR_HANDLE Handle;
 			};
-			std::vector<SSliceRTV> SliceRTVs;
+			std::vector<STargetView> TargetViews;
+			std::mutex TargetViewMutex;
 
 			//! Depth texture (see isDepthTexture()). Decided by FORMAT in createResource():
-			//! TYPELESS + ALLOW_DEPTH_STENCIL resource, DSV + SRV, never an RTV. The DSV
-			//! slot comes from CD3D12Driver::getDSVHeap().
+			//! TYPELESS + ALLOW_DEPTH_STENCIL resource, DSV + SRV, never an RTV.
 			bool IsDepth = false;
-			bool HasDSV = false;
 			D3D12_CPU_DESCRIPTOR_HANDLE DSVHandle = {};
-			UINT DSVHeapIndex = 0;
-
-			//! Creates the DSV (and nothing else) on Resource. See createResource().
-			bool createDepthStencilView();
 
 			//! See the MSAA strategy comment at the top of CD3D12Texture.cpp (explicit
 			//! resolve, since PSMain cannot read Texture2DMS). 1 = no MSAA (Resource then

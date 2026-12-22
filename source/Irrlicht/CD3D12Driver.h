@@ -385,6 +385,7 @@ namespace irr
 			//! choice CD3D11Driver and CVulkanDriver make. Restore with setRenderTarget(0).
 			virtual bool setRenderTargetSlice(video::ITexture* texture, u32 arraySlice,
 				bool clearTarget = true, SColor color = video::SColor(0, 0, 0, 0)) _IRR_OVERRIDE_;
+			virtual bool setRenderPass(const SRenderPassDesc& desc) _IRR_OVERRIDE_;
 
 			// --- IVideoDriver: 2D drawing ---
 			// All of these funnel through drawImmediate2D() (see the private section): same pipeline
@@ -887,8 +888,6 @@ namespace irr
 			SRecordedStates* findRecordedStates(ID3D12GraphicsCommandList* list) const;
 			//! A texture or buffer being destroyed.
 			void forgetRecordedStates(const void* resource);
-			//! A texture being destroyed: it no longer counts as a bound output.
-			void forgetOutput(const CD3D12Texture* texture);
 
 		private:
 			ID3D12GraphicsCommandList* beginUpload();
@@ -1938,10 +1937,18 @@ namespace irr
 			};
 			bool canSplitScene() const { return SceneOpen && !SceneSplitLocks && SceneThread == ::GetCurrentThreadId(); }
 
-			//! Textures behind the bound render targets, and behind the depth buffer when it is an explicit one.
-			std::array<CD3D12Texture*, 9> Outputs = {};
+			//! The parts of textures behind the bound render targets and depth buffer, and the state a draw needs
+			//! them in. Grabbed, so what the application drops meanwhile stays until another pass is bound.
+			struct SOutput
+			{
+				CD3D12Texture* Texture;
+				SSubresourceRange Range;
+				D3D12_RESOURCE_STATES State;
+			};
+			std::array<SOutput, 10> Outputs = {};
 			u32 OutputCount = 0;
-			void setOutputs(std::initializer_list<CD3D12Texture*> textures);
+			void addOutput(CD3D12Texture* texture, const SSubresourceRange& range, D3D12_RESOURCE_STATES state);
+			void clearOutputs();
 			bool isBoundForOutput(const CD3D12Texture* texture) const;
 			//! Before a draw: outputs back in their write state, whatever a dispatch or copy left them in.
 			void prepareOutputs();
@@ -2206,8 +2213,8 @@ namespace irr
 			//! allocateSRVTableSlot().
 			UINT CBVSRVUAVDescriptorSize = 0;
 
-			// --- Current render target (setRenderTarget()) ---
-			// nullptr = back buffer. setRenderTarget(0) / setRenderTarget(ERT_FRAME_BUFFER) ALWAYS
+			// --- Current render target (setRenderTarget(), setRenderPass()) ---
+			// setRenderTarget(0) / setRenderTarget(ERT_FRAME_BUFFER) ALWAYS
 			// reverts to the back buffer -- same as CD3D11Driver::setRenderTarget()
 			// (CurrentBackBuffer = DefaultBackBuffer when tex == NULL), and what the engine relies on.
 			// This driver used to "restore" a remembered PreviousRenderTarget instead, under a
@@ -2216,7 +2223,7 @@ namespace irr
 			// the last bound render-target-texture instead of the back buffer, which stayed at the color
 			// it was cleared to in beginScene(). That was the cause of a black screen even though the
 			// whole pipeline ran without a single D3D12 error.
-			ITexture* CurrentRenderTarget = nullptr;
+			bool BackBufferBound = true;
 			core::dimension2d<u32> CurrentRenderTargetSize;
 
 			//! Number of targets/formats actually bound by the last setRenderTarget() call (1 for the
@@ -2255,6 +2262,53 @@ namespace irr
 				void reset() { Mask = 0; Constant = false; }
 			};
 			SD3D12MrtBlend MrtBlend;
+
+			//! CNullDriver::packColorMasks() of the bound targets, for SPSOKey::PassColorMask.
+			u32 PassColorMask = 0xffffffff;
+
+			//! What bindPass() binds: every setRenderTarget() form and setRenderPass() fills one.
+			struct SD3D12Attachment
+			{
+				CD3D12Texture* Texture = nullptr;	//!< Null for the back buffer and a pooled depth buffer.
+				SSubresourceRange Range;
+				D3D12_CPU_DESCRIPTOR_HANDLE View = {};
+				DXGI_FORMAT Format = DXGI_FORMAT_UNKNOWN;
+				bool Clear = false;
+				FLOAT ClearColor[4] = {};
+				void clear(const SColorf& color)
+				{
+					Clear = true;
+					ClearColor[0] = color.r;
+					ClearColor[1] = color.g;
+					ClearColor[2] = color.b;
+					ClearColor[3] = color.a;
+				}
+			};
+			struct SD3D12Pass
+			{
+				SD3D12Attachment Color[8];
+				u32 ColorCount = 0;
+				SD3D12Attachment Depth;		//!< No View: no depth buffer.
+				D3D12_CLEAR_FLAGS ClearDepth = {};
+				core::dimension2d<u32> Size;
+				u32 SampleCount = 1;
+				u32 ColorMask = 0xffffffff;
+				bool BackBuffer = false;
+			};
+			bool bindPass(const SD3D12Pass& pass);
+			static void attachPart(SD3D12Attachment& attachment, CD3D12Texture* texture, u32 mip, u32 firstSlice, u32 sliceCount);
+			void attachDepth(SD3D12Pass& pass, video::ITexture* depthStencil, u32 slices);
+			virtual STargetShape getTargetShape(const ITexture* texture) const _IRR_OVERRIDE_;
+
+			//! The formats and sample count a pipeline has to declare: those of the bound targets.
+			void setTargetFormats(SPSOKey& key) const
+			{
+				key.NumRenderTargets = CurrentRTVCount;
+				for (UINT i = 0; i < 8; ++i)
+					key.RTVFormats[i] = i < CurrentRTVCount ? CurrentRTVFormats[i] : DXGI_FORMAT_UNKNOWN;
+				key.SampleCount = CurrentRTVSampleCount;
+				key.PassColorMask = PassColorMask;
+			}
 
 			// --- Occlusion queries ---
 			// Blocks of one ID3D12QueryHeap + one READBACK buffer mapped for good, added as nodes are

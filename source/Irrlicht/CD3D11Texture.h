@@ -12,6 +12,8 @@
 #include "IImage.h"
 #include "CTiledResourceHelpers.h"
 #include <memory>
+#include <mutex>
+#include <vector>
 #include <d3d11.h>
 
 namespace irr
@@ -76,11 +78,9 @@ namespace irr
 				return Texture;
 			}
 
-			//! return render target view
-			ID3D11RenderTargetView* getRenderTargetView() const;
-
-			//! render target view for one array slice, created on first use
-			ID3D11RenderTargetView* getRenderTargetView(u32 arraySlice);
+			//! A render target view, or a depth stencil view of a depth texture, over one mip and some slices
+			//! (depth slices of a volume). Made on first use and kept; null, logged, when that fails.
+			ID3D11View* getTargetView(u32 mip, u32 firstSlice, u32 sliceCount);
 
 			//! return shader resource view
 			ID3D11ShaderResourceView* getShaderResourceView() const;
@@ -102,12 +102,17 @@ namespace irr
 			ID3D11Device* Device;
 			ID3D11DeviceContext* Context;
 			ID3D11Resource* Texture;
-			ID3D11RenderTargetView* RTView;
-			//! per-slice views, built lazily; index is the array slice
-			core::array<ID3D11RenderTargetView*> SliceRTViews;
+			//! See getTargetView().
+			struct STargetView
+			{
+				u32 Mip, FirstSlice, SliceCount;
+				ID3D11View* View;
+			};
+			std::vector<STargetView> TargetViews;
+			std::mutex TargetViewMutex;
 			ID3D11ShaderResourceView* SRView;
 			ID3D11UnorderedAccessView* UAView;
-			ID3D11DepthStencilView* dsView;
+			ID3D11DepthStencilView* dsView;	//!< Over all of mip 0, one of TargetViews.
 			D3D11_RESOURCE_DIMENSION TextureDimension;
 			D3D11_MAP LastMapDirection;
 
@@ -135,7 +140,8 @@ namespace irr
 			ID3D11ShaderResourceView* ResolvedSRView = 0;
 			DXGI_FORMAT ResolveFormat = DXGI_FORMAT_UNKNOWN;
 
-			//! creates hardware render target; mipLevels != 1 (0 = full chain) asks for an autogen mip chain
+			//! creates hardware render target; mipLevels != 1 (0 = full chain) asks for an autogen mip chain. A depth
+			//! buffer or a volume takes one above 1, without autogen.
 			void createRenderTarget(const ECOLOR_FORMAT format, u32 mipLevels = 1);
 
 			//! creates the hardware texture

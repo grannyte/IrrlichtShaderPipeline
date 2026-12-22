@@ -69,7 +69,7 @@ namespace irr
 			}
 
 			DepthPool = new CVulkanDepthBufferPool(Context, DepthFormat);
-			RenderTarget = new CVulkanRenderTarget(Context);
+			RenderTarget = new CVulkanRenderTarget;
 
 			// The offscreen target, the size of the owner's current target (the swapchain, unless it
 			// is mid-pass). Created through the owner so it sits in the shared texture cache, which
@@ -165,14 +165,18 @@ namespace irr
 				os::Printer::log("CVulkanDeferredContext::setRenderTarget: no recording is open", ELL_WARNING);
 				return false;
 			}
-			endRendering();
-			unbindRenderTarget();
-			MrtBlend.reset();
-			CVulkanTexture* target = static_cast<CVulkanTexture*>(Target);
-			if (!RenderTarget->setTarget(target, nullptr, DepthPool))
+			return bindOwnTarget(clearBackBuffer, clearZBuffer, color);
+		}
+
+		bool CVulkanDeferredContext::bindOwnTarget(bool clearColor, bool clearDepth, SColor color)
+		{
+			SVulkanPass pass;
+			if (!describeTargets(pass, &Target, 1, nullptr))
 				return false;
-			RenderTargetActive = true;
-			return activateRenderTarget(clearBackBuffer, clearZBuffer, color);
+			if (clearColor)
+				pass.Color[0].clear(SColorf(color));
+			pass.Depth.Clear = pass.ClearStencil = clearDepth;
+			return bindPass(pass);
 		}
 
 		IVideoDriver* CVulkanDeferredContext::createDeferredContext()
@@ -184,19 +188,13 @@ namespace irr
 
 		bool CVulkanDeferredContext::prepareRecordingState()
 		{
-			CVulkanTexture* target = static_cast<CVulkanTexture*>(Target);
 			RenderTargetActive = false;
 			RenderTarget->reset();
-			if (!RenderTarget->setTarget(target, nullptr, DepthPool))
-			{
-				os::Printer::log("CVulkanDeferredContext: could not bind the render target", ELL_ERROR);
-				return false;
-			}
-			RenderTargetActive = true;
-			MrtBlend.reset();
-			// bind() records the layout transitions and beginRendering() clears: a recording always
-			// starts from an opaque black target, as the D3D12 context's does.
-			return activateRenderTarget(true, true, SColor(255, 0, 0, 0));
+			// A recording always starts from an opaque black target, as the D3D12 context's does.
+			if (bindOwnTarget(true, true, SColor(255, 0, 0, 0)))
+				return true;
+			os::Printer::log("CVulkanDeferredContext: could not bind the render target", ELL_ERROR);
+			return false;
 		}
 
 		void CVulkanDeferredContext::beginRecording()
@@ -244,7 +242,7 @@ namespace irr
 				SceneOpen = false;
 			}
 			// An idle recording holds back nobody's deferred destruction: it only references its own
-			// target so far. The first draw or copy announces it again (see activateRenderTarget()
+			// target so far. The first draw or copy announces it again (see bindPass()
 			// and bindDrawState()).
 			closeRecording(this);
 		}

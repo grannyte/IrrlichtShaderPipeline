@@ -171,9 +171,12 @@ namespace irr
 					constant(CustomSrcAlphaFactor) || constant(CustomDstAlphaFactor));
 			}
 
+			//! SRenderPassTarget::ColorMask of the bound targets, CNullDriver::packColorMasks().
+			u32 PassColorMask = 0xffffffffu;
+
 			bool operator==(const SVulkanPipelineKey& other) const
 			{
-				if (TargetOverrideMask != other.TargetOverrideMask)
+				if (TargetOverrideMask != other.TargetOverrideMask || PassColorMask != other.PassColorMask)
 					return false;
 				for (u32 i = 0; i < 8; ++i)
 				{
@@ -290,6 +293,7 @@ namespace irr
 				combine(static_cast<size_t>(ConservativeRaster));
 				combine(static_cast<size_t>(SampleMask));
 				combine(static_cast<size_t>(ViewportCount));
+				combine(static_cast<size_t>(PassColorMask));
 				combine(static_cast<size_t>(TargetOverrideMask));
 				for (u32 i = 0; i < 8; ++i)
 				{

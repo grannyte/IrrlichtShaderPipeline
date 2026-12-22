@@ -205,7 +205,13 @@ namespace irr
 			DriverType = EDT_VULKAN;
 			LayerCount = arrayLayers ? arrayLayers : 1;
 			TextureType = (LayerCount > 1) ? ETT_2D_ARRAY : ETT_2D;
-			if (type == ETT_CUBE && LayerCount == 6)
+			if (type == ETT_3D)
+			{
+				TextureType = ETT_3D;
+				Depth = LayerCount;
+				LayerCount = 1;
+			}
+			else if (type == ETT_CUBE && LayerCount == 6)
 				TextureType = ETT_CUBE;
 			else if (type == ETT_CUBE_ARRAY && LayerCount % 6 == 0)
 				TextureType = ETT_CUBE_ARRAY;
@@ -276,16 +282,17 @@ namespace irr
 					ImageSamples = SampleCount;
 			}
 
-			// As on the D3D drivers, only a target whose chain can be regenerated gets one.
-			if (renderTarget && mipLevels != 1 && SampleCount == VK_SAMPLE_COUNT_1_BIT && !IsDepthStencil &&
-				supportsLinearBlit())
+			// As on the D3D drivers, a depth texture or volume gets a chain only when one is asked for.
+			if (renderTarget && mipLevels != 1 && SampleCount == VK_SAMPLE_COUNT_1_BIT &&
+				((IsDepthStencil || TextureType == ETT_3D) ? mipLevels > 1 : supportsLinearBlit()))
 			{
-				const u32 fullChain = computeMipLevels(Size.Width, Size.Height);
+				const u32 fullChain = computeMipLevels(Size.Width, Size.Height, Depth);
 				MipLevelCount = (mipLevels && mipLevels < fullChain) ? mipLevels : fullChain;
 				MipMaps = MipLevelCount > 1;
 			}
 
-			if (!createImage(usage) || !createImageView() || (renderTarget && !createTargetViews()))
+			// The slices of a volume are attached as layers.
+			if (!createImage(usage, (TextureType == ETT_3D) ? VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT : 0) || !createImageView())
 				return;
 			if (SampleCount > VK_SAMPLE_COUNT_1_BIT && !IsDepthStencil &&
 				!createMultisampleImage(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
@@ -492,8 +499,7 @@ namespace irr
 				VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 			if (renderTarget)
 				usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-			if (!createImage(usage, tiledFlags) || !queryTileShape() || !createImageView() ||
-				(renderTarget && !createTargetViews()))
+			if (!createImage(usage, tiledFlags) || !queryTileShape() || !createImageView())
 				return;
 
 			// Into the layout every texture is in between two uses; there is no texel to clear yet.
@@ -623,11 +629,10 @@ namespace irr
 			// A draw recorded this frame or still in flight may reference any of these, so nothing is
 			// destroyed here. Views are retired before the image they were created over.
 			std::vector<VkImageView> views;
-			views.swap(LayerViews);
-			views.insert(views.end(), StorageViews.begin(), StorageViews.end());
-			views.push_back(TargetView);
-			StorageViews.clear();
-			TargetView = VK_NULL_HANDLE;
+			views.swap(StorageViews);
+			for (size_t i = 0; i < TargetViews.size(); ++i)
+				views.push_back(TargetViews[i].View);
+			TargetViews.clear();
 			for (size_t i = 0; i < views.size(); ++i)
 				if (views[i] != VK_NULL_HANDLE)
 				{
@@ -820,23 +825,30 @@ namespace irr
 			return createView(Image, type, aspect, 0, MipLevelCount, 0, LayerCount, View);
 		}
 
-		bool CVulkanTexture::createTargetViews()
+		VkImageView CVulkanTexture::getTargetView(u32 mip, u32 firstLayer, u32 layerCount)
 		{
+			const u32 layers = (TextureType == ETT_3D) ? core::max_(Depth >> core::min_(mip, 31u), 1u) : LayerCount;
+			if (mip >= MipLevelCount || !layerCount || firstLayer >= layers || layerCount > layers - firstLayer)
+				return VK_NULL_HANDLE;
+
+			std::lock_guard<std::mutex> lock(TargetViewMutex);
+			for (size_t i = 0; i < TargetViews.size(); ++i)
+				if (TargetViews[i].Mip == mip && TargetViews[i].FirstLayer == firstLayer && TargetViews[i].LayerCount == layerCount)
+					return TargetViews[i].View;
+
 			// The depth-only aspect rule of createImageView() applies to a sampled view; an attachment
 			// view over a combined format names both aspects.
-			const bool cube = TextureType == ETT_CUBE || TextureType == ETT_CUBE_ARRAY;
-			if ((MipLevelCount > 1 || cube) &&
-				!createView(Image, (LayerCount > 1) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D,
-					Aspect, 0, 1, 0, LayerCount, TargetView))
-				return false;
-			if (LayerCount > 1)
-			{
-				LayerViews.resize(LayerCount, VK_NULL_HANDLE);
-				for (u32 layer = 0; layer < LayerCount; ++layer)
-					if (!createView(Image, VK_IMAGE_VIEW_TYPE_2D, Aspect, 0, 1, layer, 1, LayerViews[layer]))
-						return false;
-			}
-			return true;
+			STargetView view = { mip, firstLayer, layerCount, VK_NULL_HANDLE };
+			if (createView(Image, (layerCount > 1) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D,
+				Aspect, mip, 1, firstLayer, layerCount, view.View))
+				TargetViews.push_back(view);
+			return view.View;
+		}
+
+		SSubresourceRange CVulkanTexture::getTargetRange(u32 mip, u32 firstLayer, u32 layerCount) const
+		{
+			// A volume has one layout per mip.
+			return (TextureType == ETT_3D) ? SSubresourceRange(mip, 1, 0, 1) : SSubresourceRange(mip, 1, firstLayer, layerCount);
 		}
 
 		bool CVulkanTexture::createMultisampleImage(VkImageUsageFlags usage)
@@ -893,13 +905,6 @@ namespace irr
 				return;
 			transitionImageLayout(commandBuffer, MsaaImage, MsaaLayout, newLayout, Aspect, 1, LayerCount);
 			MsaaLayout = newLayout;
-		}
-
-		VkImageView CVulkanTexture::getLayerView(u32 layer) const
-		{
-			if (LayerCount == 1 && layer == 0)
-				return getSingleSampleView();
-			return layer < LayerViews.size() ? LayerViews[layer] : VK_NULL_HANDLE;
 		}
 
 		VkImageView CVulkanTexture::getStorageView(u32 mip) const
@@ -1502,7 +1507,7 @@ namespace irr
 			if (MipLevelCount <= 1 || Image == VK_NULL_HANDLE)
 				return;
 
-			if (!supportsLinearBlit())
+			if (IsDepthStencil || !supportsLinearBlit())
 			{
 				os::Printer::log("CVulkanTexture: format cannot be linearly filtered, "
 					"mip levels left undefined", ELL_WARNING);

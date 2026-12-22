@@ -70,7 +70,7 @@ static const char* const kFeatureNames[] =
 	"GPU_TIMER",
 	"STENCIL_STATE",
 	"DEPTH_CLAMP",
-	"SCISSOR",
+	"SCISSOR", "RENDER_PASS", "LAYERED_RENDERING", "LAYER_FROM_VERTEX_SHADER", "READ_ONLY_DEPTH",
 };
 static_assert(sizeof(kFeatureNames) / sizeof(kFeatureNames[0]) == video::EVDF_COUNT, "a name for every EVDF_* flag");
 

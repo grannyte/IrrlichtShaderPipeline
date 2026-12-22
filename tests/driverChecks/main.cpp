@@ -208,6 +208,7 @@ static bool close(long a, long b) { return a >= b - 1 && a <= b + 1; }
 #include "materials.inl"
 #include "capabilities.inl"
 #include "state.inl"
+#include "renderpass.inl"
 
 int main(int argc, char** argv)
 {
@@ -245,6 +246,13 @@ int main(int argc, char** argv)
 		stateChecks(params.DriverType, false);
 		stateChecks(params.DriverType, true);
 		printf("%s STATE CHECK %s (%d failures)\n", name, failures ? "FAILED" : "PASSED", failures);
+		return failures ? 1 : 0;
+	}
+	if (argc > 2 && !strcmp(argv[2], "renderpass"))
+	{
+		renderPassChecks(params.DriverType, false);
+		renderPassChecks(params.DriverType, true);
+		printf("%s RENDER PASS CHECK %s (%d failures)\n", name, failures ? "FAILED" : "PASSED", failures);
 		return failures ? 1 : 0;
 	}
 	if (argc > 2) // the checks that create devices of their own, as a process beside the others

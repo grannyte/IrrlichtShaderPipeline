@@ -287,6 +287,7 @@ namespace irr
 			bool HasConservativeRaster = false;	//!< VK_EXT_conservative_rasterization
 			bool HasFragmentShaderInterlock = false;	//!< VK_EXT_fragment_shader_interlock (ROV capability)
 			bool HasStencilExport = false;		//!< VK_EXT_shader_stencil_export (SV_StencilRef capability)
+			bool HasLayerFromVertexShader = false;	//!< VK_EXT_shader_viewport_index_layer
 			bool HasMultiViewport = false;		//!< multiViewport feature: setViewPorts()
 			bool HasDepthClamp = false;			//!< depthClamp feature: SMaterial::DepthClamp
 			bool HasDepthBiasClamp = false;		//!< depthBiasClamp feature: SMaterial::PolygonOffsetClamp

@@ -16,6 +16,7 @@
 
 #include "CVulkanHelpers.h"
 #include "SColor.h"
+#include "CSubresourceStates.h"
 #include "dimension2d.h"
 #include <vector>
 
@@ -76,119 +77,90 @@ namespace irr
 			std::vector<SVulkanRTTDepthBuffer*> Buffers;
 		};
 
-		//! The attachment set of one setRenderTarget(): up to 8 colour textures plus an optional depth
-		//! one, VkFormats cached so the pipeline key needs no re-query. Owns none of them.
-		class CVulkanRenderTarget
+		//! One mip and some layers of a texture as an attachment.
+		struct SVulkanAttachment
 		{
-		public:
+			CVulkanTexture* Texture = nullptr;		//!< Null for a pooled depth buffer.
+			SSubresourceRange Range;
+			VkImageView View = VK_NULL_HANDLE;
+			//! Where the samples of a multisampled target end up when the pass ends.
+			VkImageView ResolveView = VK_NULL_HANDLE;
+			VkFormat Format = VK_FORMAT_UNDEFINED;
+			bool Clear = false;
+			SColorf ClearColor;
+
+			void clear(const SColorf& color)
+			{
+				Clear = true;
+				ClearColor = color;
+			}
+		};
+
+		//! What setRenderTarget() and setRenderPass() bind.
+		struct SVulkanPass
+		{
 			//! The D3D12 limit, and the floor Vulkan guarantees for maxColorAttachments.
 			static const u32 MaxColorAttachments = 8;
 
-			CVulkanRenderTarget(const SVulkanContext& context);
-			~CVulkanRenderTarget();
+			SVulkanAttachment Color[MaxColorAttachments];
+			u32 ColorCount = 0;
+			SVulkanAttachment Depth;
+			SVulkanRTTDepthBuffer* PooledDepth = nullptr;	//!< What Depth.View belongs to when it has no Texture.
+			bool ClearStencil = false;	//!< Depth.Clear is the depth alone.
+			u32 Layers = 1;
+			VkSampleCountFlagBits Samples = VK_SAMPLE_COUNT_1_BIT;
+			core::dimension2d<u32> Size;
+			u32 ColorMask = 0xffffffff;	//!< CNullDriver::packColorMasks()
+		};
 
-			//! Colour textures validated against the first (usable, non-depth, same size) and truncated
-			//! at the first bad entry rather than rejected wholesale. `depthTexture` is the explicit depth
-			//! attachment, or 0 to borrow one from `depthPool`; with neither, the target has no depth.
-			bool setTargets(CVulkanTexture* const* colorTextures, u32 colorCount,
-				CVulkanTexture* depthTexture, CVulkanDepthBufferPool* depthPool);
+		//! The bound SVulkanPass: its layout transitions and its VkRenderingInfo.
+		class CVulkanRenderTarget
+		{
+		public:
+			~CVulkanRenderTarget() { reset(); }
 
-			//! `layer` selects one slice of an array texture as the colour attachment (the
-			//! setRenderTargetSlice() case); WholeImage binds the texture's own view.
-			static const u32 WholeImage = ~0u;
-			bool setTarget(CVulkanTexture* colorTexture, CVulkanTexture* depthTexture,
-				CVulkanDepthBufferPool* depthPool, u32 layer = WholeImage);
-
+			//! Grabs the textures: what the application drops meanwhile stays until another pass is bound.
+			void set(const SVulkanPass& pass);
 			void reset();
+			const SVulkanPass& getPass() const { return Pass; }
 
 			//! Colour attachments to COLOR_ATTACHMENT_OPTIMAL and depth to
 			//! DEPTH_STENCIL_ATTACHMENT_OPTIMAL, ready for CmdBeginRendering.
 			void bind(VkCommandBuffer commandBuffer);
 
-			//! Colour attachments back to SHADER_READ_ONLY_OPTIMAL so the next pass can sample them. An
-			//! explicit depth texture follows when `depthToShaderRead`; a pooled one has no sampled usage.
-			void unbind(VkCommandBuffer commandBuffer, bool depthToShaderRead = true);
+			//! Attachments back to SHADER_READ_ONLY_OPTIMAL so the next pass can sample them; a pooled
+			//! depth buffer has no sampled usage and stays.
+			void unbind(VkCommandBuffer commandBuffer);
 
 			//! A populated VkRenderingInfo for vk::CmdBeginRendering, its arrays owned here and valid
-			//! until the next call to this method or setTargets()/reset(). storeOp is always STORE. Bit i of
-			//! `clearColorMask` clears attachment i, the others are loaded.
-			const VkRenderingInfo& getRenderingInfo(u32 clearColorMask, bool clearDepth, SColor color);
+			//! until the next call to this method. storeOp is always STORE; without `clear` everything is
+			//! loaded, for a pass that goes on.
+			const VkRenderingInfo& getRenderingInfo(bool clear);
 
-			//! Clear values in attachment order, for a mid-pass vk::CmdClearAttachments.
-			const VkClearValue* getClearValues(SColor color);
-
-			u32 getClearValueCount() const { return ColorCount + (hasDepth() ? 1u : 0u); }
-
-			u32 getColorAttachmentCount() const { return ColorCount; }
-
-			//! MaxColorAttachments entries, VK_FORMAT_UNDEFINED past the attachment count.
-			const VkFormat* getColorFormats() const { return ColorFormats; }
-
-			VkFormat getColorFormat(u32 index) const
-			{
-				return (index < MaxColorAttachments) ? ColorFormats[index] : VK_FORMAT_UNDEFINED;
-			}
+			u32 getColorAttachmentCount() const { return Pass.ColorCount; }
 
 			//! VK_FORMAT_UNDEFINED without depth: a pipeline declaring one while none is bound is rejected.
-			VkFormat getDepthFormat() const { return DepthFormat; }
+			VkFormat getDepthFormat() const { return Pass.Depth.Format; }
 
-			VkSampleCountFlagBits getSampleCount() const { return SampleCount; }
-
-			bool hasDepth() const { return DepthView != VK_NULL_HANDLE; }
-
-			const core::dimension2d<u32>& getSize() const { return Size; }
-
-			//! False until a successful setTargets(); nothing else may be called before then.
-			bool isValid() const { return ColorCount > 0; }
-
-			CVulkanTexture* getColorTexture(u32 index) const
-			{
-				return (index < ColorCount) ? ColorTextures[index] : 0;
-			}
+			const core::dimension2d<u32>& getSize() const { return Pass.Size; }
 
 			//! Whether `texture` is one of the attachments, colour or explicit depth.
 			bool uses(const CVulkanTexture* texture) const
 			{
-				for (u32 i = 0; i < ColorCount; ++i)
-					if (ColorTextures[i] == texture)
+				for (u32 i = 0; i < Pass.ColorCount; ++i)
+					if (Pass.Color[i].Texture == texture)
 						return true;
-				return texture && DepthTexture == texture;
+				return texture && Pass.Depth.Texture == texture;
 			}
 
-			//! The explicit depth texture, or 0 when the depth image came from the pool.
-			CVulkanTexture* getDepthTexture() const { return DepthTexture; }
-
 		private:
-			//! No copying: the rendering info points into this object's own arrays.
-			CVulkanRenderTarget(const CVulkanRenderTarget&);
-			CVulkanRenderTarget& operator=(const CVulkanRenderTarget&);
-
-			void attachDepth(CVulkanTexture* depthTexture, CVulkanDepthBufferPool* depthPool);
-
-			const SVulkanContext& Context;
-
-			CVulkanTexture* ColorTextures[MaxColorAttachments] = {};
-			VkFormat ColorFormats[MaxColorAttachments] = {};
-			u32 ColorCount = 0;
-			//! Slice of ColorTextures[0] bound as the attachment, or WholeImage. Single-target only.
-			u32 ColorLayer = WholeImage;
-
-			CVulkanTexture* DepthTexture = 0;		//!< Explicit attachment, owned elsewhere.
-			SVulkanRTTDepthBuffer* PooledDepth = 0;	//!< Borrowed, owned by the pool.
-			VkImageView DepthView = VK_NULL_HANDLE;	//!< From whichever of the two is in use.
-			VkFormat DepthFormat = VK_FORMAT_UNDEFINED;
-			VkImageAspectFlags DepthAspect = VK_IMAGE_ASPECT_DEPTH_BIT;
-
-			//! Part of both the pipeline key and the pool key: the colour textures' sample count.
-			VkSampleCountFlagBits SampleCount = VK_SAMPLE_COUNT_1_BIT;
-			core::dimension2d<u32> Size = core::dimension2d<u32>(0, 0);
+			SVulkanPass Pass;
 
 			// Storage read through by CmdBeginRendering, hence members and not locals.
-			VkRenderingAttachmentInfo ColorAttachments[MaxColorAttachments] = {};
+			VkRenderingAttachmentInfo ColorAttachments[SVulkanPass::MaxColorAttachments] = {};
 			VkRenderingAttachmentInfo DepthAttachment = {};
+			VkRenderingAttachmentInfo StencilAttachment = {};
 			VkRenderingInfo RenderingInfo = {};
-			//! Colours then depth, so index ColorCount is the depth value when there is one.
-			VkClearValue ClearValues[MaxColorAttachments + 1] = {};
 		};
 
 	}

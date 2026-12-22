@@ -328,7 +328,9 @@ namespace irr
 			// rejected upstream by CD3D12Driver::addRenderTargetTexture().
 			NumberOfArraySlices = (renderTarget && arraySlices > 1) ? arraySlices : 1;
 			TextureType = (NumberOfArraySlices > 1) ? ETT_2D_ARRAY : ETT_2D;
-			if (renderTarget && type == ETT_CUBE && NumberOfArraySlices == 6)
+			if (renderTarget && type == ETT_3D)
+				TextureType = ETT_3D;
+			else if (renderTarget && type == ETT_CUBE && NumberOfArraySlices == 6)
 				TextureType = ETT_CUBE;
 			else if (renderTarget && type == ETT_CUBE_ARRAY && NumberOfArraySlices % 6 == 0 && NumberOfArraySlices > 0)
 				TextureType = ETT_CUBE_ARRAY;
@@ -364,10 +366,12 @@ namespace irr
 				return;
 
 			// generateMips() blits through an RTV per mip, so only a single-sample colour target qualifies.
-			if (renderTarget && mipLevels != 1 && SampleCount == 1 && !isDepthFormat(DxgiFormat)
-				&& supportsRenderTarget(Driver, DxgiFormat))
+			// The mips of a depth buffer or a volume are drawn by the caller, who asks for them by number.
+			const bool drawnMips = isDepthFormat(DxgiFormat) || TextureType == ETT_3D;
+			if (renderTarget && SampleCount == 1 && (drawnMips ? mipLevels > 1 :
+				mipLevels != 1 && supportsRenderTarget(Driver, DxgiFormat)))
 			{
-				const UINT fullChain = computeMipLevels(Size.Width, Size.Height);
+				const UINT fullChain = computeMipLevels(Size.Width, core::max_(Size.Height, TextureType == ETT_3D ? NumberOfArraySlices : 1u));
 				MipLevelCount = (mipLevels && mipLevels < fullChain) ? mipLevels : fullChain;
 				MipMaps = MipLevelCount > 1;
 			}
@@ -443,21 +447,15 @@ namespace irr
 		void CD3D12Texture::releaseDeviceObjects()
 		{
 			DriverType = EDT_NULL;
-			Driver->forgetOutput(this);
 			Driver->forgetRecordedStates(this);
-			if (HasRTV)
-				Driver->retireDescriptor(Driver->getRTVHeap(), RTVHeapIndex);
-			for (size_t i = 0; i < SliceRTVs.size(); ++i)
-				if (SliceRTVs[i].Valid)
-					Driver->retireDescriptor(Driver->getRTVHeap(), SliceRTVs[i].HeapIndex);
+			for (const STargetView& view : TargetViews)
+				Driver->retireDescriptor(IsDepth ? Driver->getDSVHeap() : Driver->getRTVHeap(), view.HeapIndex);
 			if (HasSRV)
 				Driver->retireDescriptor(Driver->getSRVHeap(), SRVHeapIndex);
 			if (HasUAV)
 				Driver->retireDescriptor(Driver->getSRVHeap(), UAVHeapIndex);
 			for (size_t i = 1; i < MipUAVHeapIndices.size(); ++i)
 				Driver->retireDescriptor(Driver->getSRVHeap(), MipUAVHeapIndices[i]);
-			if (HasDSV)
-				Driver->retireDescriptor(Driver->getDSVHeap(), DSVHeapIndex);
 
 			// StagingResource (lock()'s upload/readback) and ResolvedResource (MSAA companion)
 			// may also be referenced by a copy still in flight.
@@ -490,7 +488,7 @@ namespace irr
 			desc.MipLevels = static_cast<UINT16>(MipLevelCount);
 			// A depth texture is created typeless so it can carry both a DSV (write) and
 			// an SRV (read, for deferred passes). DxgiFormat keeps the typed format for the views.
-			IsDepth = isDepthFormat(DxgiFormat);
+			IsDepth = IsDepthStencil = isDepthFormat(DxgiFormat);
 			desc.Format = IsDepth ? getTypelessDepthFormat(DxgiFormat) : DxgiFormat;
 			// SampleCount > 1 only for a render-target-texture (see the
 			// constructor's comment) -- SampleQuality stays 0 for any other resource.
@@ -561,14 +559,14 @@ namespace irr
 			// `asRenderTarget`.
 			if (IsDepth)
 			{
-				if (!createDepthStencilView())
-					return false;
-				return createShaderResourceView();
+				DSVHandle = getTargetView(0, 0, NumberOfArraySlices);
+				return DSVHandle.ptr && createShaderResourceView();
 			}
 
 			if (asRenderTarget)
 			{
-				if (!createRenderTargetView())
+				RTVHandle = getTargetView(0, 0, NumberOfArraySlices);
+				if (!RTVHandle.ptr)
 					return false;
 				// A multisampled resource has no SRV usable by PSMain (Texture2D, not
 				// Texture2DMS): createResolveResource() creates a single-sample companion
@@ -709,107 +707,73 @@ namespace irr
 			return true;
 		}
 
-		// DSV of a depth texture created via addRenderTargetTexture(ECF_D32/D24S8/...).
-		// The resource is TYPELESS (see createResource()): the view is what carries the typed format.
-		bool CD3D12Texture::createDepthStencilView()
+		SSubresourceRange CD3D12Texture::getTargetRange(u32 mip, u32 firstSlice, u32 sliceCount) const
 		{
-			ID3D12Device2* device = Driver->getDevice();
+			return TextureType == ETT_3D ? SSubresourceRange(mip, 1, 0, 1) : SSubresourceRange(mip, 1, firstSlice, sliceCount);
+		}
+
+		D3D12_CPU_DESCRIPTOR_HANDLE CD3D12Texture::getTargetView(u32 mip, u32 firstSlice, u32 sliceCount)
+		{
+			std::lock_guard<std::mutex> lock(TargetViewMutex); // deferred contexts ask as well
+			for (const STargetView& view : TargetViews)
+				if (view.Mip == mip && view.FirstSlice == firstSlice && view.SliceCount == sliceCount)
+					return view.Handle;
+
+			STargetView view = { mip, firstSlice, sliceCount };
 			CD3DX12_CPU_DESCRIPTOR_HANDLE handle;
-			if (!Driver->getDSVHeap().allocate(DSVHeapIndex, handle))
+			if (!(IsDepth ? Driver->getDSVHeap().allocate(view.HeapIndex, handle) : Driver->getRTVHeap().allocate(view.HeapIndex, handle)))
 			{
-				os::Printer::log("CD3D12Texture: heap DSV plein", ELL_ERROR);
-				return false;
+				os::Printer::log("CD3D12Texture: no descriptor left for a render target view", getName().getPath(), ELL_ERROR);
+				return {};
 			}
 
-			D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc = {};
-			dsvDesc.Format = DxgiFormat;
-			dsvDesc.Flags = D3D12_DSV_FLAG_NONE;
-			if (IsArrayLikeType(TextureType))
+			// The array views keep an array dimension for a single slice too: the resource is an array.
+			const bool array = IsArrayLikeType(TextureType);
+			if (IsDepth)
 			{
-				dsvDesc.ViewDimension = (SampleCount > 1) ?
-					D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY : D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
-				dsvDesc.Texture2DArray.MipSlice = 0;
-				dsvDesc.Texture2DArray.FirstArraySlice = 0;
-				dsvDesc.Texture2DArray.ArraySize = NumberOfArraySlices;
+				D3D12_DEPTH_STENCIL_VIEW_DESC desc = {};
+				desc.Format = DxgiFormat; // the resource itself is typeless
+				if (array)
+				{
+					desc.ViewDimension = SampleCount > 1 ? D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY : D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+					if (SampleCount > 1)
+						desc.Texture2DMSArray = { firstSlice, sliceCount };
+					else
+						desc.Texture2DArray = { mip, firstSlice, sliceCount };
+				}
+				else
+				{
+					desc.ViewDimension = SampleCount > 1 ? D3D12_DSV_DIMENSION_TEXTURE2DMS : D3D12_DSV_DIMENSION_TEXTURE2D;
+					if (SampleCount == 1)
+						desc.Texture2D.MipSlice = mip;
+				}
+				Driver->getDevice()->CreateDepthStencilView(Resource.Get(), &desc, handle);
 			}
 			else
 			{
-				dsvDesc.ViewDimension = (SampleCount > 1) ?
-					D3D12_DSV_DIMENSION_TEXTURE2DMS : D3D12_DSV_DIMENSION_TEXTURE2D;
-				dsvDesc.Texture2D.MipSlice = 0;
+				D3D12_RENDER_TARGET_VIEW_DESC desc = {};
+				desc.Format = DxgiFormat;
+				if (TextureType == ETT_3D)
+				{
+					desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
+					desc.Texture3D = { mip, firstSlice, sliceCount };
+				}
+				else if (array)
+				{
+					desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+					desc.Texture2DArray = { mip, firstSlice, sliceCount, 0 };
+				}
+				else
+				{
+					desc.ViewDimension = SampleCount > 1 ? D3D12_RTV_DIMENSION_TEXTURE2DMS : D3D12_RTV_DIMENSION_TEXTURE2D;
+					if (SampleCount == 1)
+						desc.Texture2D.MipSlice = mip;
+				}
+				Driver->getDevice()->CreateRenderTargetView(Resource.Get(), &desc, handle);
 			}
-
-			device->CreateDepthStencilView(Resource.Get(), &dsvDesc, handle);
-			DSVHandle = handle;
-			HasDSV = true;
-			return true;
-		}
-
-		bool CD3D12Texture::createRenderTargetView()
-		{
-			ID3D12Device2* device = Driver->getDevice();
-			CD3DX12_CPU_DESCRIPTOR_HANDLE handle;
-			if (!Driver->getRTVHeap().allocate(RTVHeapIndex, handle))
-			{
-				os::Printer::log("CD3D12Texture: heap RTV plein", ELL_ERROR);
-				return false;
-			}
-
-			if (IsArrayLikeType(TextureType))
-			{
-				// A view covering all NumberOfArraySlices slices at once, so a single draw
-				// with a geometry shader writing SV_RenderTargetArrayIndex can route each
-				// primitive to its own slice.
-				D3D12_RENDER_TARGET_VIEW_DESC rtvDesc = {};
-				rtvDesc.Format = DxgiFormat;
-				rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
-				rtvDesc.Texture2DArray.MipSlice = 0;
-				rtvDesc.Texture2DArray.FirstArraySlice = 0;
-				rtvDesc.Texture2DArray.ArraySize = NumberOfArraySlices;
-				device->CreateRenderTargetView(Resource.Get(), &rtvDesc, handle);
-			}
-			else
-			{
-				device->CreateRenderTargetView(Resource.Get(), nullptr, handle);
-			}
-			RTVHandle = handle;
-			HasRTV = true;
-			return true;
-		}
-
-		D3D12_CPU_DESCRIPTOR_HANDLE CD3D12Texture::getRenderTargetView(u32 arraySlice)
-		{
-			const D3D12_CPU_DESCRIPTOR_HANDLE none = {};
-			if (!HasRTV || arraySlice >= NumberOfArraySlices)
-				return none;
-			if (NumberOfArraySlices == 1)
-				return RTVHandle;
-
-			if (SliceRTVs.size() < NumberOfArraySlices)
-				SliceRTVs.resize(NumberOfArraySlices);
-			SSliceRTV& slice = SliceRTVs[arraySlice];
-			if (slice.Valid)
-				return slice.Handle;
-
-			CD3DX12_CPU_DESCRIPTOR_HANDLE handle;
-			if (!Driver->getRTVHeap().allocate(slice.HeapIndex, handle))
-			{
-				os::Printer::log("CD3D12Texture: RTV heap full (slice view)", ELL_ERROR);
-				return none;
-			}
-
-			// A one-slice array view rather than a plain 2D view: the resource is an array and
-			// the whole-array RTV of createRenderTargetView() is TEXTURE2DARRAY too.
-			D3D12_RENDER_TARGET_VIEW_DESC rtvDesc = {};
-			rtvDesc.Format = DxgiFormat;
-			rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
-			rtvDesc.Texture2DArray.MipSlice = 0;
-			rtvDesc.Texture2DArray.FirstArraySlice = arraySlice;
-			rtvDesc.Texture2DArray.ArraySize = 1;
-			Driver->getDevice()->CreateRenderTargetView(Resource.Get(), &rtvDesc, handle);
-			slice.Handle = handle;
-			slice.Valid = true;
-			return slice.Handle;
+			view.Handle = handle;
+			TargetViews.push_back(view);
+			return handle;
 		}
 
 		bool CD3D12Texture::createResolveResource()

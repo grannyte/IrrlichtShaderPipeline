@@ -3346,6 +3346,83 @@ namespace irr
 			OverrideMaterial2DEnabled = enable;
 		}
 
+		bool CNullDriver::checkRenderPass(SRenderPassDesc& desc, core::dimension2d<u32>& size, u32& samples, u32& slices) const
+		{
+			const u32 count = desc.Color.size();
+			const bool hasDepth = desc.DepthStencil.Texture != 0;
+			size = desc.Size;
+			samples = desc.SampleCount;
+			slices = 1;
+
+			const c8* problem = 0;
+			if (count > 8)
+				problem = "more than 8 color targets";
+			else if (desc.ViewMask || desc.ShadingRateImage)
+				problem = "ViewMask and ShadingRateImage are not implemented";
+			else if (!count && !hasDepth && (!size.Width || !size.Height || size.Width > getMaxTextureSize().Width ||
+				size.Height > getMaxTextureSize().Height || !samples || samples > 8 || (samples & (samples - 1))))
+				problem = "without a target it takes a Size and 1, 2, 4 or 8 samples";
+
+			for (u32 i = 0; !problem && i < count + (hasDepth ? 1 : 0); ++i)
+			{
+				const bool depth = i == count;
+				SRenderPassTarget& target = depth ? desc.DepthStencil : desc.Color[i];
+				if (!target.Texture || target.Texture->getDriverType() != getDriverType())
+				{
+					problem = "a target without a texture of this driver";
+					break;
+				}
+				const STargetShape shape = getTargetShape(target.Texture);
+				const u32 all = target.Texture->getTextureType() == ETT_3D ?
+					core::max_(shape.Slices >> core::min_(target.MipLevel, 31u), 1u) : shape.Slices;
+				if (!shape.MipLevels || target.Texture->isDeptStencil() != depth)
+				{
+					problem = depth ? "DepthStencil has no depth format" : "a color target is not a render target texture";
+					break;
+				}
+				if (target.MipLevel >= shape.MipLevels || target.FirstSlice >= all || target.SliceCount > all - target.FirstSlice)
+				{
+					problem = "a mip or slice the texture does not have";
+					break;
+				}
+				if (!target.SliceCount)
+					target.SliceCount = all - target.FirstSlice;
+				for (u32 j = 0; j < i && !depth; ++j)
+				{
+					const SRenderPassTarget& other = desc.Color[j];
+					const STargetShape otherShape = getTargetShape(other.Texture);
+					const u32 first = shape.FirstSlice + target.FirstSlice, otherFirst = otherShape.FirstSlice + other.FirstSlice;
+					if (shape.Owner == otherShape.Owner && shape.FirstMip + target.MipLevel == otherShape.FirstMip + other.MipLevel &&
+						first < otherFirst + other.SliceCount && otherFirst < first + target.SliceCount)
+						problem = "two targets share a mip and slice";
+				}
+
+				const core::dimension2d<u32> part(core::max_(target.Texture->getSize().Width >> target.MipLevel, 1u),
+					core::max_(target.Texture->getSize().Height >> target.MipLevel, 1u));
+				if (!i)
+				{
+					size = part;
+					samples = shape.Samples;
+					slices = target.SliceCount;
+				}
+				else if (!problem && (size != part || samples != shape.Samples || slices != target.SliceCount))
+					problem = "the targets differ in size, samples or slice count";
+			}
+			if (!problem && slices > 1 && !queryFeature(EVDF_LAYERED_RENDERING))
+				problem = "SliceCount above 1 needs EVDF_LAYERED_RENDERING";
+			if (!problem && (desc.ReadOnlyDepth || desc.ReadOnlyStencil))
+			{
+				if (!queryFeature(EVDF_READ_ONLY_DEPTH))
+					problem = "ReadOnlyDepth and ReadOnlyStencil need EVDF_READ_ONLY_DEPTH";
+				else if ((desc.ReadOnlyDepth && desc.ClearDepth) || (desc.ReadOnlyStencil && desc.ClearStencil))
+					problem = "can not clear what is read only";
+			}
+
+			if (problem)
+				os::Printer::log("setRenderPass", problem, ELL_ERROR);
+			return !problem;
+		}
+
 		core::dimension2du CNullDriver::getMaxTextureSize() const
 		{
 			return core::dimension2du(0x10000, 0x10000); // maybe large enough

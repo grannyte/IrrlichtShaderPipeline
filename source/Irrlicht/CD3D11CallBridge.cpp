@@ -446,9 +446,9 @@ namespace irr
 				else	// if not found, create and insert into map
 				{
 					HRESULT hr;
-					if (RasterizerDesc.ConservativeRaster && Device3)
+					if ((RasterizerDesc.ConservativeRaster || RasterizerDesc.ForcedSampleCount) && Device3)
 					{
-						// The 11.3 description carries the flag; an ID3D11RasterizerState2 is an
+						// The 11.3 description carries both; an ID3D11RasterizerState2 is an
 						// ID3D11RasterizerState, so the map stores it like any other.
 						D3D11_RASTERIZER_DESC2 desc2 = {};
 						desc2.FillMode = RasterizerDesc.FillMode;
@@ -461,8 +461,9 @@ namespace irr
 						desc2.ScissorEnable = RasterizerDesc.ScissorEnable;
 						desc2.MultisampleEnable = RasterizerDesc.MultisampleEnable;
 						desc2.AntialiasedLineEnable = RasterizerDesc.AntialiasedLineEnable;
-						desc2.ForcedSampleCount = 0;
-						desc2.ConservativeRaster = D3D11_CONSERVATIVE_RASTERIZATION_MODE_ON;
+						desc2.ForcedSampleCount = RasterizerDesc.ForcedSampleCount;
+						desc2.ConservativeRaster = RasterizerDesc.ConservativeRaster ?
+							D3D11_CONSERVATIVE_RASTERIZATION_MODE_ON : D3D11_CONSERVATIVE_RASTERIZATION_MODE_OFF;
 						ID3D11RasterizerState2* state2 = NULL;
 						hr = Device3->CreateRasterizerState2(&desc2, &state2);
 						state = state2;

@@ -223,50 +223,18 @@ namespace irr
 			// Draws into its OWN offscreen render target texture -- see the .h file header
 			// comment for why this context doesn't target the immediate driver's back buffer.
 			CD3D12Texture* target = static_cast<CD3D12Texture*>(Target);
-			// Created in RENDER_TARGET, but the immediate driver drawing the previous recording's
-			// result as a texture left it in PIXEL_SHADER_RESOURCE; a no-op the first time round.
-			target->transitionTo(CommandList.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET);
-
-			// The same bookkeeping CD3D12Driver::setRenderTarget() keeps: buildPSOKeyFromMaterial()
-			// reads the formats and sample count, the 2D projection reads the size. Without it a
-			// recording that bound a user texture leaves those describing that texture, and the next
-			// recording into this target draws with the wrong size (nothing visible) or a rejected PSO.
-			const core::dimension2d<u32>& size = Target->getSize();
-			CurrentRenderTarget = Target;
-			CurrentRenderTargetSize = size;
-			CurrentRTVCount = 1;
-			CurrentRTVFormats[0] = target->getDxgiFormat();
-			CurrentRTVSampleCount = 1;
-			MrtBlend.reset();
-
-			D3D12_CPU_DESCRIPTOR_HANDLE* dsvPtr = nullptr;
-			if (HasDepthStencilBuffer)
-			{
-				CurrentDSVHandle = DSVHandle;
-				CurrentDSVFormat = DepthStencilFormat;
-				dsvPtr = &CurrentDSVHandle;
-			}
-			else
-				CurrentDSVHandle = {};
-			CurrentSceneHasDepthStencil = (dsvPtr != nullptr);
-
-			D3D12_CPU_DESCRIPTOR_HANDLE rtv = target->getRenderTargetView();
+			SD3D12Pass pass;
+			pass.ColorCount = 1;
+			pass.Size = Target->getSize();
+			attachPart(pass.Color[0], target, 0, 0, 1);
 			if (clearColor)
-			{
-				FLOAT clear[4] = { color.getRed() / 255.0f, color.getGreen() / 255.0f,
-					color.getBlue() / 255.0f, color.getAlpha() / 255.0f };
-				CommandList->ClearRenderTargetView(rtv, clear, 0, nullptr);
-			}
-			if (dsvPtr && clearDepth)
-				CommandList->ClearDepthStencilView(*dsvPtr,
-					D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0.0f, 0, 0, nullptr); // reversed-Z: far = 0
-			CommandList->OMSetRenderTargets(1, &rtv, FALSE, dsvPtr);
-			CurrentRTVHandles[0] = rtv;
-			setOutputs({ target });
-
-			resetViewports(size);
-			recordViewports();
-			setScissorFromClip(nullptr);
+				pass.Color[0].clear(SColorf(color));
+			if (HasDepthStencilBuffer)
+				pass.Depth.View = DSVHandle;
+			pass.Depth.Format = DepthStencilFormat;
+			if (clearDepth)
+				pass.ClearDepth = D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL; // reversed-Z: far = 0
+			bindPass(pass);
 		}
 
 		bool CD3D12DeferredContext::setRenderTarget(video::ITexture* texture, bool clearBackBuffer,

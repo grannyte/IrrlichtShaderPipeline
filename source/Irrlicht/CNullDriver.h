@@ -812,6 +812,37 @@ namespace irr
 				return offset;
 			}
 
+			//! What checkRenderPass() asks the driver about a texture.
+			struct STargetShape
+			{
+				u32 MipLevels = 0;	//!< 0: nothing can be drawn to it
+				u32 Slices = 1;		//!< of mip 0, for a volume
+				u32 Samples = 1;
+				//! The texture whose memory it is, and what the first mip and slice are there: a texture view shows a part.
+				const ITexture* Owner = 0;
+				u32 FirstMip = 0;
+				u32 FirstSlice = 0;
+			};
+			virtual STargetShape getTargetShape(const ITexture* texture) const { return STargetShape(); }
+
+			//! Whether setRenderPass() can bind this, logged when not.
+			/** Replaces a SliceCount of 0, and gives the size, samples and slices all targets share. */
+			bool checkRenderPass(SRenderPassDesc& desc, core::dimension2d<u32>& size, u32& samples, u32& slices) const;
+
+			//! The SRenderPassTarget::ColorMask of up to 8 targets, 4 bits each: red 1, green 2, blue 4, alpha 8.
+			/** Those bits mean the same in D3D11, D3D12 and Vulkan. */
+			static u32 packColorMasks(const core::array<SRenderPassTarget>& targets)
+			{
+				u32 packed = 0xffffffff;
+				for (u32 i = 0; i < targets.size() && i < 8; ++i)
+				{
+					const u32 mask = targets[i].ColorMask;
+					const u32 bits = (mask & ECP_RED ? 1 : 0) | (mask & ECP_GREEN ? 2 : 0) | (mask & ECP_BLUE ? 4 : 0) | (mask & ECP_ALPHA ? 8 : 0);
+					packed &= ~((~bits & 15u) << (4 * i));
+				}
+				return packed;
+			}
+
 			//! The scissor of one viewport as IVideoDriver::setScissorRects() defines it, within `bounds`.
 			static core::rect<s32> getScissor(const core::array<core::rect<s32> >& rects, u32 viewport,
 				const core::rect<s32>& bounds)

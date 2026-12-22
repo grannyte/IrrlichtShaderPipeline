@@ -368,6 +368,61 @@ namespace irr
 			E_BLEND_OPERATION BlendOp : 8;
 		};
 
+		//! One texture of a render pass, see IVideoDriver::setRenderPass()
+		struct SRenderPassTarget
+		{
+			ITexture* Texture = 0;
+
+			//! The mip to draw to. All targets of a pass have the same size there.
+			u32 MipLevel = 0;
+
+			//! Slice of an array, face of a cube, depth slice of a volume
+			u32 FirstSlice = 0;
+
+			//! Slices bound at once: a geometry shader selects one with SV_RenderTargetArrayIndex, counted from FirstSlice.
+			/** More than 1 needs EVDF_LAYERED_RENDERING, and all targets of the pass have as many. 0: all from FirstSlice. */
+			u32 SliceCount = 1;
+
+			//! Fill the bound part with ClearColor, otherwise it keeps what it has. Color targets only.
+			bool Clear = false;
+
+			//! What a pixel shader would write
+			SColorf ClearColor;
+
+			//! E_COLOR_PLANE bits that draws may write, on top of SMaterial::ColorMask
+			u8 ColorMask = ECP_ALL;
+		};
+
+		//! The targets of a render pass, see IVideoDriver::setRenderPass()
+		struct SRenderPassDesc
+		{
+			//! Up to 8, SV_Target0 first. Empty: depth only, or without DepthStencil no target at all.
+			core::array<SRenderPassTarget> Color;
+
+			//! A texture with a depth format, or none: then the pass has no depth buffer.
+			SRenderPassTarget DepthStencil;
+
+			//! Clear the depth to 0, which is far away, and the stencil to 0. Otherwise they keep what they have.
+			bool ClearDepth = false;
+			bool ClearStencil = false;
+
+			//! Test against the depth only, which lets a material sample the same texture meanwhile. EVDF_READ_ONLY_DEPTH.
+			/** A draw with a material that writes depth is left out, with one line in the log. */
+			bool ReadOnlyDepth = false;
+
+			//! The same for the stencil plane. Without ReadOnlyDepth the texture can not be sampled.
+			bool ReadOnlyStencil = false;
+
+			//! Not implemented: any other value is refused.
+			u32 ViewMask = 0;
+			ITexture* ShadingRateImage = 0;
+
+			//! Pixels and samples of a pass without any target, whose pixel shaders write to UAVs. Ignored otherwise.
+			/** 1, 2, 4 or 8 samples. SV_Coverage tells which ones a pixel covers. */
+			core::dimension2d<u32> Size;
+			u32 SampleCount = 1;
+		};
+
 		//! Forward declaration of the deferred context interface
 		class IDeferredContext;
 
@@ -598,8 +653,8 @@ namespace irr
 			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
 				const io::path& name = "rt", const ECOLOR_FORMAT format = ECF_UNKNOWN) = 0;
 
-			//! \param arraySlices Number of array slices; ETT_CUBE requires exactly 6.
-			//! \param type ETT_2D/ETT_2D_ARRAY/ETT_CUBE/ETT_CUBE_ARRAY; selects how the RTT is viewed.
+			//! \param arraySlices Number of array slices; ETT_CUBE requires exactly 6. The depth for ETT_3D.
+			//! \param type ETT_2D/ETT_2D_ARRAY/ETT_CUBE/ETT_CUBE_ARRAY/ETT_3D; selects how the RTT is viewed.
 			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
 				const io::path& name, const ECOLOR_FORMAT format,
 				u32 sampleCount, u32 sampleQuality, u32 arraySlices, E_TEXTURE_TYPE type = ETT_2D) {
@@ -607,6 +662,8 @@ namespace irr
 			};
 
 			//! \param mipLevels Mip chain length, 0 for the full chain; ignored where a driver cannot generate mips for the target.
+			/** A depth format or ETT_3D gets a chain only when mipLevels is above 1, and no driver generates its
+			mips: fill them with setRenderPass(). */
 			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
 				const io::path& name, const ECOLOR_FORMAT format,
 				u32 sampleCount, u32 sampleQuality, u32 arraySlices, E_TEXTURE_TYPE type, u32 mipLevels) {
@@ -1916,6 +1973,19 @@ namespace irr
 			render target change.
 			\return false when nothing was changed. */
 			virtual bool setScissorRects(const core::array<core::rect<s32> >& rects) { return false; }
+
+			//! Draw into the given mips and slices of textures from now on. EVDF_RENDER_PASS: D3D11, D3D12, Vulkan.
+			/** The pass lasts until the next setRenderPass() or setRenderTarget(); setRenderTarget(0) goes back to the
+			frame buffer. It starts with a viewport that covers the targets, without a scissor. Blending follows the
+			material for every target. Inside a scene.
+
+			A material that samples one of the textures drawn to reads zero.
+
+			The textures come from addRenderTargetTexture(). A target whose samples are averaged (sampleCount above
+			1) has one mip and one slice.
+			\return false when the pass can not be bound, the reason is in the log. The targets are then the ones
+			from before. */
+			virtual bool setRenderPass(const SRenderPassDesc& desc) { return false; }
 		};
 
 	} // end namespace video
