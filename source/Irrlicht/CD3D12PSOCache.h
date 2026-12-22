@@ -104,8 +104,8 @@ namespace irr
 			//! SMaterial::SampleMask, D3D12_GRAPHICS_PIPELINE_STATE_DESC::SampleMask.
 			UINT SampleMask = UINT_MAX;
 
-			//! Per-target blend overrides of an MRT draw, from the IRenderTarget entries of
-			//! setRenderTarget(array). Bit i of TargetOverrideMask set means RenderTarget[i] takes the
+			//! Per-target blend of an MRT draw, from SMaterial::setTargetBlend() or else the IRenderTarget
+			//! entries of setRenderTarget(array). Bit i of TargetOverrideMask set means RenderTarget[i] takes the
 			//! fields below instead of the material blend (IndependentBlendEnable goes TRUE); bit 0
 			//! is never set, the first target follows the material as on D3D11.
 			UINT8 TargetOverrideMask = 0;
@@ -114,6 +114,10 @@ namespace irr
 				D3D12_BLEND_ONE, D3D12_BLEND_ONE, D3D12_BLEND_ONE, D3D12_BLEND_ONE };
 			D3D12_BLEND TargetDestBlend[8] = { D3D12_BLEND_ZERO, D3D12_BLEND_ZERO, D3D12_BLEND_ZERO, D3D12_BLEND_ZERO,
 				D3D12_BLEND_ZERO, D3D12_BLEND_ZERO, D3D12_BLEND_ZERO, D3D12_BLEND_ZERO };
+			D3D12_BLEND TargetSrcBlendAlpha[8] = {};
+			D3D12_BLEND TargetDestBlendAlpha[8] = {};
+			D3D12_BLEND_OP TargetBlendOp[8] = {};
+			D3D12_BLEND_OP TargetBlendOpAlpha[8] = {};
 			UINT8 TargetWriteMask[8] = {};
 
 			bool operator==(const SPSOKey& other) const
@@ -127,6 +131,10 @@ namespace irr
 					if (TargetBlendEnable[i] != other.TargetBlendEnable[i] ||
 						TargetSrcBlend[i] != other.TargetSrcBlend[i] ||
 						TargetDestBlend[i] != other.TargetDestBlend[i] ||
+						TargetSrcBlendAlpha[i] != other.TargetSrcBlendAlpha[i] ||
+						TargetDestBlendAlpha[i] != other.TargetDestBlendAlpha[i] ||
+						TargetBlendOp[i] != other.TargetBlendOp[i] ||
+						TargetBlendOpAlpha[i] != other.TargetBlendOpAlpha[i] ||
 						TargetWriteMask[i] != other.TargetWriteMask[i])
 						return false;
 				}
@@ -227,6 +235,10 @@ namespace irr
 					combine(static_cast<size_t>(TargetBlendEnable[i]));
 					combine(static_cast<size_t>(TargetSrcBlend[i]));
 					combine(static_cast<size_t>(TargetDestBlend[i]));
+					combine(static_cast<size_t>(TargetSrcBlendAlpha[i]));
+					combine(static_cast<size_t>(TargetDestBlendAlpha[i]));
+					combine(static_cast<size_t>(TargetBlendOp[i]));
+					combine(static_cast<size_t>(TargetBlendOpAlpha[i]));
 					combine(static_cast<size_t>(TargetWriteMask[i]));
 				}
 				return h;
