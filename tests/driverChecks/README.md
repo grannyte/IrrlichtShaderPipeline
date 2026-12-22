@@ -36,8 +36,8 @@ The first seven may run side by side, and so may the three drivers.
 
 Environment:
 
-- `IRR_TEST_SM6=1`: Direct3D 12 and Vulkan compile every user shader of the main run as shader model 6
-  (`PARITY_SM6=1` for `tests/vulkanParity`)
+- `IRR_TEST_SM6=1`: Direct3D 12 and Vulkan compile every user shader of the main run, `state` and `draws` as
+  shader model 6 (`PARITY_SM6=1` for `tests/vulkanParity`)
 - `IRR_D3D12_NO_BREAK=1`: a debug build logs a Direct3D 12 error instead of breaking. A validation
   message fails the run
 - `VK_DRIVER_FILES`: the manifest of a software Vulkan driver, on a machine without another
