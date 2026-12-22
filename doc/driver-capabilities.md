@@ -80,12 +80,19 @@ marked "probed", fails when the answer differs from what the driver does.
 | `STENCIL_STATE` | yes | yes | yes | by the `state` run |
 | `DEPTH_CLAMP` | level 10.0 | yes | device | by the `state` run |
 | `SCISSOR` | yes | yes | yes | by the `state` run |
+| `DRAW_RANGE` | level 10.0 | yes | device | by the `draws` run |
+| `INSTANCE_STEP_RATE` | level 10.0 | yes | device | by the `draws` run |
+| `TESSELLATION` | level 11.0 | yes | device | by the `draws` run |
+| `STREAM_OUTPUT_BUFFERS` | level 11.0 | yes | device | by the `draws` run |
+| `MULTI_DRAW_INDIRECT` | level 11.0 | yes | device | by the `draws` run |
+| `INDIRECT_COUNT` | no | yes | device | by the `draws` run |
 
 ## Why a flag is "no"
 
 - `ARB_VERTEX_PROGRAM_1`, `ARB_FRAGMENT_PROGRAM_1`: OpenGL assembly programs.
 - `ARB_GLSL`: the D3D drivers have no GLSL compiler.
 - `TEXTURE_MATRIX`: none of the built-in shaders applies the texture matrix of a material.
+- `INDIRECT_COUNT` on D3D11: the API has no draw that reads its count from a buffer.
 - `SHADER_MODEL_6` on D3D11: the API stops at 5.0. On Vulkan, HLSL is compiled for `vulkan1.0`, which has no
   wave intrinsics.
 
@@ -112,6 +119,15 @@ marked "probed", fails when the answer differs from what the driver does.
   after `setPerTargetBlend(true)`. `LogicOp` replaces all blending.
 - `DEPTH_CLAMP`: `SMaterial::DepthClamp`.
 - `SCISSOR`: `setScissorRects()` and `setViewPortRanges()`. Both last until the next viewport or render target.
+- `DRAW_RANGE`: `drawMeshBufferRange()`. On Vulkan it needs `shaderDrawParameters`, with which HLSL is compiled so
+  that `SV_VertexID` and `SV_InstanceID` leave out the first vertex, base vertex and first instance as on D3D.
+- `INSTANCE_STEP_RATE`: `setInstanceDataStepRate()` with more than one instance per record. On Vulkan it needs the
+  vertex attribute divisor. Without it a draw with a higher rate is refused.
+- `TESSELLATION`: hull and domain shaders, and `EPT_PATCHES_1` to `EPT_PATCHES_32`.
+- `STREAM_OUTPUT_BUFFERS`: `setStreamOutputBuffers()` and `getStreamOutputResult()`, with 4 buffers and 4 streams.
+  `setStreamOutputBuffer()` works without it.
+- `MULTI_DRAW_INDIRECT`: `drawMeshBufferIndirect()`. On D3D11 a loop over the draws on the CPU.
+- `INDIRECT_COUNT`: `SIndirectDraw::Count`.
 
 ## Formats
 

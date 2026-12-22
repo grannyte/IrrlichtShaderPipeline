@@ -33,6 +33,13 @@ namespace irr
 				return a.size() == count && (!count || !memcmp(a.data(), b, count * sizeof(T)));
 			}
 
+			//! The only structure SVulkanVertexInputState chains.
+			VkPipelineVertexInputDivisorStateCreateInfoEXT getDivisors(const VkPipelineVertexInputStateCreateInfo& vertexInput)
+			{
+				return vertexInput.pNext ? *static_cast<const VkPipelineVertexInputDivisorStateCreateInfoEXT*>(vertexInput.pNext) :
+					VkPipelineVertexInputDivisorStateCreateInfoEXT();
+			}
+
 			bool sameBindings(const std::vector<VkDescriptorSetLayoutBinding>& a,
 				const VkDescriptorSetLayoutBinding* b, u32 count)
 			{
@@ -64,6 +71,12 @@ namespace irr
 				combineHash(h, static_cast<size_t>(attribute.binding));
 				combineHash(h, static_cast<size_t>(attribute.format));
 				combineHash(h, static_cast<size_t>(attribute.offset));
+			}
+			const VkPipelineVertexInputDivisorStateCreateInfoEXT divisors = getDivisors(vertexInput);
+			for (u32 i = 0; i < divisors.vertexBindingDivisorCount; ++i)
+			{
+				combineHash(h, static_cast<size_t>(divisors.pVertexBindingDivisors[i].binding));
+				combineHash(h, static_cast<size_t>(divisors.pVertexBindingDivisors[i].divisor));
 			}
 			return h;
 		}
@@ -195,6 +208,7 @@ namespace irr
 			const SVulkanStageEntryPoints defaultEntryPoints;
 			if (!entryPoints)
 				entryPoints = &defaultEntryPoints;
+			const VkPipelineVertexInputDivisorStateCreateInfoEXT divisors = getDivisors(vertexInput);
 			const size_t hash = key.computeHash();
 			auto it = Cache.find(hash);
 			if (it != Cache.end())
@@ -203,7 +217,8 @@ namespace irr
 						sameContent(entry.Bindings, vertexInput.pVertexBindingDescriptions,
 							vertexInput.vertexBindingDescriptionCount) &&
 						sameContent(entry.Attributes, vertexInput.pVertexAttributeDescriptions,
-							vertexInput.vertexAttributeDescriptionCount))
+							vertexInput.vertexAttributeDescriptionCount) &&
+						sameContent(entry.Divisors, divisors.pVertexBindingDivisors, divisors.vertexBindingDivisorCount))
 						return entry.Pipeline;
 
 			if (!context.Device || !vertexShader || !fragmentShader || !pipelineLayout)
@@ -246,6 +261,8 @@ namespace irr
 			inputAssembly.primitiveRestartEnable =
 				(key.Topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
 				key.Topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
+				key.Topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY ||
+				key.Topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY ||
 				key.Topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) ? VK_TRUE : VK_FALSE;
 
 			VkPipelineTessellationStateCreateInfo tessellation = {};
@@ -465,6 +482,7 @@ namespace irr
 				vertexInput.pVertexBindingDescriptions + vertexInput.vertexBindingDescriptionCount);
 			entry.Attributes.assign(vertexInput.pVertexAttributeDescriptions,
 				vertexInput.pVertexAttributeDescriptions + vertexInput.vertexAttributeDescriptionCount);
+			entry.Divisors.assign(divisors.pVertexBindingDivisors, divisors.pVertexBindingDivisors + divisors.vertexBindingDivisorCount);
 			entry.Pipeline = pipeline;
 			Cache[hash].push_back(std::move(entry));
 			return pipeline;

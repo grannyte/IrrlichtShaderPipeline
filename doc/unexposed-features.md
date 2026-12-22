@@ -26,6 +26,14 @@ W address mode and the highest mip of a sampler have been added since: `SMateria
 `BlendConstant`, `setTargetBlend()`, `PolygonOffsetDepthBias` and its companions, `DepthClamp`, `SMaterialLayer::TextureWrapW` and
 `MaxLod`, `setScissorRects()` and `setViewPortRanges()`. They are no longer listed below.
 
+So have draws of a part of a mesh buffer, indirect draws without indices, many at a time and with a count from the GPU,
+instance step rates, patches of 1 to 32 control points, adjacency, and stream output into several buffers with its
+statistics: `drawMeshBufferRange()`, `drawMeshBufferIndirect()`, `setInstanceDataStepRate()`, `E_PRIMITIVE_TYPE`,
+`setStreamOutputBuffers()` and `getStreamOutputResult()`.
+
+And so have the integer, packed, 16 bit normalized and sRGB texture formats, `queryTextureFormat()`, and the vertex
+attributes with half floats, 10:10:10:2, normalized 16 bit and integer 8 bit values.
+
 One gap remains behind the flags:
 
 | Where | Problem |
@@ -38,7 +46,6 @@ Partly exposed, or different from one driver to the next:
 |---|---|
 | Structured/raw buffers read by a graphics shader | Vulkan only, through `bindComputeBuffer(slot, buffer, EHBT_SHADER_RESOURCE)`. On D3D11 and D3D12 the graphics `t#` slots take textures only |
 | Layered rendering (`SV_RenderTargetArrayIndex`) | D3D11 and D3D12 bind every slice. Vulkan renders with `layerCount = 1` |
-| Instance step rate | `setInstanceDataStepRate()` takes a rate, but the D3D drivers always use 1 and Vulkan has no divisor extension enabled |
 | Deferred context drawing into the current frame | D3D11 only |
 | Multisampled render target arrays | D3D12 and Vulkan warn and create a single-sample array. D3D11 creates a multisampled one that only a `Texture2DMSArray` can read |
 
@@ -57,17 +64,6 @@ Partly exposed, or different from one driver to the next:
 |---|---|---|---|---|
 | Rasterizing with more samples than the target has | yes | yes | opt | `ForcedSampleCount` is always 0 |
 
-### Geometry and draws
-
-| Feature | D3D11 | D3D12 | Vulkan | Today |
-|---|---|---|---|---|
-| Drawing part of a mesh buffer (first index, base vertex, first instance) | yes | yes | yes | Offsets are always 0 |
-| Indirect draw without an index buffer | yes | yes | yes | Only `drawMeshBufferInstancedIndirect()` (indexed) |
-| Patches of other than 3 control points | yes | yes | yes | Fixed at 3 |
-| Primitives with adjacency | yes | yes | yes | No such `EPT_*` value |
-| Several stream-output buffers or streams | yes | yes | opt | One buffer, stream 0 |
-| Stream-output statistics and overflow queries | yes | yes | opt | None |
-
 ### Textures, views and samplers
 
 | Feature | D3D11 | D3D12 | Vulkan | Today |
@@ -83,9 +79,6 @@ Partly exposed, or different from one driver to the next:
 | More than 16 textures per material | yes | yes | yes | `_IRR_MATERIAL_MAX_TEXTURES_` |
 | Typed buffers | yes | yes | yes | Raw and structured only |
 
-The instance step rate of a vertex buffer is stored and can be asked for, but every driver advances by one for
-each instance.
-
 ### Presentation
 
 | Feature | D3D11 | D3D12 | Vulkan | Today |
@@ -100,7 +93,6 @@ each instance.
 | Feature | D3D12 | Vulkan | Note |
 |---|---|---|---|
 | Async compute queue, copy queue | yes | opt | Both drivers use one graphics queue |
-| Multi-draw indirect, with a GPU-written count | yes | opt | `ExecuteIndirect` is called with a count of 1 |
 | Bindless resources | opt | opt | Needs a new root signature / descriptor indexing |
 | Mesh and amplification/task shaders | opt | opt | |
 | Ray tracing: pipelines and inline ray queries | opt | opt | |
@@ -142,5 +134,5 @@ Video decode/encode and protected content exist in all three families and are no
    ordinary rendering code.
 4. UINT/SINT and packed formats, starting with `R32_UINT`: done.
 5. Mip and slice targets, Vulkan layered rendering, partial texture updates and async texture readback.
-6. Draw ranges and multi-draw indirect, then async compute.
+6. Async compute. Draw ranges and multi-draw indirect: done.
 7. Bindless, mesh shaders, ray tracing and variable rate shading: large, and they need a use first.

@@ -65,6 +65,21 @@ namespace irr
 			clear();
 		}
 
+		void CD3D11VertexDescriptor::setInstanceDataStepRate(E_INSTANCE_DATA_STEP_RATE rate, u32 bufferID, u32 IRate)
+		{
+			CVertexDescriptor::setInstanceDataStepRate(rate, bufferID, IRate);
+			clear();
+			StepRateHash = 0;
+			for (u32 i = 0; i < EInstanceDataStepRate.size(); ++i)
+				StepRateHash = StepRateHash * 0x01000193 + (EInstanceDataStepRate[i] == EIDSR_PER_INSTANCE ? getInstancesPerRecord(i) : 0);
+		}
+
+		void CD3D11VertexDescriptor::setOutputStream(u32 bufferID, u32 stream)
+		{
+			CVertexDescriptor::setOutputStream(bufferID, stream);
+			clear();
+		}
+
 		core::array<D3D11_INPUT_ELEMENT_DESC>& CD3D11VertexDescriptor::getInputLayoutDescription()
 		{
 			if (InputLayoutDesc.empty())
@@ -130,7 +145,7 @@ namespace irr
 				else
 				{
 					desc.InputSlotClass = D3D11_INPUT_PER_INSTANCE_DATA;
-					desc.InstanceDataStepRate = 1;
+					desc.InstanceDataStepRate = getInstancesPerRecord(Attribute[i]->getBufferID());
 				}
 
 				InputLayoutDesc.push_back(desc);
@@ -199,7 +214,7 @@ namespace irr
 				default:
 					index = localIndex[Attribute[i]->getSemantic()]++;
 				}
-				desc.Stream = 0;
+				desc.Stream = getOutputStream(Attribute[i]->getBufferID());
 				desc.SemanticIndex = index;
 				desc.StartComponent = 0;
 				// ComponentCount is the number of 32-bit scalars to capture.

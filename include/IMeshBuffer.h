@@ -96,8 +96,16 @@ namespace irr
 					return count > 2 ? count - 2 : 0;
 				case EPT_TRIANGLES:
 					return count / 3;
+				case EPT_LINES_ADJACENCY:
+					return count / 4;
+				case EPT_LINE_STRIP_ADJACENCY:
+					return count > 3 ? count - 3 : 0;
+				case EPT_TRIANGLES_ADJACENCY:
+					return count / 6;
+				case EPT_TRIANGLE_STRIP_ADJACENCY:
+					return count > 5 ? (count - 4) / 2 : 0;
 				default:
-					return 0;
+					return getPatchControlPoints(type) ? count / getPatchControlPoints(type) : 0;
 				}
 			}
 

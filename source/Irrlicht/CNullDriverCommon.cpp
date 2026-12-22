@@ -1,5 +1,7 @@
 #include "CNullDriverCommon.h"
 #include "CCommandBufferDriver.h"
+#include "os.h"
+#include <algorithm>
 irr::video::IVideoDriver* irr::video::CNullDriverCommon::createDeferredContext()
 {
 	return new CCommandBufferDriver(this);
@@ -9,3 +11,114 @@ void irr::video::CNullDriverCommon::executeDeferredContext(IDeferredContext* con
 {
 	if (context) context->execute(this);
 }
+
+namespace irr
+{
+namespace video
+{
+
+bool CNullDriverCommon::refuse(const c8* call, const c8* reason)
+{
+	if (std::find(LoggedRefusals.begin(), LoggedRefusals.end(), reason) == LoggedRefusals.end())
+	{
+		LoggedRefusals.push_back(reason);
+		os::Printer::log(call, reason, ELL_WARNING);
+	}
+	return false;
+}
+
+bool CNullDriverCommon::resolveDrawRange(const scene::IMeshBuffer* mb, SDrawRange& range)
+{
+	const c8* const call = "drawMeshBufferRange";
+	if (!queryFeature(EVDF_DRAW_RANGE))
+		return refuse(call, "EVDF_DRAW_RANGE is absent");
+	if (!mb || !mb->getVertexDescriptor() || !mb->getVertexBufferCount())
+		return refuse(call, "no vertices");
+
+	u32 vertices = ~0u;
+	u64 instances = ~0ull;
+	for (u32 i = 0; i < mb->getVertexBufferCount(); ++i)
+	{
+		const scene::IVertexBuffer* const buffer = mb->getVertexBuffer(i);
+		const u32 count = buffer ? buffer->getVertexCount() : 0;
+		if (!count)
+			return refuse(call, "a vertex buffer is empty");
+		if (mb->getVertexDescriptor()->getInstanceDataStepRate(i) != EIDSR_PER_INSTANCE)
+			vertices = core::min_(vertices, count);
+		else if (range.FirstInstance >= count)
+			return refuse(call, "FirstInstance is past the end of a per-instance buffer");
+		else
+			instances = core::min_(instances, u64(count - range.FirstInstance) * mb->getVertexDescriptor()->getInstancesPerRecord(i));
+	}
+
+	const bool indexed = isIndexed(mb);
+	if (!indexed && range.BaseVertex)
+		return refuse(call, "BaseVertex needs an index buffer");
+	if (indexed && range.BaseVertex > 0 && (u32)range.BaseVertex >= vertices)
+		return refuse(call, "BaseVertex is past the end of the vertices");
+	const u32 elements = indexed ? mb->getIndexBuffer()->getIndexCount() : vertices;
+	if (range.FirstElement >= elements || range.ElementCount > elements - range.FirstElement)
+		return refuse(call, "the range is past the end of the indices or vertices");
+	if (range.InstanceCount > instances)
+		return refuse(call, "InstanceCount is past the end of a per-instance buffer");
+
+	if (!range.ElementCount)
+		range.ElementCount = elements - range.FirstElement;
+	if (!range.InstanceCount)
+		range.InstanceCount = instances == ~0ull ? 1 : (u32)core::min_(instances, u64(~0u));
+	return true;
+}
+
+bool CNullDriverCommon::resolveIndirectDraw(const scene::IMeshBuffer* mb, SIndirectDraw& draw)
+{
+	const c8* const call = "drawMeshBufferIndirect";
+	if (!queryFeature(EVDF_MULTI_DRAW_INDIRECT))
+		return refuse(call, "EVDF_MULTI_DRAW_INDIRECT is absent");
+	if (draw.Count && !queryFeature(EVDF_INDIRECT_COUNT))
+		return refuse(call, "a count buffer needs EVDF_INDIRECT_COUNT");
+	if (!mb || !mb->getVertexDescriptor())
+		return refuse(call, "no mesh buffer or no vertex descriptor");
+	if (!draw.Arguments || !draw.MaxDrawCount)
+		return refuse(call, "no arguments or no draws");
+
+	const u32 size = (isIndexed(mb) ? 5 : 4) * sizeof(u32);
+	if (!draw.ArgumentStride)
+		draw.ArgumentStride = size;
+	if (draw.ArgumentStride < size || draw.ArgumentStride % 4 || draw.ArgumentOffset % 4 || draw.CountOffset % 4)
+		return refuse(call, "a stride or an offset is too small or no multiple of 4");
+	if (!(draw.Arguments->getBufferFlags() & EHBF_DRAW_INDIRECT_ARGS) ||
+		(draw.Count && !(draw.Count->getBufferFlags() & EHBF_DRAW_INDIRECT_ARGS)))
+		return refuse(call, "the argument and count buffers need EHBF_DRAW_INDIRECT_ARGS");
+	const auto bytes = [](const scene::IComputeBuffer* buffer) { return u64(buffer->getStructureCount()) * buffer->getStructureStride(); };
+	if (draw.ArgumentOffset + u64(draw.MaxDrawCount - 1) * draw.ArgumentStride + size > bytes(draw.Arguments) ||
+		(draw.Count && u64(draw.CountOffset) + sizeof(u32) > bytes(draw.Count)))
+		return refuse(call, "the arguments or the count are past the end of their buffer");
+	if (draw.InstanceBuffer && (!draw.InstanceStride || !(draw.InstanceBuffer->getBufferFlags() & EHBF_VERTEX_ADDITIONAL_BIND)))
+		return refuse(call, "the instance buffer needs EHBF_VERTEX_ADDITIONAL_BIND and a stride");
+	for (u32 i = 0; draw.InstanceBuffer && i < mb->getVertexBufferCount(); ++i)
+		if (mb->getVertexDescriptor()->getInstanceDataStepRate(i) == EIDSR_PER_INSTANCE && mb->getVertexDescriptor()->getVertexSize(i) != draw.InstanceStride)
+			return refuse(call, "InstanceStride is not the size the vertex descriptor gives");
+	return true;
+}
+
+bool CNullDriverCommon::resolveStreamOutput(const core::array<scene::IVertexBuffer*>& buffers)
+{
+	const c8* const call = "setStreamOutputBuffers";
+	if (!queryFeature(EVDF_STREAM_OUTPUT_BUFFERS))
+		return refuse(call, "EVDF_STREAM_OUTPUT_BUFFERS is absent");
+	if (buffers.size() > 4)
+		return refuse(call, "more than 4 buffers");
+	for (u32 i = 0; i < buffers.size(); ++i)
+	{
+		if (!buffers[i] || buffers[i]->getBufferType() != scene::EBT_STREAM || !buffers[i]->getVertexCount())
+			return refuse(call, "every buffer has to be an EBT_STREAM one with room for vertices");
+		for (u32 j = 0; j < i; ++j)
+			if (buffers[j] == buffers[i])
+				return refuse(call, "the same buffer twice");
+	}
+	return true;
+}
+
+} // end namespace video
+} // end namespace irr
+

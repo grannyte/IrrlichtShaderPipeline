@@ -996,8 +996,6 @@ static void formatDescriptorChecks(video::IVideoDriver* d)
 	layout->addAttribute("uv", 2, EVAS_TEXCOORD0, EVAT_HALF, 0);
 	layout->addAttribute("instance", 4, EVAS_TEXCOORD1, EVAT_HALF, 1);
 	check(layout->getVertexSize(0) == 20 && layout->getVertexSize(1) == 8, "sizes of two buffers", layout->getVertexSize(0), 20);
-	layout->setInstanceDataStepRate(EIDSR_PER_INSTANCE, 1, 3);
-	check(layout->getInstanceStepRate(1) == 3 && !layout->getInstanceStepRate(0) && !layout->getInstanceStepRate(9), "the instance step rate", layout->getInstanceStepRate(1), 3);
 	layout->removeAttribute(0);
 	IVertexAttribute* uv = layout->getAttributeBySemantic(EVAS_TEXCOORD0);
 	check(layout->getVertexSize(0) == 8 && uv && uv->getSemantic() == EVAS_TEXCOORD0 && uv->getOffset() == 4, "the attributes after a removed one", layout->getVertexSize(0), 8);

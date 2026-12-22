@@ -151,11 +151,6 @@ namespace video
 		}
 	}
 
-	u32 CVertexDescriptor::getInstanceStepRate(u32 bufferID) const
-	{
-		return bufferID < InstanceDataStepRate.size() ? InstanceDataStepRate[bufferID] : 0;
-	}
-
 	bool CVertexDescriptor::addAttribute(const core::stringc& name, u32 elementCount, E_VERTEX_ATTRIBUTE_SEMANTIC semantic, E_VERTEX_ATTRIBUTE_TYPE type, u32 bufferID)
 	{
 		for (u32 i = 0; i < Attribute.size(); ++i)
@@ -267,6 +262,22 @@ namespace video
 
 		for(u32 i = 0; i < EVAS_COUNT; ++i)
 			AttributePointer[i] = -1;
+	}
+
+	u32 CVertexDescriptor::getInstancesPerRecord(u32 bufferID) const
+	{
+		return getInstanceDataStepRate(bufferID) == EIDSR_PER_INSTANCE ? core::max_<u32>(1, InstanceDataStepRate[bufferID]) : 1;
+	}
+
+	void CVertexDescriptor::setOutputStream(u32 bufferID, u32 stream)
+	{
+		if (bufferID < 4 && stream < 4)
+			OutputStreams[bufferID] = (u8)stream;
+	}
+
+	u32 CVertexDescriptor::getOutputStream(u32 bufferID) const
+	{
+		return bufferID < 4 ? OutputStreams[bufferID] : 0;
 	}
 }
 }

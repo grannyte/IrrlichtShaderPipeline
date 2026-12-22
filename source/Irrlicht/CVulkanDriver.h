@@ -400,6 +400,8 @@ namespace irr
 			virtual bool beginComputeReadback(scene::IComputeBuffer* buffer, u32 slot) _IRR_OVERRIDE_;
 			virtual bool tryReadComputeBuffer(scene::IComputeBuffer* buffer, u32 slot, void* dst,
 				u32 bytes, bool wait) _IRR_OVERRIDE_;
+			virtual bool drawMeshBufferRange(const scene::IMeshBuffer* mb, const SDrawRange& range) _IRR_OVERRIDE_;
+			virtual bool drawMeshBufferIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw) _IRR_OVERRIDE_;
 			virtual void drawMeshBufferInstancedIndirect(const scene::IMeshBuffer* mb,
 				scene::IComputeBuffer* instanceBuffer, u32 instanceStride,
 				scene::IComputeBuffer* argBuffer, u32 byteOffset) _IRR_OVERRIDE_;
@@ -410,6 +412,8 @@ namespace irr
 			//! counter so a later drawMeshBuffer() of that buffer draws exactly what was captured
 			//! (the D3D11 DrawAuto). False (logged once) when the device lacks the extension.
 			virtual bool setStreamOutputBuffer(scene::IVertexBuffer* buffer) _IRR_OVERRIDE_;
+			virtual bool setStreamOutputBuffers(const core::array<scene::IVertexBuffer*>& buffers) _IRR_OVERRIDE_;
+			virtual bool getStreamOutputResult(SStreamOutputResult& out, u32 stream = 0, bool wait = false) _IRR_OVERRIDE_;
 
 			// --- IGPUProgrammingServices: compute shaders. The source language is the build's
 			// default (see CVulkanShaderCompiler.h); a file whose first word is the SPIR-V magic is
@@ -861,9 +865,16 @@ namespace irr
 			//! bound (a pipeline cannot be bound while it is active), the draw sites end it.
 			void beginTransformFeedbackForDraw();
 			void endTransformFeedbackForDraw();
-			//! Makes what the bound stream-output target received readable as vertex data and its
-			//! byte count readable as an indirect argument, then forgets the target.
+			//! Makes what the bound stream-output targets received readable as vertex data and their
+			//! byte counts readable as indirect arguments, then forgets the targets.
 			void releaseStreamOutputTarget();
+			//! A count of 0 leaves nothing bound.
+			bool bindStreamOutput(scene::IVertexBuffer* const* buffers, u32 count);
+			CVulkanHardwareBuffer* getStreamOutputTarget(u32 index) const;
+			void beginStreamPiece();
+			void endStreamPiece();
+			//! Takes the counts of the captures that the GPU is done with.
+			void readStreamCaptures(bool wait);
 
 			//! Everything a draw's pipeline needs from whichever renderer owns this material type.
 			//! Resolved once and used both for the key and for pipeline creation, so the two cannot
@@ -899,7 +910,14 @@ namespace irr
 			bool bindDrawState(const SMaterial& material, const core::matrix4& world,
 				const core::matrix4& view, const core::matrix4& proj, IVertexDescriptor* descriptor,
 				const SVulkanVertexInputState& vertexInput, VkPrimitiveTopology topology,
-				const SVulkanStencilOverride* stencil = nullptr);
+				const SVulkanStencilOverride* stencil = nullptr, u32 patchControlPoints = 3);
+
+			//! Uploads and binds the buffers of a mesh buffer, and the state of the current material.
+			//! instances replaces the per-instance buffers. The draw call has to follow.
+			bool bindMeshBuffer(const scene::IMeshBuffer* mb, CVulkanHardwareBuffer* instances = nullptr);
+
+			//! The arguments are checked already.
+			bool drawIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw);
 
 			//! Set 4: the five uniform blocks, each sub-allocated from the frame's ring. Bound
 			//! against `layout`, which is the drawing pipeline's own -- set 4 is identical in all of
@@ -1165,11 +1183,26 @@ namespace irr
 			//! is that plus the resolved entry points.
 			bool TransformFeedbackEnabled = false;
 			bool WarnedNoTransformFeedback = false;
-			//! The stream-output target bound by setStreamOutputBuffer(): every draw until it is unbound
-			//! appends into it. StreamOutputHold keeps the hardware buffer alive meanwhile.
-			CVulkanHardwareBuffer* StreamOutputTarget = nullptr;
-			std::shared_ptr<video::IHardwareBuffer> StreamOutputHold;
+			//! The stream-output targets, kept alive: every draw until they are unbound appends into them.
+			std::vector<std::shared_ptr<video::IHardwareBuffer>> StreamOutputTargets;
 			bool TransformFeedbackActive = false;
+
+			//! The counts of one setStreamOutputBuffers(). A query lives in one command buffer, so every
+			//! one of the capture has its own piece: a query for each stream, at 4 * piece.
+			struct SStreamCapture
+			{
+				std::vector<u32> Pieces;
+				SVulkanTicket Ticket;
+			};
+			static const u32 MaxStreamOutputBuffers = 4;
+			static const u32 MaxStreamPieces = 64;
+			VkQueryPool StreamCountPool = VK_NULL_HANDLE;
+			std::vector<u32> FreeStreamPieces;
+			std::deque<SStreamCapture> StreamCaptures; // the last one is open while CountingStreamOutput
+			bool CountingStreamOutput = false;
+			bool StreamPieceOpen = false;
+			bool HasStreamCounts = false;
+			SStreamOutputResult StreamCounts[MaxStreamOutputBuffers];
 
 			// Set layouts, cached and owned by LayoutCache; copies only.
 			VkDescriptorSetLayout MaterialTextureSetLayout = VK_NULL_HANDLE;	//!< set 0

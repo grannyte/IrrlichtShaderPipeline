@@ -623,15 +623,17 @@ namespace irr
 		{
 			CD3D11MaterialRenderer* renderer = (CD3D11MaterialRenderer*)r;
 
-			if (VtxDescriptor != vtxDescriptor || renderer->getShaderByteCode() != ShaderByteCode || renderer->getShaderByteCodeSize() != ShaderByteCodeSize)
+			const size_t stepRates = vtxDescriptor ? static_cast<CD3D11VertexDescriptor*>(vtxDescriptor)->getStepRateHash() : 0;
+			if (VtxDescriptor != vtxDescriptor || StepRateHash != stepRates || renderer->getShaderByteCode() != ShaderByteCode || renderer->getShaderByteCodeSize() != ShaderByteCodeSize)
 			{
 				VtxDescriptor = vtxDescriptor;
+				StepRateHash = stepRates;
 				ShaderByteCode = renderer->getShaderByteCode();
 				ShaderByteCodeSize = renderer->getShaderByteCodeSize();
 
 				ID3D11InputLayout* state = NULL;
 
-				const std::pair<IVertexDescriptor*, void*> signature(vtxDescriptor, ShaderByteCode);
+				const std::tuple<IVertexDescriptor*, size_t, void*> signature(vtxDescriptor, stepRates, ShaderByteCode);
 				auto layIt = LayoutMap.find(signature);
 				if (layIt != LayoutMap.end())
 				{
@@ -765,7 +767,7 @@ namespace irr
 			// Re-derive setInputLayout()'s signature -- no IMaterialRenderer* here.
 			if (ShaderByteCode)
 			{
-				auto layIt = LayoutMap.find(std::make_pair(VtxDescriptor, ShaderByteCode));
+				auto layIt = LayoutMap.find(std::make_tuple(VtxDescriptor, StepRateHash, ShaderByteCode));
 				if (layIt != LayoutMap.end())
 					Context->IASetInputLayout(layIt->second);
 			}

@@ -48,6 +48,18 @@ namespace irr
 				binding.inputRate = inputRate;
 				bindings.push_back(binding);
 			}
+
+			void setDivisors(SVulkanVertexInputState& state, const IVertexDescriptor* descriptor)
+			{
+				state.Divisors.clear();
+				for (const VkVertexInputBindingDescription& binding : state.Bindings)
+				{
+					const VkVertexInputBindingDivisorDescriptionEXT divisor = { binding.binding,
+						descriptor ? descriptor->getInstancesPerRecord(binding.binding) : 1 };
+					if (binding.inputRate == VK_VERTEX_INPUT_RATE_INSTANCE && divisor.divisor > 1)
+						state.Divisors.push_back(divisor);
+				}
+			}
 		}
 
 		u32 getVulkanAttributeLocation(E_VERTEX_ATTRIBUTE_SEMANTIC semantic)
@@ -224,6 +236,13 @@ namespace irr
 			CreateInfo.pVertexBindingDescriptions = Bindings.empty() ? nullptr : Bindings.data();
 			CreateInfo.vertexAttributeDescriptionCount = static_cast<u32>(Attributes.size());
 			CreateInfo.pVertexAttributeDescriptions = Attributes.empty() ? nullptr : Attributes.data();
+
+			DivisorInfo = {};
+			DivisorInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT;
+			DivisorInfo.vertexBindingDivisorCount = static_cast<u32>(Divisors.size());
+			DivisorInfo.pVertexBindingDivisors = Divisors.data();
+			if (!Divisors.empty())
+				CreateInfo.pNext = &DivisorInfo;
 		}
 
 		size_t SVulkanVertexInputState::hash() const
@@ -280,6 +299,7 @@ namespace irr
 				[](const VkVertexInputAttributeDescription& a, const VkVertexInputAttributeDescription& b)
 				{ return (a.binding != b.binding) ? (a.binding < b.binding) : (a.location < b.location); });
 
+			setDivisors(out, descriptor);
 			out.finalize();
 			return !out.Attributes.empty();
 		}
@@ -288,6 +308,8 @@ namespace irr
 		{
 			out.Bindings.clear();
 			out.Attributes.clear();
+
+			out.Divisors.clear();
 
 			// Stride and offsets match kS3DVertexInputLayout; locations, standard.vert's inputs.
 			VkVertexInputBindingDescription binding = {};
@@ -447,6 +469,7 @@ namespace irr
 			std::sort(out.Attributes.begin(), out.Attributes.end(),
 				[](const VkVertexInputAttributeDescription& a, const VkVertexInputAttributeDescription& b)
 				{ return (a.binding != b.binding) ? (a.binding < b.binding) : (a.location < b.location); });
+			setDivisors(out, descriptor);
 			out.finalize();
 			return true;
 		}

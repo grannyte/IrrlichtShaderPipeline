@@ -308,8 +308,9 @@ namespace irr
 			D3D11_PRIMITIVE_TOPOLOGY Topology;
 
 			IVertexDescriptor* VtxDescriptor;
-			//! By vertex descriptor and shader byte code: a layout holds the offsets of one vertex type.
-			std::map<std::pair<IVertexDescriptor*, void*>, ID3D11InputLayout*> LayoutMap;
+			size_t StepRateHash = 0;
+			//! By vertex descriptor, its step rates and shader byte code: a layout holds the offsets of one vertex type.
+			std::map<std::tuple<IVertexDescriptor*, size_t, void*>, ID3D11InputLayout*> LayoutMap;
 			void* ShaderByteCode;
 			size_t ShaderByteCodeSize;
 

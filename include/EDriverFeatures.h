@@ -228,6 +228,24 @@ namespace video
 		//! setScissorRects() and setViewPortRanges().
 		EVDF_SCISSOR,
 
+		//! IVideoDriver::drawMeshBufferRange().
+		EVDF_DRAW_RANGE,
+
+		//! More than one instance per record of a per-instance buffer, see IVertexDescriptor::setInstanceDataStepRate().
+		EVDF_INSTANCE_STEP_RATE,
+
+		//! Hull and domain shaders, with patches of 1 to 32 control points (EPT_PATCHES_1 and on).
+		EVDF_TESSELLATION,
+
+		//! Up to 4 buffers and 4 streams with setStreamOutputBuffers(), and getStreamOutputResult().
+		EVDF_STREAM_OUTPUT_BUFFERS,
+
+		//! drawMeshBufferIndirect() with any number of draws.
+		EVDF_MULTI_DRAW_INDIRECT,
+
+		//! SIndirectDraw::Count, a number of draws the GPU wrote.
+		EVDF_INDIRECT_COUNT,
+
 		//! Only used for counting the elements of this enum
 		EVDF_COUNT
 	};

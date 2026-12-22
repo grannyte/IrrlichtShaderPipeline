@@ -142,6 +142,8 @@ namespace irr
 			deleteAllTextures();
 			removeAllOcclusionQueries();
 			removeAllGpuTimers();
+			for (SStreamCapture& capture : StreamCaptures)
+				capture.release();
 			for (SGpuTimerD3D11& timer : IdTimers)
 				releaseGpuTimerQueries(timer);
 			for (u32 i = 0; i < SGpuTimerD3D11::RingSize; ++i)
@@ -1495,6 +1497,13 @@ namespace irr
 				return FeatureLevel >= D3D_FEATURE_LEVEL_10_0; // SV_ViewportArrayIndex from a geometry shader
 			case EVDF_MINMAX_FILTER:
 				return FeatureOptions1.MinMaxFiltering != 0;
+			case EVDF_DRAW_RANGE:
+			case EVDF_INSTANCE_STEP_RATE:
+				return FeatureLevel >= D3D_FEATURE_LEVEL_10_0;
+			case EVDF_TESSELLATION:
+			case EVDF_STREAM_OUTPUT_BUFFERS:
+			case EVDF_MULTI_DRAW_INDIRECT:
+				return FeatureLevel >= D3D_FEATURE_LEVEL_11_0;
 
 			default:
 				return false;
@@ -1541,110 +1550,120 @@ namespace irr
 			}
 		}
 
+		bool CD3D11Driver::bindMeshBuffer(const scene::IMeshBuffer* mb, CD3D11HardwareBuffer* instances, u32 instanceStride)
+		{
+			std::array<ID3D11Buffer*, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> vbuffers = {};
+			std::array<u32, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> strides = {};
+			std::array<UINT, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> offsets = {};
+
+			//we lie to the user we are always using hardware buffers in dx11 it's much faster and avoid stalling the pipeline when writting to a buffer that needs to be used for rendering
+			for (u32 i = 0; i < mb->getVertexBufferCount(); ++i)
+			{
+				if (instances && mb->getVertexDescriptor()->getInstanceDataStepRate(i) == EIDSR_PER_INSTANCE)
+				{
+					vbuffers[i] = instances->getBuffer();
+					strides[i] = instanceStride;
+					continue;
+				}
+
+				scene::IVertexBuffer* const buffer = mb->getVertexBuffer(i);
+				if (!buffer || !buffer->getVertexCount())
+					continue; // an indirect draw whose shader makes the vertices
+				auto& hwBuff = buffer->getHardwareBuffer();
+				if (!hwBuff)
+					createHardwareBuffer(buffer);
+				else if (hwBuff->isRequiredUpdate())
+				{
+					((CD3D11HardwareBuffer*)hwBuff.get())->setUploadDriver(this);
+					hwBuff->update(buffer->getHardwareMappingHint(), buffer->getVertexCount() * buffer->getVertexSize(), buffer->getVertices());
+				}
+				strides[i] = buffer->getVertexSize();
+				if (hwBuff)
+					vbuffers[i] = ((CD3D11HardwareBuffer*)hwBuff.get())->getBuffer();
+			}
+			if (mb->getVertexBufferCount())
+				Context->IASetVertexBuffers(0, mb->getVertexBufferCount(), vbuffers.data(), strides.data(), offsets.data());
+
+			if (isIndexed(mb))
+			{
+				scene::IIndexBuffer* const indices = mb->getIndexBuffer();
+				auto& hwBuff = indices->getHardwareBuffer();
+				if (!hwBuff)
+					createHardwareBuffer(indices);
+				else if (hwBuff->isRequiredUpdate())
+				{
+					((CD3D11HardwareBuffer*)hwBuff.get())->setUploadDriver(this);
+					hwBuff->update(indices->getHardwareMappingHint(), indices->getIndexCount() * indices->getIndexSize(), indices->getIndices());
+				}
+				if (!hwBuff)
+					return false;
+				Context->IASetIndexBuffer(((CD3D11HardwareBuffer*)hwBuff.get())->getBuffer(), indices->getType() == video::EIT_16BIT ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT, 0);
+			}
+			else
+				Context->IASetIndexBuffer(NULL, DXGI_FORMAT_R32_UINT, 0);
+
+			if (!setRenderStates3DMode((CD3D11VertexDescriptor*)mb->getVertexDescriptor()) || Material.MaterialType < 0)
+				return false;
+
+			BridgeCalls->setInputLayout(mb->getVertexDescriptor(), getRendererFor(Material.MaterialType));
+			return true;
+		}
+
+		void CD3D11Driver::unbindVertexBuffers(u32 count)
+		{
+			std::array<ID3D11Buffer*, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> vbuffers = {};
+			std::array<UINT, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> zeros = {};
+			if (count)
+				Context->IASetVertexBuffers(0, count, vbuffers.data(), zeros.data(), zeros.data());
+		}
+
 		void CD3D11Driver::drawMeshBuffer(const scene::IMeshBuffer* mb)
 		{
 			if (!mb)
 				return;
 
 			CNullDriver::drawMeshBuffer(mb);
-			//we lie to the user we are always using hardware buffers in dx11 it's much faster and avoid stalling the pipeline when writting to a buffer that needs to be used for rendering
 
-
-
-
-
-			bool perInstanceBufferPresent = false;
 			u32 instanceVertexCount = 0;
 			u32 drawVertexCount = 0;
-
-			std::array<ID3D11Buffer*, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT > vbuffers;
-			std::array<u32, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT > strides;
-			std::array<UINT, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT > offsets;
-
 			for (u32 i = 0; i < mb->getVertexBufferCount(); ++i)
 			{
-				if (mb->getVertexBuffer(i)->getVertexCount() < 1)
+				const u32 count = mb->getVertexBuffer(i)->getVertexCount();
+				if (count < 1)
 					return;
-				auto& hwBuff = mb->getVertexBuffer(i)->getHardwareBuffer();
-
-				if (!hwBuff && mb->getVertexBuffer(i)->getVertexCount() > 0)
-				{
-					createHardwareBuffer(mb->getVertexBuffer(i));
-				}
-				else if (hwBuff)
-				{
-					if (hwBuff->isRequiredUpdate())
-					{
-						((CD3D11HardwareBuffer*)hwBuff.get())->setUploadDriver(this);
-						hwBuff->update(mb->getVertexBuffer(i)->getHardwareMappingHint(), mb->getVertexBuffer(i)->getVertexCount() * mb->getVertexBuffer(i)->getVertexSize(), mb->getVertexBuffer(i)->getVertices());
-					}
-				}
-
-				offsets[i] = (0);
-				strides[i] = (mb->getVertexBuffer(i)->getVertexSize());
-				if (mb->getVertexBuffer(i)->getHardwareBuffer())
-					vbuffers[i] = (((CD3D11HardwareBuffer*)hwBuff.get())->getBuffer());
-				else
-					vbuffers[i] = (0);
-
 				if (mb->getVertexDescriptor()->getInstanceDataStepRate(i) == EIDSR_PER_INSTANCE)
-				{
-					instanceVertexCount = mb->getVertexBuffer(i)->getVertexCount();
-					perInstanceBufferPresent = true;
-				}
-				else if (mb->getVertexDescriptor()->getInstanceDataStepRate(i) == EIDSR_PER_VERTEX)
-				{
-					drawVertexCount = mb->getVertexBuffer(i)->getVertexCount();
-				}
-				else if (mb->getVertexDescriptor()->getInstanceDataStepRate(i) > EIDSR_PER_INSTANCE)
-				{
-					instanceVertexCount *= mb->getVertexBuffer(i)->getVertexCount();
-				}
+					instanceVertexCount = count * mb->getVertexDescriptor()->getInstancesPerRecord(i);
+				else
+					drawVertexCount = count;
 			}
 
-			Context->IASetVertexBuffers(0, mb->getVertexBufferCount(), vbuffers.data(), strides.data(), offsets.data());
-
-
-			auto& hwindBuff = mb->getIndexBuffer()->getHardwareBuffer();
-			auto indexBuff = mb->getIndexBuffer();
-
-			if (!hwindBuff && (mb->getIndexBuffer()->getIndexCount() > 0))
-			{
-				createHardwareBuffer(mb->getIndexBuffer());
-			}
-			else if (hwindBuff)
-			{
-				if (hwindBuff->isRequiredUpdate())
-				{
-					((CD3D11HardwareBuffer*)hwindBuff.get())->setUploadDriver(this);
-					hwindBuff->update(indexBuff->getHardwareMappingHint(), indexBuff->getIndexCount() * indexBuff->getIndexSize(), indexBuff->getIndices());
-				}
-			}
-			// set index buffer
-			if (hwindBuff)
-				Context->IASetIndexBuffer(((CD3D11HardwareBuffer*)hwindBuff.get())->getBuffer(), indexBuff->getType() == video::EIT_16BIT ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT, 0);
-			else
-				Context->IASetIndexBuffer(NULL, DXGI_FORMAT_R32_UINT, 0);
-
-			if (!setRenderStates3DMode((CD3D11VertexDescriptor*)mb->getVertexDescriptor()))
+			if (!bindMeshBuffer(mb))
 				return;
-			// Bind input layout
-			if (Material.MaterialType < 0)
-				return;
-
-			BridgeCalls->setInputLayout(mb->getVertexDescriptor(), getRendererFor(Material.MaterialType));
-			// draw
-			renderArray(drawVertexCount, indexBuff->getIndexCount(), mb->getPrimitiveType(), instanceVertexCount,
+			renderArray(drawVertexCount, isIndexed(mb) ? mb->getIndexBuffer()->getIndexCount() : 0, mb->getPrimitiveType(), instanceVertexCount,
 				mb->getVertexBuffer(0)->getBufferType() == scene::EBT_STREAM);
+			unbindVertexBuffers(mb->getVertexBufferCount());
+		}
 
-			for (u32 i = 0; i < mb->getVertexBufferCount(); ++i)
+		bool CD3D11Driver::drawMeshBufferRange(const scene::IMeshBuffer* mb, const SDrawRange& range)
+		{
+			SDrawRange draw = range;
+			if (!resolveDrawRange(mb, draw))
+				return false;
+
+			const bool drawn = bindMeshBuffer(mb) && bindDrawStates(mb->getPrimitiveType());
+			if (drawn)
 			{
-				offsets[i] = 0;
-				strides[i] = 0;
-				vbuffers[i] = NULL;
+				countPrimitives(mb, draw);
+				if (profile::on())
+					profile::add(profile::Counters.Draws, 1);
+				const SPredicatedDraw predicated(Context, CurrentPredicate);
+				if (isIndexed(mb))
+					Context->DrawIndexedInstanced(draw.ElementCount, draw.InstanceCount, draw.FirstElement, draw.BaseVertex, draw.FirstInstance);
+				else
+					Context->DrawInstanced(draw.ElementCount, draw.InstanceCount, draw.FirstElement, draw.FirstInstance);
 			}
-
-			Context->IASetVertexBuffers(0, mb->getVertexBufferCount(), vbuffers.data(), strides.data(), offsets.data());
+			unbindVertexBuffers(mb->getVertexBufferCount());
+			return drawn;
 		}
 
 		void CD3D11Driver::draw2DVertexPrimitiveList(const void* vertices, u32 vertexCount,
@@ -2141,95 +2160,50 @@ namespace irr
 			scene::IComputeBuffer* instanceBuffer, u32 instanceStride,
 			scene::IComputeBuffer* argBuffer, u32 byteOffset)
 		{
-			if (!mb || !instanceBuffer || !argBuffer || !instanceStride)
+			if (!mb || !instanceBuffer || !argBuffer || !instanceStride || !mb->getVertexBufferCount() || !mb->getVertexDescriptor() || !isIndexed(mb))
 				return;
 
-			CD3D11HardwareBuffer* inst = prepareComputeBuffer(instanceBuffer);
-			CD3D11HardwareBuffer* args = prepareComputeBuffer(argBuffer);
-			if (!inst || !args || !inst->getBuffer() || !args->getBuffer())
-			{
-				os::Printer::log("drawMeshBufferInstancedIndirect: instance or args buffer has no D3D buffer", ELL_ERROR);
-				return;
-			}
+			SIndirectDraw draw;
+			draw.Arguments = argBuffer;
+			draw.ArgumentOffset = byteOffset;
+			draw.InstanceBuffer = instanceBuffer;
+			draw.InstanceStride = instanceStride;
+			drawIndirect(mb, draw);
+		}
+
+		bool CD3D11Driver::drawMeshBufferIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw)
+		{
+			SIndirectDraw resolved = draw;
+			return resolveIndirectDraw(mb, resolved) && drawIndirect(mb, resolved);
+		}
+
+		bool CD3D11Driver::drawIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw)
+		{
+			CD3D11HardwareBuffer* const instances = draw.InstanceBuffer ? prepareComputeBuffer(draw.InstanceBuffer) : NULL;
+			CD3D11HardwareBuffer* const args = prepareComputeBuffer(draw.Arguments);
+			if ((draw.InstanceBuffer && (!instances || !instances->getBuffer())) || !args || !args->getBuffer())
+				return refuse("drawMeshBufferIndirect", "the instance or argument buffer has no D3D buffer");
 
 			// A buffer still bound as a compute UAV cannot be read by the IA.
 			unbindComputeResources();
 
-			const u32 slotCount = mb->getVertexBufferCount();
-			if (!slotCount || !mb->getVertexDescriptor())
-				return;
-
-			std::array<ID3D11Buffer*, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> vbuffers = {};
-			std::array<u32, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> strides = {};
-			std::array<UINT, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> offsets = {};
-
-			for (u32 i = 0; i < slotCount; ++i)
+			const bool drawn = bindMeshBuffer(mb, instances, draw.InstanceStride) && bindDrawStates(mb->getPrimitiveType());
+			if (drawn)
 			{
-				offsets[i] = 0;
-
-				if (mb->getVertexDescriptor()->getInstanceDataStepRate(i) == EIDSR_PER_INSTANCE)
-				{
-					vbuffers[i] = inst->getBuffer();
-					strides[i] = instanceStride;
-					continue;
-				}
-
-				auto& hwBuff = mb->getVertexBuffer(i)->getHardwareBuffer();
-				if (!hwBuff && mb->getVertexBuffer(i)->getVertexCount() > 0)
-					createHardwareBuffer(mb->getVertexBuffer(i));
-				else if (hwBuff && hwBuff->isRequiredUpdate())
-					hwBuff->update(mb->getVertexBuffer(i)->getHardwareMappingHint(),
-						mb->getVertexBuffer(i)->getVertexCount() * mb->getVertexBuffer(i)->getVertexSize(),
-						mb->getVertexBuffer(i)->getVertices());
-
-				auto& ready = mb->getVertexBuffer(i)->getHardwareBuffer();
-				vbuffers[i] = ready ? ((CD3D11HardwareBuffer*)ready.get())->getBuffer() : NULL;
-				strides[i] = mb->getVertexBuffer(i)->getVertexSize();
-			}
-
-			Context->IASetVertexBuffers(0, slotCount, vbuffers.data(), strides.data(), offsets.data());
-
-			auto& hwindBuff = mb->getIndexBuffer()->getHardwareBuffer();
-			if (!hwindBuff && mb->getIndexBuffer()->getIndexCount() > 0)
-				createHardwareBuffer(mb->getIndexBuffer());
-			else if (hwindBuff && hwindBuff->isRequiredUpdate())
-				hwindBuff->update(mb->getIndexBuffer()->getHardwareMappingHint(),
-					mb->getIndexBuffer()->getIndexCount() * mb->getIndexBuffer()->getIndexSize(),
-					mb->getIndexBuffer()->getIndices());
-
-			auto& readyIdx = mb->getIndexBuffer()->getHardwareBuffer();
-			if (!readyIdx)
-				return;
-			Context->IASetIndexBuffer(((CD3D11HardwareBuffer*)readyIdx.get())->getBuffer(),
-				mb->getIndexBuffer()->getType() == video::EIT_16BIT ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT, 0);
-
-			if (!setRenderStates3DMode((CD3D11VertexDescriptor*)mb->getVertexDescriptor()))
-				return;
-			if (Material.MaterialType < 0)
-				return;
-
-			BridgeCalls->setInputLayout(mb->getVertexDescriptor(), getRendererFor(Material.MaterialType));
-			BridgeCalls->setDepthStencilState(DepthStencilDesc, Material.Stencil.Ref);
-			sendBlendState();
-			BridgeCalls->setRasterizerState(RasterizerDesc);
-			// Same patch-topology override as renderArray -- see there.
-			BridgeCalls->setPrimitiveTopology(BridgeCalls->hasTessellationStages()
-				? D3D11_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST : getTopology(mb->getPrimitiveType()));
-
-			if (profile::on())
-				profile::add(profile::Counters.Draws, 1);
-			{
+				if (profile::on())
+					profile::add(profile::Counters.Draws, draw.MaxDrawCount);
 				const SPredicatedDraw predicated(Context, CurrentPredicate);
-				Context->DrawIndexedInstancedIndirect(args->getBuffer(), byteOffset);
+				for (u32 i = 0; i < draw.MaxDrawCount; ++i)
+				{
+					const u32 offset = draw.ArgumentOffset + i * draw.ArgumentStride;
+					if (isIndexed(mb))
+						Context->DrawIndexedInstancedIndirect(args->getBuffer(), offset);
+					else
+						Context->DrawInstancedIndirect(args->getBuffer(), offset);
+				}
 			}
-
-			for (u32 i = 0; i < slotCount; ++i)
-			{
-				vbuffers[i] = NULL;
-				strides[i] = 0;
-				offsets[i] = 0;
-			}
-			Context->IASetVertexBuffers(0, slotCount, vbuffers.data(), strides.data(), offsets.data());
+			unbindVertexBuffers(mb->getVertexBufferCount());
+			return drawn;
 		}
 
 		void CD3D11Driver::unbindComputeResources()
@@ -2715,8 +2689,16 @@ namespace irr
 			}
 			return texture;
 		}
-		void CD3D11Driver::renderArray(u32 vertexCount, u32 indexCount, scene::E_PRIMITIVE_TYPE pType, u32 numInstances, bool streamOutput)
+		bool CD3D11Driver::bindDrawStates(scene::E_PRIMITIVE_TYPE pType)
 		{
+			// A bound HS+DS pair requires a patch topology; meshes are authored as EPT_TRIANGLES,
+			// so without this the draw is invalid and the tessellator never runs. Mirrors CD3D12Driver.
+			const u32 controlPoints = scene::getPatchControlPoints(pType);
+			if (pType >= scene::EPT_PATCHES_1 && !BridgeCalls->hasTessellationStages())
+				return refuse("draw", "patches need a hull and a domain shader");
+			BridgeCalls->setPrimitiveTopology(BridgeCalls->hasTessellationStages()
+				? D3D11_PRIMITIVE_TOPOLOGY(D3D11_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST + (controlPoints ? controlPoints : 3) - 1) : getTopology(pType));
+
 			// Bind depth-stencil view
 			BridgeCalls->setDepthStencilState(DepthStencilDesc, Material.Stencil.Ref);
 
@@ -2726,19 +2708,19 @@ namespace irr
 			// Bind rasterizer state
 			BridgeCalls->setRasterizerState(RasterizerDesc);
 
-			// copy vertices to dynamic buffers, if needed
-
-			// A bound HS+DS pair requires a patch topology; meshes are authored as EPT_TRIANGLES,
-			// so without this the draw is invalid and the tessellator never runs. Mirrors CD3D12Driver.
-			BridgeCalls->setPrimitiveTopology(BridgeCalls->hasTessellationStages()
-				? D3D11_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST : getTopology(pType));
-
 #ifdef _DEBUG
 			// Catches what the debug layer would only report as DEVICE_DRAW_VERTEX_SHADER_NOT_SET a
 			// call later. Log, don't __debugbreak -- a leftover break here would halt every caller.
 			if (!BridgeCalls->hasVertexShader())
-				os::Printer::log("renderArray: drawing with NO vertex shader bound", ELL_ERROR);
+				os::Printer::log("drawing with NO vertex shader bound", ELL_ERROR);
 #endif
+			return true;
+		}
+
+		void CD3D11Driver::renderArray(u32 vertexCount, u32 indexCount, scene::E_PRIMITIVE_TYPE pType, u32 numInstances, bool streamOutput)
+		{
+			if (!bindDrawStates(pType))
+				return;
 
 			if (profile::on())
 				profile::add(profile::Counters.Draws, 1);
@@ -4642,6 +4624,18 @@ namespace irr
 			case scene::EPT_CONTROL_POINT:
 				return D3D11_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST;
 
+			case scene::EPT_LINES_ADJACENCY:
+				return D3D11_PRIMITIVE_TOPOLOGY_LINELIST_ADJ;
+
+			case scene::EPT_LINE_STRIP_ADJACENCY:
+				return D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ;
+
+			case scene::EPT_TRIANGLES_ADJACENCY:
+				return D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ;
+
+			case scene::EPT_TRIANGLE_STRIP_ADJACENCY:
+				return D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ;
+
 			default:
 				return D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
 			}
@@ -5832,43 +5826,109 @@ namespace irr
 
 		bool CD3D11Driver::setStreamOutputBuffer(scene::IVertexBuffer* buffer)
 		{
+			return bindStreamOutput(&buffer, buffer ? 1 : 0);
+		}
 
-			// If buffer is null, remove from pipeline
-			if (!buffer)
+		bool CD3D11Driver::bindStreamOutput(scene::IVertexBuffer* const* buffers, u32 count)
+		{
+			if (CountingStreamOutput)
 			{
-				SSBObuffers[0] = nullptr;
-				SSBObuffers[1] = nullptr;
-				SSBObuffers[2] = nullptr;
-				SSBObuffers[3] = nullptr;
-				Context->SOSetTargets(0, nullptr, nullptr);
-				return true;
-			}
-			auto hwBuff = buffer->getHardwareBuffer();
-
-			if (!hwBuff)
-			{
-				createHardwareBuffer(buffer);
-				hwBuff = buffer->getHardwareBuffer();
-
+				CountingStreamOutput = false;
+				for (ID3D11Query* query : StreamCaptures.back().Queries)
+					Context->End(query);
 			}
 
-			// Validate buffer
-			if (hwBuff->getDriverType() != EDT_DIRECT3D11)
+			ID3D11Buffer* targets[D3D11_SO_BUFFER_SLOT_COUNT] = {};
+			const UINT offsets[D3D11_SO_BUFFER_SLOT_COUNT] = {};
+			for (u32 i = 0; i < count; ++i)
 			{
-				os::Printer::log("Fatal Error: Tried to set a buffer not owned by this driver.", ELL_ERROR);
-				return false;
-			}
-			if (hwBuff->getType() != EHBT_STREAM_OUTPUT)
-			{
-				os::Printer::log("Fatal Error: Tried to set a buffer that is not for stream output.", ELL_ERROR);
-				return false;
+				if (!buffers[i]->getHardwareBuffer())
+					createHardwareBuffer(buffers[i]);
+				const auto hwBuff = buffers[i]->getHardwareBuffer();
+
+				if (!hwBuff || hwBuff->getDriverType() != EDT_DIRECT3D11)
+				{
+					os::Printer::log("Fatal Error: Tried to set a buffer not owned by this driver.", ELL_ERROR);
+					return false;
+				}
+				if (hwBuff->getType() != EHBT_STREAM_OUTPUT)
+				{
+					os::Printer::log("Fatal Error: Tried to set a buffer that is not for stream output.", ELL_ERROR);
+					return false;
+				}
+				targets[i] = std::static_pointer_cast<CD3D11HardwareBuffer>(hwBuff)->getBuffer();
 			}
 
-			// Set stream output buffer
-			SSBObuffers[0] = std::static_pointer_cast<CD3D11HardwareBuffer>(hwBuff)->getBuffer();
-			Context->SOSetTargets(1, SSBObuffers, SSBOoffset);
-
+			Context->SOSetTargets(count, count ? targets : nullptr, count ? offsets : nullptr);
 			return true;
+		}
+
+		bool CD3D11Driver::setStreamOutputBuffers(const core::array<scene::IVertexBuffer*>& buffers)
+		{
+			if (!resolveStreamOutput(buffers) || !bindStreamOutput(buffers.const_pointer(), buffers.size()))
+			{
+				bindStreamOutput(nullptr, 0);
+				return false;
+			}
+			if (buffers.empty() || Context->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED)
+				return true;
+
+			readStreamCaptures(false);
+			SStreamCapture capture;
+			for (u32 i = 0; i < 4; ++i)
+			{
+				const D3D11_QUERY_DESC desc = { D3D11_QUERY(D3D11_QUERY_SO_STATISTICS_STREAM0 + i * (D3D11_QUERY_SO_STATISTICS_STREAM1 - D3D11_QUERY_SO_STATISTICS_STREAM0)), 0 };
+				if (FAILED(Device->CreateQuery(&desc, &capture.Queries[i])))
+				{
+					capture.release();
+					return true;
+				}
+			}
+			for (ID3D11Query* query : capture.Queries)
+				Context->Begin(query);
+			StreamCaptures.push_back(capture);
+			CountingStreamOutput = true;
+			return true;
+		}
+
+		void CD3D11Driver::readStreamCaptures(bool wait)
+		{
+			while (StreamCaptures.size() > (CountingStreamOutput ? 1u : 0u))
+			{
+				SStreamCapture& capture = StreamCaptures.front();
+				SStreamOutputResult counted[4];
+				for (u32 i = 0; i < 4; ++i)
+				{
+					D3D11_QUERY_DATA_SO_STATISTICS data;
+					HRESULT hr;
+					while ((hr = Context->GetData(capture.Queries[i], &data, sizeof(data), 0)) == S_FALSE && wait)
+						std::this_thread::yield();
+					if (hr == S_FALSE)
+						return;
+					if (FAILED(hr)) // the device is gone
+						continue;
+					counted[i].PrimitivesWritten = data.NumPrimitivesWritten;
+					counted[i].PrimitivesNeeded = data.PrimitivesStorageNeeded;
+				}
+				std::copy(counted, counted + 4, StreamCounts);
+				HasStreamCounts = true;
+				capture.release();
+				StreamCaptures.pop_front();
+			}
+		}
+
+		bool CD3D11Driver::getStreamOutputResult(SStreamOutputResult& out, u32 stream, bool wait)
+		{
+			const c8* const call = "getStreamOutputResult";
+			if (!queryFeature(EVDF_STREAM_OUTPUT_BUFFERS) || stream >= 4)
+				return refuse(call, "EVDF_STREAM_OUTPUT_BUFFERS is absent or no such stream");
+			if (Context->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED)
+				return refuse(call, "a deferred context has no results");
+
+			readStreamCaptures(wait);
+			if (HasStreamCounts)
+				out = StreamCounts[stream];
+			return HasStreamCounts;
 		}
 
 		IVideoDriver* CD3D11Driver::getVideoDriver()

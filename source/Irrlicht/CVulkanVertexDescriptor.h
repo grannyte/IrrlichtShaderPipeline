@@ -53,6 +53,8 @@ namespace irr
 		{
 			std::vector<VkVertexInputBindingDescription> Bindings;
 			std::vector<VkVertexInputAttributeDescription> Attributes;
+			std::vector<VkVertexInputBindingDivisorDescriptionEXT> Divisors;	//!< Instance step rates above 1.
+			VkPipelineVertexInputDivisorStateCreateInfoEXT DivisorInfo;
 			VkPipelineVertexInputStateCreateInfo CreateInfo;	//!< Rebuilt by finalize(); never assign directly.
 
 			SVulkanVertexInputState()
@@ -62,7 +64,7 @@ namespace irr
 
 			//! CreateInfo points into this object's own vectors, so a copy must re-aim it.
 			SVulkanVertexInputState(const SVulkanVertexInputState& other)
-				: Bindings(other.Bindings), Attributes(other.Attributes)
+				: Bindings(other.Bindings), Attributes(other.Attributes), Divisors(other.Divisors)
 			{
 				finalize();
 			}
@@ -73,6 +75,7 @@ namespace irr
 				{
 					Bindings = other.Bindings;
 					Attributes = other.Attributes;
+					Divisors = other.Divisors;
 					finalize();
 				}
 				return *this;

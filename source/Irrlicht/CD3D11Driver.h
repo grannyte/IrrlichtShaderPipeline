@@ -27,6 +27,7 @@
 #include"CMeshBuffer.h"
 
 #include <queue>
+#include <deque>
 #include <map>
 #include <d3d11_3.h>	// ID3D11Device1..3 / ID3D11DeviceContext1..3: logic ops, tiled resources, conservative raster
 #include <sal.h>
@@ -222,6 +223,10 @@ namespace irr
 			virtual bool beginComputeReadback(scene::IComputeBuffer* buffer, u32 slot) override;
 
 			virtual bool tryReadComputeBuffer(scene::IComputeBuffer* buffer, u32 slot, void* dst, u32 bytes, bool wait) override;
+
+			virtual bool drawMeshBufferRange(const scene::IMeshBuffer* mb, const SDrawRange& range) override;
+
+			virtual bool drawMeshBufferIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw) override;
 
 			virtual void drawMeshBufferInstancedIndirect(const scene::IMeshBuffer* mb,
 				scene::IComputeBuffer* instanceBuffer, u32 instanceStride,
@@ -554,6 +559,10 @@ namespace irr
 			//! Set hardware buffer for stream output stage
 			virtual bool setStreamOutputBuffer(scene::IVertexBuffer* buffer) _IRR_OVERRIDE_;
 
+			virtual bool setStreamOutputBuffers(const core::array<scene::IVertexBuffer*>& buffers) override;
+
+			virtual bool getStreamOutputResult(SStreamOutputResult& out, u32 stream = 0, bool wait = false) override;
+
 			//! Returns a pointer to the IVideoDriver interface. (Implementation for
 			//! IMaterialRendererServices)
 			virtual IVideoDriver* getVideoDriver();
@@ -797,8 +806,29 @@ namespace irr
 			core::array<core::plane3df> ClipPlanes;
 			bool ClipPlaneEnabled[3];
 
-			ID3D11Buffer* SSBObuffers[4] = { nullptr ,nullptr,nullptr,nullptr };
-			UINT SSBOoffset[4] = { 0,0,0,0 };
+			//! The counts of one setStreamOutputBuffers(), a query for each stream.
+			struct SStreamCapture
+			{
+				ID3D11Query* Queries[4] = {};
+				void release()
+				{
+					for (ID3D11Query*& query : Queries)
+					{
+						if (query)
+							query->Release();
+						query = NULL;
+					}
+				}
+			};
+			std::deque<SStreamCapture> StreamCaptures; // the last one is open while CountingStreamOutput
+			bool CountingStreamOutput = false;
+			bool HasStreamCounts = false;
+			SStreamOutputResult StreamCounts[4];
+
+			//! Ends the last capture. A count of 0 leaves nothing bound.
+			bool bindStreamOutput(scene::IVertexBuffer* const* buffers, u32 count);
+			//! Takes the counts of the captures that the GPU is done with.
+			void readStreamCaptures(bool wait);
 
 			core::rect<s32>* SceneSourceRect;
 
@@ -1000,6 +1030,16 @@ namespace irr
 			virtual s32 addShaderMaterial(const c8* vertexShaderProgram, const c8* pixelShaderProgram, IShaderConstantSetCallBack* callback, E_MATERIAL_TYPE baseMaterial, s32 userData) _IRR_OVERRIDE_;
 
 			void createMaterialRenderers();
+
+			//! The buffers of a mesh buffer, its input layout and the material. instances replaces the per-instance buffers.
+			bool bindMeshBuffer(const scene::IMeshBuffer* mb, CD3D11HardwareBuffer* instances = NULL, u32 instanceStride = 0);
+			void unbindVertexBuffers(u32 count);
+
+			//! Depth, blend and rasterizer state and the topology, right before a draw. False when it cannot be drawn.
+			bool bindDrawStates(scene::E_PRIMITIVE_TYPE pType);
+
+			//! The arguments are checked already.
+			bool drawIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw);
 
 			void renderArray(u32 vertexCount, u32 indexCount, scene::E_PRIMITIVE_TYPE pType, u32 numInstances = 0, bool streamOutput = false);
 
