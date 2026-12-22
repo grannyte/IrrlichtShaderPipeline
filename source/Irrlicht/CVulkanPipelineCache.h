@@ -140,8 +140,8 @@ namespace irr
 			//! setViewPorts(): the count is pipeline state even with dynamic viewports.
 			u32 ViewportCount = 1;
 
-			//! Per-attachment blend overrides for an MRT draw, from the IRenderTarget entries of
-			//! setRenderTarget(array). Bit i of TargetOverrideMask set means attachment i takes the
+			//! Per-attachment blend of an MRT draw, from SMaterial::setTargetBlend() or else the IRenderTarget
+			//! entries of setRenderTarget(array). Bit i of TargetOverrideMask set means attachment i takes the
 			//! fields below instead of the material blend; the driver never sets bit 0 (the first
 			//! target follows the material, as on D3D11). Needs the independentBlend feature.
 			u8 TargetOverrideMask = 0;
@@ -150,6 +150,10 @@ namespace irr
 				VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE };
 			VkBlendFactor TargetDstFactor[8] = { VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ZERO,
 				VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ZERO };
+			VkBlendFactor TargetSrcAlphaFactor[8] = {};
+			VkBlendFactor TargetDstAlphaFactor[8] = {};
+			VkBlendOp TargetBlendOp[8] = {};
+			VkBlendOp TargetAlphaBlendOp[8] = {};
 			VkColorComponentFlags TargetWriteMask[8] = {};
 
 			//! Whether vkCmdSetBlendConstants() has to precede a draw.
@@ -159,6 +163,10 @@ namespace irr
 				{
 					return factor >= VK_BLEND_FACTOR_CONSTANT_COLOR && factor <= VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
 				};
+				for (u32 i = 1; TargetOverrideMask && i < 8; ++i)
+					if ((TargetOverrideMask & (1u << i)) && (constant(TargetSrcFactor[i]) || constant(TargetDstFactor[i]) ||
+						constant(TargetSrcAlphaFactor[i]) || constant(TargetDstAlphaFactor[i])))
+						return true;
 				return BlendMode == EBlendMode::Custom && (constant(CustomSrcColorFactor) || constant(CustomDstColorFactor) ||
 					constant(CustomSrcAlphaFactor) || constant(CustomDstAlphaFactor));
 			}
@@ -174,6 +182,10 @@ namespace irr
 					if (TargetBlendEnable[i] != other.TargetBlendEnable[i] ||
 						TargetSrcFactor[i] != other.TargetSrcFactor[i] ||
 						TargetDstFactor[i] != other.TargetDstFactor[i] ||
+						TargetSrcAlphaFactor[i] != other.TargetSrcAlphaFactor[i] ||
+						TargetDstAlphaFactor[i] != other.TargetDstAlphaFactor[i] ||
+						TargetBlendOp[i] != other.TargetBlendOp[i] ||
+						TargetAlphaBlendOp[i] != other.TargetAlphaBlendOp[i] ||
 						TargetWriteMask[i] != other.TargetWriteMask[i])
 						return false;
 				}
@@ -286,6 +298,10 @@ namespace irr
 					combine(static_cast<size_t>(TargetBlendEnable[i]));
 					combine(static_cast<size_t>(TargetSrcFactor[i]));
 					combine(static_cast<size_t>(TargetDstFactor[i]));
+					combine(static_cast<size_t>(TargetSrcAlphaFactor[i]));
+					combine(static_cast<size_t>(TargetDstAlphaFactor[i]));
+					combine(static_cast<size_t>(TargetBlendOp[i]));
+					combine(static_cast<size_t>(TargetAlphaBlendOp[i]));
 					combine(static_cast<size_t>(TargetWriteMask[i]));
 				}
 				return h;

@@ -24,12 +24,12 @@ The first six may run side by side, and so may the three drivers.
   submission in the middle of a scene
 - `materials.inl`: textures, samplers, blending, vertex layouts and constants across changes of material
 - `capabilities.inl`: a probe per flag where there is a cheap one, and the direction of the polygon offset
-- `state.inl`: the material state behind `EVDF_STENCIL_STATE`, `EVDF_BLEND_STATE` and `EVDF_DEPTH_CLAMP`, scissors
-  and samplers, on the driver and in a deferred context
+- `state.inl`: the material state behind `EVDF_STENCIL_STATE` and `EVDF_DEPTH_CLAMP`, blending, also into several render
+  targets at once, scissors and samplers, on the driver and in a deferred context
 - `transfers.inl`: random boxes in every kind of texture against a copy in system memory, their order against draws,
   refusals, and textures that go away with a readback on its way
 - `windowmode.inl`: `IrrlichtDevice::setWindowMode()` and the size of everything after it
-- `crash.cpp`: prints a stack on a crash, or after 20 seconds without a finished check
+- `crash.cpp`: prints a stack on a crash, or after 60 seconds without a finished check
 
 Environment:
 

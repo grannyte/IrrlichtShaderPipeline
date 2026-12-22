@@ -97,7 +97,8 @@ namespace video
 		//! Supports multiple render targets at once
 		EVDF_MULTIPLE_RENDER_TARGETS,
 
-		//! Supports separate blend settings for multiple render targets
+		//! Supports separate blend settings for multiple render targets: SMaterial::setTargetBlend()
+		//! on D3D11, D3D12 and Vulkan, IRenderTarget
 		EVDF_MRT_BLEND,
 
 		//! Supports separate color masks for multiple render targets
@@ -220,9 +221,6 @@ namespace video
 
 		//! SMaterial::Stencil. Whether the frame buffer has a stencil plane is EVDF_STENCIL_BUFFER.
 		EVDF_STENCIL_STATE,
-
-		//! SMaterial::Blend and SMaterial::BlendConstant.
-		EVDF_BLEND_STATE,
 
 		//! SMaterial::DepthClamp.
 		EVDF_DEPTH_CLAMP,

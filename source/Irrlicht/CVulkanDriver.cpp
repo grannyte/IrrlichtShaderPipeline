@@ -2759,7 +2759,6 @@ namespace irr
 			case EVDF_MULTIPLE_RENDER_TARGETS:
 			case EVDF_POLYGON_OFFSET:
 			case EVDF_STENCIL_STATE:
-			case EVDF_BLEND_STATE:
 			case EVDF_SCISSOR:
 			case EVDF_TEXTURE_REGIONS:
 			// alphaToCoverageEnable is core pipeline state; multisampled render targets resolve
@@ -3009,6 +3008,22 @@ namespace irr
 				out.Fragment = solid->getFragmentModule(false);
 		}
 
+		void CVulkanDriver::warnSecondSource() const
+		{
+			if (!WarnedSrc1OnMrtSlot)
+				os::Printer::log("CVulkanDriver: EBF_SRC1_* is only valid on render target 0, using EBF_ONE on the "
+					"other targets", ELL_WARNING);
+			WarnedSrc1OnMrtSlot = true;
+		}
+
+		void CVulkanDriver::warnNoIndependentBlend() const
+		{
+			if (!WarnedNoIndependentBlend)
+				os::Printer::log("CVulkanDriver: the device has no independentBlend, every render target blends "
+					"like the first", ELL_WARNING);
+			WarnedNoIndependentBlend = true;
+		}
+
 		SVulkanPipelineKey CVulkanDriver::buildPipelineKeyFromMaterial(const SMaterial& material,
 			const SVulkanDrawProgram& program, const SVulkanVertexInputState& vertexInput,
 			VkPrimitiveTopology topology, const SVulkanStencilOverride* stencil) const
@@ -3069,31 +3084,16 @@ namespace irr
 			// SMaterial::BlendOperation/BlendFactor, independent of MaterialType. BlendFactor == 0
 			// is not "no factors packed but blending on": unpacking it yields ZERO everywhere, which
 			// renders black, so the base blend above is kept in that case.
-			if (material.BlendOperation != EBO_NONE && material.BlendFactor != 0.0f)
+			SMaterialBlend blend;
+			if (blend.read(material, 0))
 			{
-				E_BLEND_FACTOR srcRGB, dstRGB, srcAlpha, dstAlpha;
-				E_MODULATE_FUNC modulate;
-				u32 alphaSource;
-				unpack_textureBlendFuncSeparate(srcRGB, dstRGB, srcAlpha, dstAlpha, modulate,
-					alphaSource, material.BlendFactor);
 				key.BlendMode = SVulkanPipelineKey::EBlendMode::Custom;
-				key.CustomBlendOp = key.CustomAlphaBlendOp = getVulkanBlendOp((E_BLEND_OPERATION)(material.BlendOperation & 0xf));
-				key.CustomSrcColorFactor = getVulkanBlendFactor(srcRGB, false);
-				key.CustomDstColorFactor = getVulkanBlendFactor(dstRGB, false);
-				key.CustomSrcAlphaFactor = getVulkanBlendFactor(srcAlpha, true);
-				key.CustomDstAlphaFactor = getVulkanBlendFactor(dstAlpha, true);
-			}
-
-			if (material.Blend.Enable)
-			{
-				const SBlendState& blend = material.Blend;
-				key.BlendMode = SVulkanPipelineKey::EBlendMode::Custom;
-				key.CustomBlendOp = getVulkanBlendOp((E_BLEND_OPERATION)blend.ColorOp);
-				key.CustomAlphaBlendOp = getVulkanBlendOp((E_BLEND_OPERATION)blend.AlphaOp);
-				key.CustomSrcColorFactor = getVulkanBlendFactor((E_BLEND_FACTOR)blend.SrcColor, false);
-				key.CustomDstColorFactor = getVulkanBlendFactor((E_BLEND_FACTOR)blend.DstColor, false);
-				key.CustomSrcAlphaFactor = getVulkanBlendFactor((E_BLEND_FACTOR)blend.SrcAlpha, true);
-				key.CustomDstAlphaFactor = getVulkanBlendFactor((E_BLEND_FACTOR)blend.DstAlpha, true);
+				key.CustomBlendOp = getVulkanBlendOp(blend.ColorOp);
+				key.CustomAlphaBlendOp = getVulkanBlendOp(blend.AlphaOp);
+				key.CustomSrcColorFactor = getVulkanBlendFactor(blend.SrcColor, false);
+				key.CustomDstColorFactor = getVulkanBlendFactor(blend.DstColor, false);
+				key.CustomSrcAlphaFactor = getVulkanBlendFactor(blend.SrcAlpha, true);
+				key.CustomDstAlphaFactor = getVulkanBlendFactor(blend.DstAlpha, true);
 			}
 
 			// Attachment formats of what is bound right now: a pipeline whose formats disagree with
@@ -3194,7 +3194,36 @@ namespace irr
 					key.TargetBlendEnable[i] = MrtBlend.Enable[i];
 					key.TargetSrcFactor[i] = MrtBlend.Src[i];
 					key.TargetDstFactor[i] = MrtBlend.Dst[i];
+					key.TargetSrcAlphaFactor[i] = MrtBlend.SrcAlpha[i];
+					key.TargetDstAlphaFactor[i] = MrtBlend.DstAlpha[i];
+					key.TargetBlendOp[i] = key.TargetAlphaBlendOp[i] = VK_BLEND_OP_ADD;
 					key.TargetWriteMask[i] = MrtBlend.Write[i];
+				}
+			}
+
+			// The targets the material blends into in its own way. The logic operation and a second fragment
+			// output don't go with blending per target.
+			if (material.TargetBlendOperation && RenderTargetActive && key.ColorAttachmentCount > 1 && !key.LogicOpEnable &&
+				!(blend.read(material, 0) && blend.usesSecondSource()))
+			{
+				if (!Context.HasIndependentBlend)
+					warnNoIndependentBlend();
+				for (u32 i = 1; Context.HasIndependentBlend && i < key.ColorAttachmentCount && i < 8; ++i)
+				{
+					if (!blend.read(material, i))
+						continue;
+					if (blend.BadSource)
+						warnSecondSource();
+					if (!(key.TargetOverrideMask & (1u << i)))
+						key.TargetWriteMask[i] = key.ColorWriteMask;
+					key.TargetOverrideMask |= static_cast<u8>(1u << i);
+					key.TargetBlendEnable[i] = true;
+					key.TargetBlendOp[i] = getVulkanBlendOp(blend.ColorOp);
+					key.TargetAlphaBlendOp[i] = getVulkanBlendOp(blend.AlphaOp);
+					key.TargetSrcFactor[i] = getVulkanBlendFactor(blend.SrcColor, false);
+					key.TargetDstFactor[i] = getVulkanBlendFactor(blend.DstColor, false);
+					key.TargetSrcAlphaFactor[i] = getVulkanBlendFactor(blend.SrcAlpha, true);
+					key.TargetDstAlphaFactor[i] = getVulkanBlendFactor(blend.DstAlpha, true);
 				}
 			}
 
@@ -4746,32 +4775,26 @@ namespace irr
 				MrtBlend.Mask |= static_cast<u8>(1u << i);
 				MrtBlend.Enable[i] = target.BlendOp != EBO_NONE;
 				// The dual-source factors exist on attachment 0 only.
-				auto slotFactor = [&](E_BLEND_FACTOR factor) -> VkBlendFactor
+				auto slotFactor = [&](E_BLEND_FACTOR factor) -> E_BLEND_FACTOR
 				{
-					if (factor >= EBF_SRC1_COLOR)
-					{
-						if (!WarnedSrc1OnMrtSlot)
-							os::Printer::log("CVulkanDriver::setRenderTarget: EBF_SRC1_* is only valid on "
-								"render target 0, using EBF_ONE on the other slots", ELL_WARNING);
-						WarnedSrc1OnMrtSlot = true;
-						return VK_BLEND_FACTOR_ONE;
-					}
-					return getVulkanBlendFactor(factor, false);
+					if (!SMaterialBlend::isSecondSource(factor))
+						return factor;
+					warnSecondSource();
+					return EBF_ONE;
 				};
-				MrtBlend.Src[i] = slotFactor(target.BlendFuncSrc);
-				MrtBlend.Dst[i] = slotFactor(target.BlendFuncDst);
+				const E_BLEND_FACTOR source = slotFactor(target.BlendFuncSrc), destination = slotFactor(target.BlendFuncDst);
+				MrtBlend.Src[i] = getVulkanBlendFactor(source, false);
+				MrtBlend.Dst[i] = getVulkanBlendFactor(destination, false);
+				MrtBlend.SrcAlpha[i] = getVulkanBlendFactor(source, true);
+				MrtBlend.DstAlpha[i] = getVulkanBlendFactor(destination, true);
 				MrtBlend.Write[i] =
 					((target.ColorMask & ECP_RED) ? VK_COLOR_COMPONENT_R_BIT : 0) |
 					((target.ColorMask & ECP_GREEN) ? VK_COLOR_COMPONENT_G_BIT : 0) |
 					((target.ColorMask & ECP_BLUE) ? VK_COLOR_COMPONENT_B_BIT : 0) |
 					((target.ColorMask & ECP_ALPHA) ? VK_COLOR_COMPONENT_A_BIT : 0);
 			}
-			if (MrtBlend.Mask && !Context.HasIndependentBlend && !WarnedNoIndependentBlend)
-			{
-				os::Printer::log("CVulkanDriver::setRenderTarget: the device has no independentBlend, "
-					"every MRT target blends like the material", ELL_WARNING);
-				WarnedNoIndependentBlend = true;
-			}
+			if (MrtBlend.Mask && !Context.HasIndependentBlend)
+				warnNoIndependentBlend();
 
 			// One flag per target; the last one stands for the targets past the end of the array, as
 			// on the D3D drivers.
