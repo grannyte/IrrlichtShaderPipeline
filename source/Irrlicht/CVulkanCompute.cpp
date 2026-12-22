@@ -1372,7 +1372,7 @@ namespace irr
 							return false;
 
 						// A storage image descriptor is only valid in GENERAL.
-						barrierImageToStorage(cmd, texture);
+						barrierImageToStorage(cmd, texture, texture->getStorageRange(mip));
 						VkDescriptorImageInfo info = {};
 						info.imageView = texture->getStorageView(mip);
 						info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -1387,11 +1387,14 @@ namespace irr
 						for (size_t other = 0; texture && other < bindingCount; ++other)
 							for (u32 e = 0; material->Bindings[other].Type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
 								e < material->Bindings[other].Count; ++e)
-								if (resources.get(material->Bindings[other], e).Texture == texture)
+							{
+								const SVulkanComputeResources::SEntry& written = resources.get(material->Bindings[other], e);
+								if (written.Texture && texture->overlaps(written.Texture, written.Texture->getStorageRange(written.Mip)))
 								{
 									texture = nullptr;
 									break;
 								}
+							}
 						if (!texture)
 						{
 							warnUnbound(binding, element);
@@ -1617,12 +1620,12 @@ namespace irr
 
 		// The source side is deliberately broad: the texture may have been sampled by a draw, written
 		// by a previous dispatch, filled by a copy, or never touched (UNDEFINED).
-		void CVulkanCompute::barrierImageToStorage(VkCommandBuffer cmd, CVulkanTexture* texture)
+		void CVulkanCompute::barrierImageToStorage(VkCommandBuffer cmd, CVulkanTexture* texture, const SSubresourceRange& range)
 		{
 			if (!texture || !texture->hasDeviceResource())
 				return;
 
-			texture->changeLayout(VK_IMAGE_LAYOUT_GENERAL, [&](VkImageLayout current, const SSubresourceRange& part)
+			texture->changeLayout(VK_IMAGE_LAYOUT_GENERAL, range, [&](VkImageLayout current, const SSubresourceRange& part)
 			{
 				imageBarrier(cmd, texture->getImage(), texture->getAspectMask(), part, current, VK_IMAGE_LAYOUT_GENERAL,
 					VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
@@ -1638,7 +1641,7 @@ namespace irr
 			if (!texture || !texture->hasDeviceResource())
 				return;
 
-			texture->changeLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, [&](VkImageLayout current, const SSubresourceRange& part)
+			texture->changeLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, SSubresourceRange(), [&](VkImageLayout current, const SSubresourceRange& part)
 			{
 				imageBarrier(cmd, texture->getImage(), texture->getAspectMask(), part, current,
 					VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,

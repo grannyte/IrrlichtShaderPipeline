@@ -24,6 +24,13 @@ namespace irr
 				FirstMip(firstMip), MipCount(mipCount), FirstSlice(firstSlice), SliceCount(sliceCount),
 				FirstPlane(firstPlane), PlaneCount(planeCount) {}
 
+			//! This range counted from the first mip and slice of `part`, and ending where it does.
+			SSubresourceRange within(const SSubresourceRange& part) const
+			{
+				return SSubresourceRange(part.FirstMip + FirstMip, clip(FirstMip, MipCount, part.MipCount),
+					part.FirstSlice + FirstSlice, clip(FirstSlice, SliceCount, part.SliceCount), FirstPlane, PlaneCount);
+			}
+
 			bool overlaps(const SSubresourceRange& o) const
 			{
 				return overlap(FirstMip, MipCount, o.FirstMip, o.MipCount) &&
@@ -34,6 +41,14 @@ namespace irr
 			u32 FirstMip = 0, MipCount = Rest;
 			u32 FirstSlice = 0, SliceCount = Rest;
 			u32 FirstPlane = 0, PlaneCount = Rest;	//!< D3D12: depth is plane 0, stencil plane 1.
+
+			//! How many of `count` from `first` on there are when there are `all`.
+			static u32 clip(u32 first, u32 count, u32 all)
+			{
+				if (first >= all)
+					return 0;
+				return count < all - first ? count : all - first;
+			}
 
 		private:
 			static bool overlap(u32 a, u32 aCount, u32 b, u32 bCount)
@@ -143,15 +158,9 @@ namespace irr
 
 			SSubresourceRange clip(const SSubresourceRange& r) const
 			{
-				return SSubresourceRange(r.FirstMip, clip(r.FirstMip, r.MipCount, Whole.MipCount),
-					r.FirstSlice, clip(r.FirstSlice, r.SliceCount, Whole.SliceCount),
-					r.FirstPlane, clip(r.FirstPlane, r.PlaneCount, Whole.PlaneCount));
-			}
-			static u32 clip(u32 first, u32 count, u32 all)
-			{
-				if (first >= all)
-					return 0;
-				return count < all - first ? count : all - first;
+				return SSubresourceRange(r.FirstMip, r.clip(r.FirstMip, r.MipCount, Whole.MipCount),
+					r.FirstSlice, r.clip(r.FirstSlice, r.SliceCount, Whole.SliceCount),
+					r.FirstPlane, r.clip(r.FirstPlane, r.PlaneCount, Whole.PlaneCount));
 			}
 
 			bool agree(const SSubresourceRange& r) const

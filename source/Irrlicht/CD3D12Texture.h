@@ -95,6 +95,7 @@ namespace irr
 
 		class CD3D12Driver;
 		struct SDDSTexture12Result;
+		struct STextureViewDesc;
 
 		//! Converts an Irrlicht color format to a DXGI format. Returns DXGI_FORMAT_UNKNOWN
 		//! (and logs an error) for formats not currently supported.
@@ -164,7 +165,23 @@ namespace irr
 			CD3D12Texture(CD3D12Driver* driver, const core::dimension2d<u32>& size, const io::path& name,
 				ECOLOR_FORMAT format, u32 mipLevels, u32 arraySlices, bool renderTarget, STiledTextureTag);
 
+			//! A view, see IVideoDriver::createTextureView(). `desc` went through checkTextureView().
+			CD3D12Texture(CD3D12Texture* texture, const STextureViewDesc& desc);
+
 			virtual ~CD3D12Texture();
+
+			//! The texture a view is of, which has the states and everything else but the descriptors. Otherwise this.
+			const CD3D12Texture* getOwner() const { return Owner ? Owner : this; }
+			//! A range of this in terms of getOwner().
+			SSubresourceRange getOwnerRange(const SSubresourceRange& range = SSubresourceRange()) const
+			{
+				return Owner ? range.within(Part) : range;
+			}
+			//! Whether this shows something of a range of `other`.
+			bool overlaps(const CD3D12Texture* other, const SSubresourceRange& range = SSubresourceRange()) const
+			{
+				return getOwner() == other->getOwner() && getOwnerRange().overlaps(other->getOwnerRange(range));
+			}
 
 			//! Shape and tile mappings of a tiled texture; null for every other one.
 			STiledTextureRecord* getTiledRecord() const { return Tiled.get(); }
@@ -193,13 +210,13 @@ namespace irr
 			//! open scene recorded with it when that has to run first (see CD3D12Driver::orderAfterScene()).
 			void orderAfterScene(D3D12_RESOURCE_STATES newState, const SSubresourceRange& range = SSubresourceRange());
 
-			//! Of one subresource, the first of the range.
+			//! Of one subresource, the first of the range. Not for a view, as the next two.
 			D3D12_RESOURCE_STATES getCurrentState(const SSubresourceRange& range) const { return States.get(range); }
 			//! The state a deferred recording leaves the range in, once it is submitted.
 			void setSubmittedState(D3D12_RESOURCE_STATES state, const SSubresourceRange& range) { States.set(range, state); }
 			const CSubresourceStates<D3D12_RESOURCE_STATES>& getStates() const { return States; }
 
-			bool hasRenderTargetView() const { return RTVHandle.ptr != 0; }
+			bool hasRenderTargetView() const { return getOwner()->RTVHandle.ptr != 0; }
 			//! RTV over one mip and some slices (depth slices of a volume), or DSV of a depth texture,
 			//! kept as long as the texture. A null handle, logged, when the heap is full.
 			D3D12_CPU_DESCRIPTOR_HANDLE getTargetView(u32 mip, u32 firstSlice, u32 sliceCount);
@@ -213,7 +230,7 @@ namespace irr
 			//! a texture binds as setRenderTarget()'s depth-stencil target, not as a color
 			//! target.
 			bool isDepthTexture() const { return IsDepth; }
-			bool hasDepthStencilView() const { return DSVHandle.ptr != 0; }
+			bool hasDepthStencilView() const { return getOwner()->DSVHandle.ptr != 0; }
 			//! Actual DXGI format of the resource, needed so CD3D12Driver::setRenderTarget()
 			//! can fill SPSOKey::RTVFormats[] with the effective format of each bound target
 			//! (a render target texture can differ from DXGI_FORMAT_R8G8B8A8_UNORM, see
@@ -232,6 +249,12 @@ namespace irr
 			D3D12_CPU_DESCRIPTOR_HANDLE getUnorderedAccessView(u32 mipSlice) const
 			{
 				return (mipSlice < MipUAVHandles.size()) ? MipUAVHandles[mipSlice] : UAVHandle;
+			}
+
+			//! What getUnorderedAccessView() of that mip writes to.
+			SSubresourceRange getUAVRange(u32 mipSlice) const
+			{
+				return SSubresourceRange(mipSlice < MipUAVHandles.size() ? mipSlice : 0, 1, 0, SSubresourceRange::Rest);
 			}
 
 			//! Sample count of the RTV resource (1 = no MSAA). Read by
@@ -288,6 +311,8 @@ namespace irr
 			void generateMips(UINT firstSlice, UINT sliceCount);
 
 			CD3D12Driver* Driver;
+			CD3D12Texture* Owner = nullptr;	//!< Of a view, grabbed; never a view itself.
+			SSubresourceRange Part;	//!< What a view shows of it.
 			void releaseDeviceObjects() _IRR_OVERRIDE_;
 			CLiveDeviceObjects::CLink Link{ getLiveObjects(Driver), *this };
 			ComPtr<ID3D12Resource> Resource;

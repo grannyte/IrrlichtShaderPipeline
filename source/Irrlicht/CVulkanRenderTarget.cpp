@@ -214,6 +214,14 @@ namespace irr
 			Pass = SVulkanPass();
 		}
 
+		bool CVulkanRenderTarget::uses(const CVulkanTexture* texture) const
+		{
+			for (u32 i = 0; i < Pass.ColorCount; ++i)
+				if (texture->overlaps(Pass.Color[i].Texture, Pass.Color[i].Range))
+					return true;
+			return Pass.Depth.Texture && texture->overlaps(Pass.Depth.Texture, Pass.Depth.Range);
+		}
+
 		void CVulkanRenderTarget::bind(VkCommandBuffer commandBuffer)
 		{
 			if (commandBuffer == VK_NULL_HANDLE)

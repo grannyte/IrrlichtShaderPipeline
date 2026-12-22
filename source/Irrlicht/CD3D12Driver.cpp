@@ -151,7 +151,10 @@ namespace irr
 			WindowSize = params.WindowSize;
 			CurrentRenderTargetSize = WindowSize;
 			if (sharedResources)
+			{
 				FeatureOptions = sharedResources->FeatureOptions; // same device, and draws depend on it
+				FeatureOptions3 = sharedResources->FeatureOptions3;
+			}
 
 			// Initial "back buffer" state (1 target, swap chain format) -- see
 			// CurrentRTVCount/CurrentRTVFormats.
@@ -503,6 +506,8 @@ namespace irr
 			}
 			if (FAILED(Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &FeatureOptions, sizeof(FeatureOptions))))
 				::ZeroMemory(&FeatureOptions, sizeof(FeatureOptions));
+			if (FAILED(Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &FeatureOptions3, sizeof(FeatureOptions3))))
+				::ZeroMemory(&FeatureOptions3, sizeof(FeatureOptions3));
 			// The D3D11.x additions, see doc/d3d11-feature-api.md.
 			DriverAttributes->setAttribute("ShaderFloat64", FeatureOptions.DoublePrecisionFloatShaderOps != 0);
 			if (Params.PreferShaderModel6)
@@ -4320,6 +4325,11 @@ namespace irr
 			CD3D12Texture* s = static_cast<CD3D12Texture*>(source);
 			if (!d->getResource() || !s->getResource() || !CommandList)
 				return false;
+			if (d->getOwner() != d || s->getOwner() != s)
+			{
+				os::Printer::log("copyTexture: not for a texture view", ELL_ERROR);
+				return false;
+			}
 
 			if (destSlice >= d->getArraySliceCount())
 			{
@@ -4532,17 +4542,37 @@ namespace irr
 			return bindPass(pass);
 		}
 
-		CNullDriver::STargetShape CD3D12Driver::getTargetShape(const ITexture* texture) const
+		CNullDriver::STextureShape CD3D12Driver::getTextureShape(const ITexture* texture) const
 		{
-			STargetShape shape;
+			STextureShape shape;
 			const CD3D12Texture* const d3dTex = static_cast<const CD3D12Texture*>(texture);
-			if (!d3dTex->hasRenderTargetView() && !d3dTex->hasDepthStencilView())
+			if (!d3dTex->hasDeviceResource())
 				return shape;
+			shape.IsTarget = d3dTex->hasRenderTargetView() || d3dTex->hasDepthStencilView();
 			shape.MipLevels = d3dTex->getMipLevelCount();
 			shape.Slices = d3dTex->getArraySliceCount();
 			shape.Samples = d3dTex->getSampleCount();
-			shape.Owner = texture;
+			shape.Owner = d3dTex->getOwner();
+			shape.FirstMip = d3dTex->getOwnerRange().FirstMip;
+			shape.FirstSlice = d3dTex->getOwnerRange().FirstSlice;
 			return shape;
+		}
+
+		ITexture* CD3D12Driver::createTextureView(ITexture* texture, const STextureViewDesc& wanted)
+		{
+			STextureViewDesc desc = wanted;
+			if (!checkTextureView(texture, desc))
+				return nullptr;
+			if (desc.Format != texture->getColorFormat() && !FeatureOptions3.CastingFullyTypedFormatSupported)
+			{
+				os::Printer::log("CD3D12Driver::createTextureView: the device reads a texture in its own format only", ELL_ERROR);
+				return nullptr;
+			}
+			CD3D12Texture* const view = new CD3D12Texture(static_cast<CD3D12Texture*>(texture), desc);
+			if (view->hasShaderResourceView())
+				return view;
+			view->drop();
+			return nullptr;
 		}
 
 		bool CD3D12Driver::setRenderPass(const SRenderPassDesc& wanted)
@@ -4577,7 +4607,7 @@ namespace irr
 					return false;
 				if (desc.ClearDepth)
 					pass.ClearDepth |= D3D12_CLEAR_FLAG_DEPTH;
-				if (desc.ClearStencil && pass.Depth.Texture->getStates().whole().PlaneCount > 1)
+				if (desc.ClearStencil && pass.Depth.Texture->getOwner()->getStates().whole().PlaneCount > 1)
 					pass.ClearDepth |= D3D12_CLEAR_FLAG_STENCIL;
 			}
 			return bindPass(pass);
@@ -6743,6 +6773,7 @@ namespace irr
 			case EVDF_DEPTH_CLAMP:
 			case EVDF_SCISSOR:
 			case EVDF_RENDER_PASS:
+			case EVDF_TEXTURE_VIEWS:
 			case EVDF_LAYERED_RENDERING:
 				return true;
 			case EVDF_LAYER_FROM_VERTEX_SHADER:
@@ -7399,9 +7430,9 @@ namespace irr
 				for (CD3D12HardwareBuffer* buffer : uavBuffers)
 					if (buffer)
 						buffer->orderAfterScene(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-				for (CD3D12Texture* texture : uavTextures)
-					if (texture)
-						texture->orderAfterScene(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+				for (u32 u = 0; u < EMCS_MAX_COMPUTE_UAV_SLOTS; ++u)
+					if (uavTextures[u])
+						uavTextures[u]->orderAfterScene(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, uavTextures[u]->getUAVRange(ComputeUAV[u].Mip));
 				if (indirectArgs)
 					indirectArgs->orderAfterScene(D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
 			}
@@ -7487,7 +7518,7 @@ namespace irr
 				}
 				else if (uavTextures[u])
 				{
-					uavTextures[u]->transitionTo(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+					uavTextures[u]->transitionTo(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, uavTextures[u]->getUAVRange(ComputeUAV[u].Mip));
 					source = uavTextures[u]->getUnorderedAccessView(ComputeUAV[u].Mip);
 				}
 				else if (u < renderer->UAVTextureDimensions.size() &&
@@ -8064,10 +8095,10 @@ namespace irr
 		bool CD3D12Driver::isBoundForOutput(const CD3D12Texture* texture) const
 		{
 			for (u32 i = 0; i < OutputCount; ++i)
-				if (Outputs[i].Texture == texture)
+				if (texture->overlaps(Outputs[i].Texture, Outputs[i].Range))
 					return true;
 			for (u32 i = CurrentRTVCount; i < MaxPixelUAVSlots; ++i)
-				if (PixelUAV[i].Texture == texture)
+				if (PixelUAV[i].Texture && texture->overlaps(static_cast<CD3D12Texture*>(PixelUAV[i].Texture)))
 					return true;
 			return false;
 		}

@@ -240,6 +240,9 @@ namespace video
 		//! SRenderPassDesc::ReadOnlyDepth.
 		EVDF_READ_ONLY_DEPTH,
 
+		//! createTextureView().
+		EVDF_TEXTURE_VIEWS,
+
 		//! Only used for counting the elements of this enum
 		EVDF_COUNT
 	};

@@ -211,6 +211,19 @@ public:
 		}
 	}
 
+	//! The same format with its colors stored the other way: sRGB encoded for linear, and the reverse.
+	/** \return ECF_UNKNOWN when there is none. */
+	static ECOLOR_FORMAT getOtherEncoding(const ECOLOR_FORMAT format)
+	{
+		static const ECOLOR_FORMAT pairs[][2] = {
+			{ ECF_DXT1, ECF_DXT1_SRGB }, { ECF_DXT3, ECF_DXT3_SRGB }, { ECF_DXT5, ECF_DXT5_SRGB }, { ECF_BC7_U, ECF_BC7_S } };
+		for (u32 i = 0; i < sizeof(pairs) / sizeof(pairs[0]); ++i)
+			for (u32 j = 0; j < 2; ++j)
+				if (pairs[i][j] == format)
+					return pairs[i][1 - j];
+		return ECF_UNKNOWN;
+	}
+
 	//! Bytes one tightly packed surface of `width` x `height` texels takes in `format`.
 	/** Whole 4x4 blocks for a block-compressed format (a 1x1 mip level still costs one block),
 	rows of getBitsPerPixelFromFormat() otherwise. The layout every .dds / .ktx style container

@@ -157,6 +157,8 @@ namespace irr
 				if (uav.Texture)
 					uav.Texture->drop();
 			}
+			for (u32 i = 0; i < OutputTextures.size(); ++i)
+				OutputTextures[i]->drop();
 			removeAllHardwareBuffers();
 
 			if (BridgeCalls)
@@ -1419,6 +1421,7 @@ namespace irr
 			case EVDF_BLEND_SEPARATE:
 			case EVDF_SCISSOR:
 			case EVDF_RENDER_PASS:
+			case EVDF_TEXTURE_VIEWS:
 			case EVDF_LAYERED_RENDERING:
 			// Vertex and pixel targets below 4.0 are compiled as 5.0.
 			case EVDF_VERTEX_SHADER_1_1:
@@ -2286,20 +2289,20 @@ namespace irr
 
 		void CD3D11Driver::noteOutputTextures(const SD3D11Pass& pass)
 		{
-			// D3D11 unbinds the new outputs from every SRV slot, and it bound null for each SRV of the
-			// previous outputs set while they were current: neither is what the bridge has cached.
+			// D3D11 bound null for each SRV of the previous outputs set while they were current, which is not
+			// what the bridge has cached. The new ones are out of the SRV slots since bindPass().
 			for (u32 i = 0; i < OutputTextures.size(); ++i)
+			{
 				BridgeCalls->invalidateTextureBinding(OutputTextures[i]);
-
+				OutputTextures[i]->drop();
+			}
 			OutputTextures.set_used(0);
-			for (u32 i = 0; i < pass.ColorCount; ++i)
-				if (pass.Color[i].Texture)
-					OutputTextures.push_back(pass.Color[i].Texture);
-			if (pass.Depth.Texture)
-				OutputTextures.push_back(pass.Depth.Texture);
-
-			for (u32 i = 0; i < OutputTextures.size(); ++i)
-				BridgeCalls->invalidateTextureBinding(OutputTextures[i]);
+			for (u32 i = 0; i <= pass.ColorCount; ++i)
+				if (ITexture* output = i < pass.ColorCount ? pass.Color[i].Texture : pass.Depth.Texture)
+				{
+					output->grab();
+					OutputTextures.push_back(output);
+				}
 
 			CurrentRenderTargetCount = pass.ColorCount;
 			PixelUAVBoundCount = 0;
@@ -2335,6 +2338,9 @@ namespace irr
 			PassColorMask = pass.ColorMask;
 			PassForcedSamples = pass.ForcedSamples;
 
+			for (u32 i = 0; i <= pass.ColorCount; ++i)
+				if (ITexture* output = i < pass.ColorCount ? pass.Color[i].Texture : pass.Depth.Texture)
+					BridgeCalls->unbindTexture(output);
 			Context->OMSetRenderTargets(pass.ColorCount, views, CurrentDepthView);
 			noteOutputTextures(pass);
 
@@ -2354,17 +2360,38 @@ namespace irr
 			setViewPort(core::rect<s32>(0, 0, size.Width, size.Height));
 		}
 
-		CNullDriver::STargetShape CD3D11Driver::getTargetShape(const ITexture* texture) const
+		CNullDriver::STextureShape CD3D11Driver::getTextureShape(const ITexture* texture) const
 		{
-			STargetShape shape;
+			STextureShape shape;
 			const CD3D11Texture* const tex = static_cast<const CD3D11Texture*>(texture);
-			if (tex->TargetViews.empty())
-				return shape; // made with the texture, when it is a target
+			if (!tex->SRView)
+				return shape;
+			shape.IsTarget = !tex->getOwner()->TargetViews.empty(); // the first is made with the texture
 			shape.MipLevels = tex->NumberOfMipLevels;
 			shape.Slices = tex->NumberOfArraySlices;
+			if (tex->TextureType == ETT_3D && tex->getOwner() == tex)
+			{
+				D3D11_TEXTURE3D_DESC desc;
+				static_cast<ID3D11Texture3D*>(tex->Texture)->GetDesc(&desc);
+				shape.Slices = desc.Depth; // the texture does not count them when it was loaded
+			}
 			shape.Samples = core::max_(tex->SampleCount, 1u);
-			shape.Owner = texture;
+			shape.Owner = tex->getOwner();
+			shape.FirstMip = tex->FirstMip;
+			shape.FirstSlice = tex->FirstSlice;
 			return shape;
+		}
+
+		ITexture* CD3D11Driver::createTextureView(ITexture* texture, const STextureViewDesc& wanted)
+		{
+			STextureViewDesc desc = wanted;
+			if (!checkTextureView(texture, desc))
+				return 0;
+			CD3D11Texture* const view = new CD3D11Texture(static_cast<CD3D11Texture*>(texture), desc);
+			if (view->SRView)
+				return view;
+			view->drop();
+			return 0;
 		}
 
 		bool CD3D11Driver::setRenderPass(const SRenderPassDesc& wanted)
@@ -4337,6 +4364,11 @@ namespace irr
 			ID3D11Resource* s = static_cast<CD3D11Texture*>(source)->getTextureResource();
 			if (!d || !s)
 				return false;
+			if (destTex->getOwner() != destTex || static_cast<CD3D11Texture*>(source)->getOwner() != source)
+			{
+				os::Printer::log("copyTexture: not for a texture view", ELL_ERROR);
+				return false;
+			}
 
 			if (destSlice >= destTex->getNumberOfArraySlices())
 			{

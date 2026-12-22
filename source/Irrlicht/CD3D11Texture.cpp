@@ -99,6 +99,76 @@ namespace irr
 				return mipSlice == 0 ? UAView : 0;
 			}
 
+		CD3D11Texture::CD3D11Texture(CD3D11Texture* texture, const STextureViewDesc& desc)
+			: ITexture(texture->getName().getPath()), Texture(texture->Texture), TextureBuffer(0),
+			Device(texture->Device), Context(texture->Context), Driver(texture->Driver),
+			Owner(const_cast<CD3D11Texture*>(texture->getOwner())),
+			FirstMip(texture->FirstMip + desc.FirstMip), FirstSlice(texture->FirstSlice + desc.FirstSlice),
+			SRView(0), UAView(0), TextureDimension(texture->TextureDimension),
+			MipLevelLocked(0), NumberOfMipLevels(desc.MipCount), ArraySliceLocked(0), NumberOfArraySlices(desc.SliceCount),
+			SampleCount(1), SampleQuality(0),
+			LastMapDirection((D3D11_MAP)0), dsView(0),
+			HardwareMipMaps(false)
+		{
+			Owner->grab();
+			Texture->AddRef();
+			Device->AddRef();
+			Context->AddRef();
+
+			DriverType = EDT_DIRECT3D11;
+			TextureType = desc.Type;
+			if (TextureType == ETT_3D)
+				NumberOfArraySlices = core::max_(desc.SliceCount >> desc.FirstMip, 1u);
+			OriginalSize = Size = core::dimension2d<u32>(core::max_(texture->Size.Width >> desc.FirstMip, 1u),
+				core::max_(texture->Size.Height >> desc.FirstMip, 1u));
+			MipMaps = NumberOfMipLevels > 1;
+			ColorFormat = desc.Format;
+			HasAlpha = texture->HasAlpha;
+			IsRenderTarget = texture->IsRenderTarget;
+			IsDepthStencil = texture->IsDepthStencil;
+			Pitch = texture->Pitch >> desc.FirstMip;
+
+			D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc;
+			texture->SRView->GetDesc(&srvDesc);
+			if (ColorFormat != texture->ColorFormat)
+			{
+				const bool sampledOnly = srvDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM;
+				srvDesc.Format = Driver->getD3DFormatFromColorFormat(ColorFormat);
+				if (sampledOnly && srvDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM)
+					srvDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+			}
+			if (TextureType == ETT_3D)
+			{
+				srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE3D;
+				srvDesc.Texture3D = { FirstMip, NumberOfMipLevels };
+			}
+			// A plain cube view starts at slice 0. Another cube takes the array kind, which a shader reads as TextureCube too.
+			else if (TextureType == ETT_CUBE && !FirstSlice)
+			{
+				srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
+				srvDesc.TextureCube = { FirstMip, NumberOfMipLevels };
+			}
+			else if (TextureType == ETT_CUBE || TextureType == ETT_CUBE_ARRAY)
+			{
+				srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBEARRAY;
+				srvDesc.TextureCubeArray = { FirstMip, NumberOfMipLevels, FirstSlice, NumberOfArraySlices / 6 };
+			}
+			// The same for one slice of an array and Texture2D.
+			else if (TextureType == ETT_2D && Owner->NumberOfArraySlices == 1)
+			{
+				srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+				srvDesc.Texture2D = { FirstMip, NumberOfMipLevels };
+			}
+			else
+			{
+				srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+				srvDesc.Texture2DArray = { FirstMip, NumberOfMipLevels, FirstSlice, NumberOfArraySlices };
+			}
+			const HRESULT hr = Device->CreateShaderResourceView(Texture, &srvDesc, &SRView);
+			if (FAILED(hr))
+				logFormatError(hr, "Could not create a texture view");
+		}
+
 			//! rendertarget constructor
 		CD3D11Texture::CD3D11Texture(CD3D11Driver* driver, const core::dimension2d<u32>& size,
 			const io::path& name, const ECOLOR_FORMAT format, u32 arraySlices,
@@ -434,6 +504,14 @@ namespace irr
 			MipMaps = NumberOfMipLevels > 1;
 			HardwareMipMaps = false;
 
+			// The resource may be typeless, the view is not.
+			if (SRView)
+			{
+				D3D11_SHADER_RESOURCE_VIEW_DESC desc;
+				SRView->GetDesc(&desc);
+				format = desc.Format;
+			}
+
 			// The loader's format wins where DXGI cannot tell: DXT2/DXT4 (premultiplied alpha)
 			// share BC2/BC3 with DXT3/DXT5.
 			ColorFormat = Driver->getColorFormatFromD3DFormat(format);
@@ -485,6 +563,9 @@ namespace irr
 
 			if (Device)
 				Device->Release();
+
+			if (Owner)
+				Owner->drop();
 		}
 
 		ID3D11View* CD3D11Texture::getTargetView(u32 mip, u32 firstSlice, u32 sliceCount)
@@ -496,8 +577,11 @@ namespace irr
 				if (view.Mip == mip && view.FirstSlice == firstSlice && view.SliceCount == sliceCount)
 					return view.View;
 
+			const STargetView part = { mip, firstSlice, sliceCount, 0 };
+			mip += FirstMip;
+			firstSlice += FirstSlice;
 			// The array views keep an array dimension for a single slice too: the resource is an array.
-			const bool array = TextureType != ETT_2D && TextureType != ETT_3D;
+			const bool array = getOwner()->TextureType != ETT_2D && TextureType != ETT_3D;
 			ID3D11View* view = 0;
 			HRESULT hr;
 			if (IsDepthStencil)
@@ -561,7 +645,8 @@ namespace irr
 				logFormatError(hr, "Could not create render target view");
 				return 0;
 			}
-			TargetViews.push_back({ mip, firstSlice, sliceCount, view });
+			TargetViews.push_back(part);
+			TargetViews.back().View = view;
 			return view;
 		}
 
@@ -599,6 +684,16 @@ namespace irr
 
 		void* CD3D11Texture::lock(bool readOnly, u32 mipmapLevel, u32 arraySlice)
 		{
+			if (Owner)
+			{
+				const u32 slice = arraySlice + mipmapLevel / NumberOfMipLevels;
+				const u32 level = mipmapLevel % NumberOfMipLevels;
+				if (slice >= NumberOfArraySlices)
+					return 0;
+				void* const data = Owner->lock(readOnly, FirstMip + level, FirstSlice + slice);
+				Pitch = Owner->Pitch;
+				return data;
+			}
 			if (!Texture || !createTextureBuffer())
 				return 0;
 
@@ -680,7 +775,9 @@ namespace irr
 		//! unlock function
 		void CD3D11Texture::unlock()
 		{
-			if (!Texture)
+			if (Owner)
+				Owner->unlock();
+			if (!Texture || Owner)
 				return;
 
 			// unlock texture buffer
@@ -712,6 +809,11 @@ namespace irr
 		//! modifying the texture
 		void CD3D11Texture::regenerateMipMapLevels(void* mipmapData)
 		{
+			if (Owner)
+			{
+				os::Printer::log("CD3D11Texture::regenerateMipMapLevels: not for a view, only for the texture it shows", ELL_ERROR);
+				return;
+			}
 			// Runs straight after the upload, so it follows the same rule: the creating driver's
 			// context, not the immediate one. GenerateMips is legal on a deferred context, and
 			// using the immediate one here would race it from the recording thread.
@@ -1069,7 +1171,7 @@ namespace irr
 				ZeroMemory(&desc, sizeof(D3D11_TEXTURE2D_DESC));
 				desc.ArraySize = NumberOfArraySlices;
 				desc.CPUAccessFlags = 0;
-				desc.Format = format;
+				desc.Format = getCastableFormat(format);
 				desc.Usage = D3D11_USAGE_DEFAULT;
 				desc.SampleDesc.Count = SampleCount;
 				desc.SampleDesc.Quality = SampleQuality;

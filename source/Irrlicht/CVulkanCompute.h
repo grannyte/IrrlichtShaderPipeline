@@ -399,7 +399,8 @@ namespace irr
 
 			//! Into VK_IMAGE_LAYOUT_GENERAL for storage-image writes, tracked layout updated. No-op
 			//! when already there; public so a driver batching dispatches can hoist it.
-			static void barrierImageToStorage(VkCommandBuffer cmd, CVulkanTexture* texture);
+			static void barrierImageToStorage(VkCommandBuffer cmd, CVulkanTexture* texture,
+				const SSubresourceRange& range = SSubresourceRange());
 
 			//! The other half: back to SHADER_READ_ONLY_OPTIMAL, so the next draw can sample it.
 			static void barrierImageToShaderRead(VkCommandBuffer cmd, CVulkanTexture* texture);

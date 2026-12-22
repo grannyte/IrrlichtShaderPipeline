@@ -812,10 +812,11 @@ namespace irr
 				return offset;
 			}
 
-			//! What checkRenderPass() asks the driver about a texture.
-			struct STargetShape
+			//! What checkRenderPass() and checkTextureView() ask the driver about a texture.
+			struct STextureShape
 			{
-				u32 MipLevels = 0;	//!< 0: nothing can be drawn to it
+				bool IsTarget = false;	//!< a pass can draw to it
+				u32 MipLevels = 0;	//!< 0: creating it failed
 				u32 Slices = 1;		//!< of mip 0, for a volume
 				u32 Samples = 1;
 				//! The texture whose memory it is, and what the first mip and slice are there: a texture view shows a part.
@@ -823,11 +824,14 @@ namespace irr
 				u32 FirstMip = 0;
 				u32 FirstSlice = 0;
 			};
-			virtual STargetShape getTargetShape(const ITexture* texture) const { return STargetShape(); }
+			virtual STextureShape getTextureShape(const ITexture* texture) const { return STextureShape(); }
 
 			//! Whether setRenderPass() can bind this, logged when not.
 			/** Replaces a SliceCount of 0, and gives the size, samples and slices all targets share. */
 			bool checkRenderPass(SRenderPassDesc& desc, core::dimension2d<u32>& size, u32& samples, u32& slices) const;
+
+			//! Whether createTextureView() can make this, logged when not. Replaces what is left to the defaults.
+			bool checkTextureView(const ITexture* texture, STextureViewDesc& desc) const;
 
 			//! The SRenderPassTarget::ColorMask of up to 8 targets, 4 bits each: red 1, green 2, blue 4, alpha 8.
 			/** Those bits mean the same in D3D11, D3D12 and Vulkan. */

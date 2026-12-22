@@ -379,6 +379,40 @@ namespace irr
 			createResource(renderTarget);
 		}
 
+		CD3D12Texture::CD3D12Texture(CD3D12Texture* texture, const STextureViewDesc& desc)
+			: ITexture(texture->getName().getPath()), Driver(texture->Driver),
+			Owner(const_cast<CD3D12Texture*>(texture->getOwner()))
+		{
+			Owner->grab();
+			const bool volume = desc.Type == ETT_3D;
+			Part = SSubresourceRange(desc.FirstMip, desc.MipCount, volume ? 0 : desc.FirstSlice, volume ? 1 : desc.SliceCount);
+			Part = texture->getOwnerRange(Part);
+
+			DriverType = EDT_DIRECT3D12;
+			TextureType = desc.Type;
+			OriginalSize = Size = core::dimension2d<u32>(core::max_(texture->Size.Width >> desc.FirstMip, 1u),
+				core::max_(texture->Size.Height >> desc.FirstMip, 1u));
+			MipLevelCount = desc.MipCount;
+			MipMaps = MipLevelCount > 1;
+			NumberOfArraySlices = volume ? core::max_(desc.SliceCount >> desc.FirstMip, 1u) : desc.SliceCount;
+			ColorFormat = desc.Format;
+			DxgiFormat = texture->DxgiFormat;
+			if (ColorFormat != texture->ColorFormat)
+			{
+				DxgiFormat = getD3D12ColorFormat(ColorFormat);
+				if (texture->DxgiFormat == DXGI_FORMAT_B8G8R8A8_UNORM)
+					DxgiFormat = applyNonRenderTargetChannelOrder(DxgiFormat);
+			}
+			HasAlpha = texture->HasAlpha;
+			IsRenderTarget = texture->IsRenderTarget;
+			IsDepthStencil = texture->IsDepthStencil;
+			IsDepth = texture->IsDepth;
+			Pitch = texture->Pitch >> desc.FirstMip;
+			Resource = Owner->Resource;
+			if (Resource)
+				createShaderResourceView();
+		}
+
 		CD3D12Texture::CD3D12Texture(CD3D12Driver* driver, const core::vector3d<u32>& size,
 			const io::path& name, ECOLOR_FORMAT format, u32 mipLevels)
 			: ITexture(name), Driver(driver)
@@ -439,6 +473,8 @@ namespace irr
 		{
 			if (Link.leave())
 				CD3D12Texture::releaseDeviceObjects();
+			if (Owner)
+				Owner->drop();
 			// Not above: this may delete a pool, which the driver could still be about to empty.
 			if (Tiled)
 				Tiled->release();
@@ -609,39 +645,46 @@ namespace irr
 			// Exposes the full mip chain (MipLevelCount, always 1 outside
 			// ETCF_CREATE_MIP_MAPS) rather than a hard-coded mip 0, so an LOD-aware
 			// sampler can read past mip 0. MipLevelCount stays 1 for non-ETT_2D types.
-			switch (TextureType)
+			// Part is all of the texture but for a view. A plain 2D or cube view starts at slice 0, so
+			// another slice takes the array kind, which a shader reads as Texture2D or TextureCube too.
+			E_TEXTURE_TYPE type = TextureType;
+			if (Owner && type == ETT_2D && Owner->NumberOfArraySlices > 1)
+				type = ETT_2D_ARRAY;
+			else if (type == ETT_CUBE && Part.FirstSlice)
+				type = ETT_CUBE_ARRAY;
+			switch (type)
 			{
 			case ETT_2D_ARRAY:
 				srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
 				srvDesc.Texture2DArray.MipLevels = MipLevelCount;
 				srvDesc.Texture2DArray.ArraySize = NumberOfArraySlices;
-				srvDesc.Texture2DArray.FirstArraySlice = 0;
-				srvDesc.Texture2DArray.MostDetailedMip = 0;
+				srvDesc.Texture2DArray.FirstArraySlice = Part.FirstSlice;
+				srvDesc.Texture2DArray.MostDetailedMip = Part.FirstMip;
 				break;
 			case ETT_CUBE:
 				srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
 				srvDesc.TextureCube.MipLevels = MipLevelCount;
-				srvDesc.TextureCube.MostDetailedMip = 0;
+				srvDesc.TextureCube.MostDetailedMip = Part.FirstMip;
 				break;
 			case ETT_CUBE_ARRAY:
 				srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
 				srvDesc.TextureCubeArray.MipLevels = MipLevelCount;
-				srvDesc.TextureCubeArray.First2DArrayFace = 0;
+				srvDesc.TextureCubeArray.First2DArrayFace = Part.FirstSlice;
 				// NumCubes is the number of 6-face cubes; NumberOfArraySlices is the total
 				// face count, not the cube count.
 				srvDesc.TextureCubeArray.NumCubes = NumberOfArraySlices / 6;
-				srvDesc.TextureCubeArray.MostDetailedMip = 0;
+				srvDesc.TextureCubeArray.MostDetailedMip = Part.FirstMip;
 				break;
 			case ETT_3D:
 			case ETT_3D_ARRAY: // alias of ETT_3D, see the array<IImage*>& constructor
 				srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
 				srvDesc.Texture3D.MipLevels = MipLevelCount;
-				srvDesc.Texture3D.MostDetailedMip = 0;
+				srvDesc.Texture3D.MostDetailedMip = Part.FirstMip;
 				break;
 			default: // ETT_2D
 				srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
 				srvDesc.Texture2D.MipLevels = MipLevelCount;
-				srvDesc.Texture2D.MostDetailedMip = 0;
+				srvDesc.Texture2D.MostDetailedMip = Part.FirstMip;
 				break;
 			}
 
@@ -727,8 +770,11 @@ namespace irr
 				return {};
 			}
 
+			// From here on of the texture itself, see createTextureView().
+			mip += Part.FirstMip;
+			firstSlice += Part.FirstSlice;
 			// The array views keep an array dimension for a single slice too: the resource is an array.
-			const bool array = IsArrayLikeType(TextureType);
+			const bool array = IsArrayLikeType(getOwner()->TextureType);
 			if (IsDepth)
 			{
 				D3D12_DEPTH_STENCIL_VIEW_DESC desc = {};
@@ -956,6 +1002,11 @@ namespace irr
 		{
 			if (!cmdList || !Resource)
 				return;
+			if (Owner)
+			{
+				Owner->transitionTo(cmdList, newState, getOwnerRange(range));
+				return;
+			}
 			Driver->noteSceneUse(SceneUse, cmdList, newState);
 
 			const auto barrier = [&](D3D12_RESOURCE_STATES before, const SSubresourceRange& part)
@@ -1000,6 +1051,11 @@ namespace irr
 
 		void CD3D12Texture::orderAfterScene(D3D12_RESOURCE_STATES newState, const SSubresourceRange& range)
 		{
+			if (Owner)
+			{
+				Owner->orderAfterScene(newState, getOwnerRange(range));
+				return;
+			}
 			Driver->orderAfterScene(SceneUse, !States.is(newState, range),
 				(newState & (D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_COPY_DEST)) != 0);
 		}
@@ -1028,6 +1084,13 @@ namespace irr
 			{
 				os::Printer::log("CD3D12Texture::lock: mipmapLevel hors bornes", ELL_WARNING);
 				return nullptr;
+			}
+			if (Owner)
+			{
+				const SSubresourceRange at = getOwnerRange(subresource(subresourceIndex));
+				void* const data = Owner->lock(mode, at.FirstMip + at.FirstSlice * Owner->MipLevelCount);
+				Pitch = Owner->Pitch;
+				return data;
 			}
 
 			ID3D12Device2* device = Driver->getDevice();
@@ -1147,6 +1210,8 @@ namespace irr
 
 		void CD3D12Texture::unlock()
 		{
+			if (Owner)
+				Owner->unlock();
 			if (!StagingResource || !MappedStagingData)
 				return;
 
@@ -1202,6 +1267,11 @@ namespace irr
 
 		void CD3D12Texture::regenerateMipMapLevels(void* mipmapData)
 		{
+			if (Owner)
+			{
+				os::Printer::log("CD3D12Texture::regenerateMipMapLevels: not for a view, only for the texture it shows", ELL_ERROR);
+				return;
+			}
 			// mipmapData is ignored: regeneration always re-reads the GPU resource's
 			// current mip 0, not an external CPU source.
 			if (Tiled)
@@ -1217,7 +1287,9 @@ namespace irr
 
 		void CD3D12Texture::regenerateMipMapLevels(u32 firstSlice, u32 sliceCount)
 		{
-			if (MipLevelCount <= 1 || Tiled)
+			if (Owner)
+				regenerateMipMapLevels(); // refuses
+			if (Owner || MipLevelCount <= 1 || Tiled)
 				return;
 			if (sliceCount == 0 || firstSlice >= NumberOfArraySlices || sliceCount > NumberOfArraySlices - firstSlice)
 			{

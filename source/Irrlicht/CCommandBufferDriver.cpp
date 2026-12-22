@@ -336,6 +336,11 @@ bool CCommandBufferDriver::setRenderTarget(const core::array<video::IRenderTarge
 	return true;
 }
 
+ITexture* CCommandBufferDriver::createTextureView(ITexture* texture, const STextureViewDesc& desc)
+{
+	return Driver->createTextureView(texture, desc);
+}
+
 bool CCommandBufferDriver::setRenderPass(const SRenderPassDesc& desc)
 {
 	if (!Driver->queryFeature(EVDF_RENDER_PASS))

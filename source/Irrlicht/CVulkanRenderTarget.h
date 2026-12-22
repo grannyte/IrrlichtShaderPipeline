@@ -144,14 +144,8 @@ namespace irr
 
 			const core::dimension2d<u32>& getSize() const { return Pass.Size; }
 
-			//! Whether `texture` is one of the attachments, colour or explicit depth.
-			bool uses(const CVulkanTexture* texture) const
-			{
-				for (u32 i = 0; i < Pass.ColorCount; ++i)
-					if (Pass.Color[i].Texture == texture)
-						return true;
-				return texture && Pass.Depth.Texture == texture;
-			}
+			//! Whether `texture` shows some of an attachment, colour or explicit depth.
+			bool uses(const CVulkanTexture* texture) const;
 
 		private:
 			SVulkanPass Pass;

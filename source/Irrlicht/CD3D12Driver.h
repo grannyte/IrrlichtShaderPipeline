@@ -386,6 +386,7 @@ namespace irr
 			virtual bool setRenderTargetSlice(video::ITexture* texture, u32 arraySlice,
 				bool clearTarget = true, SColor color = video::SColor(0, 0, 0, 0)) _IRR_OVERRIDE_;
 			virtual bool setRenderPass(const SRenderPassDesc& desc) _IRR_OVERRIDE_;
+			virtual ITexture* createTextureView(ITexture* texture, const STextureViewDesc& desc) _IRR_OVERRIDE_;
 
 			// --- IVideoDriver: 2D drawing ---
 			// All of these funnel through drawImmediate2D() (see the private section): same pipeline
@@ -1670,6 +1671,7 @@ namespace irr
 			//! D3D12_FEATURE_D3D12_OPTIONS of Device, queried once in initDriver(): logic ops,
 			//! conservative rasterization tier, ROVs, pixel-shader stencil ref, tiled resources tier.
 			D3D12_FEATURE_DATA_D3D12_OPTIONS FeatureOptions = {};
+			D3D12_FEATURE_DATA_D3D12_OPTIONS3 FeatureOptions3 = {};
 			//! How user shaders compile, see SIrrlichtCreationParameters::PreferShaderModel6.
 			SD3D12DxilSupport Dxil;
 			//! One-time warnings for a material asking for what the device lacks (const key builder).
@@ -1949,6 +1951,7 @@ namespace irr
 			u32 OutputCount = 0;
 			void addOutput(CD3D12Texture* texture, const SSubresourceRange& range, D3D12_RESOURCE_STATES state);
 			void clearOutputs();
+			//! Whether some of what `texture` shows is an output, or a pixel-stage UAV.
 			bool isBoundForOutput(const CD3D12Texture* texture) const;
 			//! Before a draw: outputs back in their write state, whatever a dispatch or copy left them in.
 			void prepareOutputs();
@@ -2298,7 +2301,7 @@ namespace irr
 			bool bindPass(const SD3D12Pass& pass);
 			static void attachPart(SD3D12Attachment& attachment, CD3D12Texture* texture, u32 mip, u32 firstSlice, u32 sliceCount);
 			void attachDepth(SD3D12Pass& pass, video::ITexture* depthStencil, u32 slices);
-			virtual STargetShape getTargetShape(const ITexture* texture) const _IRR_OVERRIDE_;
+			virtual STextureShape getTextureShape(const ITexture* texture) const _IRR_OVERRIDE_;
 
 			//! The formats and sample count a pipeline has to declare: those of the bound targets.
 			void setTargetFormats(SPSOKey& key) const

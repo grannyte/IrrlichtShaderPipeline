@@ -2767,6 +2767,7 @@ namespace irr
 			case EVDF_STENCIL_STATE:
 			case EVDF_SCISSOR:
 			case EVDF_RENDER_PASS:
+			case EVDF_TEXTURE_VIEWS:
 			// alphaToCoverageEnable is core pipeline state; multisampled render targets resolve
 			// into their sampled image at the end of the pass (see CVulkanTexture).
 			case EVDF_ALPHA_TO_COVERAGE:
@@ -3476,7 +3477,7 @@ namespace irr
 			if (RenderTargetActive && RenderTarget->uses(texture))
 				return true;
 			for (u32 i = 0; i < MaxPixelUAVSlots; ++i)
-				if (PixelUAV[i].Texture && PixelUAV[i].Texture == texture)
+				if (PixelUAV[i].Texture && texture->overlaps(static_cast<CVulkanTexture*>(PixelUAV[i].Texture)))
 					return true;
 			return false;
 		}
@@ -3520,7 +3521,7 @@ namespace irr
 					if (PixelUAV[i].Buffer)
 						prepareComputeBuffer(PixelUAV[i].Buffer);
 					CVulkanTexture* texture = static_cast<CVulkanTexture*>(PixelUAV[i].Texture);
-					if (!texture || texture->getLayouts().is(VK_IMAGE_LAYOUT_GENERAL))
+					if (!texture || texture->isInLayout(VK_IMAGE_LAYOUT_GENERAL))
 						continue;
 					suspendRendering();
 					texture->transitionTo(frame.CommandBuffer, VK_IMAGE_LAYOUT_GENERAL);
@@ -3545,7 +3546,7 @@ namespace irr
 					WarnedSampledWhileBound = true;
 					continue;
 				}
-				if (texture->getLayouts().is(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL))
+				if (texture->isInLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL))
 					continue;
 				suspendRendering();
 				texture->transitionTo(frame.CommandBuffer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -4691,7 +4692,7 @@ namespace irr
 					break;
 				}
 
-				const u32 layers = getTargetShape(texture).Slices;
+				const u32 layers = getTextureShape(texture).Slices;
 				if (!attachPart(pass.Color[i], texture, 0, 0, layers))
 					break;
 				pass.Layers = i ? core::min_(pass.Layers, layers) : layers;
@@ -4766,17 +4767,32 @@ namespace irr
 			return true;
 		}
 
-		CNullDriver::STargetShape CVulkanDriver::getTargetShape(const ITexture* texture) const
+		CNullDriver::STextureShape CVulkanDriver::getTextureShape(const ITexture* texture) const
 		{
-			STargetShape shape;
+			STextureShape shape;
 			const CVulkanTexture* const native = static_cast<const CVulkanTexture*>(texture);
-			if (!native->hasDeviceResource() || !(native->isRenderTarget() || native->isDeptStencil()))
+			if (!native->hasDeviceResource())
 				return shape;
+			shape.IsTarget = native->isRenderTarget() || native->isDeptStencil();
 			shape.MipLevels = native->getMipLevelCount();
 			shape.Slices = native->getLayerCount() * native->getDepth();
 			shape.Samples = native->getSampleCount();
-			shape.Owner = texture;
+			shape.Owner = native->getOwner();
+			shape.FirstMip = native->getOwnerRange().FirstMip;
+			shape.FirstSlice = native->getOwnerRange().FirstSlice;
 			return shape;
+		}
+
+		ITexture* CVulkanDriver::createTextureView(ITexture* texture, const STextureViewDesc& wanted)
+		{
+			STextureViewDesc desc = wanted;
+			if (!checkTextureView(texture, desc))
+				return nullptr;
+			CVulkanTexture* const view = new CVulkanTexture(static_cast<CVulkanTexture*>(texture), desc);
+			if (view->getImageView() != VK_NULL_HANDLE)
+				return view;
+			view->drop();
+			return nullptr;
 		}
 
 		bool CVulkanDriver::setRenderPass(const SRenderPassDesc& wanted)
@@ -7488,6 +7504,11 @@ namespace irr
 			CVulkanTexture* s = static_cast<CVulkanTexture*>(source);
 			if (!d->hasDeviceResource() || !s->hasDeviceResource())
 				return false;
+			if (d->getOwner() != d || s->getOwner() != s)
+			{
+				os::Printer::log("copyTexture: not for a texture view", ELL_ERROR);
+				return false;
+			}
 
 			// vkCmdCopyImage moves texels without conversion: the VkFormats have to agree (not just
 			// the ECOLOR_FORMATs, ECF_R8G8B8 being promoted on upload) and so do the sizes.

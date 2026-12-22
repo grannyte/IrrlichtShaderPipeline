@@ -303,6 +303,7 @@ namespace irr
 				bool clearTarget = true, SColor color = video::SColor(0, 0, 0, 0)) _IRR_OVERRIDE_;
 
 			virtual bool setRenderPass(const SRenderPassDesc& desc) _IRR_OVERRIDE_;
+			virtual ITexture* createTextureView(ITexture* texture, const STextureViewDesc& desc) _IRR_OVERRIDE_;
 
 			//! Sets multiple render targets
 			virtual bool setRenderTarget(const core::array<video::IRenderTarget>& targets,
@@ -790,12 +791,12 @@ namespace irr
 			//! False, logged, when the texture has no such view.
 			static bool attachPart(SD3D11Attachment& attachment, ITexture* texture, u32 mip, u32 firstSlice, u32 sliceCount);
 			void attachDepth(SD3D11Pass& pass, ITexture* target, ITexture* depthStencil);
-			virtual STargetShape getTargetShape(const ITexture* texture) const _IRR_OVERRIDE_;
+			virtual STextureShape getTextureShape(const ITexture* texture) const _IRR_OVERRIDE_;
 			//! Before each draw: the depth, blend and rasterizer descriptions, with what the pass adds.
 			void bindRenderStates();
 
 			//! Textures of the current render targets and depth buffer. Only compared, never used: they may be gone.
-			core::array<ITexture*> OutputTextures;
+			core::array<ITexture*> OutputTextures;	//!< grabbed
 			//! To call after each OMSetRenderTargets(): makes the bridge bind these and the previous outputs
 			//! again, and binds the pixel-stage UAVs that call dropped.
 			void noteOutputTextures(const SD3D11Pass& pass);

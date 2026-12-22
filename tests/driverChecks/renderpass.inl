@@ -1,5 +1,5 @@
 // setRenderPass(): a mip, slice, face or depth slice as the target, the clears and masks per target, layered passes and
-// passes without a target. Everything but the refusals runs on the driver and again in a deferred context. The D3D11
+// passes without a target. createTextureView(): each kind, as a texture and as a target. Everything but the refusals runs on the driver and again in a deferred context. The D3D11
 // driver prints what its debug layer has to say as "D3D11 validation".
 static const char* kPassTargets = VS_FLAT
 	"struct Out { float4 a : SV_Target0; float4 b : SV_Target1; float4 c : SV_Target2; };\n"
@@ -35,9 +35,33 @@ static const char* kPassCount = VS_FLAT
 	"RWStructuredBuffer<uint> count : register(u1);\n"
 	"void psMain(VSOut i, uint covered : SV_Coverage) { InterlockedAdd(count[0], countbits(covered)); InterlockedAdd(count[1], 1); }\n";
 
+// A mip from the one above it.
+static const char* kPassHalf = VS_FLAT
+	"Texture2D above : register(t0);\n"
+	"float4 psMain(VSOut i) : SV_Target { int2 p = int2(i.pos.xy) * 2; return (above.Load(int3(p, 0)) + above.Load(int3(p + int2(1, 0), 0)) +\n"
+	"	above.Load(int3(p + int2(0, 1), 0)) + above.Load(int3(p + 1, 0))) * 0.25; }\n";
+static const char* kPassHalfDepth = VS_FLAT
+	"Texture2D<float> above : register(t0);\n"
+	"float psMain(VSOut i) : SV_Depth { int2 p = int2(i.pos.xy) * 2; return min(min(above.Load(int3(p, 0)), above.Load(int3(p + int2(1, 0), 0))),\n"
+	"	min(above.Load(int3(p + int2(0, 1), 0)), above.Load(int3(p + 1, 0)))); }\n";
+// One texel of each face: the color says which.
+static const char* kPassShowCube = VS_FLAT
+	"TextureCube tex : register(t0);\n"
+	"SamplerState smp : register(s0);\n"
+	"float4 psMain(VSOut i) : SV_Target { static const float3 to[6] = { float3(1, 0, 0), float3(-1, 0, 0), float3(0, 1, 0), float3(0, -1, 0), float3(0, 0, 1), float3(0, 0, -1) };\n"
+	"	return tex.SampleLevel(smp, to[(uint)(i.col.r * 255.0 + 0.5)], 0).rrrr; }\n";
+static const char* kPassFillVolume =
+	"RWTexture3D<float4> target : register(u0);\n"
+	"[numthreads(4, 4, 4)] void main(uint3 id : SV_DispatchThreadID) { target[id] = (40.0 * (id.z + 1) / 255.0).xxxx; }\n";
+static const char* kPassHalfVolume =
+	"Texture3D<float4> above : register(t0);\n"
+	"RWTexture3D<float4> target : register(u0);\n"
+	"[numthreads(1, 1, 1)] void main(uint3 id : SV_DispatchThreadID)\n"
+	"{ target[id] = (above.Load(int4(id * 2, 0)) + above.Load(int4(id * 2 + 1, 0))) * 0.5; }\n";
+
 struct SPassMaterials
 {
-	s32 Flat, NoColor, Two, Targets, Show2D, ShowArray, ShowVolume, Layers, VertexLayer, Count;
+	s32 Flat, NoColor, Two, Targets, Show2D, ShowArray, ShowVolume, Layers, VertexLayer, Count, Half, HalfDepth, ShowCube, FillVolume, HalfVolume;
 };
 
 //! A channel of an A8R8G8B8 target: red, green, blue, alpha.
@@ -514,6 +538,301 @@ static void passNoTarget(SStateTest& t, const SPassMaterials& mat)
 	}
 }
 
+static video::STextureViewDesc viewOf(video::E_TEXTURE_TYPE type, u32 mip = 0, u32 mips = 0, u32 slice = 0, u32 slices = 0)
+{
+	video::STextureViewDesc desc;
+	desc.Type = type;
+	desc.FirstMip = mip;
+	desc.MipCount = mips;
+	desc.FirstSlice = slice;
+	desc.SliceCount = slices;
+	return desc;
+}
+
+static void passViews(SStateTest& t, const SPassMaterials& mat)
+{
+	using namespace video;
+	const core::dimension2d<u32> size(16, 16);
+	static ITexture *array, *depth, *cubes, *volume, *written, *bc1;
+	if (!t.Control)
+	{
+		array = t.D->addRenderTargetTexture(size, "viewArray", ECF_A8R8G8B8, 1, 0, 4, ETT_2D_ARRAY, 4);
+		depth = t.D->addRenderTargetTexture(size, "viewDepth", ECF_D32, 1, 0, 1, ETT_2D, 3);
+		cubes = t.D->addRenderTargetTexture(size, "viewCubes", ECF_A8R8G8B8, 1, 0, 12, ETT_CUBE_ARRAY);
+		volume = t.D->addRenderTargetTexture(size, "viewVolume", ECF_A8R8G8B8, 1, 0, 8, ETT_3D, 3);
+		written = t.D->addUAVTexture3D(core::vector3d<u32>(4, 4, 4), "viewWritten", ECF_A8R8G8B8, 3);
+		u32 dds[32 + 8] = { 0x20534444, 124, 0x81007, 8, 8, 32 }; // 8x8, four BC1 blocks
+		dds[19] = 32; // size and flags of the pixel format
+		dds[20] = 4;
+		dds[21] = 0x31545844; // "DXT1"
+		dds[27] = 0x1000;
+		for (u32 i = 0; i < 4; ++i)
+			dds[32 + i * 2] = 0x84108410; // both ends of the block: green 130, red and blue 132
+		io::IReadFile* file = t.Device->getFileSystem()->createMemoryReadFile(dds, sizeof(dds), "viewBC1.dds");
+		bc1 = t.D->getTexture(file);
+		file->drop();
+	}
+	check(array && depth && cubes && volume && written && bc1, "view: textures");
+	if (!array || !depth || !cubes || !volume || !written || !bc1)
+		return;
+	std::vector<ITexture*> views;
+	auto view = [&](ITexture* texture, const STextureViewDesc& desc)
+	{
+		views.push_back(t.On->createTextureView(texture, desc));
+		check(views.back() != 0, "view: created");
+		return views.back();
+	};
+	auto show = [&](s32 type, ITexture* texture, u32 what, f32 x0 = -1, f32 x1 = 1)
+	{
+		SMaterial m = flat(type);
+		m.setTexture(0, texture);
+		t.rect(m, what, x0, x1);
+	};
+	auto back = [&] { t.On->setRenderTarget(t.Target, false, false, SColor(0)); };
+
+	// ---- a bloom chain in one slice: each mip from the one above it, all in one scene and twice
+	ITexture* mips[4];
+	for (u32 mip = 0; mip < 4; ++mip)
+		mips[mip] = view(array, viewOf(ETT_2D, mip, 1, 1));
+	check(mips[1]->getSize() == core::dimension2d<u32>(8, 8) && !mips[1]->hasMipMaps() && mips[1]->getTextureType() == ETT_2D, "view: size and type of a mip");
+	for (u32 round = 0; round < 2; ++round)
+	{
+		t.frame(0, [&]
+		{
+			for (u32 slice = 0; slice < 4; ++slice)
+				for (u32 mip = 0; mip < 4; ++mip)
+					t.On->setRenderPass(passOf(passTarget(array, mip, slice, 10 + slice * 20 + mip)));
+			t.On->setRenderPass(passOf(passTarget(array, 0, 1, 40)));
+			t.rect(flat(mat.Flat), 200, -1, .125f); // 9 of 16 columns
+			for (u32 mip = 1; mip < 4; ++mip)
+			{
+				check(t.On->setRenderPass(passOf(passTarget(array, mip, 1))), "view: a mip as the target");
+				show(mat.Half, mips[mip - 1], 0);
+			}
+			back();
+			show(mat.ShowArray, array, 16 + 3, -1, 0);
+			show(mat.Show2D, mips[2], 0, 0, 1);
+		});
+		const u32 want[4][3] = { { 200, 200, 40 }, { 200, 120, 40 }, { 200, 80, 40 }, { 200, 200, 60 } };
+		for (u32 mip = 0; mip < 4; ++mip)
+		{
+			t.expect(passTexel(array, 4, mip, 1, 0), want[mip][0], "view, chain: the left of a mip");
+			t.expect(passTexel(array, 4, mip, 1, (16u >> mip) / 2 - (mip == 3)), want[mip][1], "view, chain: the edge, averaged");
+			t.expect(passTexel(array, 4, mip, 1, (16u >> mip) - 1), want[mip][2], "view, chain: the right");
+			t.expect(passTexel(array, 4, mip, 2, 1), 50 + mip, "view, chain: the next slice is untouched");
+		}
+		t.expect(t.P.at(0, 0), 200, "view, chain: the last mip through the texture itself");
+	}
+	t.expect(passTexel(mips[2], 1, 0, 0, 2), 80, "view: lock() starts at the mip and slice of the view");
+
+	// ---- a depth pyramid of the farthest depths
+	ITexture* depths[3];
+	for (u32 mip = 0; mip < 3; ++mip)
+		depths[mip] = view(depth, viewOf(ETT_2D, mip, 1));
+	t.frame(0, [&]
+	{
+		SRenderPassDesc desc;
+		desc.DepthStencil = passTarget(depth);
+		desc.ClearDepth = true;
+		t.On->setRenderPass(desc);
+		SMaterial closer = flat(mat.NoColor);
+		closer.ZBuffer = ECFN_ALWAYS;
+		closer.ZWriteEnable = true;
+		t.rect(closer, 0, -1, 1, .3f);
+		t.rect(closer, 0, -1, -.375f, .8f); // 5 of 16 columns
+		for (u32 mip = 1; mip < 3; ++mip)
+		{
+			desc.DepthStencil.MipLevel = mip;
+			check(t.On->setRenderPass(desc), "view: a mip of a depth texture as the target");
+			SMaterial half = closer;
+			half.MaterialType = (E_MATERIAL_TYPE)mat.HalfDepth;
+			half.setTexture(0, depths[mip - 1]);
+			t.rect(half, 0);
+		}
+		back();
+		show(mat.Show2D, depth, 2);
+	});
+	t.expect(t.P.at(0, 1), 204, "view, depth pyramid: the closer part");
+	t.expect(t.P.at(1, 1), 77, "view, depth pyramid: where any texel above is far");
+	t.frame(0, [&] { show(mat.Show2D, depths[1], 0); });
+	t.expect(t.P.at(1, 1), 204, "view, depth pyramid: the mip above it, near");
+	t.expect(t.P.at(2, 1), 77, "view, depth pyramid: and far");
+
+	// ---- parts of an array, a view of a view, more than one mip
+	ITexture* part = view(array, viewOf(ETT_2D_ARRAY, 1, 2, 1, 3));
+	ITexture* inner = view(part, viewOf(ETT_2D_ARRAY, 1, 0, 1));
+	const struct { ITexture* Texture; u32 What; long Want; const char* Text; } shown[] = {
+		{ part, 0 * 16 + 1, 200, "view, array: its second mip" }, { part, 1 * 16 + 0, 51, "view, array: its first mip, second slice" },
+		{ part, 2 * 16 + 1, 72, "view, array: its last slice" }, { inner, 0, 52, "view, array: of a view" }, { inner, 16, 72, "view, array: of a view, the slice after" } };
+	for (const auto& s : shown)
+	{
+		t.frame(0, [&] { show(mat.ShowArray, s.Texture, s.What); });
+		t.expect(t.P.at(1, 1), s.Want, s.Text);
+	}
+	ITexture* lone = view(mips[0], viewOf(ETT_2D_ARRAY));
+	t.frame(0, [&] { show(mat.ShowArray, lone, 0); });
+	t.expect(t.P.at(14, 1), 40, "view, array: one slice of an array as an array");
+
+	// ---- what a pass draws to and a view of it
+	t.frame(0, [&]
+	{
+		check(t.On->setRenderPass(passOf(passTarget(part, 0, 0, 90))), "view: as the target of a pass");
+		show(mat.Show2D, mips[1], 0, -1, 0);
+		back();
+	});
+	t.expect(passTexel(array, 4, 1, 1, 2), 0, "view: reads zero where it is drawn to");
+	t.expect(passTexel(array, 4, 1, 1, 6), 90, "view: the first mip and slice of the view is what was cleared");
+	t.expect(passTexel(array, 4, 0, 1, 6), 200, "view: the mip above stays");
+	t.frame(0, [&]
+	{
+		t.On->setRenderTarget(mips[1], true, true, SColor(255, 30, 30, 30));
+		show(mat.Show2D, mips[0], 0, 0, 1);
+	});
+	t.expect(passTexel(array, 4, 1, 1, 2), 30, "view: setRenderTarget() to one");
+	t.expect(passTexel(array, 4, 1, 1, 6), 200, "view: sampling another");
+	t.expect(passTexel(array, 4, 1, 0, 6), 11, "view: and nothing else is touched");
+
+	// ---- cubes and faces
+	ITexture* cube = view(cubes, viewOf(ETT_CUBE, 0, 0, 6));
+	ITexture* face = view(cubes, viewOf(ETT_2D, 0, 0, 8));
+	ITexture* faces = view(cube, viewOf(ETT_2D_ARRAY));
+	ITexture* firstCube = view(cubes, viewOf(ETT_CUBE));
+	t.frame(0, [&]
+	{
+		for (u32 slice = 0; slice < 12; ++slice)
+			t.On->setRenderPass(passOf(passTarget(cubes, 0, slice, 10 + slice * 20)));
+		back();
+		show(mat.ShowCube, cube, 3, -1, 0);
+		show(mat.ShowCube, firstCube, 3, 0, 1);
+	});
+	t.expect(t.P.at(1, 1), 190, "view, cube: the second of an array");
+	t.expect(t.P.at(30, 1), 70, "view, cube: the first");
+	t.frame(0, [&]
+	{
+		show(mat.Show2D, face, 0, -1, 0);
+	});
+	t.expect(t.P.at(1, 1), 170, "view, cube: a face");
+	t.frame(0, [&] { show(mat.ShowArray, faces, 5 * 16); });
+	t.expect(t.P.at(1, 1), 230, "view, cube: its faces as an array");
+
+	// ---- a mip of a volume, drawn to and written by a compute shader
+	ITexture* smaller = view(volume, viewOf(ETT_3D, 1, 1));
+	t.frame(0, [&]
+	{
+		for (u32 mip = 0; mip < 3; ++mip)
+			for (u32 slice = 0; slice < (8u >> mip); ++slice)
+				t.On->setRenderPass(passOf(passTarget(volume, mip, slice, 10 + mip * 80 + slice * 10)));
+		t.On->setRenderPass(passOf(passTarget(volume, 0, 7)));
+		show(mat.ShowVolume, smaller, 3 * 16, -1, 0);
+		back();
+		show(mat.ShowVolume, volume, 7 * 16);
+	});
+	t.expect(t.P.at(2, 2), 120, "view, volume: a mip sampled while another is drawn to");
+	t.expect(t.P.at(12, 2), 80, "view, volume: which keeps the rest");
+	ITexture* above[2] = { view(written, viewOf(ETT_3D, 0, 1)), view(written, viewOf(ETT_3D, 1, 1)) };
+	t.frame(0, [&]
+	{
+		t.On->setMaterial(flat(mat.FillVolume));
+		t.On->bindComputeTexture(0, written, true, 0);
+		t.On->dispatchComputeShaderBound(core::vector3d<u32>(1, 1, 1));
+		for (u32 mip = 1; mip < 3; ++mip)
+		{
+			t.On->unbindComputeResources();
+			t.On->setMaterial(flat(mat.HalfVolume));
+			t.On->bindComputeTexture(0, above[mip - 1], false);
+			t.On->bindComputeTexture(0, written, true, mip);
+			t.On->dispatchComputeShaderBound(core::vector3d<u32>(4 >> mip, 4 >> mip, 4 >> mip));
+		}
+		t.On->unbindComputeResources();
+		show(mat.ShowVolume, written, 2);
+	});
+	t.expect(t.P.at(0, 0), 100, "view, volume: each mip computed from the one above it");
+	t.frame(0, [&] { show(mat.ShowVolume, written, 16 + 1); });
+	t.expect(t.P.at(1, 1), 140, "view, volume: the mip in between");
+
+	// ---- the same bits as sRGB
+	STextureViewDesc encoded = viewOf(ETT_2D);
+	encoded.Format = IImage::getOtherEncoding(bc1->getColorFormat());
+	ITexture* srgb = view(bc1, encoded);
+	encoded.Format = bc1->getColorFormat();
+	ITexture* linear = srgb ? view(srgb, encoded) : 0;
+	if (srgb && linear)
+	{
+		check(srgb->getColorFormat() == ECF_DXT1_SRGB, "view: the format asked for");
+		t.frame(0, [&] { show(mat.Show2D, srgb, 0); });
+		t.expect(t.P.at(3, 3), 59, "view, sRGB: decoded to linear");
+		t.frame(0, [&] { show(mat.Show2D, linear, 0); });
+		t.expect(t.P.at(3, 3), 132, "view, sRGB: and back");
+		t.frame(0, [&] { show(mat.Show2D, bc1, 0); });
+		t.expect(t.P.at(3, 3), 132, "view, sRGB: the texture as before");
+	}
+
+	// ---- the texture gone, a view of it left; then the view gone while a draw uses it
+	ITexture* shortLived = t.D->addRenderTargetTexture(size, "viewShort", ECF_A8R8G8B8, 1, 0, 2, ETT_2D_ARRAY);
+	ITexture* last = t.On->createTextureView(shortLived, viewOf(ETT_2D, 0, 0, 1));
+	t.frame(0, [&]
+	{
+		t.On->setRenderPass(passOf(passTarget(shortLived, 0, 1, 140)));
+		back();
+		t.D->removeTexture(shortLived);
+		show(mat.Show2D, last, 0);
+	});
+	t.expect(t.P.at(3, 3), 140, "view: keeps its texture alive");
+	check(last->getReferenceCount() == 1 || t.Control, "view: only the caller holds it", last->getReferenceCount(), 1);
+	t.frame(0, [&]
+	{
+		show(mat.Show2D, last, 0, -1, 0);
+		t.On->setRenderPass(passOf(passTarget(last, 0, 0, 60)));
+		last->drop(); // the pass holds it on
+		t.rect(flat(mat.Flat), 70);
+		back();
+		t.rect(flat(mat.Flat), 80, 0, 1);
+	});
+	t.expect(t.P.at(3, 3), 140, "view: dropped after a draw with it");
+	t.expect(t.P.at(20, 3), 80, "view: and while it was a target");
+	for (ITexture* v : views)
+		if (v)
+			v->drop();
+	t.frame(0, [&] { show(mat.ShowArray, array, 3 * 16); });
+	t.expect(t.P.at(3, 3), 70, "view: the texture outlives its views");
+}
+
+static void viewRefusals(SStateTest& t)
+{
+	using namespace video;
+	const core::dimension2d<u32> size(32, 32);
+	ITexture* array = t.D->addRenderTargetTexture(size, "noViewArray", ECF_A8R8G8B8, 1, 0, 12, ETT_2D_ARRAY, 2);
+	ITexture* cubes = t.D->addRenderTargetTexture(size, "noViewCubes", ECF_A8R8G8B8, 1, 0, 12, ETT_CUBE_ARRAY);
+	ITexture* volume = t.D->addRenderTargetTexture(size, "noViewVolume", ECF_A8R8G8B8, 1, 0, 8, ETT_3D);
+	ITexture* averaged = t.D->addRenderTargetTexture(size, "noViewAveraged", ECF_A8R8G8B8, 4, 0, 1);
+	STextureViewDesc other = viewOf(ETT_2D);
+	other.Format = ECF_R32F;
+	STextureViewDesc encoded = viewOf(ETT_2D);
+	encoded.Format = ECF_DXT1_SRGB;
+	const struct { ITexture* Texture; STextureViewDesc Desc; } wrong[] = {
+		{ 0, viewOf(ETT_2D) }, { averaged, viewOf(ETT_2D) }, { array, viewOf(ETT_2D, 2) }, { array, viewOf(ETT_2D, 0, 3) },
+		{ array, viewOf(ETT_2D, 0, 0, 12) }, { array, viewOf(ETT_2D_ARRAY, 0, 0, 6, 7) }, { array, viewOf(ETT_2D, 0, 0, 0, 2) },
+		{ array, viewOf(ETT_CUBE) }, { array, viewOf(ETT_3D) }, { cubes, viewOf(ETT_CUBE, 0, 0, 0, 5) }, { cubes, viewOf(ETT_CUBE, 0, 0, 8) },
+		{ cubes, viewOf(ETT_CUBE_ARRAY, 0, 0, 0, 8) }, { volume, viewOf(ETT_2D) }, { volume, viewOf(ETT_3D, 0, 0, 1) },
+		{ volume, viewOf(ETT_3D, 0, 0, 0, 4) }, { array, viewOf(ETT_1D) }, { array, viewOf(ETT_3D_ARRAY) }, { array, other }, { array, encoded } };
+	printf("The refusals below log an error each.\n");
+	for (size_t i = 0; i < sizeof(wrong) / sizeof(wrong[0]); ++i)
+		check(!t.D->createTextureView(wrong[i].Texture, wrong[i].Desc), "view refused", (long)i);
+	ITexture* view = t.D->createTextureView(array, viewOf(ETT_2D, 0, 1));
+	ITexture* same = t.D->addRenderTargetTexture(size, "noViewSame", ECF_A8R8G8B8);
+	check(!t.D->copyTexture(view, same) && !t.D->copyTexture(same, view), "view: copyTexture() refused");
+	view->regenerateMipMapLevels();
+	view->regenerateMipMapLevels(0, 1);
+	check(!view->lock(ETLM_READ_ONLY, 1), "view: no mip past its last");
+	// Both show slice 0 of mip 0.
+	t.D->beginScene(true, true, SColor(0));
+	SRenderPassDesc desc = passOf(passTarget(array));
+	desc.Color.push_back(passTarget(view));
+	check(!t.D->setRenderPass(desc), "view: a pass with the same part twice");
+	t.D->endScene();
+	view->drop();
+}
+
 static void passRefusals(SStateTest& t, const SPassMaterials& mat)
 {
 	using namespace video;
@@ -594,6 +913,11 @@ static void renderPassChecks(video::E_DRIVER_TYPE type, bool multithreaded)
 	mat.Show2D = material(kPassShow2D);
 	mat.ShowArray = material(kPassShowArray);
 	mat.ShowVolume = material(kPassShowVolume);
+	mat.Half = material(kPassHalf);
+	mat.HalfDepth = material(kPassHalfDepth);
+	mat.ShowCube = material(kPassShowCube);
+	mat.FillVolume = gpu->addComputeShader(kPassFillVolume, "main", video::ECST_CS_5_0, 0);
+	mat.HalfVolume = gpu->addComputeShader(kPassHalfVolume, "main", video::ECST_CS_5_0, 0);
 	mat.Layers = d->queryFeature(video::EVDF_LAYERED_RENDERING) ? material(kPassLayers, true) : -1;
 	mat.VertexLayer = d->queryFeature(video::EVDF_LAYER_FROM_VERTEX_SHADER) ? material(kPassVertexLayer) : -1;
 	mat.Count = d->queryFeature(video::EVDF_PIXEL_SHADER_UAV) ? material(kPassCount) : -1;
@@ -609,9 +933,11 @@ static void renderPassChecks(video::E_DRIVER_TYPE type, bool multithreaded)
 		passDepth(test, mat);
 		passLayered(test, mat);
 		passNoTarget(test, mat);
+		passViews(test, mat);
 	};
 	all();
 	passRefusals(test, mat);
+	viewRefusals(test);
 	if (video::IVideoDriver* ctx = d->createDeferredContext())
 	{
 		test.On = ctx;

@@ -3372,10 +3372,10 @@ namespace irr
 					problem = "a target without a texture of this driver";
 					break;
 				}
-				const STargetShape shape = getTargetShape(target.Texture);
+				const STextureShape shape = getTextureShape(target.Texture);
 				const u32 all = target.Texture->getTextureType() == ETT_3D ?
 					core::max_(shape.Slices >> core::min_(target.MipLevel, 31u), 1u) : shape.Slices;
-				if (!shape.MipLevels || target.Texture->isDeptStencil() != depth)
+				if (!shape.IsTarget || target.Texture->isDeptStencil() != depth)
 				{
 					problem = depth ? "DepthStencil has no depth format" : "a color target is not a render target texture";
 					break;
@@ -3390,7 +3390,7 @@ namespace irr
 				for (u32 j = 0; j < i && !depth; ++j)
 				{
 					const SRenderPassTarget& other = desc.Color[j];
-					const STargetShape otherShape = getTargetShape(other.Texture);
+					const STextureShape otherShape = getTextureShape(other.Texture);
 					const u32 first = shape.FirstSlice + target.FirstSlice, otherFirst = otherShape.FirstSlice + other.FirstSlice;
 					if (shape.Owner == otherShape.Owner && shape.FirstMip + target.MipLevel == otherShape.FirstMip + other.MipLevel &&
 						first < otherFirst + other.SliceCount && otherFirst < first + target.SliceCount)
@@ -3420,6 +3420,45 @@ namespace irr
 
 			if (problem)
 				os::Printer::log("setRenderPass", problem, ELL_ERROR);
+			return !problem;
+		}
+
+		bool CNullDriver::checkTextureView(const ITexture* texture, STextureViewDesc& desc) const
+		{
+			const c8* problem = 0;
+			if (!texture || texture->getDriverType() != getDriverType())
+				problem = "no texture of this driver";
+			else
+			{
+				const E_TEXTURE_TYPE type = texture->getTextureType();
+				const STextureShape shape = getTextureShape(texture);
+				const bool volume = type == ETT_3D || type == ETT_3D_ARRAY;
+				const bool cube = desc.Type == ETT_CUBE || desc.Type == ETT_CUBE_ARRAY;
+
+				if (!desc.MipCount && desc.FirstMip < shape.MipLevels)
+					desc.MipCount = shape.MipLevels - desc.FirstMip;
+				if (!desc.SliceCount && desc.FirstSlice < shape.Slices)
+					desc.SliceCount = desc.Type == ETT_2D ? 1 : desc.Type == ETT_CUBE ? 6 : shape.Slices - desc.FirstSlice;
+				if (desc.Format == ECF_UNKNOWN)
+					desc.Format = texture->getColorFormat();
+
+				if (shape.Samples > 1)
+					problem = "not of a multisampled texture";
+				else if (!desc.MipCount || desc.FirstMip >= shape.MipLevels || desc.MipCount > shape.MipLevels - desc.FirstMip ||
+					!desc.SliceCount || desc.FirstSlice >= shape.Slices || desc.SliceCount > shape.Slices - desc.FirstSlice)
+					problem = "a mip or slice the texture does not have";
+				else if (volume != (desc.Type == ETT_3D) || (volume && desc.SliceCount != shape.Slices))
+					problem = "a volume has views of the type ETT_3D only, of all its slices";
+				else if (cube && type != ETT_CUBE && type != ETT_CUBE_ARRAY)
+					problem = "only a cube texture has cube views";
+				else if (desc.Type == ETT_2D ? desc.SliceCount != 1 : desc.Type == ETT_CUBE ? desc.SliceCount != 6 :
+					desc.Type == ETT_CUBE_ARRAY ? desc.SliceCount % 6 != 0 : desc.Type != ETT_2D_ARRAY && !volume)
+					problem = "the slice count does not go with the type";
+				else if (desc.Format != texture->getColorFormat() && desc.Format != IImage::getOtherEncoding(texture->getColorFormat()))
+					problem = "the format is neither that of the texture nor the same with or without sRGB";
+			}
+			if (problem)
+				os::Printer::log("createTextureView", problem, ELL_ERROR);
 			return !problem;
 		}
 

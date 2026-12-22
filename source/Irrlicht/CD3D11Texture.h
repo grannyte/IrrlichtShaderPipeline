@@ -21,6 +21,7 @@ namespace irr
 	namespace video
 	{
 		class CD3D11Driver;
+		struct STextureViewDesc;
 		// forward declaration for RTT depth buffer handling
 
 		class CD3D11Texture : public ITexture
@@ -48,8 +49,13 @@ namespace irr
 			//! CD3D11Driver::updateTileMappings(). mipLevels 0 = the full chain.
 			CD3D11Texture(CD3D11Driver* driver, const core::dimension2d<u32>& size, const io::path& name,
 				ECOLOR_FORMAT format, u32 mipLevels, u32 arraySlices, bool renderTarget, STiledTextureTag);
+			//! A view, see IVideoDriver::createTextureView(). `desc` went through checkTextureView().
+			CD3D11Texture(CD3D11Texture* texture, const STextureViewDesc& desc);
 			//! destructor
 			virtual ~CD3D11Texture();
+
+			//! The texture a view is of, otherwise this.
+			const CD3D11Texture* getOwner() const { return Owner ? Owner : this; }
 
 			//! lock function
 			virtual void* lock(E_TEXTURE_LOCK_MODE mode = ETLM_READ_WRITE, u32 mipmapLevel = 0);
@@ -95,6 +101,9 @@ namespace irr
 			STiledTextureRecord* getTiledRecord() const { return Tiled.get(); }
 
 		private:
+			CD3D11Texture* Owner = 0;	//!< Of a view, grabbed; never a view itself.
+			u32 FirstMip = 0;	//!< What a view starts with there.
+			u32 FirstSlice = 0;
 			std::unique_ptr<STiledTextureRecord> Tiled;
 			core::array<ID3D11UnorderedAccessView*> MipUAViews;
 			friend class CD3D11Driver;

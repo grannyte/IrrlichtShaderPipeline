@@ -6,6 +6,7 @@
 #ifdef _IRR_COMPILE_WITH_VULKAN_
 #include "CImage.h" // CompressedSize, the raw .dds byte count the DDS loader leaves on the image
 #include "CVulkanSamplerCache.h" // getVulkanAddressMode
+#include "IVideoDriver.h" // STextureViewDesc
 #include "os.h"
 #include <string.h>
 
@@ -95,6 +96,20 @@ namespace irr
 				os::Printer::log("CVulkanTexture: unsupported ECOLOR_FORMAT", ELL_ERROR);
 				return VK_FORMAT_UNDEFINED;
 			}
+		}
+
+		//! The same format with sRGB when it is without, and the reverse; VK_FORMAT_UNDEFINED when there is
+		//! none. For the pairs of IImage::getOtherEncoding().
+		static VkFormat getOtherEncoding(VkFormat format)
+		{
+			static const VkFormat pairs[][2] = {
+				{ VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_FORMAT_BC1_RGBA_SRGB_BLOCK }, { VK_FORMAT_BC2_UNORM_BLOCK, VK_FORMAT_BC2_SRGB_BLOCK },
+				{ VK_FORMAT_BC3_UNORM_BLOCK, VK_FORMAT_BC3_SRGB_BLOCK }, { VK_FORMAT_BC7_UNORM_BLOCK, VK_FORMAT_BC7_SRGB_BLOCK } };
+			for (u32 i = 0; i < sizeof(pairs) / sizeof(pairs[0]); ++i)
+				for (u32 j = 0; j < 2; ++j)
+					if (pairs[i][j] == format)
+						return pairs[i][1 - j];
+			return VK_FORMAT_UNDEFINED;
 		}
 
 		bool CVulkanTexture::isDepthFormat(VkFormat format)
@@ -300,6 +315,38 @@ namespace irr
 
 			clearNewImage();
 			createSampler(true, MipLevelCount > 1, 0, ETC_CLAMP_TO_EDGE);
+		}
+
+		CVulkanTexture::CVulkanTexture(CVulkanTexture* texture, const STextureViewDesc& desc)
+			: ITexture(texture->getName().getPath()), Context(texture->Context), Upload(texture->Upload),
+			Owner(const_cast<CVulkanTexture*>(texture->getOwner()))
+		{
+			Owner->grab();
+			const bool volume = desc.Type == ETT_3D;
+			Part = SSubresourceRange(desc.FirstMip, desc.MipCount, volume ? 0 : desc.FirstSlice, volume ? 1 : desc.SliceCount);
+			Part = texture->getOwnerRange(Part);
+
+			DriverType = EDT_VULKAN;
+			TextureType = desc.Type;
+			Source = ETS_UNKNOWN;
+			OriginalSize = Size = core::dimension2d<u32>(core::max_(texture->Size.Width >> desc.FirstMip, 1u),
+				core::max_(texture->Size.Height >> desc.FirstMip, 1u));
+			Depth = core::max_(texture->Depth >> desc.FirstMip, 1u);
+			LayerCount = Part.SliceCount;
+			MipLevelCount = desc.MipCount;
+			MipMaps = MipLevelCount > 1;
+			ColorFormat = desc.Format;
+			Format = texture->Format;
+			if (ColorFormat != texture->ColorFormat)
+				Format = getOtherEncoding(Format);
+			Aspect = texture->Aspect;
+			HasAlpha = texture->HasAlpha;
+			IsRenderTarget = texture->IsRenderTarget;
+			IsDepthStencil = texture->IsDepthStencil;
+			Pitch = texture->Pitch >> desc.FirstMip;
+			Image = Owner->Image;
+			if (createImageView())
+				createSampler(true, MipLevelCount > 1, 0, ETC_CLAMP_TO_EDGE);
 		}
 
 		CVulkanTexture::CVulkanTexture(const SVulkanContext& context, IVulkanUploadContext& upload,
@@ -607,6 +654,8 @@ namespace irr
 			// Not above: this may delete a pool, which the driver could still be about to empty.
 			if (Tiled)
 				Tiled->release();
+			if (Owner)
+				Owner->drop();
 		}
 
 		void CVulkanTexture::releaseDeviceObjects()
@@ -653,7 +702,7 @@ namespace irr
 			SVulkanRetired self;
 			self.View = View;
 			self.Sampler = Sampler;
-			self.Image = Image;
+			self.Image = Owner ? VK_NULL_HANDLE : Image;
 			self.Memory = Memory;
 			Upload.retire(self);
 
@@ -733,6 +782,18 @@ namespace irr
 			// A cube view can only be created over an image that was declared cube compatible.
 			if (cube)
 				imageInfo.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+			// For a view with or without sRGB. The list says that no other format will come.
+			const VkFormat formats[] = { Format, getOtherEncoding(Format) };
+			VkImageFormatListCreateInfo formatList = {};
+			formatList.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
+			formatList.viewFormatCount = 2;
+			formatList.pViewFormats = formats;
+			if (formats[1] != VK_FORMAT_UNDEFINED)
+			{
+				imageInfo.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+				if (Context.DeviceProperties.apiVersion >= VK_API_VERSION_1_2)
+					imageInfo.pNext = &formatList;
+			}
 
 			if (Tiled)
 			{
@@ -798,6 +859,12 @@ namespace irr
 			viewInfo.subresourceRange.levelCount = mipCount;
 			viewInfo.subresourceRange.baseArrayLayer = firstLayer;
 			viewInfo.subresourceRange.layerCount = layerCount;
+			// Not every usage of the image goes with sRGB.
+			VkImageViewUsageCreateInfo usage = {};
+			usage.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
+			usage.usage = VK_IMAGE_USAGE_SAMPLED_BIT | (IsRenderTarget ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0);
+			if (Owner && Format != Owner->Format)
+				viewInfo.pNext = &usage;
 			if (vulkanFailed("vkCreateImageView", vk::CreateImageView(Context.Device, &viewInfo, nullptr, &view)))
 			{
 				view = VK_NULL_HANDLE;
@@ -822,7 +889,7 @@ namespace irr
 			const VkImageAspectFlags aspect = (Aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ?
 				VK_IMAGE_ASPECT_DEPTH_BIT : Aspect;
 			ViewType = type;
-			return createView(Image, type, aspect, 0, MipLevelCount, 0, LayerCount, View);
+			return createView(Image, type, aspect, Part.FirstMip, MipLevelCount, Part.FirstSlice, LayerCount, View);
 		}
 
 		VkImageView CVulkanTexture::getTargetView(u32 mip, u32 firstLayer, u32 layerCount)
@@ -840,7 +907,7 @@ namespace irr
 			// view over a combined format names both aspects.
 			STargetView view = { mip, firstLayer, layerCount, VK_NULL_HANDLE };
 			if (createView(Image, (layerCount > 1) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D,
-				Aspect, mip, 1, firstLayer, layerCount, view.View))
+				Aspect, Part.FirstMip + mip, 1, Part.FirstSlice + firstLayer, layerCount, view.View))
 				TargetViews.push_back(view);
 			return view.View;
 		}
@@ -1225,7 +1292,7 @@ namespace irr
 		{
 			if (Image == VK_NULL_HANDLE)
 				return;
-			Layouts.set(range, newLayout, [&](VkImageLayout before, const SSubresourceRange& part)
+			changeLayout(newLayout, range, [&](VkImageLayout before, const SSubresourceRange& part)
 			{
 				transitionImageLayout(commandBuffer, Image, before, newLayout, Aspect, part.MipCount, part.SliceCount,
 					part.FirstMip, part.FirstSlice);
@@ -1324,6 +1391,13 @@ namespace irr
 				return nullptr;
 			}
 
+			if (Owner)
+			{
+				void* const data = Owner->lock(mode, Part.FirstMip + mipmapLevel + (Part.FirstSlice + layer) * Owner->MipLevelCount);
+				Pitch = Owner->Pitch;
+				return data;
+			}
+
 			// Block-compressed levels hand out raw 4x4 blocks, one pitch per block row, as CD3D11Texture does.
 			const bool compressed = IImage::isCompressedFormat(ColorFormat);
 			const u32 bytesPerPixel = getBytesPerPixel();
@@ -1419,6 +1493,8 @@ namespace irr
 
 		void CVulkanTexture::unlock()
 		{
+			if (Owner)
+				Owner->unlock();
 			if (!MappedData)
 				return;
 			MappedData = nullptr;
@@ -1476,6 +1552,11 @@ namespace irr
 
 		void CVulkanTexture::regenerateMipMapLevels(void* mipmapData)
 		{
+			if (Owner)
+			{
+				os::Printer::log("CVulkanTexture::regenerateMipMapLevels: not for a view, only for the texture it shows", ELL_ERROR);
+				return;
+			}
 			// mipmapData is ignored: the chain is always rebuilt from the image's own
 			// level 0, never from CPU data.
 			if (Tiled)
@@ -1491,7 +1572,9 @@ namespace irr
 
 		void CVulkanTexture::regenerateMipMapLevels(u32 firstSlice, u32 sliceCount)
 		{
-			if (MipLevelCount <= 1 || Tiled)
+			if (Owner)
+				regenerateMipMapLevels(); // refuses
+			if (Owner || MipLevelCount <= 1 || Tiled)
 				return;
 			if (sliceCount == 0 || firstSlice >= LayerCount || sliceCount > LayerCount - firstSlice)
 			{

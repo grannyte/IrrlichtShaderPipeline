@@ -23,6 +23,8 @@ namespace irr
 {
 	namespace video
 	{
+		struct STextureViewDesc;
+
 		class CVulkanTexture : public ITexture, private IDeviceObject
 		{
 		public:
@@ -72,7 +74,23 @@ namespace irr
 				const core::dimension2d<u32>& size, ECOLOR_FORMAT format, u32 mipLevels, u32 arrayLayers,
 				bool renderTarget, VkImageCreateFlags tiledFlags, const io::path& name, STiledTextureTag);
 
+			//! A view, see IVideoDriver::createTextureView(). `desc` went through checkTextureView().
+			CVulkanTexture(CVulkanTexture* texture, const STextureViewDesc& desc);
+
 			virtual ~CVulkanTexture();
+
+			//! The texture a view is of, which has the image and the layouts. Otherwise this.
+			const CVulkanTexture* getOwner() const { return Owner ? Owner : this; }
+			//! A range of this in terms of getOwner().
+			SSubresourceRange getOwnerRange(const SSubresourceRange& range = SSubresourceRange()) const
+			{
+				return Owner ? range.within(Part) : range;
+			}
+			//! Whether this shows something of a range of `other`.
+			bool overlaps(const CVulkanTexture* other, const SSubresourceRange& range = SSubresourceRange()) const
+			{
+				return getOwner() == other->getOwner() && getOwnerRange().overlaps(other->getOwnerRange(range));
+			}
 
 			//! Shape and tile mappings of a tiled texture; null for every other one.
 			STiledTextureRecord* getTiledRecord() const { return Tiled.get(); }
@@ -115,9 +133,9 @@ namespace irr
 			VkImageView getStorageView(u32 mip) const;
 			VkSampler getSampler() const { return Sampler; }
 			VkFormat getVkFormat() const { return Format; }
-			//! The layout of every mip and layer. In the order of recording: a deferred context finds and
-			//! leaves textures in the sampled layout.
-			const CSubresourceStates<VkImageLayout>& getLayouts() const { return Layouts; }
+			//! Whether every mip and layer is in one layout. In the order of recording: a deferred context finds
+			//! and leaves textures in the sampled layout.
+			bool isInLayout(VkImageLayout layout) const { return getOwner()->Layouts.is(layout, getOwnerRange()); }
 			VkImageAspectFlags getAspectMask() const { return Aspect; }
 			u32 getMipLevelCount() const { return MipLevelCount; }
 			u32 getLayerCount() const { return LayerCount; }
@@ -132,9 +150,15 @@ namespace irr
 			void transitionTo(VkCommandBuffer commandBuffer, VkImageLayout newLayout,
 				const SSubresourceRange& range = SSubresourceRange());
 
-			//! For a layout change recorded elsewhere: calls barrier(old layout, part) for the parts that need one.
+			//! For a layout change recorded elsewhere: calls barrier(old layout, part) for the parts that need one,
+			//! counted in the image.
 			template <class F>
-			void changeLayout(VkImageLayout layout, F barrier) { Layouts.set(SSubresourceRange(), layout, barrier); }
+			void changeLayout(VkImageLayout layout, const SSubresourceRange& range, F barrier)
+			{
+				(Owner ? Owner : this)->Layouts.set(getOwnerRange(range), layout, barrier);
+			}
+			//! What getStorageView() of that mip writes to.
+			SSubresourceRange getStorageRange(u32 mip) const { return SSubresourceRange(mip, 1, 0, SSubresourceRange::Rest); }
 
 			//! Rebuilds the sampler from SMaterialLayer settings, no-op if unchanged.
 			bool createSampler(bool bilinear, bool trilinear, u8 anisotropic, E_TEXTURE_CLAMP wrap);
@@ -186,6 +210,8 @@ namespace irr
 
 			const SVulkanContext& Context;
 			IVulkanUploadContext& Upload;
+			CVulkanTexture* Owner = nullptr;	//!< Of a view, grabbed; never a view itself.
+			SSubresourceRange Part;	//!< What a view shows of it.
 			CLiveDeviceObjects::CLink Link{ Upload.getLiveObjects(), *this };
 
 			std::unique_ptr<STiledTextureRecord> Tiled;

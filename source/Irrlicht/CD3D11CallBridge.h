@@ -232,7 +232,11 @@ namespace irr
 
 			void setShaderResources(SD3D11_SAMPLER_DESC SamplerDesc[MATERIAL_MAX_TEXTURES], ITexture* shaderViews[MATERIAL_MAX_TEXTURES]);
 			//! Forget a cached texture binding, so the next material set rebinds it.
+			//! Of the texture and all its views: the context no longer has what the cache says.
 			void invalidateTextureBinding(ITexture* texture);
+
+			//! Takes the texture and all its views out of every shader slot, before it becomes an output.
+			void unbindTexture(ITexture* texture);
 			//! Same, on every live bridge (immediate and deferred). Call before destroying a texture:
 			//! the cache holds raw pointers, so a freed one is dereferenced on the next draw.
 			static void invalidateTextureBindingEverywhere(ITexture* texture);

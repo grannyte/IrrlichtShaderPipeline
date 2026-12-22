@@ -185,14 +185,17 @@ namespace irr
 			if (Device)
 				Device->Release();
 		}
+
+		//! By E_SHADER_TYPE.
+		typedef void (STDMETHODCALLTYPE ID3D11DeviceContext::*SetTextures)(UINT, UINT, ID3D11ShaderResourceView* const*);
+		static const SetTextures setTextures[] = { &ID3D11DeviceContext::VSSetShaderResources,
+			&ID3D11DeviceContext::GSSetShaderResources, &ID3D11DeviceContext::PSSetShaderResources,
+			&ID3D11DeviceContext::HSSetShaderResources, &ID3D11DeviceContext::DSSetShaderResources,
+			&ID3D11DeviceContext::CSSetShaderResources };
+
 		void CD3D11CallBridge::bindResources(E_SHADER_TYPE stage, u32 textures, u32 samplers)
 		{
-			typedef void (STDMETHODCALLTYPE ID3D11DeviceContext::*SetTextures)(UINT, UINT, ID3D11ShaderResourceView* const*);
 			typedef void (STDMETHODCALLTYPE ID3D11DeviceContext::*SetSamplers)(UINT, UINT, ID3D11SamplerState* const*);
-			static const SetTextures setTextures[] = { &ID3D11DeviceContext::VSSetShaderResources,
-				&ID3D11DeviceContext::GSSetShaderResources, &ID3D11DeviceContext::PSSetShaderResources,
-				&ID3D11DeviceContext::HSSetShaderResources, &ID3D11DeviceContext::DSSetShaderResources,
-				&ID3D11DeviceContext::CSSetShaderResources };
 			static const SetSamplers setSamplers[] = { &ID3D11DeviceContext::VSSetSamplers,
 				&ID3D11DeviceContext::GSSetSamplers, &ID3D11DeviceContext::PSSetSamplers,
 				&ID3D11DeviceContext::HSSetSamplers, &ID3D11DeviceContext::DSSetSamplers,
@@ -580,6 +583,30 @@ namespace irr
 			}
 		}
 
+		//! Whether what a slot has is `texture`, or both are views of one texture.
+		static bool sharesMemory(ITexture* bound, ITexture* texture)
+		{
+			return bound && bound != UnknownTexture &&
+				static_cast<CD3D11Texture*>(bound)->getOwner() == static_cast<CD3D11Texture*>(texture)->getOwner();
+		}
+
+		void CD3D11CallBridge::unbindTexture(ITexture* texture)
+		{
+			ID3D11ShaderResourceView* const none = NULL;
+			for (u32 i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
+			{
+				if (sharesMemory(CurrentTextures[i], texture))
+					CurrentTextures[i] = NULL;
+				for (u32 stage = 0; stage < EST_COUNT; ++stage)
+				{
+					if (!sharesMemory(StageTextures[stage][i], texture))
+						continue;
+					(Context->*setTextures[stage])(i, 1, &none);
+					StageTextures[stage][i] = NULL;
+				}
+			}
+		}
+
 		void CD3D11CallBridge::invalidateTextureBinding(ITexture* texture)
 		{
 			if (!texture)
@@ -589,11 +616,11 @@ namespace irr
 			// binding here no longer matches the context and would suppress the next rebind.
 			for (u32 i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
 			{
-				if (CurrentTextures[i] == texture)
+				if (sharesMemory(CurrentTextures[i], texture))
 					CurrentTextures[i] = NULL;
 				for (u32 stage = 0; stage < EST_COUNT; ++stage)
 				{
-					if (StageTextures[stage][i] == texture)
+					if (sharesMemory(StageTextures[stage][i], texture))
 						StageTextures[stage][i] = UnknownTexture;
 				}
 			}

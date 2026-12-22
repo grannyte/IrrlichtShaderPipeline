@@ -275,6 +275,7 @@ namespace irr
 
 			//! Binds one slice of a render-target array as the current colour target.
 			virtual bool setRenderPass(const SRenderPassDesc& desc) _IRR_OVERRIDE_;
+			virtual ITexture* createTextureView(ITexture* texture, const STextureViewDesc& desc) _IRR_OVERRIDE_;
 
 			virtual bool setRenderTargetSlice(video::ITexture* texture, u32 arraySlice,
 				bool clearTarget = true, SColor color = video::SColor(0, 0, 0, 0)) _IRR_OVERRIDE_;
@@ -929,6 +930,7 @@ namespace irr
 			there unless it is a missing 2D one. MAX_ENUM takes any. */
 			CVulkanTexture* getSampledTexture(ITexture* texture, VkImageViewType declared);
 			//! Whether `texture` is an attachment of the current pass or a pixel-stage UAV.
+			//! Whether some of what `texture` shows is an attachment, or a pixel-stage UAV.
 			bool isBoundForOutput(const CVulkanTexture* texture) const;
 
 			//! Uploads `vertices` to the frame's immediate ring and draws them non-indexed.
@@ -961,7 +963,7 @@ namespace irr
 			//! The swapchain image and its depth buffer.
 			bool bindBackBuffer(bool clearColor, bool clearDepth, SColor color);
 
-			virtual STargetShape getTargetShape(const ITexture* texture) const _IRR_OVERRIDE_;
+			virtual STextureShape getTextureShape(const ITexture* texture) const _IRR_OVERRIDE_;
 
 			core::stringw Name;
 			//! getVendorInfo(); filled from VkPhysicalDeviceProperties once the device is up.

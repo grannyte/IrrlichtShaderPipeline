@@ -423,6 +423,25 @@ namespace irr
 			u32 SampleCount = 1;
 		};
 
+		//! The part of a texture that a view shows, see IVideoDriver::createTextureView()
+		struct STextureViewDesc
+		{
+			//! What a shader declares for it.
+			/** ETT_2D (one slice), ETT_2D_ARRAY, ETT_CUBE (6 slices) and ETT_CUBE_ARRAY (a multiple of 6), these two of a
+			cube texture only. ETT_3D for a volume, which has no other views. */
+			E_TEXTURE_TYPE Type = ETT_2D;
+
+			//! ECF_UNKNOWN: that of the texture. Otherwise the same format with or without sRGB, as ECF_DXT1 and ECF_DXT1_SRGB.
+			ECOLOR_FORMAT Format = ECF_UNKNOWN;
+
+			u32 FirstMip = 0;
+			u32 MipCount = 0;	//!< 0: all the rest
+
+			//! Slices of an array, faces of a cube. All depth slices for a volume.
+			u32 FirstSlice = 0;
+			u32 SliceCount = 0;	//!< 0: one for ETT_2D, 6 for ETT_CUBE, otherwise all the rest
+		};
+
 		//! Forward declaration of the deferred context interface
 		class IDeferredContext;
 
@@ -1979,13 +1998,23 @@ namespace irr
 			frame buffer. It starts with a viewport that covers the targets, without a scissor. Blending follows the
 			material for every target. Inside a scene.
 
-			A material that samples one of the textures drawn to reads zero.
+			A material may sample any mip and slice that is not drawn to. A texture that has some of those reads zero, all
+			of it: to draw to one mip and read another, sample a view of the latter, see createTextureView().
 
 			The textures come from addRenderTargetTexture(). A target whose samples are averaged (sampleCount above
 			1) has one mip and one slice.
 			\return false when the pass can not be bound, the reason is in the log. The targets are then the ones
 			from before. */
 			virtual bool setRenderPass(const SRenderPassDesc& desc) { return false; }
+
+			//! Another ITexture on the memory of a texture, that shows some of its mips and slices or reads it as sRGB.
+			/** For materials, bindComputeTexture() as input, setRenderPass() and lock(), where mips and slices count from
+			those of the view. Its size is that of its first mip. EVDF_TEXTURE_VIEWS: D3D11, D3D12, Vulkan.
+
+			The other calls want the texture itself: regenerateMipMapLevels(), copyTexture(), writing from a compute shader.
+			\return The view, which keeps the texture alive. The caller drops it, it is in no list of the driver. 0 when
+			it can not be made, the reason is in the log. */
+			virtual ITexture* createTextureView(ITexture* texture, const STextureViewDesc& desc) { return 0; }
 		};
 
 	} // end namespace video
