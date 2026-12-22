@@ -39,7 +39,7 @@ marked "probed", fails when the answer differs from what the driver does.
 | `ALPHA_TO_COVERAGE` | yes | yes | yes |  |
 | `COLOR_MASK` | yes | yes | yes |  |
 | `MULTIPLE_RENDER_TARGETS` | hardware device only | yes | yes |  |
-| `MRT_BLEND` | yes | yes | device |  |
+| `MRT_BLEND` | yes | yes | device | by the `state` run |
 | `MRT_COLOR_MASK` | yes | yes | device |  |
 | `MRT_BLEND_FUNC` | yes | yes | device |  |
 | `GEOMETRY_SHADER` | level 10.0 | yes | device | yes |
@@ -78,7 +78,6 @@ marked "probed", fails when the answer differs from what the driver does.
 | `NATIVE_DEFERRED_CONTEXT` | if `DriverMultithreaded` was asked for | yes | yes |  |
 | `GPU_TIMER` | yes | device | device |  |
 | `STENCIL_STATE` | yes | yes | yes | by the `state` run |
-| `BLEND_STATE` | yes | yes | yes | by the `state` run |
 | `DEPTH_CLAMP` | level 10.0 | yes | device | by the `state` run |
 | `SCISSOR` | yes | yes | yes | by the `state` run |
 | `SHADER_16BIT_TYPES` | no | with `SHADER_MODEL_6`, device | with `SHADER_MODEL_6`, device | by the `devices` run |
@@ -104,11 +103,13 @@ marked "probed", fails when the answer differs from what the driver does.
   one of them is set: positive is away from the viewer in both cases. `PolygonOffsetClamp` needs a device
   feature on Vulkan and is ignored without it.
 - `BLEND_OPERATIONS`, `BLEND_SEPARATE`: `SMaterial::BlendOperation` together with `BlendFactor`. With a
-  `BlendFactor` of 0 the material type keeps its own blending.
+  `BlendFactor` of 0 the material type keeps its own blending. The packed factors include the constant ones
+  (`EBF_CONSTANT`, the color is `SMaterial::BlendConstant`) and may name another operation for the alpha channel.
 - `STENCIL_STATE`: `SMaterial::Stencil`, on a target whose depth buffer has a stencil plane. The scene manager's
   stencil shadows use the same plane.
-- `BLEND_STATE`: `SMaterial::Blend` and `BlendConstant`. It wins over the material type, `BlendOperation` and
-  `BlendFactor`; `LogicOp` wins over it.
+- `MRT_BLEND`, `MRT_BLEND_FUNC`: `SMaterial::setTargetBlend()`, so that materials drawn into the same targets
+  can each blend differently. A target the material doesn't set follows target 0, or its `IRenderTarget` entry
+  after `setPerTargetBlend(true)`. `LogicOp` replaces all blending.
 - `DEPTH_CLAMP`: `SMaterial::DepthClamp`.
 - `SCISSOR`: `setScissorRects()` and `setViewPortRanges()`. Both last until the next viewport or render target.
 - `SHADER_MODEL_6`: wave intrinsics in compute and pixel shaders. Without `PreferShaderModel6` HLSL compiles as before:

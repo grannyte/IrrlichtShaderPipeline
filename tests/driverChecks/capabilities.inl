@@ -69,7 +69,6 @@ static const char* const kFeatureNames[] =
 	"NATIVE_DEFERRED_CONTEXT",
 	"GPU_TIMER",
 	"STENCIL_STATE",
-	"BLEND_STATE",
 	"DEPTH_CLAMP",
 	"SCISSOR",
 	"SHADER_16BIT_TYPES",

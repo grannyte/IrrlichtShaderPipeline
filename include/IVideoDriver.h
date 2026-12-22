@@ -302,8 +302,14 @@ namespace irr
 							case EMF_COLOR_MASK: material.ColorMask = Material.ColorMask; break;
 							case EMF_COLOR_MATERIAL: material.ColorMaterial = Material.ColorMaterial; break;
 							case EMF_USE_MIP_MAPS: material.UseMipMaps = Material.UseMipMaps; break;
-							case EMF_BLEND_OPERATION: material.BlendOperation = Material.BlendOperation; break;
-							case EMF_BLEND_FACTOR: material.BlendFactor = Material.BlendFactor; break;
+							case EMF_BLEND_OPERATION:
+								material.BlendOperation = Material.BlendOperation;
+								material.TargetBlendOperation = Material.TargetBlendOperation; break;
+							case EMF_BLEND_FACTOR:
+								material.BlendFactor = Material.BlendFactor;
+								for (u32 t = 0; t < MATERIAL_MAX_BLEND_TARGETS - 1; ++t)
+									material.TargetBlendFactor[t] = Material.TargetBlendFactor[t];
+								material.BlendConstant = Material.BlendConstant; break;
 							case EMF_POLYGON_OFFSET:
 								material.PolygonOffsetDirection = Material.PolygonOffsetDirection;
 								material.PolygonOffsetFactor = Material.PolygonOffsetFactor;
@@ -312,9 +318,6 @@ namespace irr
 								material.PolygonOffsetClamp = Material.PolygonOffsetClamp; break;
 							case EMF_CONSERVATIVE_RASTER: material.ConservativeRaster = Material.ConservativeRaster; break;
 							case EMF_STENCIL: material.Stencil = Material.Stencil; break;
-							case EMF_BLEND_STATE:
-								material.Blend = Material.Blend;
-								material.BlendConstant = Material.BlendConstant; break;
 							case EMF_DEPTH_CLAMP: material.DepthClamp = Material.DepthClamp; break;
 							}
 						}
@@ -324,6 +327,9 @@ namespace irr
 
 		};
 
+		//! An entry of IVideoDriver::setRenderTarget(array)
+		/** Its blending is the same for everything drawn into the targets, and is only used after
+		IVideoDriver::setPerTargetBlend(). SMaterial::setTargetBlend() does it per material and wins over it. */
 		struct IRenderTarget
 		{
 			IRenderTarget(ITexture* texture,
@@ -356,9 +362,10 @@ namespace irr
 			ITexture* RenderTexture;
 			E_RENDER_TARGET TargetType : 8;
 			E_COLOR_PLANE ColorMask : 8;
-			E_BLEND_FACTOR BlendFuncSrc : 4;
-			E_BLEND_FACTOR BlendFuncDst : 4;
-			E_BLEND_OPERATION BlendOp : 4;
+			// A bit more than the values need: these fields are signed with some compilers.
+			E_BLEND_FACTOR BlendFuncSrc : 8;
+			E_BLEND_FACTOR BlendFuncDst : 8;
+			E_BLEND_OPERATION BlendOp : 8;
 		};
 
 		//! Forward declaration of the deferred context interface
@@ -1758,7 +1765,8 @@ namespace irr
 			mask, which is what the D3D11 driver has always done in practice (the per-target values
 			were lost at the next material change). When on, slot 0 still follows the material and
 			slots 1..7 use their IRenderTarget entry, on every driver that reports EVDF_MRT_BLEND /
-			EVDF_MRT_COLOR_MASK. Takes effect at the next setRenderTarget(array). */
+			EVDF_MRT_COLOR_MASK. Takes effect at the next setRenderTarget(array).
+			SMaterial::setTargetBlend() needs no call to this and wins over the blend of the entry. */
 			virtual void setPerTargetBlend(bool enable) {}
 			virtual bool getPerTargetBlend() const { return false; }
 

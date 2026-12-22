@@ -1634,6 +1634,25 @@ namespace irr
 			}
 		}
 
+		void CD3D12Driver::warnSecondSource() const
+		{
+			if (!WarnedSrc1OnMrtSlot)
+				os::Printer::log("CD3D12Driver: EBF_SRC1_* is only valid on render target 0, using EBF_ONE on the "
+					"other targets", ELL_WARNING);
+			WarnedSrc1OnMrtSlot = true;
+		}
+
+		bool CD3D12Driver::usesBlendConstant(const SMaterial& material, const CD3D12MaterialRenderer* renderer) const
+		{
+			SMaterialBlend blend;
+			for (u32 i = 0; i < (material.TargetBlendOperation ? MATERIAL_MAX_BLEND_TARGETS : 1); ++i)
+				if (blend.read(material, i) && blend.usesConstant())
+					return true;
+			// These read their factors from MaterialTypeParam.
+			return MrtBlend.Constant || material.MaterialType == EMT_ONETEXTURE_BLEND ||
+				(renderer && renderer->BaseMaterialType == EMT_ONETEXTURE_BLEND);
+		}
+
 		D3D12_DEPTH_STENCILOP_DESC CD3D12Driver::getD3D12StencilFace(const SStencilFace& face)
 		{
 			// D3D12_STENCIL_OP lists the E_STENCIL_OP values in the same order, from 1.
@@ -1792,33 +1811,16 @@ namespace irr
 			// registerUserShaderMaterial(), which already includes the lens flares' additive blend).
 			//
 			// Without real factors, nothing is touched and the base blend above is kept.
-			if (material.BlendOperation != EBO_NONE && material.BlendFactor != 0.0f)
+			SMaterialBlend blend;
+			if (blend.read(material, 0))
 			{
-				E_BLEND_FACTOR srcRGBFact, dstRGBFact, srcAlphaFact, dstAlphaFact;
-				E_MODULATE_FUNC modulate;
-				u32 alphaSource;
-				unpack_textureBlendFuncSeparate(srcRGBFact, dstRGBFact, srcAlphaFact, dstAlphaFact,
-					modulate, alphaSource, material.BlendFactor);
-
-				key.BlendMode = SPSOKey::EBlendMode::Custom;
-				// The field is 4 bits of a signed enum: without the mask the last two operations are negative.
-				key.CustomBlendOp = key.CustomBlendOpAlpha = getD3D12BlendOp(material.BlendOperation & 0xf);
-				key.CustomSrcBlend = getD3D12BlendFactor(srcRGBFact, false);
-				key.CustomDestBlend = getD3D12BlendFactor(dstRGBFact, false);
-				key.CustomSrcBlendAlpha = getD3D12BlendFactor(srcAlphaFact, true);
-				key.CustomDestBlendAlpha = getD3D12BlendFactor(dstAlphaFact, true);
-			}
-
-			if (material.Blend.Enable && queryFeature(EVDF_BLEND_STATE))
-			{
-				const SBlendState& blend = material.Blend;
 				key.BlendMode = SPSOKey::EBlendMode::Custom;
 				key.CustomBlendOp = getD3D12BlendOp(blend.ColorOp);
 				key.CustomBlendOpAlpha = getD3D12BlendOp(blend.AlphaOp);
-				key.CustomSrcBlend = getD3D12BlendFactor((E_BLEND_FACTOR)blend.SrcColor, false);
-				key.CustomDestBlend = getD3D12BlendFactor((E_BLEND_FACTOR)blend.DstColor, false);
-				key.CustomSrcBlendAlpha = getD3D12BlendFactor((E_BLEND_FACTOR)blend.SrcAlpha, true);
-				key.CustomDestBlendAlpha = getD3D12BlendFactor((E_BLEND_FACTOR)blend.DstAlpha, true);
+				key.CustomSrcBlend = getD3D12BlendFactor(blend.SrcColor, false);
+				key.CustomDestBlend = getD3D12BlendFactor(blend.DstColor, false);
+				key.CustomSrcBlendAlpha = getD3D12BlendFactor(blend.SrcAlpha, true);
+				key.CustomDestBlendAlpha = getD3D12BlendFactor(blend.DstAlpha, true);
 			}
 			// Minimum and maximum ignore the factors; the debug layer warns about any other than ONE.
 			if (key.CustomBlendOp >= D3D12_BLEND_OP_MIN)
@@ -2001,7 +2003,35 @@ namespace irr
 					key.TargetBlendEnable[i] = MrtBlend.Enable[i];
 					key.TargetSrcBlend[i] = MrtBlend.Src[i];
 					key.TargetDestBlend[i] = MrtBlend.Dest[i];
+					key.TargetBlendOp[i] = key.TargetBlendOpAlpha[i] = D3D12_BLEND_OP_ADD;
+					key.TargetSrcBlendAlpha[i] = MrtBlend.SrcAlpha[i];
+					key.TargetDestBlendAlpha[i] = MrtBlend.DestAlpha[i];
 					key.TargetWriteMask[i] = MrtBlend.Write[i];
+				}
+			}
+
+			// The targets the material blends into in its own way. The logic operation and a second pixel shader
+			// output don't go with blending per target.
+			if (material.TargetBlendOperation && CurrentRTVCount > 1 && !key.LogicOpEnable &&
+				!(blend.read(material, 0) && blend.usesSecondSource()))
+			{
+				for (UINT i = 1; i < CurrentRTVCount && i < 8; ++i)
+				{
+					if (!blend.read(material, i))
+						continue;
+					if (blend.BadSource)
+						warnSecondSource();
+					if (!(key.TargetOverrideMask & (1u << i)))
+						key.TargetWriteMask[i] = key.RenderTargetWriteMask;
+					key.TargetOverrideMask |= static_cast<UINT8>(1u << i);
+					key.TargetBlendEnable[i] = TRUE;
+					key.TargetBlendOp[i] = getD3D12BlendOp(blend.ColorOp);
+					key.TargetBlendOpAlpha[i] = getD3D12BlendOp(blend.AlphaOp);
+					const bool factors = key.TargetBlendOp[i] < D3D12_BLEND_OP_MIN, factorsAlpha = key.TargetBlendOpAlpha[i] < D3D12_BLEND_OP_MIN;
+					key.TargetSrcBlend[i] = factors ? getD3D12BlendFactor(blend.SrcColor, false) : D3D12_BLEND_ONE;
+					key.TargetDestBlend[i] = factors ? getD3D12BlendFactor(blend.DstColor, false) : D3D12_BLEND_ONE;
+					key.TargetSrcBlendAlpha[i] = factorsAlpha ? getD3D12BlendFactor(blend.SrcAlpha, true) : D3D12_BLEND_ONE;
+					key.TargetDestBlendAlpha[i] = factorsAlpha ? getD3D12BlendFactor(blend.DstAlpha, true) : D3D12_BLEND_ONE;
 				}
 			}
 
@@ -3684,7 +3714,7 @@ namespace irr
 			CommandList->SetPipelineState(pso);
 			if (material.Stencil.Enable)
 				CommandList->OMSetStencilRef(material.Stencil.Ref);
-			if (material.Blend.usesConstant())
+			if (usesBlendConstant(material, activeRenderer))
 			{
 				const FLOAT constant[4] = { material.BlendConstant.r, material.BlendConstant.g,
 					material.BlendConstant.b, material.BlendConstant.a };
@@ -4672,20 +4702,19 @@ namespace irr
 				MrtBlend.Mask |= static_cast<UINT8>(1u << i);
 				MrtBlend.Enable[i] = (target.BlendOp != EBO_NONE) ? TRUE : FALSE;
 				// The dual-source factors exist on slot 0 only.
-				auto slotFactor = [&](E_BLEND_FACTOR factor) -> D3D12_BLEND
+				auto slotFactor = [&](E_BLEND_FACTOR factor) -> E_BLEND_FACTOR
 				{
-					if (factor >= EBF_SRC1_COLOR)
-					{
-						if (!WarnedSrc1OnMrtSlot)
-							os::Printer::log("CD3D12Driver::setRenderTarget: EBF_SRC1_* is only valid on "
-								"render target 0, using EBF_ONE on the other slots", ELL_WARNING);
-						WarnedSrc1OnMrtSlot = true;
-						return D3D12_BLEND_ONE;
-					}
-					return getD3D12BlendFactor(factor, false);
+					MrtBlend.Constant |= SMaterialBlend::isConstant(factor);
+					if (!SMaterialBlend::isSecondSource(factor))
+						return factor;
+					warnSecondSource();
+					return EBF_ONE;
 				};
-				MrtBlend.Src[i] = slotFactor(target.BlendFuncSrc);
-				MrtBlend.Dest[i] = slotFactor(target.BlendFuncDst);
+				const E_BLEND_FACTOR source = slotFactor(target.BlendFuncSrc), destination = slotFactor(target.BlendFuncDst);
+				MrtBlend.Src[i] = getD3D12BlendFactor(source, false);
+				MrtBlend.Dest[i] = getD3D12BlendFactor(destination, false);
+				MrtBlend.SrcAlpha[i] = getD3D12BlendFactor(source, true);
+				MrtBlend.DestAlpha[i] = getD3D12BlendFactor(destination, true);
 				MrtBlend.Write[i] =
 					((target.ColorMask & ECP_RED) ? D3D12_COLOR_WRITE_ENABLE_RED : 0) |
 					((target.ColorMask & ECP_GREEN) ? D3D12_COLOR_WRITE_ENABLE_GREEN : 0) |
@@ -6822,7 +6851,6 @@ namespace irr
 				return true; // generated via a pixel-shader blit, see createMipGenPipeline()
 			case EVDF_POLYGON_OFFSET:
 			case EVDF_STENCIL_STATE:
-			case EVDF_BLEND_STATE:
 			case EVDF_DEPTH_CLAMP:
 			case EVDF_SCISSOR:
 				return true;

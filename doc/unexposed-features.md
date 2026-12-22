@@ -21,9 +21,9 @@ Several capability flags did not match the drivers either. They have been correc
 `tests/driverChecks` compares them with what each driver does. The current values and the reason behind
 every "no" are in `driver-capabilities.md`.
 
-Stencil state, separate blend equations with a constant, free depth bias, depth clamp, scissors, depth ranges, the
-W address mode and the highest mip of a sampler have been added since: `SMaterial::Stencil`, `Blend`,
-`BlendConstant`, `PolygonOffsetDepthBias` and its companions, `DepthClamp`, `SMaterialLayer::TextureWrapW` and
+Stencil state, a constant blend factor, blending per render target, free depth bias, depth clamp, scissors, depth ranges, the
+W address mode and the highest mip of a sampler have been added since: `SMaterial::Stencil`,
+`BlendConstant`, `setTargetBlend()`, `PolygonOffsetDepthBias` and its companions, `DepthClamp`, `SMaterialLayer::TextureWrapW` and
 `MaxLod`, `setScissorRects()` and `setViewPortRanges()`. They are no longer listed below.
 
 Shader model 6 on Vulkan, native 16-bit types and models above 6.6 on D3D12 have been added too, behind
