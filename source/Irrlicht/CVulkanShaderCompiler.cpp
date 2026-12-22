@@ -206,6 +206,16 @@ namespace irr
 				}
 			}
 
+			//! The capabilities come first in a module, one instruction of two words each.
+			bool declaresCapability(const std::vector<u32>& spirv, u32 capability)
+			{
+				const u32 instruction = (2u << 16) | 17;
+				for (size_t i = SpirvHeaderSize / 4; i + 1 < spirv.size() && spirv[i] == instruction; i += 2)
+					if (spirv[i + 1] == capability)
+						return true;
+				return false;
+			}
+
 			//! One DXC run: the SPIR-V words, or the compiler's own diagnostics untouched.
 			bool runDxc(IDxcCompiler3* compiler, const std::string& text, const std::vector<const wchar_t*>& arguments,
 				IDxcIncludeHandler* includeHandler, std::vector<u32>& outSpirv, core::stringc& outError)
@@ -417,6 +427,9 @@ namespace irr
 					arguments.push_back(L"-fvk-use-dx-layout");
 				if (reflectSemantics)
 					arguments.push_back(L"-fspv-reflect");
+				// As on D3D12: it makes `half` 16 bits wide too, so only for a source that names the types.
+				if (target.Native16Bit && (text.find("float16_t") != std::string::npos || text.find("int16_t") != std::string::npos))
+					arguments.push_back(L"-enable-16bit-types");
 
 				// The FXC flags of CD3D11MaterialRenderer::init(); for -Gfa/-Gfp see hintSelections().
 #ifdef _DEBUG
@@ -456,6 +469,11 @@ namespace irr
 				if (utils)
 					utils->Release();
 				compiler->Release();
+				if (compiled && !target.StageIO16 && declaresCapability(outSpirv, 4436)) // StorageInputOutput16
+				{
+					outError = "this device passes no 16 bit values between two stages, use 32 bit ones there";
+					return false;
+				}
 #ifndef _DEBUG
 				if (compiled)
 					hintSelections(outSpirv, preferFlowControl);

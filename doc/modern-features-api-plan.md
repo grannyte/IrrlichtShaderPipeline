@@ -334,8 +334,9 @@ virtual bool bindAccelerationStructure(u32 slot, IAccelerationStructure* scene) 
   space100)`), with the space mapped to its own descriptor set on Vulkan. `ResourceDescriptorHeap` would be
   shorter to write, but it needs shader model 6.6 and, on Vulkan, another descriptor extension. The engine
   provides the declarations as an HLSL include.
-- **Shader models** (done). `getDriverAttributes()` has `"ShaderModel"` (66 = 6.6), next to `EVDF_SHADER_MODEL_6`.
-  `PreferShaderModel6` turns it on, on Vulkan as on D3D12: without it user shaders compile exactly as before.
+- **Shader models** (done). `getDriverAttributes()` has `"ShaderModel"` (66 = 6.6), next to `EVDF_SHADER_MODEL_6`, and
+  `EVDF_SHADER_16BIT_TYPES` tells about native 16-bit types. `PreferShaderModel6` turns all of it on, on Vulkan as on D3D12:
+  without it user shaders compile exactly as before.
 - **Variable rate shading, multiview and depth bounds** need no call of their own: they are fields of the
   material and the render pass. Sample positions get `setSamplePositions(positions, count)`.
 - **Full ray tracing pipelines** wait until inline queries prove insufficient.

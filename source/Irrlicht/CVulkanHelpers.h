@@ -258,6 +258,8 @@ namespace irr
 			u32 Environment = 10;	//!< Vulkan version, 11 = 1.1
 			u32 Model = 0;		//!< minor version of the shader model 6 profile
 			bool Waves = false;	//!< wave intrinsics
+			bool Native16Bit = false;	//!< float16_t and friends
+			bool StageIO16 = false;	//!< and between two stages
 		};
 
 		//! The device-level state every CVulkan* class needs. Passed by const reference instead of

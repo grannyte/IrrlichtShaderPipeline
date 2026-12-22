@@ -1275,9 +1275,13 @@ namespace irr
 					Context.MaxCustomBorderSamplers = border.maxCustomBorderColorSamplers;
 				}
 			}
-			// Wave intrinsics, on 64 bit types as well, and packed dot products: whatever there is of it, for
-			// precompiled SPIR-V too.
+			// 16 bit types, wave intrinsics on them and on 64 bit ones, packed dot products: whatever there is
+			// of it, for precompiled SPIR-V as well.
 			const u32 apiVersion = core::min_(Context.DeviceProperties.apiVersion, (u32)VK_API_VERSION_1_2);
+			VkPhysicalDevice16BitStorageFeatures storage16 = {};
+			storage16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
+			VkPhysicalDeviceShaderFloat16Int8Features float16 = {};
+			float16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
 			VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures subgroupTypes = {};
 			subgroupTypes.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES;
 			VkPhysicalDeviceShaderIntegerDotProductFeatures dotProduct = {};
@@ -1296,12 +1300,14 @@ namespace irr
 				};
 				VkPhysicalDeviceFeatures2 features2 = {};
 				features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-				void** const first = tail;
+				features2.pNext = &storage16;
+				chain(&storage16, &storage16.pNext);
+				if (offered(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME, VK_API_VERSION_1_2))
+					chain(&float16, &float16.pNext);
 				if (offered(VK_KHR_SHADER_SUBGROUP_EXTENDED_TYPES_EXTENSION_NAME, VK_API_VERSION_1_2))
 					chain(&subgroupTypes, &subgroupTypes.pNext);
 				if (offered(VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME, VK_API_VERSION_1_3))
 					chain(&dotProduct, &dotProduct.pNext);
-				features2.pNext = *first;
 				// Fills in what is supported, and that is what gets enabled.
 				vk::GetPhysicalDeviceFeatures2(Context.PhysicalDevice, &features2);
 
@@ -1323,6 +1329,9 @@ namespace irr
 					target.Environment = apiVersion >= VK_API_VERSION_1_2 ? 12 : 11;
 					// 6.4 brought the dot products of packed bytes, 6.5 wants operations few devices have.
 					target.Model = dotProduct.shaderIntegerDotProduct ? 4 : 2;
+					target.Native16Bit = supported.shaderInt16 && float16.shaderFloat16 &&
+						storage16.storageBuffer16BitAccess && storage16.uniformAndStorageBuffer16BitAccess;
+					target.StageIO16 = storage16.storageInputOutput16 == VK_TRUE;
 					os::Printer::log("CVulkanDriver: user shaders compile as shader model 6", core::stringc(target.Model).c_str(), ELL_INFORMATION);
 				}
 			}
@@ -2881,6 +2890,8 @@ namespace irr
 				return Context.HasStencilExport;
 			case EVDF_SHADER_MODEL_6:
 				return Context.HlslTarget.Waves;
+			case EVDF_SHADER_16BIT_TYPES:
+				return Context.HlslTarget.Native16Bit;
 			case EVDF_PIXEL_SHADER_UAV:
 				return Context.HasFragmentStores;
 			case EVDF_RASTERIZER_ORDERED_VIEWS:

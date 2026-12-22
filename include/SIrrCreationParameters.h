@@ -341,15 +341,15 @@ namespace irr
 		textures. IVideoDriver::setSwapchainColorSpace() changes it later. */
 		E_SWAPCHAIN_COLOR_SPACE ColorSpace;
 
-		//! D3D12 and Vulkan: compile HLSL user shaders as shader model 6, for wave intrinsics.
-		//! Off = shader model 5.
+		//! D3D12 and Vulkan: compile HLSL user shaders as shader model 6, for wave intrinsics and
+		//! 16 bit types. Off = shader model 5.
 		/** Needs dxcompiler.dll (and dxil.dll for D3D12) next to the executable and a device with
 		wave intrinsics. EVDF_SHADER_MODEL_6 reports whether it took, getDriverAttributes()
 		"ShaderModel" the version: the newest that device, runtime and compiler know on D3D12, at most
 		6.4 on Vulkan.
-		D3D12: a source that names float16_t, int16_t or uint16_t gets native 16 bit types where the
-		device has them, which also makes its `half` 16 bits wide. A material
-		whose stages DXC does not all accept (Direct3D 9 style samplers, for one) is
+		A source that names float16_t, int16_t or uint16_t gets native 16 bit types where the device has
+		them (EVDF_SHADER_16BIT_TYPES), which also makes its `half` 16 bits wide.
+		D3D12: a material whose stages DXC does not all accept (Direct3D 9 style samplers, for one) is
 		compiled with FXC as a whole, with a warning; so is one without a pixel shader.
 		Vulkan: DXC compiles all HLSL either way, this raises the target from Vulkan 1.0 to the version
 		of the device. */

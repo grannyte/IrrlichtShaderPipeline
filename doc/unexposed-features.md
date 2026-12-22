@@ -26,8 +26,8 @@ W address mode and the highest mip of a sampler have been added since: `SMateria
 `BlendConstant`, `PolygonOffsetDepthBias` and its companions, `DepthClamp`, `SMaterialLayer::TextureWrapW` and
 `MaxLod`, `setScissorRects()` and `setViewPortRanges()`. They are no longer listed below.
 
-Shader model 6 on Vulkan has been added too, behind `PreferShaderModel6`: `EVDF_SHADER_MODEL_6` and the `ShaderModel`
-driver attribute.
+Shader model 6 on Vulkan, native 16-bit types and models above 6.6 on D3D12 have been added too, behind
+`PreferShaderModel6`: `EVDF_SHADER_MODEL_6`, `EVDF_SHADER_16BIT_TYPES` and the `ShaderModel` driver attribute.
 
 Partly exposed, or different from one driver to the next:
 
@@ -112,7 +112,6 @@ Formats without an `ECF_*` value: every UINT/SINT format, `R10G10B10A2`, `R11G11
 | CPU-visible video memory for uploads | opt | opt | |
 | Application-visible fences / timeline semaphores | yes | opt | |
 | Cooperative vectors / matrices | opt | opt | |
-| 16-bit types in user shaders | opt | opt | Works on D3D12 with `PreferShaderModel6`; Vulkan enables `shaderInt16` only |
 
 ## 4. One API only
 
@@ -120,7 +119,6 @@ Formats without an `ECF_*` value: every UINT/SINT format, `R10G10B10A2`, `R11G11
 - Dynamic shader linkage (class instances). Obsolete, not worth adding.
 
 **D3D12**
-- Shader models above 6.6: the driver's probe starts at 6.6.
 - Sampler feedback.
 - Work graphs.
 - Bundles, render passes, enhanced barriers, DRED crash data: internal matters, no public API needed.

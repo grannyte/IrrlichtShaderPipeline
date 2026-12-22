@@ -72,6 +72,7 @@ static const char* const kFeatureNames[] =
 	"BLEND_STATE",
 	"DEPTH_CLAMP",
 	"SCISSOR",
+	"SHADER_16BIT_TYPES",
 };
 static_assert(sizeof(kFeatureNames) / sizeof(kFeatureNames[0]) == video::EVDF_COUNT, "a name for every EVDF_* flag");
 

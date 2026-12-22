@@ -81,6 +81,7 @@ marked "probed", fails when the answer differs from what the driver does.
 | `BLEND_STATE` | yes | yes | yes | by the `state` run |
 | `DEPTH_CLAMP` | level 10.0 | yes | device | by the `state` run |
 | `SCISSOR` | yes | yes | yes | by the `state` run |
+| `SHADER_16BIT_TYPES` | no | with `SHADER_MODEL_6`, device | with `SHADER_MODEL_6`, device | by the `devices` run |
 
 ## Why a flag is "no"
 
@@ -115,3 +116,6 @@ marked "probed", fails when the answer differs from what the driver does.
   The driver attribute `ShaderModel` is the model used: 66 is 6.6. D3D12 takes the newest one that the device, the
   runtime and `dxcompiler.dll` know. Vulkan stops at 6.4 (6.2 without `shaderIntegerDotProduct`): 6.5 and later
   want operations that few Vulkan devices have.
+- `SHADER_16BIT_TYPES`: a source that names `float16_t`, `int16_t` or `uint16_t` gets the native types, also in
+  structured and constant buffers, and a `half` of 16 bits. Passing them from one stage to the next needs
+  `storageInputOutput16` on Vulkan; without it such a shader is refused with an error.

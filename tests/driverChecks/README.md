@@ -18,7 +18,8 @@ The first five may run side by side, and so may the three drivers.
 
 - `layout.inl`: C++ structs in constant and structured buffers, packed as Direct3D packs them
 - `deferred.inl`, `draw2d.inl`, `limits.inl`, `samplers.inl`, `shapes.inl`: what their names say
-- `cache.inl`, `adapter.inl`, `sm6.inl`: checks that create devices of their own
+- `cache.inl`, `adapter.inl`: checks that create devices of their own
+- `sm6.inl`: the same, for `PreferShaderModel6`: wave intrinsics, 16 and 64 bit types, newer shader models
 - `features.inl`: pixel-stage UAVs, predication, timers, statistics and tiled resources, most of them across a
   submission in the middle of a scene
 - `materials.inl`: textures, samplers, blending, vertex layouts and constants across changes of material
@@ -30,7 +31,8 @@ The first five may run side by side, and so may the three drivers.
 
 Environment:
 
-- `IRR_TEST_SM6=1`: Direct3D 12 compiles every user shader of the main run as shader model 6
+- `IRR_TEST_SM6=1`: Direct3D 12 and Vulkan compile every user shader of the main run as shader model 6
+  (`PARITY_SM6=1` for `tests/vulkanParity`)
 - `IRR_D3D12_NO_BREAK=1`: a debug build logs a Direct3D 12 error instead of breaking. A validation
   message fails the run
 - `VK_DRIVER_FILES`: the manifest of a software Vulkan driver, on a machine without another

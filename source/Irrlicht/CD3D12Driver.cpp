@@ -6893,6 +6893,8 @@ namespace irr
 				return FeatureOptions.TiledResourcesTier != D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;
 			case EVDF_SHADER_MODEL_6:
 				return Dxil.isEnabled();
+			case EVDF_SHADER_16BIT_TYPES:
+				return Dxil.Native16Bit;
 			case EVDF_PIXEL_SHADER_UAV:
 			case EVDF_PREDICATION:
 			case EVDF_NATIVE_DEFERRED_CONTEXT:

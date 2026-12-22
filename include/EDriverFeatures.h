@@ -230,6 +230,10 @@ namespace video
 		//! setScissorRects() and setViewPortRanges().
 		EVDF_SCISSOR,
 
+		//! float16_t, int16_t and uint16_t in user shaders, in buffers and constants as well. Needs
+		//! EVDF_SHADER_MODEL_6.
+		EVDF_SHADER_16BIT_TYPES,
+
 		//! Only used for counting the elements of this enum
 		EVDF_COUNT
 	};
