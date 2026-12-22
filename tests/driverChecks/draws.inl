@@ -169,9 +169,6 @@ struct SDrawTest : public SStateTest
 		check(ok, text, got, want);
 	}
 
-	//! Does On replay its calls on D, rather than record them itself?
-	bool recorder() const { return Control && !D->queryFeature(video::EVDF_NATIVE_DEFERRED_CONTEXT); }
-
 	s32 material(const char* source, bool geometry = false, bool tessellation = false, video::IVertexDescriptor* out = 0)
 	{
 		const s32 id = Gpu->addHighLevelShaderMaterial(source, "vsMain", video::EVST_VS_5_0, source, "psMain", video::EPST_PS_5_0,
@@ -556,10 +553,7 @@ static void drawPrimitiveTypes(SDrawTest& t)
 		}
 		bool drawn = true;
 		t.frame(20, [&] { drawn = t.range(most, t.Value, 0); });
-		if (t.recorder())
-			printf("SKIP: the recorder cannot tell what a replayed draw returns\n");
-		else
-			t.expectTrue(!drawn, "patches without a hull shader are refused");
+		t.expectTrue(!drawn, "patches without a hull shader are refused");
 		t.expect(t.P.at(16, 16), 20, "patches without a hull shader draw nothing");
 		most->drop();
 		three->drop();
