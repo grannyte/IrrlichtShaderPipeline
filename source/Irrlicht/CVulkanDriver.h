@@ -730,6 +730,8 @@ namespace irr
 				VkImageAspectFlags aspect, VkImage& image, VkDeviceMemory& memory, VkImageView* view);
 			//! Copies the finished frame for createScreenShot(); the swapchain image must be in COLOR_ATTACHMENT_OPTIMAL.
 			void recordFrameCopy(VkCommandBuffer commandBuffer);
+			//! Puts SwapchainResolveImage into the swapchain image; both keep the attachment layout.
+			void recordResolveCopy(VkCommandBuffer commandBuffer);
 			//! Tears down and rebuilds the swapchain after a resize or an OUT_OF_DATE present.
 			bool recreateSwapchain(const core::dimension2d<u32>& size) { return recreateSwapchain(size, SwapchainColorSpace); }
 			bool recreateSwapchain(const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space);
@@ -991,6 +993,11 @@ namespace irr
 			VkImage SwapchainMsaaImage = VK_NULL_HANDLE;
 			VkDeviceMemory SwapchainMsaaMemory = VK_NULL_HANDLE;
 			VkImageView SwapchainMsaaView = VK_NULL_HANDLE;
+			//! AMD resolves into an sRGB swapchain image without encoding, but not into any other
+			//! sRGB image. Passes resolve into this one there, and endScene() copies it. Null elsewhere.
+			VkImage SwapchainResolveImage = VK_NULL_HANDLE;
+			VkDeviceMemory SwapchainResolveMemory = VK_NULL_HANDLE;
+			VkImageView SwapchainResolveView = VK_NULL_HANDLE;
 
 			E_SWAPCHAIN_COLOR_SPACE SwapchainColorSpace = ESCS_SRGB_NONLINEAR;
 			mutable CDisplayHDRInfo DisplayHDRInfo;

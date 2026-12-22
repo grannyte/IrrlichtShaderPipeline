@@ -1509,6 +1509,14 @@ namespace irr
 				VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT, SwapchainMsaaImage, SwapchainMsaaMemory,
 				&SwapchainMsaaView))
 				return false;
+			const u32 vendorAMD = 0x1002;
+			if (SwapchainMsaaView && Context.DeviceProperties.vendorID == vendorAMD &&
+				(SwapchainFormat == VK_FORMAT_B8G8R8A8_SRGB || SwapchainFormat == VK_FORMAT_R8G8B8A8_SRGB) &&
+				(info.imageUsage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) &&
+				!createSwapchainSizedImage(SwapchainFormat, VK_SAMPLE_COUNT_1_BIT,
+					VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
+					SwapchainResolveImage, SwapchainResolveMemory, &SwapchainResolveView))
+				return false;
 			// Not fatal: only screenshots need it.
 			LastFrameLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 			if (SwapchainCanReadBack && !createSwapchainSizedImage(SwapchainFormat, VK_SAMPLE_COUNT_1_BIT,
@@ -1526,6 +1534,9 @@ namespace irr
 				VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, depthAspectOf(DepthFormat));
 			if (SwapchainMsaaImage)
 				transitionImageLayout(transition, SwapchainMsaaImage, VK_IMAGE_LAYOUT_UNDEFINED,
+					VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+			if (SwapchainResolveImage)
+				transitionImageLayout(transition, SwapchainResolveImage, VK_IMAGE_LAYOUT_UNDEFINED,
 					VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
 			endUploadAndWait(transition);
 			return true;
@@ -1552,12 +1563,17 @@ namespace irr
 			companion.Memory = SwapchainMsaaMemory;
 			destroyVulkanRetired(Context.Device, companion);
 			companion = SVulkanRetired();
+			companion.View = SwapchainResolveView;
+			companion.Image = SwapchainResolveImage;
+			companion.Memory = SwapchainResolveMemory;
+			destroyVulkanRetired(Context.Device, companion);
+			companion = SVulkanRetired();
 			companion.Image = LastFrameImage;
 			companion.Memory = LastFrameMemory;
 			destroyVulkanRetired(Context.Device, companion);
-			SwapchainMsaaView = VK_NULL_HANDLE;
-			SwapchainMsaaImage = LastFrameImage = VK_NULL_HANDLE;
-			SwapchainMsaaMemory = LastFrameMemory = VK_NULL_HANDLE;
+			SwapchainMsaaView = SwapchainResolveView = VK_NULL_HANDLE;
+			SwapchainMsaaImage = SwapchainResolveImage = LastFrameImage = VK_NULL_HANDLE;
+			SwapchainMsaaMemory = SwapchainResolveMemory = LastFrameMemory = VK_NULL_HANDLE;
 			HasLastFrame = false;
 
 			for (size_t i = 0; i < SwapchainImageViews.size(); ++i)
@@ -2030,7 +2046,8 @@ namespace irr
 				// Resolved each time the pass ends; the samples are kept, so it can resume.
 				colorAttachment.imageView = SwapchainMsaaView;
 				colorAttachment.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
-				colorAttachment.resolveImageView = SwapchainImageViews[CurrentImageIndex];
+				colorAttachment.resolveImageView = SwapchainResolveView ? SwapchainResolveView :
+					SwapchainImageViews[CurrentImageIndex];
 				colorAttachment.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 			}
 			colorAttachment.loadOp = clearColorMask ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -2120,6 +2137,8 @@ namespace irr
 
 			endDebugEvents();
 
+			if (SwapchainResolveImage)
+				recordResolveCopy(frame.CommandBuffer);
 			if (LastFrameImage)
 				recordFrameCopy(frame.CommandBuffer);
 			else
@@ -2185,6 +2204,30 @@ namespace irr
 			if (PresentModePending)
 				recreateSwapchain(ScreenSize);
 			return true;
+		}
+
+		void CVulkanDriver::recordResolveCopy(VkCommandBuffer commandBuffer)
+		{
+			VkImage target = SwapchainImages[CurrentImageIndex];
+			transitionImageLayout(commandBuffer, SwapchainResolveImage, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+				VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+			transitionImageLayout(commandBuffer, target, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+
+			VkImageCopy region = {};
+			region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+			region.srcSubresource.layerCount = 1;
+			region.dstSubresource = region.srcSubresource;
+			region.extent.width = SwapchainExtent.width;
+			region.extent.height = SwapchainExtent.height;
+			region.extent.depth = 1;
+			vk::CmdCopyImage(commandBuffer, SwapchainResolveImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+				target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+
+			transitionImageLayout(commandBuffer, SwapchainResolveImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+				VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+			transitionImageLayout(commandBuffer, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+				VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
 		}
 
 		void CVulkanDriver::recordFrameCopy(VkCommandBuffer commandBuffer)
