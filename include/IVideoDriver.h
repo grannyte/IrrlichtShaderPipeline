@@ -1917,6 +1917,24 @@ namespace irr
 			render target change.
 			\return false when nothing was changed. */
 			virtual bool setScissorRects(const core::array<core::rect<s32> >& rects) { return false; }
+
+			//! A ticket for the end of everything issued so far on the GPU: draws, dispatches, copies. EVDF_FENCES.
+			/** Neither submits nor waits. Inside a scene the ticket may only be reached with the scene's end.
+			It is a number, with nothing to release, and tickets are reached in the order they were given out.
+			This and the two calls below belong to the thread that renders and to the driver itself: a deferred
+			context refuses them, its commands count from executeDeferredContext() on.
+			\return 0 when refused. */
+			virtual u64 insertFence() { return 0; }
+
+			//! Whether the GPU is past a ticket. Never waits.
+			/** Submits what is still only recorded, so that polling comes to an end, inside a scene as well.
+			\return true for the ticket 0 and after the loss of the device; false for a ticket this driver
+			never gave out. */
+			virtual bool isTicketDone(u64 ticket) { return ticket == 0; }
+
+			//! Blocks until the GPU is past a ticket.
+			/** \return false when that can not happen, see isTicketDone(). */
+			virtual bool waitForTicket(u64 ticket) { return ticket == 0; }
 		};
 
 	} // end namespace video

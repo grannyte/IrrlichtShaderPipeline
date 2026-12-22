@@ -28,6 +28,7 @@ W address mode and the highest mip of a sampler have been added since: `SMateria
 
 Shader model 6 on Vulkan, native 16-bit types and models above 6.6 on D3D12 have been added too, behind
 `PreferShaderModel6`: `EVDF_SHADER_MODEL_6`, `EVDF_SHADER_16BIT_TYPES` and the `ShaderModel` driver attribute.
+So have fences the application can poll and wait for: `insertFence()`, `isTicketDone()` and `waitForTicket()`.
 
 Partly exposed, or different from one driver to the next:
 
@@ -110,7 +111,6 @@ Formats without an `ECF_*` value: every UINT/SINT format, `R10G10B10A2`, `R11G11
 | Memory budget and residency priority | yes | opt | |
 | Resource aliasing (transient targets sharing memory) | yes | yes | |
 | CPU-visible video memory for uploads | opt | opt | |
-| Application-visible fences / timeline semaphores | yes | opt | |
 | Cooperative vectors / matrices | opt | opt | |
 
 ## 4. One API only

@@ -399,6 +399,9 @@ namespace irr
 			virtual bool beginComputeReadback(scene::IComputeBuffer* buffer, u32 slot) _IRR_OVERRIDE_;
 			virtual bool tryReadComputeBuffer(scene::IComputeBuffer* buffer, u32 slot, void* dst,
 				u32 bytes, bool wait) _IRR_OVERRIDE_;
+			virtual u64 insertFence() _IRR_OVERRIDE_;
+			virtual bool isTicketDone(u64 ticket) _IRR_OVERRIDE_ { return reachTicket(ticket, false); }
+			virtual bool waitForTicket(u64 ticket) _IRR_OVERRIDE_ { return reachTicket(ticket, true); }
 			virtual void drawMeshBufferInstancedIndirect(const scene::IMeshBuffer* mb,
 				scene::IComputeBuffer* instanceBuffer, u32 instanceStride,
 				scene::IComputeBuffer* argBuffer, u32 byteOffset) _IRR_OVERRIDE_;
@@ -693,6 +696,14 @@ namespace irr
 			//! The thread that called beginScene(): the only one allowed to touch the open frame.
 			std::atomic<std::thread::id> RecordThread;
 			VkFence FlushFence = VK_NULL_HANDLE;
+			//! insertFence(): where each ticket the GPU has not been seen to reach yet stands, oldest first.
+			std::deque<SVulkanTicket> Tickets;
+			u64 LastTicket = 0;
+			bool reachTicket(u64 ticket, bool wait);
+			//! A one-shot submission behind everything submitted so far, 0 on failure.
+			u64 markSubmitted();
+			//! The slices of a frame below `Slice` are done with `Upload`, ahead of the frame's own fence.
+			SVulkanTicket SliceMark;
 			//! Whether the calling thread may record into the open frame.
 			bool canRecordIntoFrame() const
 			{

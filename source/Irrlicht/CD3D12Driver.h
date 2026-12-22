@@ -343,6 +343,10 @@ namespace irr
 			virtual bool beginComputeReadback(scene::IComputeBuffer* buffer, u32 slot) _IRR_OVERRIDE_;
 			virtual bool tryReadComputeBuffer(scene::IComputeBuffer* buffer, u32 slot, void* dst,
 				u32 bytes, bool wait) _IRR_OVERRIDE_;
+			//! A ticket is the value of the frame fence that the next submission signals.
+			virtual u64 insertFence() _IRR_OVERRIDE_;
+			virtual bool isTicketDone(u64 ticket) _IRR_OVERRIDE_ { return reachTicket(ticket, false); }
+			virtual bool waitForTicket(u64 ticket) _IRR_OVERRIDE_ { return reachTicket(ticket, true); }
 			//! ExecuteIndirect with a DrawIndexedInstanced command signature on the frame's command
 			//! list; the per-instance stream comes from `instanceBuffer`. Both buffers are put back
 			//! into UNORDERED_ACCESS right after, so the compute dispatches (which run on their own
@@ -1334,6 +1338,7 @@ namespace irr
 
 			void waitForFrame(UINT frameIndex);
 			UINT64 signalFence();
+			bool reachTicket(u64 ticket, bool wait);
 
 			//! Creates, for each frame-in-flight, the constant buffer ring (b0/b1) and shader-visible SRV
 			//! heap described on SD3D12FrameContext. Called once at init, after

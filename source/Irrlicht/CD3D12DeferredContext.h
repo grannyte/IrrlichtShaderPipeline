@@ -171,6 +171,11 @@ namespace irr
 			virtual bool setVsync(bool enabled) _IRR_OVERRIDE_ { return false; }
 			virtual bool getVsync() const _IRR_OVERRIDE_ { return ImmediateDriver->getVsync(); }
 
+			//! Refused: the commands recorded here have no place on the GPU yet.
+			virtual u64 insertFence() _IRR_OVERRIDE_ { return CNullDriver::insertFence(); }
+			virtual bool isTicketDone(u64 ticket) _IRR_OVERRIDE_ { return CNullDriver::isTicketDone(ticket); }
+			virtual bool waitForTicket(u64 ticket) _IRR_OVERRIDE_ { return CNullDriver::waitForTicket(ticket); }
+
 			// --- Material renderer registry: delegated to the immediate driver, same reason ---
 			//! Not a copy: a material registered on the immediate driver AFTER this context was
 			//! constructed (e.g. a user shader via addHighLevelShaderMaterial()) must still be

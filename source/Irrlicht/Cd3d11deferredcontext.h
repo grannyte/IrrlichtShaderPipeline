@@ -88,6 +88,11 @@ namespace irr
 			virtual bool setVsync(bool enabled) override { return false; }
 			virtual bool getVsync() const override { return ImmediateDriver->getVsync(); }
 
+			//! Refused: the commands recorded here have no place on the GPU yet.
+			virtual u64 insertFence() override { return CNullDriver::insertFence(); }
+			virtual bool isTicketDone(u64 ticket) override { return CNullDriver::isTicketDone(ticket); }
+			virtual bool waitForTicket(u64 ticket) override { return CNullDriver::waitForTicket(ticket); }
+
 			// Same table as getRendererFor() below -- this object's own count is always 0.
 			virtual u32 getMaterialRendererCount() const override
 			{

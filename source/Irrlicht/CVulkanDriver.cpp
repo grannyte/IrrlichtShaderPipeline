@@ -2536,6 +2536,7 @@ namespace irr
 			{
 				ticket->Upload = 0;
 				ticket->Record = RecordSerial;
+				ticket->Slice = Frames[CurrentFrameIndex].CurrentCommandBuffer;
 			}
 		}
 
@@ -2557,6 +2558,12 @@ namespace irr
 			}
 			if (ticket.Record <= CompletedRecordSerial)
 				return true;
+			if (ticket.Record == SliceMark.Record && ticket.Slice < SliceMark.Slice)
+			{
+				SVulkanTicket slice;
+				slice.Upload = SliceMark.Upload;
+				return isComplete(slice, wait);
+			}
 			if (ticket.Record == RecordSerial)
 				return wait && flushOpenFrame();
 
@@ -2574,6 +2581,54 @@ namespace irr
 				return true;
 			}
 			return false;
+		}
+
+		u64 CVulkanDriver::markSubmitted()
+		{
+			SVulkanTicket ticket;
+			VkCommandBuffer commandBuffer = beginUpload();
+			if (commandBuffer != VK_NULL_HANDLE)
+				endUpload(commandBuffer, nullptr, &ticket);
+			return ticket.Upload;
+		}
+
+		u64 CVulkanDriver::insertFence()
+		{
+			// The ones nobody asks about.
+			while (!Tickets.empty() && isComplete(Tickets.front(), false))
+				Tickets.pop_front();
+			SVulkanTicket ticket;
+			if (canRecordIntoFrame())
+			{
+				ticket.Record = RecordSerial;
+				ticket.Slice = Frames[CurrentFrameIndex].CurrentCommandBuffer;
+			}
+			else if (!(ticket.Upload = markSubmitted()))
+				return 0;
+			Tickets.push_back(ticket);
+			return ++LastTicket;
+		}
+
+		bool CVulkanDriver::reachTicket(u64 ticket, bool wait)
+		{
+			if (ticket > LastTicket)
+				return false;
+			while (LastTicket - Tickets.size() < ticket)
+			{
+				const SVulkanTicket& oldest = Tickets.front();
+				if (!oldest.Upload && oldest.Record == RecordSerial && canRecordIntoFrame() &&
+					oldest.Slice == Frames[CurrentFrameIndex].CurrentCommandBuffer && submitOpenFrame(VK_NULL_HANDLE))
+				{
+					// The frame's fence comes with its last slice, so what is submitted by now gets one of its own.
+					SliceMark.Upload = markSubmitted();
+					SliceMark.Record = SliceMark.Upload ? RecordSerial : 0;
+					SliceMark.Slice = Frames[CurrentFrameIndex].CurrentCommandBuffer;
+				}
+				if (!isComplete(oldest, wait))
+					return false;
+				Tickets.pop_front();
+			}
+			return true;
 		}
 
 		void CVulkanDriver::retire(const SVulkanRetired& retired)
@@ -2829,6 +2884,7 @@ namespace irr
 			case EVDF_POLYGON_OFFSET:
 			case EVDF_STENCIL_STATE:
 			case EVDF_SCISSOR:
+			case EVDF_FENCES:
 			// alphaToCoverageEnable is core pipeline state; multisampled render targets resolve
 			// into their sampled image at the end of the pass (see CVulkanTexture).
 			case EVDF_ALPHA_TO_COVERAGE:

@@ -81,6 +81,7 @@ marked "probed", fails when the answer differs from what the driver does.
 | `DEPTH_CLAMP` | level 10.0 | yes | device | by the `state` run |
 | `SCISSOR` | yes | yes | yes | by the `state` run |
 | `SHADER_16BIT_TYPES` | no | with `SHADER_MODEL_6`, device | with `SHADER_MODEL_6`, device | by the `devices` run |
+| `FENCES` | yes | yes | yes | by the `queues` run |
 
 ## Why a flag is "no"
 
@@ -120,3 +121,6 @@ marked "probed", fails when the answer differs from what the driver does.
 - `SHADER_16BIT_TYPES`: a source that names `float16_t`, `int16_t` or `uint16_t` gets the native types, also in
   structured and constant buffers, and a `half` of 16 bits. Passing them from one stage to the next needs
   `storageInputOutput16` on Vulkan; without it such a shader is refused with an error.
+- `FENCES`: `insertFence()`, `isTicketDone()` and `waitForTicket()`, on the immediate driver. Behind them are the fences
+  the driver has for its frames and submissions, and an event query on D3D11: asking costs no submission of its own,
+  except when the ticket is still in the command list being recorded.

@@ -6371,6 +6371,27 @@ namespace irr
 			return value;
 		}
 
+		u64 CD3D12Driver::insertFence()
+		{
+			return SceneOpen ? FenceValue + 1 : signalFence();
+		}
+
+		bool CD3D12Driver::reachTicket(u64 ticket, bool wait)
+		{
+			// ~0 once the device is lost.
+			if (Fence->GetCompletedValue() >= ticket)
+				return true;
+			if (ticket > FenceValue && canSplitScene())
+				flushCommandList(false);
+			if (!wait || ticket > FenceValue)
+				return false;
+			const u64 t0 = profile::on() ? profile::nowNs() : 0;
+			const bool reached = SUCCEEDED(Fence->SetEventOnCompletion(ticket, nullptr)); // a null event blocks in the call
+			if (t0)
+				profile::syncWait(EDSS_ASYNC_WAIT, profile::nowNs() - t0);
+			return reached;
+		}
+
 		/**
 		 * @brief Completed value of the fence registered under `slot` (owner registry).
 		 * @param slot 0 for the immediate driver, otherwise a deferred context's slot.
@@ -6853,6 +6874,7 @@ namespace irr
 			case EVDF_STENCIL_STATE:
 			case EVDF_DEPTH_CLAMP:
 			case EVDF_SCISSOR:
+			case EVDF_FENCES:
 				return true;
 			// Always there on a feature level 11 device: setRenderTarget(array) with per-target
 			// IRenderTarget blend/mask (IndependentBlendEnable), AlphaToCoverageEnable, multisampled

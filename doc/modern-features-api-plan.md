@@ -272,7 +272,8 @@ virtual bool beginQueue(E_GPU_QUEUE queue) { return false; }
 virtual u64 endQueue() { return 0; }
 //! A ticket for everything recorded so far on the graphics queue.
 virtual u64 insertFence() { return 0; }
-virtual bool isTicketDone(u64 ticket) const { return true; }
+virtual bool isTicketDone(u64 ticket) { return ticket == 0; }
+virtual bool waitForTicket(u64 ticket) { return ticket == 0; }
 //! The queue waits on the GPU, the CPU does not.
 virtual void queueWait(E_GPU_QUEUE queue, u64 ticket) {}
 
@@ -284,7 +285,8 @@ struct SVideoMemoryInfo { u64 Budget = 0, Usage = 0; };
 virtual bool getVideoMemoryInfo(SVideoMemoryInfo& out) const { return false; }
 ```
 
-- A ticket is a number rather than an object, so there is nothing to release.
+- **Tickets** (done, `EVDF_FENCES`). A ticket is a number rather than an object, so there is nothing to release.
+  Asking about one submits what is still being recorded, or a poll inside a scene would never end.
 - On D3D11, or without the hardware queue, `beginQueue()` succeeds and the work runs on the main queue in
   call order. The application has one code path, and `EVDF_ASYNC_COMPUTE` tells whether it runs in parallel.
 - Uploads through the copy queue and through CPU-visible video memory stay internal to the drivers.
@@ -344,7 +346,7 @@ Appended before `EVDF_COUNT`:
 | 1 | `EVDF_STENCIL_STATE`, `EVDF_DEPTH_CLAMP`, `EVDF_SCISSOR` |
 | 2 | `EVDF_GRAPHICS_BUFFERS`, `EVDF_TYPED_BUFFERS`, `EVDF_DRAW_RANGE`, `EVDF_TEXTURE_REGIONS` |
 | 3 | `EVDF_RENDER_PASS`, `EVDF_READ_ONLY_DEPTH`, `EVDF_TEXTURE_VIEWS`, `EVDF_MULTISAMPLE_TEXTURES`, `EVDF_LAYERED_RENDERING`, `EVDF_LAYER_FROM_VERTEX_SHADER` |
-| 4 | `EVDF_MULTI_DRAW_INDIRECT`, `EVDF_INDIRECT_COUNT`, `EVDF_ASYNC_COMPUTE`, `EVDF_BINDLESS` |
+| 4 | `EVDF_MULTI_DRAW_INDIRECT`, `EVDF_INDIRECT_COUNT`, `EVDF_FENCES`, `EVDF_ASYNC_COMPUTE`, `EVDF_BINDLESS` |
 | 5 | `EVDF_MESH_SHADER`, `EVDF_RAY_QUERY`, `EVDF_VARIABLE_RATE_SHADING`, `EVDF_MULTIVIEW`, `EVDF_DEPTH_BOUNDS`, `EVDF_SAMPLE_POSITIONS` |
 
 ## 9. Phases

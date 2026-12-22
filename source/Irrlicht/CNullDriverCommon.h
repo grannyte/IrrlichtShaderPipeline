@@ -121,6 +121,11 @@ namespace irr
 
 			void CNullDriverCommon::executeDeferredContext(IDeferredContext* context);
 
+			//! Refused with one log line: software drivers and deferred contexts.
+			virtual u64 insertFence() override;
+			virtual bool isTicketDone(u64 ticket) override;
+			virtual bool waitForTicket(u64 ticket) override;
+
 				//! Create a named GPU timer. No-op here; EVDF_GPU_TIMER is off unless overridden.
 				virtual void addGpuTimer(const core::stringc& name) override
 				{
@@ -163,6 +168,9 @@ namespace irr
 				//! No capture tool can attach to this driver.
 				virtual bool areDebugEventsActive() const override { return false; }
 		protected:
+			void refuseFence();
+			bool WarnedFence = false;
+
 			core::rect<s32> ViewPort;
 			core::matrix4 TransformationMatrix;
 

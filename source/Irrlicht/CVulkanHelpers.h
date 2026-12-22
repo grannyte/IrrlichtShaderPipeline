@@ -346,6 +346,7 @@ namespace irr
 		{
 			u64 Upload = 0; //!< Serial of a one-shot submission, 0 if it went into a frame.
 			u64 Record = 0; //!< Serial of the frame recording it went into, 0 if it did not.
+			u32 Slice = 0;  //!< Which of the frame's command buffers.
 		};
 
 		//! Command recording for the resource classes. Two kinds of scope:

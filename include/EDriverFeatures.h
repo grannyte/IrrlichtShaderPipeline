@@ -232,6 +232,9 @@ namespace video
 		//! EVDF_SHADER_MODEL_6.
 		EVDF_SHADER_16BIT_TYPES,
 
+		//! insertFence(), isTicketDone() and waitForTicket().
+		EVDF_FENCES,
+
 		//! Only used for counting the elements of this enum
 		EVDF_COUNT
 	};

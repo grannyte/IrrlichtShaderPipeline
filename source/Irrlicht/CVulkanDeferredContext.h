@@ -48,6 +48,11 @@ namespace irr
 			virtual bool setVsync(bool) _IRR_OVERRIDE_ { return false; }
 			virtual bool getVsync() const _IRR_OVERRIDE_ { return ImmediateDriver->getVsync(); }
 
+			//! Refused: the commands recorded here have no place on the GPU yet.
+			virtual u64 insertFence() _IRR_OVERRIDE_ { return CNullDriver::insertFence(); }
+			virtual bool isTicketDone(u64 ticket) _IRR_OVERRIDE_ { return CNullDriver::isTicketDone(ticket); }
+			virtual bool waitForTicket(u64 ticket) _IRR_OVERRIDE_ { return CNullDriver::waitForTicket(ticket); }
+
 			//! A null texture (ERT_FRAME_BUFFER) means this context's own target, not the owner's
 			//! swapchain; any other texture binds as on the immediate driver.
 			virtual bool setRenderTarget(video::ITexture* texture, bool clearBackBuffer = true,
