@@ -11,7 +11,7 @@ driverChecks.exe <driver> devices             pipeline cache, adapters, multisam
 driverChecks.exe <driver> materials           what one material leaves behind for the next
 driverChecks.exe <driver> capabilities        every EVDF_* flag beside what the driver does
 driverChecks.exe <driver> state               stencil, blend equations, depth bias and clamp, scissors, depth ranges
-driverChecks.exe <driver> formats             integer, packed, 16 bit and sRGB textures and render targets
+driverChecks.exe <driver> formats             integer, packed, 16 bit and sRGB textures and render targets, compact vertices
 driverChecks.exe <driver> window              window modes; takes the whole screen, run one at a time
 ```
 
@@ -26,7 +26,7 @@ The first six may run side by side, and so may the three drivers.
 - `capabilities.inl`: a probe per flag where there is a cheap one, and the direction of the polygon offset
 - `state.inl`: the material state behind `EVDF_STENCIL_STATE` and `EVDF_DEPTH_CLAMP`, blending, also into several render
   targets at once, scissors and samplers, on the driver and in a deferred context
-- `formats.inl`: every format created as `queryTextureFormat()` says, locked, copied, cleared, rendered to and read in a
+- `formats.inl`: compact vertex attributes, and every texture format created as `queryTextureFormat()` says, locked, copied, cleared, rendered to and read in a
   shader, on the driver and in a deferred context
 - `windowmode.inl`: `IrrlichtDevice::setWindowMode()` and the size of everything after it
 - `crash.cpp`: prints a stack on a crash, or after 60 seconds without a finished check

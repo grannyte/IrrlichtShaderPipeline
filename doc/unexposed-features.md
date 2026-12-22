@@ -67,7 +67,6 @@ Partly exposed, or different from one driver to the next:
 | Primitives with adjacency | yes | yes | yes | No such `EPT_*` value |
 | Several stream-output buffers or streams | yes | yes | opt | One buffer, stream 0 |
 | Stream-output statistics and overflow queries | yes | yes | opt | None |
-| Vertex formats: half float, 10:10:10:2, normalized 16 bit, integer 8 bit | yes | yes | yes | 8-bit is always normalized, 16-bit always integer |
 
 ### Textures, views and samplers
 
@@ -84,9 +83,8 @@ Partly exposed, or different from one driver to the next:
 | More than 16 textures per material | yes | yes | yes | `_IRR_MATERIAL_MAX_TEXTURES_` |
 | Typed buffers | yes | yes | yes | Raw and structured only |
 
-Formats without an `ECF_*` value: every UINT/SINT format, `R10G10B10A2`, `R11G11B10_FLOAT`,
-`R9G9B9E5`, `R16G16B16A16_UNORM/SNORM`, and sRGB for uncompressed textures. The example in
-`d3d11-feature-api.md` uses `ECF_R32_UINT`, which does not exist. Atomics on a UAV texture need it.
+The instance step rate of a vertex buffer is stored and can be asked for, but every driver advances by one for
+each instance.
 
 ### Presentation
 
@@ -142,7 +140,7 @@ Video decode/encode and protected content exist in all three families and are no
    instancing and per-pixel lists depend on it.
 3. Stencil state, scissor, read-only depth and free depth bias: small, on every API, and common in
    ordinary rendering code.
-4. UINT/SINT and packed formats, starting with `R32_UINT`.
+4. UINT/SINT and packed formats, starting with `R32_UINT`: done.
 5. Mip and slice targets, Vulkan layered rendering, partial texture updates and async texture readback.
 6. Draw ranges and multi-draw indirect, then async compute.
 7. Bindless, mesh shaders, ray tracing and variable rate shading: large, and they need a use first.

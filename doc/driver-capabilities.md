@@ -112,3 +112,10 @@ marked "probed", fails when the answer differs from what the driver does.
   after `setPerTargetBlend(true)`. `LogicOp` replaces all blending.
 - `DEPTH_CLAMP`: `SMaterial::DepthClamp`.
 - `SCISSOR`: `setScissorRects()` and `setViewPortRanges()`. Both last until the next viewport or render target.
+
+## Formats
+
+No flag tells which texture formats work: `queryTextureFormat(format, usage)` does, for sampling, filtering,
+rendering, blending and compute writes, from what the device reports. The `formats` run checks its answers against
+what the drivers create, and draws with, clears, copies and reads back the integer, packed, 16 bit and sRGB formats.
+The compact vertex attributes (`EVAT_HALF` and after) work on every device.

@@ -197,8 +197,9 @@ void setElementFormat(video::ECOLOR_FORMAT format);
   draws need an instance count of 0.
 - **Primitives.** `E_PRIMITIVE_TYPE` gains the four adjacency types and `EPT_PATCHES_1` to `EPT_PATCHES_32`.
   `EPT_CONTROL_POINT` stays a patch of 3.
-- **Vertex formats.** `E_VERTEX_ATTRIBUTE_TYPE` gains half float, packed 10:10:10:2, normalized 16 bit
-  and integer 8 bit. `IVertexDescriptor` gains a getter for the instance step rate it already stores.
+- **Vertex formats** (done). `E_VERTEX_ATTRIBUTE_TYPE` gains half float, packed 10:10:10:2, normalized 16 bit
+  and integer 8 bit. The packed type counts as one element of 4 bytes, the others refuse 3 elements, for which no
+  API has a format. `IVertexDescriptor` gains a getter for the instance step rate it already stores.
 - **Stream output.** `setStreamOutputBuffers(buffers, count)`, and `getStreamOutputResult()` with the
   written and needed counts.
 
@@ -235,11 +236,12 @@ virtual bool beginTextureReadback(ITexture* src, const STextureRegion& region, u
 virtual bool tryReadTexture(ITexture* src, u32 slot, void* dst, u32 bytes, bool wait) { return false; }
 
 enum E_FORMAT_USAGE { EFU_SAMPLE = 1, EFU_FILTER = 2, EFU_RENDER_TARGET = 4, EFU_BLEND = 8,
-	EFU_UNORDERED_ACCESS = 16, EFU_VERTEX = 32 };
+	EFU_UNORDERED_ACCESS = 16 };
 virtual bool queryTextureFormat(ECOLOR_FORMAT format, u32 usage = EFU_SAMPLE) const { return false; }
 ```
 
-- One format query replaces a capability flag per format.
+- One format query (done) replaces a capability flag per format. It is about textures: vertex attributes have their
+  own types, which every device supports.
 - **Multisampled textures read sample by sample** are a second kind of render target, with the API upstream
   has for OpenGL:
 
@@ -254,7 +256,7 @@ virtual bool queryTextureFormat(ECOLOR_FORMAT format, u32 usage = EFU_SAMPLE) co
   that is averaged automatically and read as `Texture2D`. On `IVideoDriver` the new overload takes 4 or 5
   arguments and the existing ones 3 or at least 6, so no existing call changes meaning. `CD3D11Driver`
   declares default arguments that would make 4 and 5 ambiguous; they go away with this change.
-- New formats go before `ECF_UNKNOWN`, as the last block-compressed ones did: 8, 16 and 32-bit integers
+- New formats (done) go before `ECF_UNKNOWN`, as the last block-compressed ones did: 8, 16 and 32-bit integers
   with 1, 2 and 4 channels, `R11G11B10F`, `R10G10B10A2`, `R9G9B9E5`, 16-bit normalized RGBA, and
   `ECF_A8R8G8B8_SRGB`. Existing textures don't become sRGB on their own.
 - Existing formats keep their numeric values, because applications may store them in files. A compile-time
@@ -351,12 +353,12 @@ Appended before `EVDF_COUNT`:
 |---|---|---|
 | 0 (done) | Correct capability flags, and the test that checks them | nothing |
 | 1 (done) | All new material and layer fields in one header change; stencil, blend, bias, clamp, scissor, W address | 0 |
-| 2 | Integer and packed formats, buffers in graphics shaders, draw ranges, texture updates and readback | 1 |
+| 2 | Integer and packed formats (done), buffers in graphics shaders, draw ranges, texture updates and readback | 1 |
 | 3 | Render passes, texture views, multisampled textures, layered rendering on Vulkan, read-only depth | 1 |
 | 4 | Vulkan shader model 6, tickets and async compute, multi-draw indirect, bindless | 2 |
 | 5 | Multiview, variable rate shading, mesh shaders, ray queries | 3 and 4 |
 
-Vertex formats, adjacency, larger patches, stream output, frame latency, HDR metadata, the memory budget
+Vertex formats (done), adjacency, larger patches, stream output, frame latency, HDR metadata, the memory budget
 and transient targets depend on little else and can fill gaps from phase 2 on.
 
 Each phase ends with:
