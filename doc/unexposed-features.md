@@ -18,14 +18,14 @@ missing in one or more drivers when this inventory was made. They have since bee
 `d3d11-feature-api.md`. Tiled resources on Vulkan have only run over an emulation of sparse images, not
 on a real driver that has them.
 
-Capabilities that do not match what the driver does:
+Several capability flags did not match the drivers either. They have been corrected, and
+`tests/driverChecks` compares them with what each driver does. The current values and the reason behind
+every "no" are in `driver-capabilities.md`. Two gaps remain behind them:
 
 | Where | Problem |
 |---|---|
-| D3D11 `EVDF_POLYGON_OFFSET` | Not reported, and `setBasicRenderStates()` tests it, so `PolygonOffsetFactor` has no effect on D3D11 |
-| D3D11 `EVDF_GEOMETRY_SHADER`, `EVDF_BLEND_OPERATIONS`, `EVDF_TEXTURE_COMPRESSED_DXT` | Not reported, although the driver has them |
-| Vulkan `EVDF_SHADER_MODEL_6` | Not reported. HLSL is compiled for `vulkan1.0`, and wave intrinsics need 1.1 |
-| All three `EVDF_TEXTURE_ARRAY`, `EVDF_BLEND_SEPARATE` | Not reported, although array textures and separate alpha factors exist |
+| D3D11 `SMaterial::BlendOperation`, `BlendFactor` | Read by no renderer, so `EVDF_BLEND_OPERATIONS` and `EVDF_BLEND_SEPARATE` are false. D3D12 and Vulkan apply both |
+| Vulkan `EVDF_SHADER_MODEL_6` | False. HLSL is compiled for `vulkan1.0`, and wave intrinsics need 1.1 |
 
 Partly exposed, or different from one driver to the next:
 
@@ -34,6 +34,7 @@ Partly exposed, or different from one driver to the next:
 | Structured/raw buffers read by a graphics shader | Vulkan only, through `bindComputeBuffer(slot, buffer, EHBT_SHADER_RESOURCE)`. On D3D11 and D3D12 the graphics `t#` slots take textures only |
 | Layered rendering (`SV_RenderTargetArrayIndex`) | D3D11 and D3D12 bind every slice. Vulkan renders with `layerCount = 1` |
 | Instance step rate | `setInstanceDataStepRate()` takes a rate, but the D3D drivers always use 1 and Vulkan has no divisor extension enabled |
+| `regenerateMipMapLevels()` after a lock | Does nothing on D3D11 for a 32-bit color texture that is not a render target: its mips were built on the CPU at creation. D3D12 and Vulkan rebuild them |
 | Deferred context drawing into the current frame | D3D11 only |
 | Multisampled render target arrays | D3D12 and Vulkan warn and create a single-sample array. D3D11 creates a multisampled one that only a `Texture2DMSArray` can read |
 
@@ -141,7 +142,7 @@ Video decode/encode and protected content exist in all three families and are no
 
 ## 5. Suggested order
 
-1. Fix the capability reports of section 1.
+1. Capability reports of section 1: done.
 2. Buffers readable from graphics shaders on D3D11 and D3D12. Vulkan already has it, and GPU-driven
    instancing and per-pixel lists depend on it.
 3. Stencil state, scissor, read-only depth and free depth bias: small, on every API, and common in

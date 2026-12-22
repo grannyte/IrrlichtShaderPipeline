@@ -1407,6 +1407,12 @@ namespace irr
 			case EVDF_MIP_MAP:
 			case EVDF_MIP_MAP_AUTO_UPDATE:
 			case EVDF_TEXTURE_MULTISAMPLING:
+			case EVDF_TEXTURE_ARRAY:
+			case EVDF_TEXTURE_COMPRESSED_DXT:
+			case EVDF_FRAMEBUFFER_OBJECT:
+			case EVDF_HARDWARE_TL:
+			case EVDF_POLYGON_OFFSET:
+			// Vertex and pixel targets below 4.0 are compiled as 5.0.
 			case EVDF_VERTEX_SHADER_1_1:
 			case EVDF_VERTEX_SHADER_2_0:
 			case EVDF_VERTEX_SHADER_3_0:
@@ -1420,8 +1426,16 @@ namespace irr
 
 			case EVDF_STENCIL_BUFFER:
 				return Params.Stencilbuffer;
+
+			// Read by no renderer: SMaterial::BlendOperation and BlendFactor, the texture matrices.
+			case EVDF_BLEND_OPERATIONS:
+			case EVDF_BLEND_SEPARATE:
+			case EVDF_TEXTURE_MATRIX:
+				return false;
+
 			case EVDF_VERTEX_SHADER_4_0:
 			case EVDF_PIXEL_SHADER_4_0:
+			case EVDF_GEOMETRY_SHADER:
 			case EVDF_GEOMETRY_SHADER_4_0:
 				return FeatureLevel >= D3D_FEATURE_LEVEL_10_0;
 
@@ -3701,26 +3715,11 @@ namespace irr
 				((material.ColorMask & ECP_ALPHA) ? D3D11_COLOR_WRITE_ENABLE_ALPHA : 0);
 
 			// Polygon offset
-			if (queryFeature(EVDF_POLYGON_OFFSET) && (resetAllRenderstates))
+			if (material.PolygonOffsetFactor && queryFeature(EVDF_POLYGON_OFFSET))
 			{
-				if (material.PolygonOffsetFactor)
-				{
-					if (material.PolygonOffsetDirection == EPO_BACK)
-					{
-						RasterizerDesc.SlopeScaledDepthBias = 1.f;
-						RasterizerDesc.DepthBias = material.PolygonOffsetFactor;
-					}
-					else
-					{
-						RasterizerDesc.SlopeScaledDepthBias = -1.f;
-						RasterizerDesc.DepthBias = -material.PolygonOffsetFactor;
-					}
-				}
-				else
-				{
-					RasterizerDesc.SlopeScaledDepthBias = 0;
-					RasterizerDesc.DepthBias = 0;
-				}
+				const s32 sign = getPolygonOffsetSign(material);
+				RasterizerDesc.SlopeScaledDepthBias = static_cast<FLOAT>(sign);
+				RasterizerDesc.DepthBias = sign * material.PolygonOffsetFactor;
 			}
 
 			// Anti Aliasing

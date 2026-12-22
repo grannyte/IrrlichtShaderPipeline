@@ -9,10 +9,11 @@ interface, this one the order of commands, resource lifetimes, limits and memory
 driverChecks.exe vulkan|d3d11|d3d12           ordering, shapes, samplers, limits, layout, 2D, deferred contexts
 driverChecks.exe <driver> devices             pipeline cache, adapters, multisampled back buffer, shader model 6
 driverChecks.exe <driver> materials           what one material leaves behind for the next
+driverChecks.exe <driver> capabilities        every EVDF_* flag beside what the driver does
 driverChecks.exe <driver> window              window modes; takes the whole screen, run one at a time
 ```
 
-The first three may run side by side, and so may the three drivers.
+The first four may run side by side, and so may the three drivers.
 
 - `layout.inl`: C++ structs in constant and structured buffers, packed as Direct3D packs them
 - `deferred.inl`, `draw2d.inl`, `limits.inl`, `samplers.inl`, `shapes.inl`: what their names say
@@ -20,6 +21,7 @@ The first three may run side by side, and so may the three drivers.
 - `features.inl`: pixel-stage UAVs, predication, timers, statistics and tiled resources, most of them across a
   submission in the middle of a scene
 - `materials.inl`: textures, samplers, blending, vertex layouts and constants across changes of material
+- `capabilities.inl`: a probe per flag where there is a cheap one, and the direction of the polygon offset
 - `windowmode.inl`: `IrrlichtDevice::setWindowMode()` and the size of everything after it
 - `crash.cpp`: prints a stack on a crash, or after 20 seconds without a finished check
 

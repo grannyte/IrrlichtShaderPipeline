@@ -1,0 +1,100 @@
+# Capability flags of the D3D11, D3D12 and Vulkan drivers
+
+What `IVideoDriver::queryFeature()` answers for every `EVDF_*` value. `disableFeature()` turns any of them
+off. `driverChecks.exe <driver> capabilities` prints the values on the current machine and, for the flags
+marked "probed", fails when the answer differs from what the driver does.
+
+- **yes** / **no**: always
+- **level**: from this Direct3D feature level on
+- **device**: depends on the GPU, its driver or an optional extension
+- **build with**: depends on the shader compiler the engine was built with
+
+| Flag | D3D11 | D3D12 | Vulkan | Probed |
+|---|---|---|---|---|
+| `RENDER_TO_TARGET` | yes | yes | yes | yes |
+| `HARDWARE_TL` | yes | yes | yes |  |
+| `MULTITEXTURE` | yes | yes | yes |  |
+| `BILINEAR_FILTER` | yes | yes | yes |  |
+| `MIP_MAP` | yes | yes | yes | yes |
+| `MIP_MAP_AUTO_UPDATE` | yes | yes | yes | yes |
+| `STENCIL_BUFFER` | if `Stencilbuffer` was asked for | yes | if the depth format has one |  |
+| `VERTEX_SHADER_1_1` | yes | yes | build with DXC | yes |
+| `VERTEX_SHADER_2_0` | yes | yes | build with DXC | yes |
+| `VERTEX_SHADER_3_0` | yes | yes | build with DXC | yes |
+| `PIXEL_SHADER_1_1` | yes | yes | build with DXC | yes |
+| `PIXEL_SHADER_1_2` | yes | yes | build with DXC | yes |
+| `PIXEL_SHADER_1_3` | yes | yes | build with DXC | yes |
+| `PIXEL_SHADER_1_4` | yes | yes | build with DXC | yes |
+| `PIXEL_SHADER_2_0` | yes | yes | build with DXC | yes |
+| `PIXEL_SHADER_3_0` | yes | yes | build with DXC | yes |
+| `ARB_VERTEX_PROGRAM_1` | no | no | no |  |
+| `ARB_FRAGMENT_PROGRAM_1` | no | no | no |  |
+| `ARB_GLSL` | no | no | build with glslang |  |
+| `HLSL` | yes | yes | build with DXC | yes |
+| `TEXTURE_NSQUARE` | yes | yes | yes | yes |
+| `TEXTURE_NPOT` | yes | yes | yes | yes |
+| `TEXTURE_ARRAY` | yes | yes | yes | yes |
+| `FRAMEBUFFER_OBJECT` | yes | yes | yes |  |
+| `VERTEX_BUFFER_OBJECT` | yes | yes | yes |  |
+| `ALPHA_TO_COVERAGE` | yes | yes | yes |  |
+| `COLOR_MASK` | yes | yes | yes |  |
+| `MULTIPLE_RENDER_TARGETS` | hardware device only | yes | yes |  |
+| `MRT_BLEND` | yes | yes | device |  |
+| `MRT_COLOR_MASK` | yes | yes | device |  |
+| `MRT_BLEND_FUNC` | yes | yes | device |  |
+| `GEOMETRY_SHADER` | level 10.0 | yes | device | yes |
+| `OCCLUSION_QUERY` | yes | yes | device |  |
+| `POLYGON_OFFSET` | yes | yes | yes | yes |
+| `BLEND_OPERATIONS` | no | yes | yes | yes |
+| `BLEND_SEPARATE` | no | yes | yes | yes |
+| `TEXTURE_MATRIX` | no | no | no |  |
+| `TEXTURE_COMPRESSED_DXT` | yes | yes | yes | yes |
+| `VERTEX_SHADER_4_0` | level 10.0 | yes | build with DXC | yes |
+| `PIXEL_SHADER_4_0` | level 10.0 | yes | build with DXC | yes |
+| `GEOMETRY_SHADER_4_0` | level 10.0 | yes | device | yes |
+| `COMPUTING_SHADER_4_0` | device | yes | device | yes |
+| `VERTEX_SHADER_4_1` | level 10.1 | yes | build with DXC | yes |
+| `PIXEL_SHADER_4_1` | level 10.1 | yes | build with DXC | yes |
+| `GEOMETRY_SHADER_4_1` | level 10.1 | yes | device |  |
+| `COMPUTING_SHADER_4_1` | device | yes | device | yes |
+| `VERTEX_SHADER_5_0` | level 11.0 | yes | build with DXC | yes |
+| `PIXEL_SHADER_5_0` | level 11.0 | yes | build with DXC | yes |
+| `GEOMETRY_SHADER_5_0` | level 11.0 | yes | device |  |
+| `COMPUTING_SHADER_5_0` | level 11.0 | yes | device | yes |
+| `TEXTURE_MULTISAMPLING` | yes | yes | yes |  |
+| `BOUND_COMPUTE_PIPELINE` | level 11.0 | yes | device | yes |
+| `PIXEL_SHADER_UAV` | level 11.0 | yes | device | yes |
+| `RASTERIZER_ORDERED_VIEWS` | device | device | device |  |
+| `DUAL_SOURCE_BLEND` | level 10.0 | yes | device |  |
+| `LOGIC_OP` | device | device | device |  |
+| `CONSERVATIVE_RASTERIZATION` | device | device | device |  |
+| `PIXEL_SHADER_STENCIL_REF` | device | device | device |  |
+| `PREDICATION` | yes | yes | device |  |
+| `TIMER_QUERY` | immediate driver | immediate driver, device | immediate driver, device |  |
+| `SHADER_MODEL_6` | no | if `PreferShaderModel6` was asked for | no |  |
+| `MULTIPLE_VIEWPORTS` | level 10.0 | yes | device |  |
+| `MINMAX_FILTER` | device | yes | device |  |
+| `TILED_RESOURCES` | device | device | device | yes |
+| `NATIVE_DEFERRED_CONTEXT` | if `DriverMultithreaded` was asked for | yes | yes |  |
+| `GPU_TIMER` | yes | device | device |  |
+
+## Why a flag is "no"
+
+- `ARB_VERTEX_PROGRAM_1`, `ARB_FRAGMENT_PROGRAM_1`: OpenGL assembly programs.
+- `ARB_GLSL`: the D3D drivers have no GLSL compiler.
+- `BLEND_OPERATIONS`, `BLEND_SEPARATE` on D3D11: no renderer there reads `SMaterial::BlendOperation` or
+  `BlendFactor`. Blending per render target is a different feature, see `MRT_BLEND`.
+- `TEXTURE_MATRIX`: none of the built-in shaders applies the texture matrix of a material.
+- `SHADER_MODEL_6` on D3D11: the API stops at 5.0. On Vulkan, HLSL is compiled for `vulkan1.0`, which has no
+  wave intrinsics.
+
+## What some flags mean
+
+- Shader models below 4.0 are compiled as 5.0 by the D3D drivers. Compute 4.0 and 4.1 are compiled as 5.0 by
+  D3D12. Vulkan compiles all HLSL the same way whatever the target says.
+- `MIP_MAP_AUTO_UPDATE`: `regenerateMipMapLevels()` builds the levels of a render target on the GPU. On D3D11 it
+  does nothing for a 32-bit color texture that was changed through `lock()`.
+- `TEXTURE_COMPRESSED_DXT`: from `.dds` files. D3D11 can't make a compressed texture from an `IImage` that holds
+  bare blocks.
+- `POLYGON_OFFSET`: `EPO_FRONT` pulls towards the viewer and `EPO_BACK` pushes away, for reversed depth
+  (`ECFN_GREATER`, the engine's default) and for normal depth (`ECFN_LESS`, `ECFN_LESSEQUAL`).

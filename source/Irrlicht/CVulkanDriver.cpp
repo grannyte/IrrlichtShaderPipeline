@@ -2710,6 +2710,8 @@ namespace irr
 				return Occlusion && Occlusion->isValid();
 			case EVDF_GPU_TIMER:
 				return GpuTimer && GpuTimer->isValid();
+			case EVDF_COMPUTING_SHADER_4_0:
+			case EVDF_COMPUTING_SHADER_4_1:
 			case EVDF_COMPUTING_SHADER_5_0:
 			case EVDF_BOUND_COMPUTE_PIPELINE:
 				return Compute && Compute->isReady();
@@ -2724,8 +2726,11 @@ namespace irr
 			case EVDF_MIP_MAP:
 			case EVDF_MIP_MAP_AUTO_UPDATE:
 			case EVDF_TEXTURE_NPOT:
+			case EVDF_TEXTURE_NSQUARE:
+			case EVDF_TEXTURE_ARRAY:
 			case EVDF_COLOR_MASK:
 			case EVDF_BLEND_OPERATIONS:
+			case EVDF_BLEND_SEPARATE:
 				return true;
 			case EVDF_TEXTURE_COMPRESSED_DXT:
 			case EVDF_VERTEX_BUFFER_OBJECT:
@@ -2753,7 +2758,23 @@ namespace irr
 				return HasGeometryShader;
 			// Which source language a user material may be written in is a build-time question: the
 			// two front ends are optional, and a build with neither takes pre-compiled SPIR-V only.
+			// The compile target of an HLSL shader is ignored, so every model up to 5.0 is as good as HLSL itself.
 			case EVDF_HLSL:
+			case EVDF_VERTEX_SHADER_1_1:
+			case EVDF_VERTEX_SHADER_2_0:
+			case EVDF_VERTEX_SHADER_3_0:
+			case EVDF_VERTEX_SHADER_4_0:
+			case EVDF_VERTEX_SHADER_4_1:
+			case EVDF_VERTEX_SHADER_5_0:
+			case EVDF_PIXEL_SHADER_1_1:
+			case EVDF_PIXEL_SHADER_1_2:
+			case EVDF_PIXEL_SHADER_1_3:
+			case EVDF_PIXEL_SHADER_1_4:
+			case EVDF_PIXEL_SHADER_2_0:
+			case EVDF_PIXEL_SHADER_3_0:
+			case EVDF_PIXEL_SHADER_4_0:
+			case EVDF_PIXEL_SHADER_4_1:
+			case EVDF_PIXEL_SHADER_5_0:
 #ifdef _IRR_COMPILE_WITH_VULKAN_DXC_
 				return true;
 #else
@@ -3138,15 +3159,14 @@ namespace irr
 				}
 			}
 
-			// Same sign convention as the D3D11/D3D12 drivers: EPO_BACK pushes away, EPO_FRONT pulls
-			// nearer. Baked into the pipeline -- depth bias is not among the dynamic states.
+			// Baked into the pipeline -- depth bias is not among the dynamic states.
 			key.DepthBiasConstant = 0.0f;
 			key.DepthBiasSlope = 0.0f;
-			if (material.PolygonOffsetFactor)
+			if (material.PolygonOffsetFactor && queryFeature(EVDF_POLYGON_OFFSET))
 			{
-				const f32 factor = static_cast<f32>(material.PolygonOffsetFactor);
-				key.DepthBiasSlope = (material.PolygonOffsetDirection == EPO_BACK) ? 1.0f : -1.0f;
-				key.DepthBiasConstant = (material.PolygonOffsetDirection == EPO_BACK) ? factor : -factor;
+				const s32 sign = getPolygonOffsetSign(material);
+				key.DepthBiasSlope = static_cast<f32>(sign);
+				key.DepthBiasConstant = static_cast<f32>(sign * material.PolygonOffsetFactor);
 			}
 
 			// The shadow passes only. A stencil state against a depth-only attachment is refused by

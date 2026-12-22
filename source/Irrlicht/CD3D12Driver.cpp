@@ -1828,22 +1828,13 @@ namespace irr
 				((material.ColorMask & ECP_BLUE)  ? D3D12_COLOR_WRITE_ENABLE_BLUE  : 0) |
 				((material.ColorMask & ECP_ALPHA) ? D3D12_COLOR_WRITE_ENABLE_ALPHA : 0);
 
-			// SMaterial::PolygonOffsetFactor/PolygonOffsetDirection, same sign mapping as
-			// CD3D11Driver::setBasicRenderStates() (EPO_BACK: positive bias; EPO_FRONT: negative bias).
 			key.DepthBias = 0;
 			key.SlopeScaledDepthBias = 0.0f;
-			if (material.PolygonOffsetFactor)
+			if (material.PolygonOffsetFactor && queryFeature(EVDF_POLYGON_OFFSET))
 			{
-				if (material.PolygonOffsetDirection == EPO_BACK)
-				{
-					key.SlopeScaledDepthBias = 1.f;
-					key.DepthBias = material.PolygonOffsetFactor;
-				}
-				else
-				{
-					key.SlopeScaledDepthBias = -1.f;
-					key.DepthBias = -static_cast<INT>(material.PolygonOffsetFactor);
-				}
+				const s32 sign = getPolygonOffsetSign(material);
+				key.SlopeScaledDepthBias = static_cast<FLOAT>(sign);
+				key.DepthBias = sign * material.PolygonOffsetFactor;
 			}
 			// Milestone C: don't overwrite the PATCH set above when renderer->HS is present -- a
 			// PSO with HS/DS bound only accepts PATCH regardless of the caller's native
@@ -6789,6 +6780,9 @@ namespace irr
 			case EVDF_TEXTURE_MULTISAMPLING:
 			case EVDF_COLOR_MASK:
 			case EVDF_BLEND_OPERATIONS:
+			case EVDF_BLEND_SEPARATE:
+			case EVDF_MIP_MAP_AUTO_UPDATE:	// regenerateMipMapLevels()
+			case EVDF_TEXTURE_ARRAY:
 			case EVDF_TEXTURE_NPOT:
 			case EVDF_TEXTURE_NSQUARE:
 			case EVDF_MULTITEXTURE:
@@ -6801,6 +6795,16 @@ namespace irr
 			case EVDF_GEOMETRY_SHADER_4_0:
 			case EVDF_GEOMETRY_SHADER_4_1:
 			case EVDF_GEOMETRY_SHADER_5_0:
+			// Targets below 4.0 are compiled as 5.0.
+			case EVDF_VERTEX_SHADER_1_1:
+			case EVDF_VERTEX_SHADER_2_0:
+			case EVDF_VERTEX_SHADER_3_0:
+			case EVDF_PIXEL_SHADER_1_1:
+			case EVDF_PIXEL_SHADER_1_2:
+			case EVDF_PIXEL_SHADER_1_3:
+			case EVDF_PIXEL_SHADER_1_4:
+			case EVDF_PIXEL_SHADER_2_0:
+			case EVDF_PIXEL_SHADER_3_0:
 			case EVDF_VERTEX_SHADER_4_0:
 			case EVDF_VERTEX_SHADER_4_1:
 			case EVDF_VERTEX_SHADER_5_0:
@@ -6809,6 +6813,8 @@ namespace irr
 			case EVDF_PIXEL_SHADER_5_0:
 			case EVDF_TEXTURE_COMPRESSED_DXT:
 				return true;
+			case EVDF_COMPUTING_SHADER_4_0:	// compiled as 5.0
+			case EVDF_COMPUTING_SHADER_4_1:
 			case EVDF_COMPUTING_SHADER_5_0:
 			case EVDF_BOUND_COMPUTE_PIPELINE:
 				return ComputeRootSignature != nullptr; // see createComputeRootSignature()

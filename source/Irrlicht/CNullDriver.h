@@ -782,6 +782,15 @@ namespace irr
 			virtual bool checkDriverReset() _IRR_OVERRIDE_ { return false; }
 		protected:
 
+			//! Sign of the depth bias that offsets a material's polygons as SMaterial::PolygonOffsetDirection says.
+			/** The APIs add the bias to the stored depth, and EPO_FRONT is towards the viewer: a larger depth
+			when depth is reversed, as the engine's is, a smaller one otherwise. The depth test says which. */
+			static s32 getPolygonOffsetSign(const SMaterial& material)
+			{
+				const bool nearIsSmall = material.ZBuffer == ECFN_LESS || material.ZBuffer == ECFN_LESSEQUAL;
+				return (material.PolygonOffsetDirection == EPO_BACK) == nearIsSmall ? 1 : -1;
+			}
+
 			//! deletes all textures
 			void deleteAllTextures();
 
