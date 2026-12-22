@@ -2109,78 +2109,6 @@ namespace irr
 				default: return "POSITION";
 				}
 			}
-
-			// Same table as CD3D11VertexDescriptor::getFormat() -- DXGI_FORMAT is
-			// shared between D3D11 and D3D12 (dxgiformat.h), so the type/component-count
-			// -> format mapping is identical on the D3D12 side.
-			DXGI_FORMAT getD3D12VertexAttributeFormat(E_VERTEX_ATTRIBUTE_TYPE type, u32 count)
-			{
-				switch (type)
-				{
-				case EVAT_BYTE:
-					switch (count)
-					{
-					case 1: return DXGI_FORMAT_R8_SNORM;
-					case 2: return DXGI_FORMAT_R8G8_SNORM;
-					case 4: return DXGI_FORMAT_R8G8B8A8_SNORM;
-					default: return DXGI_FORMAT_UNKNOWN;
-					}
-				case EVAT_UBYTE:
-					switch (count)
-					{
-					case 1: return DXGI_FORMAT_R8_UNORM;
-					case 2: return DXGI_FORMAT_R8G8_UNORM;
-					case 4: return DXGI_FORMAT_R8G8B8A8_UNORM;
-					default: return DXGI_FORMAT_UNKNOWN;
-					}
-				case EVAT_SHORT:
-					switch (count)
-					{
-					case 1: return DXGI_FORMAT_R16_SINT;
-					case 2: return DXGI_FORMAT_R16G16_SINT;
-					case 4: return DXGI_FORMAT_R16G16B16A16_SINT;
-					default: return DXGI_FORMAT_UNKNOWN;
-					}
-				case EVAT_USHORT:
-					switch (count)
-					{
-					case 1: return DXGI_FORMAT_R16_UINT;
-					case 2: return DXGI_FORMAT_R16G16_UINT;
-					case 4: return DXGI_FORMAT_R16G16B16A16_UINT;
-					default: return DXGI_FORMAT_UNKNOWN;
-					}
-				case EVAT_INT:
-					switch (count)
-					{
-					case 1: return DXGI_FORMAT_R32_SINT;
-					case 2: return DXGI_FORMAT_R32G32_SINT;
-					case 3: return DXGI_FORMAT_R32G32B32_SINT;
-					case 4: return DXGI_FORMAT_R32G32B32A32_SINT;
-					default: return DXGI_FORMAT_UNKNOWN;
-					}
-				case EVAT_UINT:
-					switch (count)
-					{
-					case 1: return DXGI_FORMAT_R32_UINT;
-					case 2: return DXGI_FORMAT_R32G32_UINT;
-					case 3: return DXGI_FORMAT_R32G32B32_UINT;
-					case 4: return DXGI_FORMAT_R32G32B32A32_UINT;
-					default: return DXGI_FORMAT_UNKNOWN;
-					}
-				case EVAT_DOUBLE:
-				case EVAT_FLOAT:
-					switch (count)
-					{
-					case 1: return DXGI_FORMAT_R32_FLOAT;
-					case 2: return DXGI_FORMAT_R32G32_FLOAT;
-					case 3: return DXGI_FORMAT_R32G32B32_FLOAT;
-					case 4: return DXGI_FORMAT_R32G32B32A32_FLOAT;
-					default: return DXGI_FORMAT_UNKNOWN;
-					}
-				default:
-					return DXGI_FORMAT_UNKNOWN;
-				}
-			}
 		}
 
 		bool CD3D12Driver::buildStreamOutputDeclaration(IVertexDescriptor* descriptor,
@@ -2263,13 +2191,13 @@ namespace irr
 				E_VERTEX_ATTRIBUTE_SEMANTIC semantic = attr->getSemantic();
 				desc.SemanticIndex = (semantic >= EVAS_TEXCOORD0 && semantic <= EVAS_TEXCOORD15) ?
 					localIndex[EVAS_TEXCOORD0]++ : localIndex[semantic]++;
-				// No B8G8R8A8 "correction" for EVAS_COLOR: getD3D12VertexAttributeFormat() returns
-				// R8G8B8A8_UNORM for a UBYTE*4, exactly like CD3D11VertexDescriptor::getFormat(),
+				// No B8G8R8A8 "correction" for EVAS_COLOR: getVertexDXGIFormat() returns
+				// R8G8B8A8_UNORM for a UBYTE*4, as on D3D11,
 				// and that's the (shifted) convention all of the engine's content is written against
 				// -- the engine's shaders carry a ".bgra" on the vertex color to compensate
 				// (see CD3D12DefaultShaders.h and IrrRocketRenderer's RmlUI shader), never on
 				// textures. See also kS3DVertexInputLayout and getD3D12ColorFormat() (CD3D12Texture.cpp).
-				desc.Format = getD3D12VertexAttributeFormat(attr->getType(), attr->getElementCount());
+				desc.Format = getVertexDXGIFormat(attr->getType(), attr->getElementCount());
 				desc.InputSlot = attr->getBufferID();
 				desc.AlignedByteOffset = D3D12_APPEND_ALIGNED_ELEMENT;
 

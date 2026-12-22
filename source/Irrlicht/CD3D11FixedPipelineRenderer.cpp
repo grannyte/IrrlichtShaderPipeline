@@ -796,7 +796,13 @@ CD3D11FixedPipelineRenderer::~CD3D11FixedPipelineRenderer()
 
 bool CD3D11FixedPipelineRenderer::OnRender(IMaterialRendererServices* service, IVertexDescriptor* vtxtype)
 {
-	switch (vtxtype->getID())
+	u32 type = vtxtype->getID();
+	// Another layout with the attributes of the standard one, whatever their types: as on D3D12 and Vulkan.
+	if (type > EVT_TANGENTS && vtxtype->getAttributeBySemantic(EVAS_POSITION) && vtxtype->getAttributeBySemantic(EVAS_NORMAL) &&
+		vtxtype->getAttributeBySemantic(EVAS_COLOR) && vtxtype->getAttributeBySemantic(EVAS_TEXCOORD0))
+		type = EVT_STANDARD;
+
+	switch (type)
 	{
 	case EVT_STANDARD:
 		shaders[EST_VERTEX_SHADER] = vsStandardShader;

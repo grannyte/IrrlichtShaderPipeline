@@ -46,8 +46,6 @@ namespace irr
 			const c8* getSemanticName(E_VERTEX_ATTRIBUTE_SEMANTIC semantic) const;
 			const c8* getSemanticNameOut(E_VERTEX_ATTRIBUTE_SEMANTIC semantic) const;
 
-			DXGI_FORMAT getFormat(E_VERTEX_ATTRIBUTE_TYPE type, u32 count) const;
-
 			ID3D11Device* Device;
 
 			core::array<D3D11_INPUT_ELEMENT_DESC> InputLayoutDesc;

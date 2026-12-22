@@ -83,6 +83,8 @@ namespace video
 
 		virtual void removeAllAttribute();
 
+		virtual u32 getInstanceStepRate(u32 bufferID) const;
+
 	protected:
 		u32 ID;
 

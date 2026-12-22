@@ -2,6 +2,7 @@
 
 #ifdef _IRR_COMPILE_WITH_DIRECT3D_11_
 
+#include "CDXGIFormats.h"
 #include "os.h"
 
 #include <d3d11.h>
@@ -117,7 +118,7 @@ namespace irr
 				}
 
 				desc.SemanticIndex = index;
-				desc.Format = getFormat(Attribute[i]->getType(), Attribute[i]->getElementCount());
+				desc.Format = getVertexDXGIFormat(Attribute[i]->getType(), Attribute[i]->getElementCount());
 				desc.InputSlot = Attribute[i]->getBufferID();
 				desc.AlignedByteOffset = D3D11_APPEND_ALIGNED_ELEMENT;
 
@@ -257,106 +258,6 @@ namespace irr
 				return "CUSTOM";
 			default:
 				return "POSITION";
-			}
-		}
-
-		DXGI_FORMAT CD3D11VertexDescriptor::getFormat(E_VERTEX_ATTRIBUTE_TYPE type, u32 count) const
-		{
-			switch (type)
-			{
-			case EVAT_BYTE:
-				switch (count)
-				{
-				case 1:
-					return DXGI_FORMAT_R8_SNORM;
-				case 2:
-					return DXGI_FORMAT_R8G8_SNORM;
-				case 4:
-					return DXGI_FORMAT_R8G8B8A8_SNORM;
-				default:
-					return DXGI_FORMAT_UNKNOWN;
-				}
-			case EVAT_UBYTE:
-				switch (count)
-				{
-				case 1:
-					return DXGI_FORMAT_R8_UNORM;
-				case 2:
-					return DXGI_FORMAT_R8G8_UNORM;
-				case 4:
-					return DXGI_FORMAT_R8G8B8A8_UNORM;
-				default:
-					return DXGI_FORMAT_UNKNOWN;
-				}
-			case EVAT_SHORT:
-				switch (count)
-				{
-				case 1:
-					return DXGI_FORMAT_R16_SINT;
-				case 2:
-					return DXGI_FORMAT_R16G16_SINT;
-				case 4:
-					return DXGI_FORMAT_R16G16B16A16_SINT;
-				default:
-					return DXGI_FORMAT_UNKNOWN;
-				}
-			case EVAT_USHORT:
-				switch (count)
-				{
-				case 1:
-					return DXGI_FORMAT_R16_UINT;
-				case 2:
-					return DXGI_FORMAT_R16G16_UINT;
-				case 4:
-					return DXGI_FORMAT_R16G16B16A16_UINT;
-				default:
-					return DXGI_FORMAT_UNKNOWN;
-				}
-			case EVAT_INT:
-				switch (count)
-				{
-				case 1:
-					return DXGI_FORMAT_R32_SINT;
-				case 2:
-					return DXGI_FORMAT_R32G32_SINT;
-				case 3:
-					return DXGI_FORMAT_R32G32B32_SINT;
-				case 4:
-					return DXGI_FORMAT_R32G32B32A32_SINT;
-				default:
-					return DXGI_FORMAT_UNKNOWN;
-				}
-			case EVAT_UINT:
-				switch (count)
-				{
-				case 1:
-					return DXGI_FORMAT_R32_UINT;
-				case 2:
-					return DXGI_FORMAT_R32G32_UINT;
-				case 3:
-					return DXGI_FORMAT_R32G32B32_UINT;
-				case 4:
-					return DXGI_FORMAT_R32G32B32A32_UINT;
-				default:
-					return DXGI_FORMAT_UNKNOWN;
-				}
-			case EVAT_DOUBLE:
-			case EVAT_FLOAT:
-				switch (count)
-				{
-				case 1:
-					return DXGI_FORMAT_R32_FLOAT;
-				case 2:
-					return DXGI_FORMAT_R32G32_FLOAT;
-				case 3:
-					return DXGI_FORMAT_R32G32B32_FLOAT;
-				case 4:
-					return DXGI_FORMAT_R32G32B32A32_FLOAT;
-				default:
-					return DXGI_FORMAT_UNKNOWN;
-				}
-			default:
-				return DXGI_FORMAT_UNKNOWN;
 			}
 		}
 

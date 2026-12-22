@@ -1,4 +1,4 @@
-// Integer, packed, 16 bit and sRGB texture formats: what queryTextureFormat() promises beside what the driver
+// Compact vertex attributes, and integer, packed, 16 bit and sRGB texture formats: what queryTextureFormat() promises beside what the driver
 // creates, clears, renders, blends, writes from compute shaders, copies and reads back. Every value is the
 // same on all drivers. The drawing part runs on the driver and again in a deferred context.
 static const video::ECOLOR_FORMAT kUints[9] = { video::ECF_R8_UINT, video::ECF_R8G8_UINT, video::ECF_R8G8B8A8_UINT, video::ECF_R16_UINT,
@@ -739,6 +739,224 @@ static void formatSrgbChecks(SFormatTest& t)
 	d->setTextureCreationFlag(ETCF_CREATE_MIP_MAPS, false);
 }
 
+// ---- vertex attributes: a bumpy patch with every attribute in 32 bits, and with the compact types.
+struct SWideVertex
+{
+	f32 Pos[3], Normal[3], Tangent[4], UV[2];
+	u32 Ids[4];
+	s32 Signed[4];
+	bool operator==(const SWideVertex& other) const { return !memcmp(this, &other, sizeof(other)); }
+};
+struct SCompactVertex
+{
+	u16 Pos[4]; // EVAT_HALF
+	u32 Normal; // EVAT_UINT_10_10_10_2
+	s16 Tangent[4]; // EVAT_SHORT_NORM
+	u16 UV[2]; // EVAT_USHORT_NORM
+	u8 Ids[4]; // EVAT_UBYTE_INT
+	s8 Signed[4]; // EVAT_BYTE_INT
+	bool operator==(const SCompactVertex& other) const { return !memcmp(this, &other, sizeof(other)); }
+};
+//! For the vertex shader of the built-in materials.
+struct SCompactStandardVertex
+{
+	u16 Pos[4]; // EVAT_HALF
+	s16 Normal[4]; // EVAT_SHORT_NORM
+	video::SColor Color;
+	u16 UV[2]; // EVAT_HALF
+	bool operator==(const SCompactStandardVertex& other) const { return !memcmp(this, &other, sizeof(other)); }
+};
+
+static const char* kPackedVertex =
+	"struct VSIn { float3 pos : POSITION; float3 n : NORMAL; float4 t : TANGENT; float2 uv : TEXCOORD0; uint4 ids : BLENDINDICES; int4 s : TEXCOORD1; };\n"
+	"struct VSOut { float4 pos : SV_Position; float3 n : TEXCOORD0; float4 t : TEXCOORD1; float2 uv : TEXCOORD2; nointerpolation uint4 ids : TEXCOORD3; nointerpolation int4 s : TEXCOORD4; };\n"
+	"VSOut vsMain(VSIn i) { VSOut o; o.pos = float4(i.pos, 1.0); o.n = UNPACK(i.n); o.t = i.t; o.uv = i.uv; o.ids = i.ids; o.s = i.s; return o; }\n"
+	"struct Out { float4 a : SV_Target0; float4 b : SV_Target1; float4 c : SV_Target2; uint4 d : SV_Target3; };\n"
+	"Out psMain(VSOut i) { Out o; o.a = float4(i.n * 0.5 + 0.5, 1); o.b = i.t * 0.5 + 0.5; o.c = float4(i.uv, 0, 1);\n"
+	"o.d = uint4(i.ids.x + 256 * i.ids.y, i.ids.z + 256 * i.ids.w, i.s.x + 1000, i.s.y + 1000); return o; }\n";
+
+//! For numbers between 2^-14 and 65504, and 0.
+static u16 toHalf(f32 v)
+{
+	s32 e;
+	const f32 m = frexpf(fabsf(v), &e); // 0.5 to 1
+	return (u16)((v < 0 ? 0x8000 : 0) | (v == 0 ? 0 : ((e + 14) << 10) + (s32)(m * 2048 + .5f) - 1024));
+}
+
+static u32 differing(const std::vector<u8>& a, const std::vector<u8>& b)
+{
+	u32 count = a.size() != b.size();
+	for (size_t i = 0; i < a.size() && i < b.size(); ++i)
+		count += core::abs_((s32)a[i] - (s32)b[i]) > 1;
+	return count;
+}
+
+static void formatVertexDrawing(SFormatTest& t, s32 wideMat, s32 compactMat)
+{
+	using namespace video;
+	IVideoDriver* d = t.D;
+	IVertexDescriptor* wideLayout = d->addVertexDescriptor("formatWideVertex");
+	IVertexDescriptor* compactLayout = d->addVertexDescriptor("formatCompactVertex");
+	IVertexDescriptor* standardLayout = d->addVertexDescriptor("formatCompactStandardVertex");
+	if (!t.Control)
+	{
+		const E_VERTEX_ATTRIBUTE_TYPE types[2][6] = { { EVAT_FLOAT, EVAT_FLOAT, EVAT_FLOAT, EVAT_FLOAT, EVAT_UINT, EVAT_INT },
+			{ EVAT_HALF, EVAT_UINT_10_10_10_2, EVAT_SHORT_NORM, EVAT_USHORT_NORM, EVAT_UBYTE_INT, EVAT_BYTE_INT } };
+		for (u32 i = 0; i < 2; ++i)
+		{
+			IVertexDescriptor* layout = i ? compactLayout : wideLayout;
+			layout->addAttribute("pos", i ? 4 : 3, EVAS_POSITION, types[i][0], 0);
+			layout->addAttribute("normal", 3, EVAS_NORMAL, types[i][1], 0);
+			layout->addAttribute("tangent", 4, EVAS_TANGENT, types[i][2], 0);
+			layout->addAttribute("uv", 2, EVAS_TEXCOORD0, types[i][3], 0);
+			layout->addAttribute("ids", 4, EVAS_BLEND_INDICES, types[i][4], 0);
+			layout->addAttribute("signed", 4, EVAS_TEXCOORD1, types[i][5], 0);
+			check(layout->getVertexSize(0) == (i ? sizeof(SCompactVertex) : sizeof(SWideVertex)), "size of a vertex",
+				layout->getVertexSize(0), i ? sizeof(SCompactVertex) : sizeof(SWideVertex));
+		}
+		standardLayout->addAttribute("inPosition", 4, EVAS_POSITION, EVAT_HALF, 0);
+		standardLayout->addAttribute("inNormal", 4, EVAS_NORMAL, EVAT_SHORT_NORM, 0);
+		standardLayout->addAttribute("inColor", 4, EVAS_COLOR, EVAT_UBYTE, 0);
+		standardLayout->addAttribute("inTexCoord0", 2, EVAS_TEXCOORD0, EVAT_HALF, 0);
+	}
+	scene::CMeshBuffer<SWideVertex>* wide = new scene::CMeshBuffer<SWideVertex>(wideLayout);
+	scene::CMeshBuffer<SCompactVertex>* compact = new scene::CMeshBuffer<SCompactVertex>(compactLayout);
+	Mesh* standard = new Mesh(d->getVertexDescriptor(0));
+	scene::CMeshBuffer<SCompactStandardVertex>* compactStandard = new scene::CMeshBuffer<SCompactStandardVertex>(standardLayout);
+	scene::IMeshBuffer* meshes[4] = { wide, compact, standard, compactStandard };
+	const u32 side = 9;
+	for (u32 i = 0; i < side * side; ++i)
+	{
+		const f32 x = (i % side) / 4.f - 1, y = (i / side) / 4.f - 1; // exact in 16 bits: the same pixels are covered
+		const core::vector3df n = core::vector3df(x * .8f, y * .6f, -1).normalize(), side3 = core::vector3df(1, x * y, x).normalize();
+		const f32 u = x * .5f + .5f, v = .5f - y * .5f;
+		const u8 id = (u8)(i * 3);
+		const SWideVertex w = { { x, y, .5f }, { n.X, n.Y, n.Z }, { side3.X, side3.Y, side3.Z, x < 0 ? -1.f : 1.f }, { u, v },
+			{ id, 255, 7, 200 }, { -128, (s32)i, 0, 127 } };
+		wide->getVertexBuffer(0)->addVertex(&w);
+		auto snorm = [](f32 f) { return (s16)core::round32(f * 32767); };
+		auto ten = [](f32 f) { return (u32)core::round32((f * .5f + .5f) * 1023); };
+		const SCompactVertex c = { { toHalf(x), toHalf(y), toHalf(.5f), toHalf(1) }, ten(n.X) | ten(n.Y) << 10 | ten(n.Z) << 20,
+			{ snorm(side3.X), snorm(side3.Y), snorm(side3.Z), snorm(x < 0 ? -1.f : 1.f) }, { (u16)core::round32(u * 65535), (u16)core::round32(v * 65535) },
+			{ id, 255, 7, 200 }, { -128, (s8)i, 0, 127 } };
+		compact->getVertexBuffer(0)->addVertex(&c);
+		const SColor color(255, 100 + i, 200 - i, 90);
+		const S3DVertex s(core::vector3df(x, y, .5f), n, color, core::vector2df(u, v));
+		standard->getVertexBuffer(0)->addVertex(&s);
+		const SCompactStandardVertex cs = { { toHalf(x), toHalf(y), toHalf(.5f), toHalf(1) }, { snorm(n.X), snorm(n.Y), snorm(n.Z), 0 }, color, { toHalf(u), toHalf(v) } };
+		compactStandard->getVertexBuffer(0)->addVertex(&cs);
+	}
+	for (u32 m = 0; m < 4; ++m)
+	{
+		for (u32 y = 0; y + 1 < side; ++y)
+			for (u32 x = 0; x + 1 < side; ++x)
+			{
+				const u32 a = y * side + x, corners[6] = { a, a + side, a + side + 1, a, a + side + 1, a + 1 };
+				for (u32 i = 0; i < 6; ++i)
+					meshes[m]->getIndexBuffer()->addIndex(corners[i]);
+			}
+		meshes[m]->setDirty();
+	}
+
+	const core::dimension2d<u32> size(64, 64);
+	core::array<IRenderTarget> targets;
+	const c8* names[4] = { "vertexNormal", "vertexTangent", "vertexUV", "vertexIds" };
+	for (u32 i = 0; i < 4; ++i)
+		targets.push_back(IRenderTarget(d->addRenderTargetTexture(size, names[i], i < 3 ? ECF_A8R8G8B8 : ECF_R32G32B32A32_UINT)));
+	core::array<bool> clears;
+	clears.push_back(true);
+	std::vector<u8> pictures[2][4];
+	for (u32 m = 0; m < 2; ++m)
+		t.frame([&]
+		{
+			t.On->setRenderTarget(targets, clears, true, SColor(0), 0);
+			t.On->setMaterial(flat(m ? compactMat : wideMat));
+			t.On->drawMeshBuffer(meshes[m]);
+		}, [&]
+		{
+			for (u32 i = 0; i < 4; ++i)
+			{
+				t.read(targets[i].RenderTexture);
+				pictures[m][i] = t.Bytes;
+			}
+		});
+	const c8* what[4] = { "half positions and 10:10:10:2 normals, bytes that differ from floats", "16 bit signed normalized tangents",
+		"16 bit normalized texture coordinates", "8 bit integers" };
+	for (u32 i = 0; i < 4; ++i)
+		t.expect(differing(pictures[0][i], pictures[1][i]) == 0, what[i], differing(pictures[0][i], pictures[1][i]), 0);
+	// The first vertex of a triangle gives the integers. t.Bytes is the last target: pixel 34, 50 is in the cell 4, 1 seen from below.
+	const u32 first = t.value(34, 50, 0, 4) & 255, id = 255 * 256 + first;
+	t.expect(first == (u32)(u8)(3 * t.value(34, 50, 3, 4) - 3000), "both integers of one vertex", first, (u8)(3 * t.value(34, 50, 3, 4) - 3000));
+	t.expect(t.value(34, 50, 0, 4) == id && t.value(34, 50, 1, 4) == 200 * 256 + 7 && t.value(34, 50, 2, 4) == 872, "8 bit integers, their values",
+		t.value(34, 50, 2, 4), 872);
+	const long normal = pictures[1][0][(32 * 64 + 32) * 4 + 1];
+	t.expect(close(normal, 126), "Y of the normal beside the middle", normal, 126);
+
+	// ---- built-in material, lit
+	SMaterial lit;
+	lit.BackfaceCulling = false;
+	lit.ZBuffer = ECFN_DISABLED;
+	SLight light;
+	light.Type = ELT_DIRECTIONAL;
+	light.Direction = core::vector3df(.3f, -.2f, 1).normalize();
+	light.DiffuseColor = SColorf(1, 1, 1);
+	light.AmbientColor = light.SpecularColor = SColorf(0, 0, 0);
+	for (u32 m = 0; m < 2; ++m)
+		t.frame([&]
+		{
+			t.On->setRenderTarget(targets[0].RenderTexture, true, true, SColor(0));
+			for (u32 i = 0; i < 3; ++i)
+				t.On->setTransform((E_TRANSFORMATION_STATE)(ETS_VIEW + i), core::IdentityMatrix);
+			t.On->deleteAllDynamicLights();
+			t.On->addDynamicLight(light);
+			t.On->setMaterial(lit);
+			t.On->drawMeshBuffer(meshes[2 + m]);
+			t.On->deleteAllDynamicLights();
+		}, [&] { t.read(targets[0].RenderTexture); pictures[m][0] = t.Bytes; });
+	const long middle = pictures[0][0][(32 * 64 + 32) * 4 + 1], corner = pictures[0][0][(2 * 64 + 2) * 4 + 1];
+	t.expect(middle > 40 && corner != middle, "a lit built-in material, from the middle to a corner", middle, corner);
+	t.expect(differing(pictures[0][0], pictures[1][0]) == 0, "the same with compact vertices", differing(pictures[0][0], pictures[1][0]), 0);
+
+	if (!t.Control)
+	{
+		// The box is of floats only.
+		compact->getBoundingBox() = core::aabbox3df(-1, -1, 0, 1, 1, 1);
+		compact->recalculateBoundingBox();
+		check(compact->getBoundingBox() == core::aabbox3df(-1, -1, 0, 1, 1, 1), "the box of half positions is left alone");
+		scene::CMeshBuffer<SCompactVertex>* welded = new scene::CMeshBuffer<SCompactVertex>(compactLayout);
+		compact->getVertexBuffer(0)->addVertex(compact->getVertexBuffer(0)->getVertices());
+		t.Device->getSceneManager()->getMeshManipulator()->createWelded(compact, welded);
+		check(welded->getVertexBuffer(0)->getVertexCount() == side * side, "compact vertices welded", welded->getVertexBuffer(0)->getVertexCount(), side * side);
+		welded->drop();
+	}
+	for (u32 i = 0; i < 4; ++i)
+	{
+		meshes[i]->drop();
+		d->removeTexture(targets[i].RenderTexture);
+	}
+}
+
+static void formatDescriptorChecks(video::IVideoDriver* d)
+{
+	using namespace video;
+	IVertexDescriptor* layout = d->addVertexDescriptor("formatDescriptor");
+	const E_VERTEX_ATTRIBUTE_TYPE types[5] = { EVAT_HALF, EVAT_SHORT_NORM, EVAT_USHORT_NORM, EVAT_BYTE_INT, EVAT_UBYTE_INT };
+	u32 taken = 0;
+	for (u32 i = 0; i < 5; ++i)
+		taken += layout->addAttribute("three", 3, EVAS_CUSTOM, types[i], 0);
+	check(!taken && !layout->getAttributeCount(), "three elements of 8 or 16 bits are refused", taken, 0);
+	layout->addAttribute("pos", 3, EVAS_POSITION, EVAT_FLOAT, 0);
+	layout->addAttribute("normal", 4, EVAS_NORMAL, EVAT_UINT_10_10_10_2, 0);
+	layout->addAttribute("uv", 2, EVAS_TEXCOORD0, EVAT_HALF, 0);
+	layout->addAttribute("instance", 4, EVAS_TEXCOORD1, EVAT_HALF, 1);
+	check(layout->getVertexSize(0) == 20 && layout->getVertexSize(1) == 8, "sizes of two buffers", layout->getVertexSize(0), 20);
+	layout->setInstanceDataStepRate(EIDSR_PER_INSTANCE, 1, 3);
+	check(layout->getInstanceStepRate(1) == 3 && !layout->getInstanceStepRate(0) && !layout->getInstanceStepRate(9), "the instance step rate", layout->getInstanceStepRate(1), 3);
+	layout->removeAttribute(0);
+	IVertexAttribute* uv = layout->getAttributeBySemantic(EVAS_TEXCOORD0);
+	check(layout->getVertexSize(0) == 8 && uv && uv->getSemantic() == EVAS_TEXCOORD0 && uv->getOffset() == 4, "the attributes after a removed one", layout->getVertexSize(0), 8);
+}
+
 static void formatChecks(video::E_DRIVER_TYPE type, bool multithreaded)
 {
 	SIrrlichtCreationParameters params;
@@ -801,6 +1019,10 @@ static void formatChecks(video::E_DRIVER_TYPE type, bool multithreaded)
 	formatDrawing(t);
 	formatShaderChecks(t);
 	formatSrgbChecks(t);
+	formatDescriptorChecks(d);
+	const s32 wideMat = material((std::string("#define UNPACK(n) (n)\n") + kPackedVertex).c_str());
+	const s32 compactMat = material((std::string("#define UNPACK(n) ((n) * 2.0 - 1.0)\n") + kPackedVertex).c_str());
+	formatVertexDrawing(t, wideMat, compactMat);
 
 	if (video::IVideoDriver* ctx = d->createDeferredContext())
 	{
@@ -810,6 +1032,7 @@ static void formatChecks(video::E_DRIVER_TYPE type, bool multithreaded)
 		check(ctx->queryTextureFormat(video::ECF_R32_UINT, video::EFU_RENDER_TARGET) && !ctx->queryTextureFormat(video::ECF_R32_UINT, video::EFU_FILTER),
 			"a deferred context answers for its driver");
 		formatDrawing(t);
+		formatVertexDrawing(t, wideMat, compactMat);
 		ctx->drop();
 	}
 	t.Quad->drop();
