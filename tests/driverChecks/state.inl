@@ -508,6 +508,11 @@ static void stateShadows(SStateTest& t, s32 flatMat)
 			floor.ZBuffer = ECFN_ALWAYS;
 			floor.ZWriteEnable = true;
 			t.rect(floor, 200);
+			// A lit and fogged draw outside of the target, whose lights must not reach the shadow.
+			SMaterial lit;
+			lit.EmissiveColor = SColor(255, 255, 255, 255);
+			lit.FogEnable = true;
+			t.rect(lit, 255, 2, 3);
 			if (round == 1)
 			{
 				SMaterial odd = flat(flatMat);
@@ -528,6 +533,8 @@ static void stateShadows(SStateTest& t, s32 flatMat)
 		});
 		seen[round][0] = t.P.at(5, 5);
 		seen[round][1] = t.P.at(26, 5);
+		if (!round)
+			t.expect(t.P.alpha(5, 5), 255, "stencil shadow: the alpha of the target");
 	}
 	t.expect(seen[0][0], 100, "stencil shadow");
 	t.expect(seen[0][1], 200, "outside of the stencil shadow");

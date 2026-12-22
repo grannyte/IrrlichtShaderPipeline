@@ -5159,8 +5159,8 @@ namespace irr
 				key.PSHash = std::hash<void*>()(getSolidPixelShader());
 				key.InputLayoutHash = hashInputLayout(kS3DVertexInputLayout, _countof(kS3DVertexInputLayout));
 				key.BlendMode = SPSOKey::EBlendMode::AlphaBlend; // alpha of the 4 corners = shadow transparency (see IVideoDriver.h docs)
-				key.CustomSrcBlendAlpha = D3D12_BLEND_ZERO; // D3D11's stencil fill leaves the alpha factors at reset() ZERO/ZERO
-				key.CustomDestBlendAlpha = D3D12_BLEND_ZERO;
+				key.CustomSrcBlendAlpha = D3D12_BLEND_ONE; // as the other drivers
+				key.CustomDestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
 				key.DepthTestEnable = false;
 				key.DepthWriteEnable = false;
 				key.CullMode = D3D12_CULL_MODE_NONE;
@@ -5181,6 +5181,11 @@ namespace irr
 					CommandList->SetPipelineState(pso);
 					CommandList->OMSetStencilRef(0);
 					bindTransformsAndTexture(core::IdentityMatrix, core::IdentityMatrix, build2DProjection(), NullTexture);
+					// Or the lights and the fog of the last draw color the shadow.
+					SMaterial plain;
+					plain.Lighting = false;
+					bindLighting(plain);
+					bindFog(plain);
 					setScissorFromClip(nullptr);
 					CommandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 					CommandList->IASetVertexBuffers(0, 1, &vbView);
