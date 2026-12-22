@@ -81,6 +81,8 @@ marked "probed", fails when the answer differs from what the driver does.
 | `BLEND_STATE` | yes | yes | yes | by the `state` run |
 | `DEPTH_CLAMP` | level 10.0 | yes | device | by the `state` run |
 | `SCISSOR` | yes | yes | yes | by the `state` run |
+| `GRAPHICS_BUFFERS` | level 11.0 | yes | yes | yes, and by the `buffers` run |
+| `TYPED_BUFFERS` | level 11.0 | yes | device | yes, and by the `buffers` run |
 
 ## Why a flag is "no"
 
@@ -110,4 +112,9 @@ marked "probed", fails when the answer differs from what the driver does.
 - `BLEND_STATE`: `SMaterial::Blend` and `BlendConstant`. It wins over the material type, `BlendOperation` and
   `BlendFactor`; `LogicOp` wins over it.
 - `DEPTH_CLAMP`: `SMaterial::DepthClamp`.
+- `GRAPHICS_BUFFERS`: `bindGraphicsBuffer()`, for `StructuredBuffer`, `ByteAddressBuffer` and `Buffer<T>` in the
+  five graphics stages.
+- `TYPED_BUFFERS`: `IComputeBuffer::setElementFormat()`, for `Buffer<T>` and `RWBuffer<T>` in compute and graphics
+  shaders. Vulkan needs storage images without a format in the shader. Without them the format is the one that the
+  shader declares, 32 bit per channel for a plain `Buffer<float4>`.
 - `SCISSOR`: `setScissorRects()` and `setViewPortRanges()`. Both last until the next viewport or render target.

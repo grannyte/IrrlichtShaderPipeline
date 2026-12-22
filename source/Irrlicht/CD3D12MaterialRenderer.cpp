@@ -13,6 +13,7 @@
 #include "os.h"
 #include "IFileSystem.h"
 #include "IReadFile.h"
+#include "CNullDriver.h"
 
 namespace irr
 {
@@ -337,19 +338,16 @@ namespace irr
 			return true;
 		}
 
-		bool CD3D12MaterialRenderer::reflectTextureDimensions(ID3DBlob* code)
+		bool CD3D12MaterialRenderer::reflectTextureDimensions(ID3DBlob* code, bool& declaresUAV)
 		{
-			if (!code)
-				return false;
-
+			declaresUAV = false;
 			ComPtr<ID3D12ShaderReflection> reflector;
-			if (FAILED(CD3D12DxilCompiler::reflect(code, IID_PPV_ARGS(&reflector))))
-				return false;
+			if (!code || FAILED(CD3D12DxilCompiler::reflect(code, IID_PPV_ARGS(&reflector))))
+				return true;
 
 			D3D12_SHADER_DESC shaderDesc = {};
 			reflector->GetDesc(&shaderDesc);
 
-			bool declaresUAV = false;
 			for (UINT i = 0; i < shaderDesc.BoundResources; ++i)
 			{
 				D3D12_SHADER_INPUT_BIND_DESC bindDesc = {};
@@ -367,8 +365,10 @@ namespace irr
 				default:
 					break;
 				}
-				if ((bindDesc.Type != D3D_SIT_TEXTURE && bindDesc.Type != D3D_SIT_UAV_RWTYPED) || bindDesc.Space != 0)
+				const bool untyped = bindDesc.Type == D3D_SIT_STRUCTURED || bindDesc.Type == D3D_SIT_BYTEADDRESS;
+				if ((bindDesc.Type != D3D_SIT_TEXTURE && bindDesc.Type != D3D_SIT_UAV_RWTYPED && !untyped) || bindDesc.Space != 0)
 					continue;
+				const bool buffer = untyped || bindDesc.Dimension == D3D_SRV_DIMENSION_BUFFER;
 
 				// A Texture2D arr[N] declaration occupies BindCount consecutive registers (0 = unbounded).
 				const UINT count = bindDesc.BindCount ? bindDesc.BindCount : static_cast<UINT>(TextureDimensions.size());
@@ -380,11 +380,19 @@ namespace irr
 						if (UAVTextureDimensions[r] == D3D12_UAV_DIMENSION_UNKNOWN)
 							UAVTextureDimensions[r] = static_cast<D3D12_UAV_DIMENSION>(bindDesc.Dimension);
 					}
-					else if (TextureDimensions[r] == D3D12_SRV_DIMENSION_UNKNOWN)
-						TextureDimensions[r] = static_cast<D3D12_SRV_DIMENSION>(bindDesc.Dimension);
+					else
+					{
+						if (!CNullDriver::mergeResourceKind(ResourceKinds, r, untyped ? CNullDriver::ESRK_BUFFER :
+							buffer ? CNullDriver::ESRK_TYPED_BUFFER : CNullDriver::ESRK_TEXTURE))
+							return false;
+						if (buffer)
+							BuffersUsed |= 1u << r;
+						if (TextureDimensions[r] == D3D12_SRV_DIMENSION_UNKNOWN)
+							TextureDimensions[r] = buffer ? D3D12_SRV_DIMENSION_BUFFER : static_cast<D3D12_SRV_DIMENSION>(bindDesc.Dimension);
+					}
 				}
 			}
-			return declaresUAV;
+			return true;
 		}
 
 		bool CD3D12MaterialRenderer::compileFromHLSL(
@@ -486,7 +494,10 @@ namespace irr
 			{
 				if (!reflectCBuffer(code[i].Get(), *buffers[i], *variables[i]))
 					return false;
-				if (reflectTextureDimensions(code[i].Get()) && stages[i].Stage == EST_PIXEL_SHADER)
+				bool declaresUAV;
+				if (!reflectTextureDimensions(code[i].Get(), declaresUAV))
+					return false;
+				if (declaresUAV && stages[i].Stage == EST_PIXEL_SHADER)
 					UsesPixelUAVs = true;
 			}
 			for (u32 i = 0; i < count; ++i)
@@ -549,7 +560,8 @@ namespace irr
 
 			TextureDimensions = {};
 			UAVTextureDimensions = {};
-			reflectTextureDimensions(cs.Get());
+			bool declaresUAV;
+			reflectTextureDimensions(cs.Get(), declaresUAV);
 			if (!reflectCBuffer(cs.Get(), CSBuffers, CSVariables))
 				return false;
 

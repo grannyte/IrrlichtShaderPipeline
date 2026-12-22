@@ -24,7 +24,8 @@ every "no" are in `driver-capabilities.md`.
 Stencil state, separate blend equations with a constant, free depth bias, depth clamp, scissors, depth ranges, the
 W address mode and the highest mip of a sampler have been added since: `SMaterial::Stencil`, `Blend`,
 `BlendConstant`, `PolygonOffsetDepthBias` and its companions, `DepthClamp`, `SMaterialLayer::TextureWrapW` and
-`MaxLod`, `setScissorRects()` and `setViewPortRanges()`. They are no longer listed below.
+`MaxLod`, `setScissorRects()` and `setViewPortRanges()`. So have buffers read by graphics shaders and typed buffers:
+`bindGraphicsBuffer()` and `IComputeBuffer::setElementFormat()`. They are no longer listed below.
 
 One gap remains behind the flags:
 
@@ -36,7 +37,6 @@ Partly exposed, or different from one driver to the next:
 
 | Feature | State |
 |---|---|
-| Structured/raw buffers read by a graphics shader | Vulkan only, through `bindComputeBuffer(slot, buffer, EHBT_SHADER_RESOURCE)`. On D3D11 and D3D12 the graphics `t#` slots take textures only |
 | Layered rendering (`SV_RenderTargetArrayIndex`) | D3D11 and D3D12 bind every slice. Vulkan renders with `layerCount = 1` |
 | Instance step rate | `setInstanceDataStepRate()` takes a rate, but the D3D drivers always use 1 and Vulkan has no divisor extension enabled |
 | Deferred context drawing into the current frame | D3D11 only |
@@ -82,7 +82,6 @@ Partly exposed, or different from one driver to the next:
 | Texture readback without a stall | yes | yes | yes | Compute buffers only (`beginComputeReadback`) |
 | 1D textures | yes | yes | yes | `ETT_1D` exists, no driver creates one |
 | More than 16 textures per material | yes | yes | yes | `_IRR_MATERIAL_MAX_TEXTURES_` |
-| Typed buffers | yes | yes | yes | Raw and structured only |
 
 Formats without an `ECF_*` value: every UINT/SINT format, `R10G10B10A2`, `R11G11B10_FLOAT`,
 `R9G9B9E5`, `R16G16B16A16_UNORM/SNORM`, and sRGB for uncompressed textures. The example in
@@ -138,8 +137,7 @@ Video decode/encode and protected content exist in all three families and are no
 ## 5. Suggested order
 
 1. Capability reports of section 1: done.
-2. Buffers readable from graphics shaders on D3D11 and D3D12. Vulkan already has it, and GPU-driven
-   instancing and per-pixel lists depend on it.
+2. Buffers readable from graphics shaders: done.
 3. Stencil state, scissor, read-only depth and free depth bias: small, on every API, and common in
    ordinary rendering code.
 4. UINT/SINT and packed formats, starting with `R32_UINT`.

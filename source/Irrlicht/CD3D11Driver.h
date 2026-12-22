@@ -1005,6 +1005,9 @@ namespace irr
 
 			//! Uploads/refreshes buffer's hardware buffer, then returns it. 0 on failure.
 			CD3D11HardwareBuffer* prepareComputeBuffer(scene::IComputeBuffer* buffer);
+			//! What a draw reads at t<slot> where its shader declares a buffer, null for zeros.
+			ID3D11ShaderResourceView* getGraphicsBufferView(u32 slot, bool typed);
+			friend class CD3D11CallBridge;
 
 			// Multi-slot compute bindings, valid until unbindComputeResources().
 			ID3D11ShaderResourceView* ComputeSRV[EMCS_MAX_COMPUTE_SRV_SLOTS] = {};
@@ -1015,6 +1018,7 @@ namespace irr
 			u32 ComputeUAVInitialCounts[EMCS_MAX_COMPUTE_UAV_SLOTS] = {};
 			u32 ComputeSRVCount = 0;
 			u32 ComputeUAVCount = 0;
+			u32 ComputeUAVBoundCount = 0;	//!< slots the last dispatch left filled on the context
 
 			//! Pixel-stage UAVs, valid until unbindPixelShaderResources(). They share the slots of the
 			//! render targets: a slot below the bound target count is refused.

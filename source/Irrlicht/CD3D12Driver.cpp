@@ -197,6 +197,7 @@ namespace irr
 			removeAllGpuTimers();
 			for (u32 i = 0; i < MaxPixelUAVSlots; ++i)
 				setPixelUAV(i, nullptr, nullptr, "");
+			unbindGraphicsBuffers();
 
 			deleteAllTextures();
 			NullTexture = nullptr;
@@ -1015,7 +1016,9 @@ namespace irr
 			srvRange.NumDescriptors = MaxUserShaderTextureSlots;
 			srvRange.BaseShaderRegister = 0;
 			srvRange.RegisterSpace = 0;
-			srvRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE; // the bound texture changes from one draw to the next
+			// The bound texture changes from one draw to the next. Out of bounds of a buffer reads zero, as on Direct3D 11.
+			srvRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE |
+				D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_STATIC_KEEPING_BUFFER_BOUNDS_CHECKS;
 			srvRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
 
 			rootParams[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -2929,6 +2932,7 @@ namespace irr
 				desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 				switch (dimension)
 				{
+				case D3D12_SRV_DIMENSION_BUFFER: desc.Format = DXGI_FORMAT_R32_UINT; desc.Buffer.NumElements = 1; break;
 				case D3D12_SRV_DIMENSION_TEXTURE1D: desc.Texture1D.MipLevels = 1; break;
 				case D3D12_SRV_DIMENSION_TEXTURE1DARRAY: desc.Texture1DArray.MipLevels = 1; desc.Texture1DArray.ArraySize = 1; break;
 				case D3D12_SRV_DIMENSION_TEXTURE2DARRAY: desc.Texture2DArray.MipLevels = 1; desc.Texture2DArray.ArraySize = 1; break;
@@ -2981,9 +2985,17 @@ namespace irr
 			// typed null descriptor instead: a 2D descriptor there is a dimension mismatch (device fault).
 			std::array<CD3D12Texture*, MaxUserShaderTextureSlots> textures = texturesIn;
 			std::array<D3D12_SRV_DIMENSION, MaxUserShaderTextureSlots> typedNull = {};
+			const u32 buffersUsed = renderer ? renderer->BuffersUsed : 0;
 			for (UINT i = 0; i < MaxUserShaderTextureSlots; ++i)
 			{
 				CD3D12Texture*& tex = textures[i];
+				if (buffersUsed & (1u << i))
+				{
+					// The shader decides: a buffer slot, whatever the material layer holds.
+					typedNull[i] = D3D12_SRV_DIMENSION_BUFFER;
+					tex = nullptr;
+					continue;
+				}
 				if (tex && tex->hasShaderResourceView())
 				{
 					if (!isBoundForOutput(tex))
@@ -3045,6 +3057,14 @@ namespace irr
 				{
 					D3D12_CPU_DESCRIPTOR_HANDLE nullDest = frame.ShaderVisibleSRVHeapStartCPU;
 					nullDest.ptr += static_cast<SIZE_T>(slot + i) * CBVSRVUAVDescriptorSize;
+					if (CD3D12HardwareBuffer* const buffer = (buffersUsed & (1u << i)) ? getGraphicsBuffer(i, *renderer) : nullptr)
+					{
+						buffer->transitionTo(CommandList.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+							D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+						Device->CopyDescriptorsSimple(1, nullDest, buffer->getShaderResourceView(),
+							D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+						continue;
+					}
 					const D3D12_SHADER_RESOURCE_VIEW_DESC nullDesc = makeNullSRVDesc(typedNull[i]);
 					Device->CreateShaderResourceView(nullptr, &nullDesc, nullDest);
 					continue;
@@ -3821,6 +3841,8 @@ namespace irr
 			if (!vertexCount)
 				return;
 
+			if (GraphicsBufferMask)
+				prepareGraphicsBuffers(material);
 			D3D12_VERTEX_BUFFER_VIEW vbView = allocateVertices(vertices, vertexCount, sizeof(S3DVertex));
 			if (vbView.SizeInBytes == 0)
 				return;
@@ -4065,6 +4087,8 @@ namespace irr
 					" (limite 32)", ELL_WARNING);
 				return;
 			}
+			if (GraphicsBufferMask)
+				prepareGraphicsBuffers(Material);
 
 			// Multi-stream (IASetVertexBuffers across every slot, not just slot 0) and
 			// instancing -- same logic as CD3D11Driver::drawMeshBuffer()/renderArray(): each
@@ -6820,6 +6844,8 @@ namespace irr
 			case EVDF_BLEND_STATE:
 			case EVDF_DEPTH_CLAMP:
 			case EVDF_SCISSOR:
+			case EVDF_GRAPHICS_BUFFERS:
+			case EVDF_TYPED_BUFFERS:
 				return true;
 			// Always there on a feature level 11 device: setRenderTarget(array) with per-target
 			// IRenderTarget blend/mask (IndependentBlendEnable), AlphaToCoverageEnable, multisampled
@@ -7213,6 +7239,44 @@ namespace irr
 
 			CD3D12HardwareBuffer* native = static_cast<CD3D12HardwareBuffer*>(hardware.get());
 			return native->getResource() ? native : nullptr;
+		}
+
+		void CD3D12Driver::prepareGraphicsBuffers(const SMaterial& material)
+		{
+			const CD3D12MaterialRenderer* const renderer = getNativeRenderer(material.MaterialType);
+			const u32 used = renderer ? renderer->BuffersUsed & GraphicsBufferMask : 0;
+			for (u32 slot = 0; used >> slot; ++slot)
+				if (used & (1u << slot))
+					prepareComputeBuffer(GraphicsBuffers[slot]);
+		}
+
+		CD3D12HardwareBuffer* CD3D12Driver::getGraphicsBuffer(u32 slot, const CD3D12MaterialRenderer& renderer)
+		{
+			scene::IComputeBuffer* const bound = GraphicsBuffers[slot];
+			if (!bound || !bound->getStructureCount() || !bound->getHardwareBuffer() ||
+				bound->getHardwareBuffer()->getDriverType() != EDT_DIRECT3D12)
+				return nullptr;
+			// The pixel stage may write it in this draw, which is another state.
+			for (u32 i = CurrentRTVCount; i < MaxPixelUAVSlots; ++i)
+				if (PixelUAV[i].Buffer == bound)
+					return nullptr;
+			CD3D12HardwareBuffer* const buffer = static_cast<CD3D12HardwareBuffer*>(bound->getHardwareBuffer().get());
+			if (buffer->isTyped() != (renderer.ResourceKinds[slot] == ESRK_TYPED_BUFFER))
+			{
+				warnBufferKind(slot);
+				return nullptr;
+			}
+			return buffer->hasShaderResourceView() ? buffer : nullptr;
+		}
+
+		D3D12_RESOURCE_STATES CD3D12Driver::getGraphicsReadState(const scene::IComputeBuffer* buffer, const SMaterial& material)
+		{
+			const CD3D12MaterialRenderer* const renderer = getNativeRenderer(material.MaterialType);
+			const u32 used = renderer ? renderer->BuffersUsed & GraphicsBufferMask : 0;
+			for (u32 slot = 0; used >> slot; ++slot)
+				if ((used & (1u << slot)) && GraphicsBuffers[slot] == buffer)
+					return D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+			return D3D12_RESOURCE_STATE_COMMON;
 		}
 
 		bool CD3D12Driver::ensureComputeDescriptorHeap()
@@ -7847,6 +7911,8 @@ namespace irr
 			}
 			if (!ensureCommandSignatures())
 				return;
+			if (GraphicsBufferMask)
+				prepareGraphicsBuffers(Material);
 
 			scene::IIndexBuffer* ib = mb->getIndexBuffer();
 			if (!ib || ib->getIndexCount() == 0)
@@ -7905,8 +7971,10 @@ namespace irr
 			// Both compute-written buffers step into the input assembler for this draw and are put
 			// straight back, so their tracked resting state stays true for the dispatches recorded
 			// on the upload list (which the GPU runs ahead of this frame's list).
-			instances->transitionTo(CommandList.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
-			args->transitionTo(CommandList.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+			instances->transitionTo(CommandList.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER |
+				getGraphicsReadState(instanceBuffer, Material));
+			args->transitionTo(CommandList.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT |
+				getGraphicsReadState(argBuffer, Material));
 
 			CommandList->IASetPrimitiveTopology(Material.PointCloud ? D3D_PRIMITIVE_TOPOLOGY_POINTLIST : topology);
 			CommandList->IASetVertexBuffers(0, vbCount, vbViews);

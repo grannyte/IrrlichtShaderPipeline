@@ -113,7 +113,8 @@ namespace irr
 			u32 Count = 1; //!< Array length of the declaration; 1 when it is not an array.
 			//! For an image, what it is declared as; MAX_ENUM when any view will do.
 			VkImageViewType ViewType = VK_IMAGE_VIEW_TYPE_MAX_ENUM;
-			VkFormat TexelFormat = VK_FORMAT_UNDEFINED; //!< For a texel buffer.
+			VkFormat TexelFormat = VK_FORMAT_UNDEFINED; //!< For a texel buffer, as declared.
+			bool AnyTexelFormat = false; //!< See relaxTexelBufferFormats().
 			VkShaderStageFlags StageFlags = 0;
 			core::stringc Name; //!< Diagnostic only: a binding number says nothing in a log.
 			//! Set on the hidden counter of an append/consume buffer: the name of that buffer.
@@ -256,8 +257,9 @@ namespace irr
 			//! Walks a SPIR-V module and appends what it declares to the stage's blocks/variables and
 			//! to the shared binding list. False (logged) on a malformed module or a descriptor set
 			//! outside the user range; unsupported declarations are warned about and skipped.
+			//! `anyFormat`: see relaxTexelBufferFormats().
 			bool reflectSpirv(const std::vector<u32>& spirv, E_VULKAN_USER_STAGE stage,
-				VkShaderStageFlagBits stageBit, const c8* stageName);
+				VkShaderStageFlagBits stageBit, const c8* stageName, const std::set<u32>& anyFormat);
 
 			//! Compiles one stage and turns the words into a module. False (logged) on either failure.
 			bool compileStage(const SVulkanContext& context, E_GPU_SHADING_LANGUAGE lang,
@@ -270,9 +272,13 @@ namespace irr
 				u32 offset, const void* data, u32 byteCount) const;
 
 			//! Adds a (set, binding) to DescriptorBindings, or ORs the stage bit into the existing
-			//! entry. Warns when two stages declare the same slot as different descriptor types.
-			void addDescriptorBinding(u32 set, u32 binding, VkDescriptorType type, u32 count,
-				VkShaderStageFlags stageBit, const core::stringc& name, const SVulkanSpirvImage* image = nullptr);
+			//! entry. False (logged) when two stages declare one t# as different kinds of resource, a
+			//! warning for any other pair of descriptor types.
+			bool addDescriptorBinding(u32 set, u32 binding, VkDescriptorType type, u32 count,
+				VkShaderStageFlags stageBit, const core::stringc& name, const SVulkanSpirvImage* image = nullptr,
+				bool anyTexelFormat = false);
+			//! CNullDriver::E_SHADER_RESOURCE_KIND of the registers t0.. in set 0.
+			u8 ResourceKinds[MATERIAL_MAX_TEXTURES] = {};
 
 			//! Captured by compileFromSource() so the destructor needs no context.
 			VkDevice Device = VK_NULL_HANDLE;

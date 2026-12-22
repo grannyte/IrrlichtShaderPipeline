@@ -230,6 +230,12 @@ namespace video
 		//! setScissorRects() and setViewPortRanges().
 		EVDF_SCISSOR,
 
+		//! bindGraphicsBuffer(): vertex, hull, domain, geometry and pixel shaders read buffers at t#.
+		EVDF_GRAPHICS_BUFFERS,
+
+		//! IComputeBuffer::setElementFormat(), for Buffer<T> and RWBuffer<T>.
+		EVDF_TYPED_BUFFERS,
+
 		//! Only used for counting the elements of this enum
 		EVDF_COUNT
 	};

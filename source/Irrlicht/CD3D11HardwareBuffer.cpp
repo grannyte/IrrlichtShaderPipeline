@@ -141,10 +141,24 @@ namespace irr
 
 			if (computeBuffer)
 			{
-				Mapping = computeBuffer->getHardwareMappingHint();
+				Mapping = usableMapping(computeBuffer->getHardwareMappingHint());
 				Size = computeBuffer->getBufferSize();
 				Stride = computeBuffer->getStructureStride();
 				LinkedBuffer = computeBuffer;
+				if (computeBuffer->getElementFormat() != ECF_UNKNOWN)
+				{
+					ElementSize = CNullDriver::getElementFormatSize(computeBuffer->getElementFormat());
+					UINT support = 0;
+					if (ElementSize)
+						ElementFormat = driver->getD3DFormatFromColorFormat(computeBuffer->getElementFormat());
+					if (!ElementSize || FAILED(Device->CheckFormatSupport(ElementFormat, &support)) ||
+						!(support & D3D11_FORMAT_SUPPORT_BUFFER))
+					{
+						os::Printer::log("CD3D11HardwareBuffer: the element format can not be used for a buffer", ELL_ERROR);
+						ElementFormat = DXGI_FORMAT_UNKNOWN;
+						ElementSize = 0;
+					}
+				}
 				createInternalBuffer(computeBuffer->getBufferPointer());
 
 				RequiredUpdate = false;
@@ -154,6 +168,12 @@ namespace irr
 		
 
 		}
+
+		scene::E_HARDWARE_MAPPING CD3D11HardwareBuffer::usableMapping(scene::E_HARDWARE_MAPPING mapping) const
+		{
+			return Type == EHBT_COMPUTE && mapping != scene::EHM_STAGING ? scene::EHM_DYNAMIC : mapping;
+		}
+
 		CD3D11HardwareBuffer::~CD3D11HardwareBuffer()
 		{
 			if (LinkedBuffer)
@@ -188,8 +208,9 @@ namespace irr
 				Device->Release();
 		}
 
-		bool CD3D11HardwareBuffer::update(const scene::E_HARDWARE_MAPPING mapping, const u32 size, const void* data)
+		bool CD3D11HardwareBuffer::update(const scene::E_HARDWARE_MAPPING hint, const u32 size, const void* data)
 		{
+			const scene::E_HARDWARE_MAPPING mapping = usableMapping(hint);
 			if (!Buffer || size > Size)
 			{
 				// Release buffer if need to expand
@@ -269,8 +290,9 @@ namespace irr
 			return true;
 		}
 
-		bool CD3D11HardwareBuffer::updateRange(const scene::E_HARDWARE_MAPPING mapping, const u32 size, const void* data)
+		bool CD3D11HardwareBuffer::updateRange(const scene::E_HARDWARE_MAPPING hint, const u32 size, const void* data)
 		{
+			const scene::E_HARDWARE_MAPPING mapping = usableMapping(hint);
 			const u32 begin = RangeBegin;
 			const u32 end = core::min_(RangeEnd, size);
 			if (!Buffer || !RangedUpdate || !data || size != Size || mapping != Mapping
@@ -520,6 +542,10 @@ namespace irr
 				return false;
 			}
 
+			// Addressed by byte, as on the other drivers: D3D11 allows none of these for a structured buffer.
+			const bool raw = (Flags & (EHBF_COMPUTE_RAW | EHBF_DRAW_INDIRECT_ARGS |
+				EHBF_VERTEX_ADDITIONAL_BIND | EHBF_INDEX_ADDITIONAL_BIND)) != 0;
+
 			D3D11_BUFFER_DESC desc;
 				desc.ByteWidth = Size;
 				desc.StructureByteStride = 0;   // only set for structured (EHBT_COMPUTE) buffers below
@@ -564,26 +590,19 @@ namespace irr
 				break;
 			case EHBT_COMPUTE:
 					desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
-					desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
-					desc.StructureByteStride = Stride;
-					// An args buffer for DispatchIndirect is raw, not structured - those two misc
-					// flags are mutually exclusive. ALLOW_RAW_VIEWS is required as well, or the
-					// raw UAV built below fails to create on every such buffer.
-					if (Flags & EHBF_DRAW_INDIRECT_ARGS)
-					{
-						desc.MiscFlags = D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS
-									   | D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
-						desc.StructureByteStride = 0;
-						desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
-					}
-					// D3D11 forbids MISC_BUFFER_STRUCTURED together with BIND_VERTEX_BUFFER, so a
-					// compute-written vertex stream has to be a raw buffer instead of a structured one.
-					else if (Flags & EHBF_VERTEX_ADDITIONAL_BIND)
-					{
+					if (raw)
 						desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
-						desc.StructureByteStride = 0;
-						desc.BindFlags |= D3D11_BIND_VERTEX_BUFFER;
+					else if (!isTyped())
+					{
+						desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+						desc.StructureByteStride = Stride;
 					}
+					if (Flags & EHBF_DRAW_INDIRECT_ARGS)
+						desc.MiscFlags |= D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS;
+					if (Flags & EHBF_VERTEX_ADDITIONAL_BIND)
+						desc.BindFlags |= D3D11_BIND_VERTEX_BUFFER;
+					if (Flags & EHBF_INDEX_ADDITIONAL_BIND)
+						desc.BindFlags |= D3D11_BIND_INDEX_BUFFER;
 					break;
 			case EHBT_SHADER_RESOURCE:
 				desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
@@ -661,10 +680,17 @@ namespace irr
 
 				// Only an APPEND/COUNTER view owns a hidden counter, which is what
 				// copyStructureCount() reads to feed an indirect dispatch.
-				if (Flags & (EHBF_COMPUTE_APPEND | EHBF_COMPUTE_CONSUME))
+				if (!raw && !isTyped() && (Flags & (EHBF_COMPUTE_APPEND | EHBF_COMPUTE_CONSUME)))
 					UAVDesc.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_APPEND;
 
-				if (Flags & (EHBF_DRAW_INDIRECT_ARGS | EHBF_VERTEX_ADDITIONAL_BIND))
+				UINT support = D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW;
+				if (isTyped())
+				{
+					Device->CheckFormatSupport(ElementFormat, &support);
+					UAVDesc.Format = ElementFormat;
+					UAVDesc.Buffer.NumElements = desc.ByteWidth / ElementSize;
+				}
+				else if (raw)
 				{
 					// Raw view: no structure stride to divide by.
 					UAVDesc.Format = DXGI_FORMAT_R32_TYPELESS;
@@ -682,20 +708,15 @@ namespace irr
 					UAVDesc.Buffer.NumElements = desc.ByteWidth;		// size in bytes
 				}
 
-				hr = Device->CreateUnorderedAccessView(Buffer, &UAVDesc, &UAView);
+				if (support & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW)
+					hr = Device->CreateUnorderedAccessView(Buffer, &UAVDesc, &UAView);
 				if (FAILED(hr))
 				{
 					os::Printer::log("Error creating unordered access view for buffer", ELL_ERROR);
 					return false;
 				}
 
-				// An args buffer has no SRV bind flag and no structure stride, so stop here
-				// rather than falling into the divide-by-stride below.
-				if (Flags & EHBF_DRAW_INDIRECT_ARGS)
-					return true;
-
-				// A vertex-bindable compute buffer is raw too, so its SRV must be BUFFEREX/raw.
-				if (Flags & EHBF_VERTEX_ADDITIONAL_BIND)
+				if (raw && !isTyped())
 				{
 					D3D11_SHADER_RESOURCE_VIEW_DESC RawSRVDesc;
 					ZeroMemory(&RawSRVDesc, sizeof(RawSRVDesc));
@@ -720,10 +741,10 @@ namespace irr
 			{
 				D3D11_SHADER_RESOURCE_VIEW_DESC SRVDesc;
 				ZeroMemory(&SRVDesc, sizeof(SRVDesc));
-				SRVDesc.Format = DXGI_FORMAT_UNKNOWN;
+				SRVDesc.Format = ElementFormat;
 				SRVDesc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
 				SRVDesc.Buffer.FirstElement = 0;
-				SRVDesc.Buffer.NumElements = desc.ByteWidth / desc.StructureByteStride;
+				SRVDesc.Buffer.NumElements = desc.ByteWidth / (isTyped() ? ElementSize : desc.StructureByteStride);
 
 				hr = Device->CreateShaderResourceView(Buffer, &SRVDesc, &SRView);
 				if (FAILED(hr))
