@@ -26,11 +26,10 @@ W address mode and the highest mip of a sampler have been added since: `SMateria
 `BlendConstant`, `PolygonOffsetDepthBias` and its companions, `DepthClamp`, `SMaterialLayer::TextureWrapW` and
 `MaxLod`, `setScissorRects()` and `setViewPortRanges()`. They are no longer listed below.
 
-Two gaps remain behind the flags:
+One gap remains behind the flags:
 
 | Where | Problem |
 |---|---|
-| D3D11 `SMaterial::BlendOperation`, `BlendFactor` | Read by no renderer, so `EVDF_BLEND_OPERATIONS` and `EVDF_BLEND_SEPARATE` are false. D3D12 and Vulkan apply both |
 | Vulkan `EVDF_SHADER_MODEL_6` | False. HLSL is compiled for `vulkan1.0`, and wave intrinsics need 1.1 |
 
 Partly exposed, or different from one driver to the next:

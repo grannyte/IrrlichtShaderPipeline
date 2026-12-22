@@ -666,9 +666,6 @@ namespace irr
 				ERM_NONE = 0,	// no render state has been set yet.
 				ERM_2D,		// 2d drawing rendermode
 				ERM_3D,			// 3d rendering mode
-				ERM_STENCIL_FILL, // stencil fill mode
-				ERM_SHADOW_VOLUME_ZFAIL, // stencil volume draw mode
-				ERM_SHADOW_VOLUME_ZPASS, // stencil volume draw mode
 				ERM_COMPUTE // compute shader mode
 			};
 			E_RENDER_MODE CurrentRenderMode;
@@ -782,10 +779,10 @@ namespace irr
 
 			//! The state behind the setViewPort() family. Takes the scissor away.
 			void applyViewPorts(const SViewport* viewports, u32 count);
-			//! SMaterial::Blend, over what the renderer of the material type has set.
+			//! SMaterial::Blend or BlendOperation with BlendFactor, over what the renderer of the material type has set.
 			void applyBlendState(const SMaterial& material);
-			//! Takes out what the last material put into the descriptions and the shadow passes do not set themselves.
-			void dropMaterialState();
+			//! Triangles with the current transformations; the current material is as before afterwards.
+			void drawWithMaterial(const SMaterial& material, const core::array<S3DVertex>& vertices, const core::array<u32>& indices);
 
 			core::dimension2d<u32> CurrentRendertargetSize;
 
@@ -1122,12 +1119,6 @@ namespace irr
 
 			//! returns the current size of the screen or rendertarget
 			virtual const core::dimension2d<u32>& getCurrentRenderTargetSize() const;
-
-			//! sets the needed renderstates
-			void setRenderStatesStencilFillMode(bool alpha);
-
-			//! sets the needed renderstates
-			void setRenderStatesStencilShadowMode(bool zfail, u32 debugDataVisible);
 
 			//! reallocate dynamic buffers
 			virtual bool reallocateDynamicBuffers(u32 vertexBufferSize, u32 indexBufferSize);

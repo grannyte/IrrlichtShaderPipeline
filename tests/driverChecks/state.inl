@@ -489,14 +489,18 @@ static void stateDrawing(SStateTest& t, s32 flatMat, s32 addMat, s32 viewportMat
 static void stateShadows(SStateTest& t, s32 flatMat)
 {
 	using namespace video;
-	long seen[2][2] = {};
+	long seen[4][2] = {};
 	core::array<core::vector3df> volume;
 	const f32 corners[6][2] = { { -1, -1 }, { -1, 1 }, { 0, 1 }, { -1, -1 }, { 0, 1 }, { 0, -1 } };
+	core::array<core::vector3df> inFront;
 	for (const auto& c : corners)
-		volume.push_back(core::vector3df(c[0], c[1], .3f));
+	{
+		volume.push_back(core::vector3df(c[0], c[1], .3f)); // behind the floor
+		inFront.push_back(core::vector3df(c[0], c[1], .7f));
+	}
 	for (u32 i = 0; i < 3; ++i)
 		t.D->setTransform(i == 0 ? ETS_WORLD : i == 1 ? ETS_VIEW : ETS_PROJECTION, core::IdentityMatrix);
-	for (u32 round = 0; round < 2; ++round)
+	for (u32 round = 0; round < 4; ++round)
 	{
 		t.frame(0, [&]
 		{
@@ -504,7 +508,7 @@ static void stateShadows(SStateTest& t, s32 flatMat)
 			floor.ZBuffer = ECFN_ALWAYS;
 			floor.ZWriteEnable = true;
 			t.rect(floor, 200);
-			if (round)
+			if (round == 1)
 			{
 				SMaterial odd = flat(flatMat);
 				odd.ColorMask = ECP_NONE;
@@ -518,19 +522,20 @@ static void stateShadows(SStateTest& t, s32 flatMat)
 				odd.Blend.SrcColor = EBF_CONSTANT;
 				t.rect(odd, 10);
 			}
-			t.D->drawStencilShadowVolume(volume, true);
+			t.D->drawStencilShadowVolume(round == 3 ? inFront : volume, round < 2);
 			const SColor half(128, 0, 0, 0);
 			t.D->drawStencilShadow(true, half, half, half, half);
 		});
 		seen[round][0] = t.P.at(5, 5);
 		seen[round][1] = t.P.at(26, 5);
 	}
-	// The D3D11 driver uploads the corners of the volume as if they were vertices: no shadow there at all.
-	if (t.D->getDriverType() != EDT_DIRECT3D11)
-		t.expect(seen[0][0], 100, "stencil shadow");
+	t.expect(seen[0][0], 100, "stencil shadow");
 	t.expect(seen[0][1], 200, "outside of the stencil shadow");
 	t.expect(seen[1][0], seen[0][0], "stencil shadow after a material with stencil, blend and depth clamp");
 	t.expect(seen[1][1], seen[0][1], "outside of it");
+	t.expect(seen[2][0], 200, "stencil shadow, depth pass: none by a volume behind the floor");
+	t.expect(seen[3][0], 100, "stencil shadow, depth pass");
+	t.expect(seen[3][1], 200, "outside of the depth pass shadow");
 }
 
 static void stateValues(video::IVideoDriver* d)

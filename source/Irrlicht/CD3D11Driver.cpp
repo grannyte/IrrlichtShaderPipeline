@@ -1414,6 +1414,8 @@ namespace irr
 			case EVDF_POLYGON_OFFSET:
 			case EVDF_STENCIL_STATE:
 			case EVDF_BLEND_STATE:
+			case EVDF_BLEND_OPERATIONS:
+			case EVDF_BLEND_SEPARATE:
 			case EVDF_SCISSOR:
 			// Vertex and pixel targets below 4.0 are compiled as 5.0.
 			case EVDF_VERTEX_SHADER_1_1:
@@ -1430,10 +1432,7 @@ namespace irr
 			case EVDF_STENCIL_BUFFER:
 				return Params.Stencilbuffer;
 
-			// Read by no renderer: SMaterial::BlendOperation and BlendFactor, the texture matrices.
-			case EVDF_BLEND_OPERATIONS:
-			case EVDF_BLEND_SEPARATE:
-			case EVDF_TEXTURE_MATRIX:
+			case EVDF_TEXTURE_MATRIX: // read by no renderer
 				return false;
 
 			case EVDF_VERTEX_SHADER_4_0:
@@ -3279,47 +3278,37 @@ namespace irr
 
 		void CD3D11Driver::drawStencilShadowVolume(const core::array<core::vector3df>& triangles, bool zfail, u32 debugDataVisible)
 		{
-			if (!Params.Stencilbuffer)
+			const u32 count = triangles.size() / 3 * 3;
+			if (!Params.Stencilbuffer || !count)
 				return;
 
-			setRenderStatesStencilShadowMode(zfail, debugDataVisible);
-
-			const u32 count = triangles.size();
-			if (!count)
-				return;
-
-			if (!zfail)
+			core::array<S3DVertex> vertices(count);
+			core::array<u32> indices(count);
+			for (u32 i = 0; i < count; ++i)
 			{
-				// ZPASS Method
+				vertices.push_back(S3DVertex(triangles[i], core::vector3df(), SColor(255, 255, 255, 255), core::vector2df()));
+				indices.push_back(i);
+			}
 
-				// Draw front-side of shadow volume in stencil only
-				// Stencil operations if pixel is front-facing.
-				RasterizerDesc.CullMode = D3D11_CULL_BACK;
-				DepthStencilDesc.BackFace.StencilPassOp = D3D11_STENCIL_OP_INCR;
-
-				draw2DVertexPrimitiveList(triangles.const_pointer(), count, NULL, count / 3, EVT_STANDARD, scene::EPT_TRIANGLES, EIT_16BIT);
-
-				// Now reverse cull order so front sides of shadow volume are written.
-				RasterizerDesc.CullMode = D3D11_CULL_FRONT;
-				DepthStencilDesc.BackFace.StencilPassOp = D3D11_STENCIL_OP_DECR;
-
-				draw2DVertexPrimitiveList(triangles.const_pointer(), count, NULL, count / 3, EVT_STANDARD, scene::EPT_TRIANGLES, EIT_16BIT);
+			SMaterial volume;
+			volume.Lighting = false;
+			volume.ZWriteEnable = false;
+			volume.ZBuffer = ECFN_GREATER; // reversed depth
+			volume.ColorMask = ECP_NONE;
+			volume.BackfaceCulling = false;
+			volume.Wireframe = (debugDataVisible & scene::EDS_MESH_WIRE_OVERLAY) != 0;
+			volume.Stencil.Enable = true;
+			if (zfail)
+			{
+				volume.Stencil.Back.DepthFailOp = ESO_INCR;
+				volume.Stencil.Front.DepthFailOp = ESO_DECR;
 			}
 			else
 			{
-				// ZFAIL Method
-				// Draw front-side of shadow volume in stencil only
-				RasterizerDesc.CullMode = D3D11_CULL_FRONT;
-				DepthStencilDesc.FrontFace.StencilDepthFailOp = D3D11_STENCIL_OP_INCR;
-
-				draw2DVertexPrimitiveList(triangles.const_pointer(), count, NULL, count / 3, EVT_STANDARD, scene::EPT_TRIANGLES, EIT_16BIT);
-
-				// Now reverse cull order so front sides of shadow volume are written.
-				RasterizerDesc.CullMode = D3D11_CULL_BACK;
-				DepthStencilDesc.BackFace.StencilDepthFailOp = D3D11_STENCIL_OP_DECR;
-
-				draw2DVertexPrimitiveList(triangles.const_pointer(), count, NULL, count / 3, EVT_STANDARD, scene::EPT_TRIANGLES, EIT_16BIT);
+				volume.Stencil.Front.PassOp = ESO_INCR;
+				volume.Stencil.Back.PassOp = ESO_DECR;
 			}
+			drawWithMaterial(volume, vertices, indices);
 		}
 
 		void CD3D11Driver::drawStencilShadow(bool clearStencilBuffer,
@@ -3329,138 +3318,52 @@ namespace irr
 			if (!Params.Stencilbuffer)
 				return;
 
-			S3DVertex vtx[4];
-			vtx[0] = S3DVertex(1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, leftUpEdge, 0.0f, 0.0f);
-			vtx[1] = S3DVertex(1.0f, -1.0f, 0.0f, 0.0f, 0.0f, 0.0f, rightUpEdge, 0.0f, 1.0f);
-			vtx[2] = S3DVertex(-1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, leftDownEdge, 1.0f, 0.0f);
-			vtx[3] = S3DVertex(-1.0f, -1.0f, 0.0f, 0.0f, 0.0f, 0.0f, rightDownEdge, 1.0f, 1.0f);
+			core::array<S3DVertex> vertices(4);
+			vertices.push_back(S3DVertex(-1.0f, 1.0f, 0.5f, 0.0f, 0.0f, 0.0f, leftUpEdge, 0.0f, 0.0f));
+			vertices.push_back(S3DVertex(1.0f, 1.0f, 0.5f, 0.0f, 0.0f, 0.0f, rightUpEdge, 1.0f, 0.0f));
+			vertices.push_back(S3DVertex(-1.0f, -1.0f, 0.5f, 0.0f, 0.0f, 0.0f, leftDownEdge, 0.0f, 1.0f));
+			vertices.push_back(S3DVertex(1.0f, -1.0f, 0.5f, 0.0f, 0.0f, 0.0f, rightDownEdge, 1.0f, 1.0f));
+			const u32 corners[6] = { 0, 1, 2, 2, 1, 3 };
+			core::array<u32> indices(6);
+			for (u32 corner : corners)
+				indices.push_back(corner);
 
-			s16 indices[6] = { 0, 1, 2, 1, 3, 2 };
+			SMaterial fill;
+			fill.MaterialType = EMT_TRANSPARENT_VERTEX_ALPHA; // hands on the alpha of the corners
+			fill.Lighting = false;
+			fill.ZWriteEnable = false;
+			fill.ZBuffer = ECFN_DISABLED;
+			fill.BackfaceCulling = false;
+			fill.Blend.Enable = true;
+			fill.Blend.SrcColor = EBF_SRC_ALPHA;
+			fill.Blend.DstColor = EBF_ONE_MINUS_SRC_ALPHA;
+			fill.Blend.SrcAlpha = EBF_ONE;
+			fill.Blend.DstAlpha = EBF_ONE_MINUS_SRC_ALPHA;
+			// Where the volumes left something: 0 differs from the stored value.
+			fill.Stencil.Enable = true;
+			fill.Stencil.Front.Func = fill.Stencil.Back.Func = ECFN_NOTEQUAL;
 
-			disableTextures();
+			const core::matrix4 world = getTransform(ETS_WORLD), view = getTransform(ETS_VIEW), projection = getTransform(ETS_PROJECTION);
+			setTransform(ETS_WORLD, core::IdentityMatrix);
+			setTransform(ETS_VIEW, core::IdentityMatrix);
+			setTransform(ETS_PROJECTION, core::IdentityMatrix);
+			drawWithMaterial(fill, vertices, indices);
+			setTransform(ETS_WORLD, world);
+			setTransform(ETS_VIEW, view);
+			setTransform(ETS_PROJECTION, projection);
 
-			setRenderStatesStencilFillMode(
-				leftUpEdge.getAlpha() < 255 ||
-				rightUpEdge.getAlpha() < 255 ||
-				leftDownEdge.getAlpha() < 255 ||
-				rightDownEdge.getAlpha() < 255);
-
-			draw2DVertexPrimitiveList(vtx, 4, indices, 2, EVT_STANDARD, scene::EPT_TRIANGLES, EIT_16BIT);
-
-			if (clearStencilBuffer)
-			{
-				Context->ClearDepthStencilView(DefaultDepthBuffer->dsView, D3D11_CLEAR_STENCIL, 0.0f, 0);
-			}
+			if (clearStencilBuffer && CurrentDepthBuffer)
+				Context->ClearDepthStencilView(CurrentDepthBuffer->dsView, D3D11_CLEAR_STENCIL, 0.0f, 0);
 		}
 
-		//! sets the needed renderstates
-		void CD3D11Driver::setRenderStatesStencilShadowMode(bool zfail, u32 debugDataVisible)
+		void CD3D11Driver::drawWithMaterial(const SMaterial& material, const core::array<S3DVertex>& vertices, const core::array<u32>& indices)
 		{
-			if ((CurrentRenderMode != ERM_SHADOW_VOLUME_ZFAIL &&
-				CurrentRenderMode != ERM_SHADOW_VOLUME_ZPASS) ||
-				Transformation3DChanged)
-			{
-				if (CurrentRenderMode == ERM_3D)
-					dropMaterialState();
-
-				// unset last 3d material
-				if (CurrentRenderMode == ERM_3D &&
-					static_cast<u32>(Material.MaterialType) < getMaterialRendererCount())
-				{
-					getRendererFor(Material.MaterialType)->OnUnsetMaterial();
-					ResetRenderStates = true;
-				}
-
-				Transformation3DChanged = false;
-
-				disableTextures();
-
-				// Set up the description of the stencil state.
-				DepthStencilDesc.DepthEnable = true;
-				DepthStencilDesc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
-				DepthStencilDesc.DepthFunc = D3D11_COMPARISON_GREATER;
-
-				DepthStencilDesc.StencilEnable = true;
-				DepthStencilDesc.StencilReadMask = 0xFF;
-				DepthStencilDesc.StencilWriteMask = 0xFF;
-				DepthStencilDesc.BackFace.StencilFunc = DepthStencilDesc.FrontFace.StencilFunc = D3D11_COMPARISON_ALWAYS;
-
-				BlendDesc.RenderTarget[0].BlendEnable = true;
-				BlendDesc.RenderTarget[0].SrcBlend = D3D11_BLEND_ZERO;
-				BlendDesc.RenderTarget[0].DestBlend = D3D11_BLEND_ONE;
-
-				if ((debugDataVisible & scene::EDS_MESH_WIRE_OVERLAY))
-					RasterizerDesc.FillMode = D3D11_FILL_WIREFRAME;
-			}
-
-			if (CurrentRenderMode != ERM_SHADOW_VOLUME_ZPASS && !zfail)
-			{
-				// USE THE ZPASS METHOD
-				DepthStencilDesc.BackFace.StencilFailOp = D3D11_STENCIL_OP_KEEP;
-				DepthStencilDesc.BackFace.StencilDepthFailOp = D3D11_STENCIL_OP_KEEP;
-			}
-			else if (CurrentRenderMode != ERM_SHADOW_VOLUME_ZFAIL && zfail)
-			{
-				// USE THE ZFAIL METHOD
-				DepthStencilDesc.FrontFace.StencilFailOp = D3D11_STENCIL_OP_KEEP;
-				DepthStencilDesc.FrontFace.StencilPassOp = D3D11_STENCIL_OP_KEEP;
-			}
-
-			CurrentRenderMode = zfail ? ERM_SHADOW_VOLUME_ZFAIL : ERM_SHADOW_VOLUME_ZPASS;
-
-			BridgeCalls->setShaderResources(SamplerDesc, CurrentTexture);
-
-			getRendererFor(Material.MaterialType)->OnRender(this, getVertexDescriptor(EVT_STANDARD));
-		}
-
-		//! sets the needed renderstates
-		void CD3D11Driver::setRenderStatesStencilFillMode(bool alpha)
-		{
-			if (CurrentRenderMode != ERM_STENCIL_FILL || Transformation3DChanged)
-			{
-				if (CurrentRenderMode == ERM_3D)
-					dropMaterialState();
-
-				Material = SMaterial();
-
-				//DepthStencilDesc.DepthEnable = false;
-				Material.Lighting = false;
-				Material.FogEnable = false;
-				Material.ZBuffer = false;
-
-				//MaterialRenderers[Material.MaterialType]
-
-				/*	DepthStencilDesc.BackFace.StencilFunc = D3D11_COMPARISON_LESS;
-				DepthStencilDesc.FrontFace.StencilFunc = D3D11_COMPARISON_LESS;
-
-				DepthStencilDesc.BackFace.StencilFailOp = D3D11_STENCIL_OP_KEEP;
-				DepthStencilDesc.BackFace.StencilDepthFailOp = D3D11_STENCIL_OP_KEEP;
-				DepthStencilDesc.BackFace.StencilPassOp = D3D11_STENCIL_OP_KEEP;
-
-				DepthStencilDesc.FrontFace.StencilFailOp = D3D11_STENCIL_OP_KEEP;
-				DepthStencilDesc.FrontFace.StencilDepthFailOp = D3D11_STENCIL_OP_KEEP;
-				DepthStencilDesc.FrontFace.StencilPassOp = D3D11_STENCIL_OP_KEEP;
-
-				DepthStencilDesc.StencilWriteMask = 255;
-				DepthStencilDesc.StencilReadMask = 255;
-
-				RasterizerDesc.CullMode = D3D11_CULL_BACK;
-				*/
-				Transformation3DChanged = false;
-
-				if (alpha)
-				{
-					BlendDesc.RenderTarget[0].BlendEnable = true;
-					BlendDesc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
-					BlendDesc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-				}
-				else
-				{
-					BlendDesc.RenderTarget[0].BlendEnable = false;
-				}
-			}
-
-			CurrentRenderMode = ERM_STENCIL_FILL;
+			const SMaterial before = Material;
+			setMaterial(material);
+			if (setRenderStates3DMode((CD3D11VertexDescriptor*)getVertexDescriptor(EVT_STANDARD)))
+				draw2DVertexPrimitiveList(vertices.const_pointer(), vertices.size(), indices.const_pointer(), indices.size() / 3,
+					EVT_STANDARD, scene::EPT_TRIANGLES, EIT_32BIT);
+			setMaterial(before);
 		}
 
 		u32 CD3D11Driver::getMaximalPrimitiveCount() const
@@ -3593,8 +3496,22 @@ namespace irr
 
 		void CD3D11Driver::applyBlendState(const SMaterial& material)
 		{
-			if (!material.Blend.Enable || !queryFeature(EVDF_BLEND_STATE))
-				return;
+			SBlendState blend = material.Blend;
+			if (!blend.Enable)
+			{
+				// Without factors the operation alone leaves the blending of the material type.
+				if (material.BlendOperation == EBO_NONE || material.BlendFactor == 0.f)
+					return;
+				E_BLEND_FACTOR srcColor, dstColor, srcAlpha, dstAlpha;
+				E_MODULATE_FUNC modulate;
+				u32 alphaSource;
+				unpack_textureBlendFuncSeparate(srcColor, dstColor, srcAlpha, dstAlpha, modulate, alphaSource, material.BlendFactor);
+				blend.SrcColor = (u8)srcColor;
+				blend.DstColor = (u8)dstColor;
+				blend.SrcAlpha = (u8)srcAlpha;
+				blend.DstAlpha = (u8)dstAlpha;
+				blend.ColorOp = blend.AlphaOp = (u8)(material.BlendOperation & 0xf);
+			}
 			auto factor = [](u8 factor, bool alpha) -> D3D11_BLEND
 			{
 				switch (factor)
@@ -3630,7 +3547,6 @@ namespace irr
 				default: return D3D11_BLEND_OP_ADD;
 				}
 			};
-			const SBlendState& blend = material.Blend;
 			D3D11_RENDER_TARGET_BLEND_DESC& target = BlendDesc.RenderTarget[0];
 			target.BlendEnable = TRUE;
 			target.SrcBlend = factor(blend.SrcColor, false);
@@ -3641,15 +3557,6 @@ namespace irr
 			target.BlendOpAlpha = operation(blend.AlphaOp);
 			// Some material types write every channel whatever ColorMask says.
 			target.RenderTargetWriteMask = getColorWriteEnable((E_COLOR_PLANE)material.ColorMask);
-		}
-
-		void CD3D11Driver::dropMaterialState()
-		{
-			if (LastMaterial.Stencil.Enable)
-				DepthStencilDesc.reset();
-			if (LastMaterial.Blend.Enable)
-				BlendDesc.RenderTarget[0] = SD3D11_BLEND_DESC().RenderTarget[0];
-			RasterizerDesc.DepthClipEnable = TRUE;
 		}
 
 		void CD3D11Driver::setRenderStates2DMode(bool alpha, bool texture, bool alphaChannel)

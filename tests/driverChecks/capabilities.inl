@@ -294,6 +294,17 @@ static void capabilityChecks(video::E_DRIVER_TYPE type)
 	blend.BlendOperation = video::EBO_ADD;
 	blend.BlendFactor = video::pack_textureBlendFuncSeparate(video::EBF_ONE, video::EBF_ZERO, video::EBF_ZERO, video::EBF_ONE);
 	works[video::EVDF_BLEND_SEPARATE] = close(drawn(blend, 50, 200), 50) && close(targetAlpha(), 100);
+	// An operation without factors leaves the blending of the material type.
+	video::SMaterial add = flat(gpu->addHighLevelShaderMaterial(kFlat, "vsMain", video::EVST_VS_4_0, kFlat, "psMain", video::EPST_PS_4_0,
+		(const c8*)0, "gsMain", video::EGST_GS_4_0, scene::EPT_TRIANGLES, scene::EPT_TRIANGLE_STRIP, 0, 0, video::EMT_TRANSPARENT_ADD_COLOR,
+		0, 0, video::EGSL_DEFAULT));
+	add.setFlag(video::EMF_BLEND_OPERATION, true);
+	long sum = drawn(add, 50, 100);
+	check(close(sum, 150), "EBO_ADD without factors on an additive material", sum, 150);
+	video::SMaterial solid = flat(flatMat);
+	solid.setFlag(video::EMF_BLEND_OPERATION, true);
+	sum = drawn(solid, 50, 100);
+	check(close(sum, 50), "and on a solid one", sum, 50);
 
 	// Polygon offset against a coplanar quad of 50, which writes its depth first. The comparison says which way is
 	// near: the depth of the engine is reversed, a material that tests with less is of an application that isn't.

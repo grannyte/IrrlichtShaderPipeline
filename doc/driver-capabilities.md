@@ -45,8 +45,8 @@ marked "probed", fails when the answer differs from what the driver does.
 | `GEOMETRY_SHADER` | level 10.0 | yes | device | yes |
 | `OCCLUSION_QUERY` | yes | yes | device |  |
 | `POLYGON_OFFSET` | yes | yes | yes | yes |
-| `BLEND_OPERATIONS` | no | yes | yes | yes |
-| `BLEND_SEPARATE` | no | yes | yes | yes |
+| `BLEND_OPERATIONS` | yes | yes | yes | yes |
+| `BLEND_SEPARATE` | yes | yes | yes | yes |
 | `TEXTURE_MATRIX` | no | no | no |  |
 | `TEXTURE_COMPRESSED_DXT` | yes | yes | yes | yes |
 | `VERTEX_SHADER_4_0` | level 10.0 | yes | build with DXC | yes |
@@ -86,9 +86,6 @@ marked "probed", fails when the answer differs from what the driver does.
 
 - `ARB_VERTEX_PROGRAM_1`, `ARB_FRAGMENT_PROGRAM_1`: OpenGL assembly programs.
 - `ARB_GLSL`: the D3D drivers have no GLSL compiler.
-- `BLEND_OPERATIONS`, `BLEND_SEPARATE` on D3D11: no renderer there reads `SMaterial::BlendOperation` or
-  `BlendFactor`. `SMaterial::Blend` works there (`BLEND_STATE`). Blending per render target is a different
-  feature, see `MRT_BLEND`.
 - `TEXTURE_MATRIX`: none of the built-in shaders applies the texture matrix of a material.
 - `SHADER_MODEL_6` on D3D11: the API stops at 5.0. On Vulkan, HLSL is compiled for `vulkan1.0`, which has no
   wave intrinsics.
@@ -106,6 +103,8 @@ marked "probed", fails when the answer differs from what the driver does.
   `PolygonOffsetDepthBias` and `PolygonOffsetSlopeScale` take any value and replace the two older fields when
   one of them is set: positive is away from the viewer in both cases. `PolygonOffsetClamp` needs a device
   feature on Vulkan and is ignored without it.
+- `BLEND_OPERATIONS`, `BLEND_SEPARATE`: `SMaterial::BlendOperation` together with `BlendFactor`. With a
+  `BlendFactor` of 0 the material type keeps its own blending.
 - `STENCIL_STATE`: `SMaterial::Stencil`, on a target whose depth buffer has a stencil plane. The scene manager's
   stencil shadows use the same plane.
 - `BLEND_STATE`: `SMaterial::Blend` and `BlendConstant`. It wins over the material type, `BlendOperation` and
