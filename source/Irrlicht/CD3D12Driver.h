@@ -1318,6 +1318,9 @@ namespace irr
 			static D3D12_BLEND getD3D12BlendFactor(E_BLEND_FACTOR factor, bool forAlphaChannel);
 			//! E_BLEND_OPERATION to D3D12_BLEND_OP.
 			static D3D12_BLEND_OP getD3D12BlendOp(u32 operation);
+			//! Whether a draw with this material needs SMaterial::BlendConstant
+			bool usesBlendConstant(const SMaterial& material, const CD3D12MaterialRenderer* renderer) const;
+			void warnSecondSource() const;
 			static D3D12_DEPTH_STENCILOP_DESC getD3D12StencilFace(const SStencilFace& face);
 
 			//! Translates an E_COMPARISON_FUNC (SMaterial::ZBuffer) to the equivalent
@@ -1656,7 +1659,7 @@ namespace irr
 			mutable bool WarnedLogicOpFormat = false;
 			mutable bool WarnedNoConservativeRaster = false;
 			mutable bool WarnedNoStencilPlane = false;
-			bool WarnedSrc1OnMrtSlot = false;
+			mutable bool WarnedSrc1OnMrtSlot = false;
 			//! D3D12_FORMAT_SUPPORT2_OUTPUT_MERGER_LOGIC_OP per format, asked once each: a PSO with a
 			//! logic op on a format without it is refused by the runtime, so the key builder drops it.
 			mutable std::map<DXGI_FORMAT, bool> LogicOpFormatSupport;
@@ -2240,8 +2243,11 @@ namespace irr
 				BOOL Enable[8] = {};
 				D3D12_BLEND Src[8] = {};
 				D3D12_BLEND Dest[8] = {};
+				D3D12_BLEND SrcAlpha[8] = {};
+				D3D12_BLEND DestAlpha[8] = {};
 				UINT8 Write[8] = {};
-				void reset() { Mask = 0; }
+				bool Constant = false; // a factor takes SMaterial::BlendConstant
+				void reset() { Mask = 0; Constant = false; }
 			};
 			SD3D12MrtBlend MrtBlend;
 

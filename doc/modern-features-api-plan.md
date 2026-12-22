@@ -72,17 +72,10 @@ struct SStencilState
 	SStencilFace Front, Back;
 };
 
-struct SBlendState
-{
-	bool Enable = false;		// false: BlendOperation and BlendFactor decide, as today
-	u8 SrcColor = EBF_ONE, DstColor = EBF_ZERO, ColorOp = EBO_ADD;
-	u8 SrcAlpha = EBF_ONE, DstAlpha = EBF_ZERO, AlphaOp = EBO_ADD;
-};
-
 // SMaterial
 SStencilState Stencil;
-SBlendState Blend;
-SColorf BlendConstant;			// dynamic state
+SColorf BlendConstant;			// dynamic state, for EBF_CONSTANT
+void setTargetBlend(u32 target, E_BLEND_OPERATION operation, f32 factor);	// 0: BlendOperation, BlendFactor
 f32 PolygonOffsetDepthBias = 0.f;	// upstream names; both 0: PolygonOffsetFactor decides
 f32 PolygonOffsetSlopeScale = 0.f;
 f32 PolygonOffsetClamp = 0.f;
@@ -95,16 +88,18 @@ u8 TextureWrapW:4;			// upstream name; ETC_REPEAT, as today
 f32 MaxLod;				// no limit, as today
 ```
 
-- `E_BLEND_FACTOR` gains `EBF_CONSTANT` and `EBF_ONE_MINUS_CONSTANT`. The packed `BlendFactor` has 4 bits
-  per factor and one free value, so these two are valid in `SBlendState` only, and the pack functions
-  assert on them. `SBlendState` also replaces the packed fields of a render target entry in section 3.
+- `BlendOperation` and the packed `BlendFactor` stay the one way to describe blending. `E_BLEND_FACTOR` gains
+  `EBF_CONSTANT` and `EBF_ONE_MINUS_CONSTANT`, and the packed value an operation for the alpha channel. Both go
+  into its 8 free upper bits, so values packed before mean the same.
+- Blending per render target belongs to the material: two materials can draw into the same targets and blend
+  differently. A target without a setting follows target 0. The blending of `IRenderTarget`, the same for
+  everything drawn into the targets, remains for existing code behind `setPerTargetBlend()`.
 - The bias means what it means upstream: positive pushes away from the camera, negative pulls closer. The
   APIs add it to the stored depth, so the driver negates it when depth is reversed. It tells from the
   material's depth test: `ECFN_GREATER` and `ECFN_GREATEREQUAL` are reversed, `ECFN_LESS` and
   `ECFN_LESSEQUAL` are not, anything else follows the engine's default, reversed.
-- `SMaterial::isTransparent()` has to look at `Blend` too, or such materials are sorted as solid.
-- New override flags start at `0x800000`: `EMF_STENCIL`, `EMF_BLEND_STATE`,
-  `EMF_DEPTH_CLAMP`.
+- New override flags start at `0x800000`: `EMF_STENCIL`, `EMF_DEPTH_CLAMP`.
+  `EMF_BLEND_OPERATION` and `EMF_BLEND_FACTOR` cover all render targets.
 - To extend with the fields: assignment, comparison, attribute reading and writing, and the pipeline and
   sampler keys. The D3D12 key already has stencil fields, used by the shadow volumes.
 
@@ -120,7 +115,6 @@ struct SRenderPassTarget
 	bool Clear = false;
 	SColorf ClearColor;		// integer formats: converted to the nearest integer
 	u8 ColorMask = ECP_ALL;
-	SBlendState Blend;		// Enable = false: this target follows the material
 };
 
 struct SRenderPassDesc
@@ -345,7 +339,7 @@ Appended before `EVDF_COUNT`:
 
 | Phase | Flags |
 |---|---|
-| 1 | `EVDF_STENCIL_STATE`, `EVDF_BLEND_STATE`, `EVDF_DEPTH_CLAMP`, `EVDF_SCISSOR` |
+| 1 | `EVDF_STENCIL_STATE`, `EVDF_DEPTH_CLAMP`, `EVDF_SCISSOR` |
 | 2 | `EVDF_GRAPHICS_BUFFERS`, `EVDF_TYPED_BUFFERS`, `EVDF_DRAW_RANGE`, `EVDF_TEXTURE_REGIONS` |
 | 3 | `EVDF_RENDER_PASS`, `EVDF_READ_ONLY_DEPTH`, `EVDF_TEXTURE_VIEWS`, `EVDF_MULTISAMPLE_TEXTURES`, `EVDF_LAYERED_RENDERING`, `EVDF_LAYER_FROM_VERTEX_SHADER` |
 | 4 | `EVDF_MULTI_DRAW_INDIRECT`, `EVDF_INDIRECT_COUNT`, `EVDF_ASYNC_COMPUTE`, `EVDF_BINDLESS` |
@@ -376,7 +370,7 @@ frame latency and most of phase 5 have to be measured on the real one.
 
 ## 10. Risks
 
-- **The packed blend factors** are read in many places. `SBlendState` stays opt-in so none of them changes.
+- **The packed blend factors** are read in many places. The old bits keep their meaning, so none of them changes.
 - **State tracking per subresource** touches every barrier of the D3D12 and Vulkan drivers. It goes in as
   its own change, before `setRenderPass()`.
 - **Shader caches.** A new Vulkan target environment changes the compiled code, so the cache version has to

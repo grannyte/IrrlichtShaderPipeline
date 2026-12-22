@@ -33,8 +33,9 @@ static LONG WINAPI onCrash(EXCEPTION_POINTERS* e)
 }
 static DWORD WINAPI watchdog(void*)
 {
-	// 20 s without a finished check, not 20 s in all: a loaded machine is not a hang
-	for (LONG seen = -1, idle = 0; idle < 20; ++idle)
+	// 60 s without a finished check, not 60 s in all: with many of these programs at once, opening the
+	// adapter alone can take more than 20 s
+	for (LONG seen = -1, idle = 0; idle < 60; ++idle)
 	{
 		if (seen != gProgress) { seen = gProgress; idle = 0; }
 		Sleep(1000);

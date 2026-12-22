@@ -80,7 +80,7 @@ namespace video
 		//! Flag for enabling/disabling mipmap usage
 		EMF_USE_MIP_MAPS = 0x20000,
 
-		//! Flag for blend operation
+		//! Flag for blend operation, of all render targets
 		EMF_BLEND_OPERATION = 0x40000,
 
 		//! Flag for polygon offset
@@ -89,17 +89,14 @@ namespace video
 		//! Conservative rasterization (SMaterial::ConservativeRaster). Default: false
 		EMF_CONSERVATIVE_RASTER = 0x200000,
 
-		//! Flag for blend factor
+		//! Flag for blend factor, of all render targets, and the blend constant
 		EMF_BLEND_FACTOR = 0x400000,
 
 		//! Stencil test and writes (SMaterial::Stencil). Default: false
 		EMF_STENCIL = 0x800000,
 
-		//! Blending by SMaterial::Blend instead of the material type. Default: false
-		EMF_BLEND_STATE = 0x1000000,
-
 		//! Clamp the depth instead of clipping at the near and far plane (SMaterial::DepthClamp). Default: false
-		EMF_DEPTH_CLAMP = 0x2000000
+		EMF_DEPTH_CLAMP = 0x1000000
 	};
 
 } // end namespace video
