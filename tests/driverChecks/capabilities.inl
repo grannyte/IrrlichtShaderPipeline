@@ -83,8 +83,29 @@ static const char* kThirdMip = VS_FLAT
 	"Texture2D tex : register(t0);\n"
 	"float4 psMain(VSOut i) : SV_Target { return tex.Load(int3(0, 0, 2)); }\n";
 
+// An override changes the fields of its flags and no other.
+static void overrideChecks()
+{
+	video::SOverrideMaterial over;
+	over.Enabled = true;
+	over.Material.BlendFactor = video::pack_textureBlendFunc(video::EBF_ONE, video::EBF_ONE);
+	over.Material.BlendOperation = video::EBO_MAX;
+	over.Material.UseMipMaps = false;
+	over.Material.ConservativeRaster = true;
+	video::SMaterial m, want;
+	over.EnableFlags = video::EMF_BLEND_FACTOR;
+	over.apply(m);
+	want.BlendFactor = over.Material.BlendFactor;
+	check(m == want, "an override of the blend factor changes only that");
+	over.EnableFlags = video::EMF_CONSERVATIVE_RASTER;
+	over.apply(m);
+	want.ConservativeRaster = true;
+	check(m == want, "an override of conservative rasterization changes only that");
+}
+
 static void capabilityChecks(video::E_DRIVER_TYPE type)
 {
+	overrideChecks();
 	SIrrlichtCreationParameters params;
 	params.DriverType = type;
 	params.WindowSize = core::dimension2d<u32>(160, 120);

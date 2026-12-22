@@ -86,11 +86,11 @@ namespace video
 		//! Flag for polygon offset
 		EMF_POLYGON_OFFSET = 0x80000,
 
-        //! Flag for blend factor
-		EMF_BLEND_FACTOR = 0x160000,
-
 		//! Conservative rasterization (SMaterial::ConservativeRaster). Default: false
-		EMF_CONSERVATIVE_RASTER = 0x200000
+		EMF_CONSERVATIVE_RASTER = 0x200000,
+
+		//! Flag for blend factor
+		EMF_BLEND_FACTOR = 0x400000
 	};
 
 } // end namespace video

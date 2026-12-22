@@ -306,6 +306,7 @@ namespace irr
 							case EMF_POLYGON_OFFSET:
 								material.PolygonOffsetDirection = Material.PolygonOffsetDirection;
 								material.PolygonOffsetFactor = Material.PolygonOffsetFactor; break;
+							case EMF_CONSERVATIVE_RASTER: material.ConservativeRaster = Material.ConservativeRaster; break;
 							}
 						}
 					}

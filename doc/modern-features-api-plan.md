@@ -102,7 +102,7 @@ f32 MaxLod;				// no limit, as today
   material's depth test: `ECFN_GREATER` and `ECFN_GREATEREQUAL` are reversed, `ECFN_LESS` and
   `ECFN_LESSEQUAL` are not, anything else follows the engine's default, reversed.
 - `SMaterial::isTransparent()` has to look at `Blend` too, or such materials are sorted as solid.
-- New override flags start at `0x400000`: `EMF_STENCIL`, `EMF_BLEND_STATE`,
+- New override flags start at `0x800000`: `EMF_STENCIL`, `EMF_BLEND_STATE`,
   `EMF_DEPTH_CLAMP`.
 - To extend with the fields: assignment, comparison, attribute reading and writing, and the pipeline and
   sampler keys. The D3D12 key already has stencil fields, used by the shadow volumes.
