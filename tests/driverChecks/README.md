@@ -1,0 +1,31 @@
+# Driver checks
+
+A standalone program that runs the same work on the Direct3D 11, Direct3D 12 and Vulkan drivers and
+compares what comes back with what an immediate Direct3D 11 context gives. One PASS/FAIL line per
+check; the exit code is 0 when all pass. `tests/vulkanParity` covers the breadth of the driver
+interface, this one the order of commands, resource lifetimes, limits and memory layout.
+
+```
+driverChecks.exe vulkan|d3d11|d3d12           ordering, shapes, samplers, limits, layout, 2D, deferred contexts
+driverChecks.exe <driver> devices             pipeline cache, adapters, multisampled back buffer, shader model 6
+driverChecks.exe <driver> materials           what one material leaves behind for the next
+driverChecks.exe <driver> window              window modes; takes the whole screen, run one at a time
+```
+
+The first three may run side by side, and so may the three drivers.
+
+- `layout.inl`: C++ structs in constant and structured buffers, packed as Direct3D packs them
+- `deferred.inl`, `draw2d.inl`, `limits.inl`, `samplers.inl`, `shapes.inl`: what their names say
+- `cache.inl`, `adapter.inl`, `sm6.inl`: checks that create devices of their own
+- `materials.inl`: textures, samplers, blending, vertex layouts and constants across changes of material
+- `windowmode.inl`: `IrrlichtDevice::setWindowMode()` and the size of everything after it
+- `crash.cpp`: prints a stack on a crash, or after 20 seconds without a finished check
+
+Environment:
+
+- `IRR_TEST_SM6=1`: Direct3D 12 compiles every user shader of the main run as shader model 6
+- `IRR_D3D12_NO_BREAK=1`: a debug build logs a Direct3D 12 error instead of breaking. A validation
+  message fails the run
+- `VK_DRIVER_FILES`: the manifest of a software Vulkan driver, on a machine without another
+
+Build with `build.cmd`, after a Debug x64 build of `source/Irrlicht/Irrlicht10.0.sln`.
