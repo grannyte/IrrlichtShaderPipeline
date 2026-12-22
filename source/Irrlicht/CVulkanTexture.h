@@ -90,6 +90,8 @@ namespace irr
 			//! Public so the driver can describe attachments with the same table. `written`: the
 			//! channel order of render targets and storage images.
 			static VkFormat getVulkanFormat(ECOLOR_FORMAT format, bool written = false);
+			//! The same, with the depth format that stands in for one the device lacks.
+			static VkFormat getCreatedFormat(const SVulkanContext& context, ECOLOR_FORMAT format, bool written);
 
 			static bool isDepthFormat(VkFormat format);
 

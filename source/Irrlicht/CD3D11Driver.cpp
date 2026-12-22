@@ -1673,7 +1673,7 @@ namespace irr
 			BridgeCalls->setDepthStencilState(DepthStencilDesc, Material.Stencil.Ref);
 
 			// Bind blend state
-			BridgeCalls->setBlendState(BlendDesc, Material.BlendConstant);
+			applyBlendState();
 
 			// Bind rasterizer state
 			BridgeCalls->setRasterizerState(RasterizerDesc);
@@ -1873,7 +1873,7 @@ namespace irr
 			}
 			else
 			{
-				ComputeSRV[slot] = tex ? tex->getShaderResourceView() : NULL;
+				ComputeSRV[slot] = tex ? tex->getShaderResourceView(Context) : NULL;
 				if (tex && slot >= ComputeSRVCount)
 					ComputeSRVCount = slot + 1;
 			}
@@ -2211,7 +2211,7 @@ namespace irr
 
 			BridgeCalls->setInputLayout(mb->getVertexDescriptor(), getRendererFor(Material.MaterialType));
 			BridgeCalls->setDepthStencilState(DepthStencilDesc, Material.Stencil.Ref);
-			BridgeCalls->setBlendState(BlendDesc, Material.BlendConstant);
+			applyBlendState();
 			BridgeCalls->setRasterizerState(RasterizerDesc);
 			// Same patch-topology override as renderArray -- see there.
 			BridgeCalls->setPrimitiveTopology(BridgeCalls->hasTessellationStages()
@@ -2289,6 +2289,22 @@ namespace irr
 			HardwareBuffer.clear();
 		}
 
+		void CD3D11Driver::applyBlendState()
+		{
+			SD3D11_BLEND_DESC desc = BlendDesc;
+			// Blending into integers is an error. A logic op replaces it on every target already.
+			if (IntegerOutputMask && !desc.LogicOpEnable)
+			{
+				for (u32 i = 1; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT && !desc.IndependentBlendEnable; ++i)
+					desc.RenderTarget[i] = desc.RenderTarget[0];
+				desc.IndependentBlendEnable = TRUE;
+				for (u32 i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
+					if (IntegerOutputMask & (1u << i))
+						desc.RenderTarget[i].BlendEnable = FALSE;
+			}
+			BridgeCalls->setBlendState(desc, Material.BlendConstant);
+		}
+
 		void CD3D11Driver::noteOutputTextures(ITexture* const* colors, u32 count, ITexture* depth)
 		{
 			// D3D11 unbinds the new outputs from every SRV slot, and it bound null for each SRV of the
@@ -2297,8 +2313,13 @@ namespace irr
 				BridgeCalls->invalidateTextureBinding(OutputTextures[i]);
 
 			OutputTextures.set_used(0);
+			IntegerOutputMask = 0;
 			for (u32 i = 0; i < count; ++i)
+			{
 				OutputTextures.push_back(colors[i]);
+				if (colors[i] && IImage::isIntegerFormat(colors[i]->getColorFormat()))
+					IntegerOutputMask |= 1u << i;
+			}
 			if (depth)
 				OutputTextures.push_back(depth);
 
@@ -2334,8 +2355,10 @@ namespace irr
 
 			if (clearTarget)
 			{
-				const f32 clear[4] = { color.getRed() / 255.f, color.getGreen() / 255.f,
+				f32 clear[4] = { color.getRed() / 255.f, color.getGreen() / 255.f,
 					color.getBlue() / 255.f, color.getAlpha() / 255.f };
+				if (IImage::isIntegerFormat(tex->getColorFormat()))
+					getIntegerClearColor(tex->getColorFormat(), color, clear);
 				Context->ClearRenderTargetView(view, clear);
 			}
 
@@ -2410,6 +2433,8 @@ namespace irr
 					fCol.g,
 					tex == NULL ? fCol.b : fCol.r,
 					fCol.a };
+				if (tex && IImage::isIntegerFormat(tex->getColorFormat()))
+					getIntegerClearColor(tex->getColorFormat(), color, c);
 				Context->ClearRenderTargetView(CurrentBackBuffer, c);
 			}
 
@@ -2568,7 +2593,13 @@ namespace irr
 
 				// clear render target view
 				if (clearBackBuffer[min(i, clearBackBuffer.size() - 1)] && RTViews[i])
-					Context->ClearRenderTargetView(RTViews[i], c);
+				{
+					const ECOLOR_FORMAT format = targets[i].RenderTexture->getColorFormat();
+					FLOAT integers[4];
+					if (IImage::isIntegerFormat(format))
+						getIntegerClearColor(format, color, integers);
+					Context->ClearRenderTargetView(RTViews[i], IImage::isIntegerFormat(format) ? integers : c);
+				}
 			}
 
 			// Kept for setBasicRenderStates(), which resets BlendDesc whenever the material changes
@@ -2694,7 +2725,7 @@ namespace irr
 			BridgeCalls->setDepthStencilState(DepthStencilDesc, Material.Stencil.Ref);
 
 			// Bind blend state
-			BridgeCalls->setBlendState(BlendDesc, Material.BlendConstant);
+			applyBlendState();
 
 			// Bind rasterizer state
 			BridgeCalls->setRasterizerState(RasterizerDesc);
@@ -4227,18 +4258,25 @@ namespace irr
 				sampleCount = 1;
 				sampleQuality = 0;
 			}
-			ITexture* tex = new CD3D11Texture(this, size, name, format, arraySlices, sampleCount, sampleQuality, false, type, mipLevels);
-			if (tex)
+			if (!checkRenderTargetFormat(format, sampleCount, mipLevels, name))
+				return 0;
+			CD3D11Texture* tex = new CD3D11Texture(this, size, name, format, arraySlices, sampleCount,
+				sampleCount > 1 ? sampleQuality : 0, false, type, mipLevels);
+			if (!tex->getTextureResource())
 			{
-				addTexture(tex);
 				tex->drop();
+				return 0;
 			}
+			addTexture(tex);
+			tex->drop();
 			return tex;
 		}
 
 		ITexture* CD3D11Driver::addUAVTexture3D(const core::vector3d<u32>& size,
 			const io::path& name, const ECOLOR_FORMAT format, u32 mipLevels)
 		{
+			if (!checkTextureFormat(format, EFU_UNORDERED_ACCESS, name))
+				return nullptr;
 			CD3D11Texture* tex = new CD3D11Texture(this, size, name, format, mipLevels);
 			if (!tex->getTextureResource())
 			{
@@ -4253,18 +4291,50 @@ namespace irr
 		ITexture* CD3D11Driver::addUAVTexture(const core::dimension2d<u32>& size,
 			const io::path& name, const ECOLOR_FORMAT format)
 		{
-			ITexture* tex = new CD3D11Texture(this, size, name, format, 1, 1, 0, true);
-			if (tex)
+			if (!checkTextureFormat(format, EFU_UNORDERED_ACCESS, name))
+				return nullptr;
+			CD3D11Texture* tex = new CD3D11Texture(this, size, name, format, 1, 1, 0, true);
+			if (!tex->getTextureResource())
 			{
-				addTexture(tex);
 				tex->drop();
+				return nullptr;
 			}
+			addTexture(tex);
+			tex->drop();
 			return tex;
 		}
 
 		video::ITexture* CD3D11Driver::createDeviceDependentTexture(IImage* surface, const io::path& name, void* mipmapData)
 		{
 			return new CD3D11Texture(surface, this, TextureCreationFlags, name, 1, mipmapData);
+		}
+
+		bool CD3D11Driver::queryTextureFormat(ECOLOR_FORMAT format, u32 usage) const
+		{
+			if (format >= ECF_UNKNOWN || !Device)
+				return false;
+			UINT support = 0, view = 0;
+			if (IImage::isDepthFormat(format))
+			{
+				if ((usage & (EFU_BLEND | EFU_UNORDERED_ACCESS)) || FAILED(Device->CheckFormatSupport(getDXGIFormat(format), &support)))
+					return false;
+				Device->CheckFormatSupport(getDepthViewDXGIFormat(format), &view);
+				support = (support & D3D11_FORMAT_SUPPORT_DEPTH_STENCIL ? D3D11_FORMAT_SUPPORT_RENDER_TARGET : 0) |
+					(view & (D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_SHADER_LOAD | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE));
+			}
+			else
+			{
+				const DXGI_FORMAT dxgi = getDXGIFormat(format);
+				const bool written = (usage & (EFU_RENDER_TARGET | EFU_BLEND | EFU_UNORDERED_ACCESS)) != 0;
+				if (FAILED(Device->CheckFormatSupport(written ? dxgi : getSampledDXGIFormat(dxgi), &support)))
+					return false;
+			}
+			auto lacks = [&](u32 asked, UINT needed) { return (usage & asked) && (support & needed) != needed; };
+			return !(lacks(EFU_SAMPLE, D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_SHADER_LOAD) ||
+				lacks(EFU_FILTER, D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE) ||
+				lacks(EFU_RENDER_TARGET, D3D11_FORMAT_SUPPORT_RENDER_TARGET) ||
+				lacks(EFU_BLEND, D3D11_FORMAT_SUPPORT_RENDER_TARGET | D3D11_FORMAT_SUPPORT_BLENDABLE) ||
+				lacks(EFU_UNORDERED_ACCESS, D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW));
 		}
 
 		u32 CD3D11Driver::queryMultisampleLevels(ECOLOR_FORMAT format, u32 numSamples) const

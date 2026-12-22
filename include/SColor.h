@@ -182,7 +182,7 @@ namespace video
 		ECF_R11G11B10F,
 
 		//! 32 bit format, 9 bits for red (the lowest), green and blue, which share a 5 bit exponent.
-		/** Only for sampling: no driver has to render to it. */
+		/** For sampling: few devices can render to it, see IVideoDriver::queryTextureFormat(). */
 		ECF_R9G9B9E5,
 
 		//! 64 bit format using 16 bits for the red, green, blue and alpha channels, unsigned normalized.

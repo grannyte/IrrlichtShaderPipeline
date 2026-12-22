@@ -128,6 +128,20 @@ namespace irr
 			}
 		}
 
+		VkFormat CVulkanTexture::getCreatedFormat(const SVulkanContext& context, ECOLOR_FORMAT format, bool written)
+		{
+			const VkFormat result = getVulkanFormat(format, written);
+			// AMD has no 24 bit depth. lock() still hands out D24S8 texels.
+			if (result == VK_FORMAT_D24_UNORM_S8_UINT)
+			{
+				VkFormatProperties properties = {};
+				vk::GetPhysicalDeviceFormatProperties(context.PhysicalDevice, result, &properties);
+				if (!(properties.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT))
+					return VK_FORMAT_D32_SFLOAT_S8_UINT;
+			}
+			return result;
+		}
+
 		bool CVulkanTexture::isDepthFormat(VkFormat format)
 		{
 			switch (format)
@@ -248,17 +262,9 @@ namespace irr
 			OriginalSize = Size = size;
 			// ECF_UNKNOWN is what addRenderTargetTexture() passes when it does not care.
 			ColorFormat = (format == ECF_UNKNOWN) ? ECF_A8R8G8B8 : format;
-			Format = getVulkanFormat(ColorFormat, renderTarget || storage);
+			Format = getCreatedFormat(Context, ColorFormat, renderTarget || storage);
 			if (Format == VK_FORMAT_UNDEFINED)
 				return;
-			// AMD has no 24 bit depth. lock() still hands out D24S8 texels.
-			if (Format == VK_FORMAT_D24_UNORM_S8_UINT)
-			{
-				VkFormatProperties properties = {};
-				vk::GetPhysicalDeviceFormatProperties(Context.PhysicalDevice, Format, &properties);
-				if (!(properties.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT))
-					Format = VK_FORMAT_D32_SFLOAT_S8_UINT;
-			}
 			IsDepthStencil = isDepthFormat(Format);
 			IsRenderTarget = renderTarget;
 			HasAlpha = IImage::hasAlphaFormat(ColorFormat);
@@ -277,7 +283,8 @@ namespace irr
 			}
 			else
 			{
-				usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+				if (renderTarget)
+					usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 				Aspect = VK_IMAGE_ASPECT_COLOR_BIT;
 			}
 

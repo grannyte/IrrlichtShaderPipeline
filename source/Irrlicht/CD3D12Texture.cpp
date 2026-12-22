@@ -55,25 +55,9 @@ namespace irr
 			}
 		}
 
-		//! SRV read format matching a depth format; stencil, if present, isn't exposed.
-		DXGI_FORMAT getDepthSRVFormat(DXGI_FORMAT depthFormat)
-		{
-			switch (depthFormat)
-			{
-			case DXGI_FORMAT_D16_UNORM:            return DXGI_FORMAT_R16_UNORM;
-			case DXGI_FORMAT_D32_FLOAT:            return DXGI_FORMAT_R32_FLOAT;
-			case DXGI_FORMAT_D24_UNORM_S8_UINT:    return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
-			case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
-			default:                               return depthFormat;
-			}
-		}
-
-		//! True if the device can use `format` as a render target. Queries the device
-		//! instead of hard-coding a list, since support varies by hardware. Used to
-		//! decide whether a mip chain is possible, and to avoid requesting
-		//! ALLOW_RENDER_TARGET on a format that doesn't support it (e.g. R32G32B32_FLOAT,
-		//! which would fail CreateCommittedResource).
-		static bool supportsRenderTarget(CD3D12Driver* driver, DXGI_FORMAT format)
+		//! True if generateMips() can fill a mip chain of `format`: it filters and renders to it, which
+		//! integer formats and R32G32B32_FLOAT, for example, do not allow.
+		static bool supportsMipBlit(CD3D12Driver* driver, DXGI_FORMAT format)
 		{
 			if (!driver || format == DXGI_FORMAT_UNKNOWN)
 				return false;
@@ -86,7 +70,8 @@ namespace irr
 			if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))))
 				return false;
 
-			return (support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0;
+			const UINT needed = D3D12_FORMAT_SUPPORT1_RENDER_TARGET | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE;
+			return (support.Support1 & needed) == needed;
 		}
 
 		// ------------------------------------------------------------------------------
@@ -153,7 +138,7 @@ namespace irr
 			// support that (e.g. R32G32B32_FLOAT, on any hardware), and requesting it
 			// anyway fails CreateCommittedResource. Query the device instead of assuming.
 			MipMaps = Driver->getTextureCreationFlag(video::ETCF_CREATE_MIP_MAPS)
-				&& supportsRenderTarget(Driver, DxgiFormat);
+				&& supportsMipBlit(Driver, DxgiFormat);
 			MipLevelCount = MipMaps ? computeMipLevels(Size.Width, Size.Height) : 1;
 
 			if (!createResource(false))
@@ -246,7 +231,7 @@ namespace irr
 
 			// generateMips() blits through an RTV per mip, so only a single-sample colour target qualifies.
 			if (renderTarget && mipLevels != 1 && SampleCount == 1 && !isDepthFormat(DxgiFormat)
-				&& supportsRenderTarget(Driver, DxgiFormat))
+				&& supportsMipBlit(Driver, DxgiFormat))
 			{
 				const UINT fullChain = computeMipLevels(Size.Width, Size.Height);
 				MipLevelCount = (mipLevels && mipLevels < fullChain) ? mipLevels : fullChain;
@@ -390,7 +375,7 @@ namespace irr
 			// ALLOW_RENDER_TARGET; combining them is an E_INVALIDARG.
 			const bool mipBlitCapable = !IsDepth && !Tiled
 				&& !IImage::isCompressedFormat(ColorFormat)
-				&& supportsRenderTarget(Driver, DxgiFormat);
+				&& supportsMipBlit(Driver, DxgiFormat);
 			if (IsDepth)
 				desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
 			else
@@ -484,7 +469,7 @@ namespace irr
 			D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
 			// On a depth resource (typeless), the SRV must use the matching read format;
 			// a D32_FLOAT SRV on an R32_TYPELESS resource is invalid.
-			srvDesc.Format = IsDepth ? getDepthSRVFormat(DxgiFormat) : DxgiFormat;
+			srvDesc.Format = IsDepth ? getDepthViewDXGIFormat(ColorFormat) : DxgiFormat;
 			srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 			// Exposes the full mip chain (MipLevelCount, always 1 outside
 			// ETCF_CREATE_MIP_MAPS) rather than a hard-coded mip 0, so an LOD-aware
@@ -1134,7 +1119,7 @@ namespace irr
 			// Not a real limitation: a compressed texture's mip chain always arrives
 			// complete from the source file, so there's nothing to regenerate. D3D11's
 			// GenerateMips() has the same no-op behavior without BIND_RENDER_TARGET.
-			if (IImage::isCompressedFormat(ColorFormat) || !supportsRenderTarget(Driver, DxgiFormat))
+			if (IImage::isCompressedFormat(ColorFormat) || !supportsMipBlit(Driver, DxgiFormat))
 			{
 				os::Printer::log("CD3D12Texture::generateMips: format non utilisable en render target"
 					" (bloc-compresse ?) -- mipmaps deja fournies par le fichier source, rien a faire",

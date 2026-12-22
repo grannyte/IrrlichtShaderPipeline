@@ -30,6 +30,15 @@ static_assert(ECF_A1R5G5B5 == 0 && ECF_R5G6B5 == 1 && ECF_R8G8B8 == 2 && ECF_A8R
 	ECF_R16G16B16A16 == 58 && ECF_R16G16B16A16S == 59 && ECF_A8R8G8B8_SRGB == 60,
 	"the value of an ECOLOR_FORMAT has changed");
 
+//! False (logged) when the colors of an image of one of these formats cannot be read or written.
+static bool hasColors(ECOLOR_FORMAT format, ECOLOR_FORMAT other, const c8* caller)
+{
+	if (!IImage::isRenderTargetOnlyFormat(format) && !IImage::isRenderTargetOnlyFormat(other))
+		return true;
+	os::Printer::log("Images have no colors in this format, only the bytes behind lock()", caller, ELL_WARNING);
+	return false;
+}
+
 //! Constructor of empty image
 CImage::CImage(ECOLOR_FORMAT format, const core::dimension2d<u32>& size)
 :Data(0), Size(size), Format(format), IsCompressed(false), MipMaps(false), DeleteMemory(true)
@@ -246,10 +255,10 @@ void CImage::setPixel(u32 x, u32 y, const SColor &color, bool blend)
 			u32 * dest = (u32*) (Data + ( y * Pitch ) + ( x << 2 ));
 			*dest = blend ? PixelBlend32 ( *dest, color.color ) : color.color;
 		} break;
-#ifndef _DEBUG
+
 		default:
+			hasColors(Format, Format, "IImage::setPixel");
 			break;
-#endif
 	}
 }
 
@@ -280,10 +289,9 @@ SColor CImage::getPixel(u32 x, u32 y) const
 			u8* p = Data+(y*3)*Size.Width + (x*3);
 			return SColor(255,p[0],p[1],p[2]);
 		}
-#ifndef _DEBUG
 	default:
+		hasColors(Format, Format, "IImage::getPixel");
 		break;
-#endif
 	}
 
 	return SColor(0);
@@ -306,6 +314,9 @@ void CImage::copyTo(IImage* target, const core::position2d<s32>& pos)
 		return;
 	}
 
+	if (target && target->getColorFormat() != Format && !hasColors(Format, target->getColorFormat(), "IImage::copyTo"))
+		return;
+
 	Blit(BLITTER_TEXTURE, target, 0, &pos, this, 0, 0);
 }
 
@@ -318,6 +329,9 @@ void CImage::copyTo(IImage* target, const core::position2d<s32>& pos, const core
 		os::Printer::log("IImage::copyTo method doesn't work with compressed images.", ELL_WARNING);
 		return;
 	}
+
+	if (target && target->getColorFormat() != Format && !hasColors(Format, target->getColorFormat(), "IImage::copyTo"))
+		return;
 
 	Blit(BLITTER_TEXTURE, target, clipRect, &pos, this, &sourceRect, 0);
 }
@@ -381,6 +395,9 @@ void CImage::copyToScaling(void* target, u32 width, u32 height, ECOLOR_FORMAT fo
 		}
 	}
 
+	if (!hasColors(Format, format, "IImage::copyToScaling"))
+		return;
+
 	const f32 sourceXStep = (f32)Size.Width / (f32)width;
 	const f32 sourceYStep = (f32)Size.Height / (f32)height;
 	s32 yval=0, syval=0;
@@ -434,6 +451,9 @@ void CImage::copyToScalingBoxFilter(IImage* target, s32 bias, bool blend)
 		os::Printer::log("IImage::copyToScalingBoxFilter method doesn't work with compressed images.", ELL_WARNING);
 		return;
 	}
+
+	if (!hasColors(Format, target->getColorFormat(), "IImage::copyToScalingBoxFilter"))
+		return;
 
 	const core::dimension2d<u32> destSize = target->getDimension();
 
@@ -502,7 +522,7 @@ void CImage::fill(const SColor &color)
 		}
 		break;
 		default:
-		// TODO: Handle other formats
+			hasColors(Format, Format, "IImage::fill");
 			return;
 	}
 	memset32( Data, c, getImageDataSizeInBytes() );

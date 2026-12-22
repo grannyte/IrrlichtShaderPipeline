@@ -534,13 +534,13 @@ namespace irr
 		}
 
 		//! return shader resource view
-		ID3D11ShaderResourceView* CD3D11Texture::getShaderResourceView() const
+		ID3D11ShaderResourceView* CD3D11Texture::getShaderResourceView(ID3D11DeviceContext* context) const
 		{
 			// A multisampled target is read through its resolved twin, refreshed on every bind:
 			// there is no "changed since the last resolve" tracking, as on the D3D12 side.
 			if (ResolvedSRView && ResolvedTexture)
 			{
-				Context->ResolveSubresource(ResolvedTexture, 0, Texture, 0, ResolveFormat);
+				context->ResolveSubresource(ResolvedTexture, 0, Texture, 0, ResolveFormat);
 				return ResolvedSRView;
 			}
 
@@ -931,9 +931,31 @@ namespace irr
 			return levels;
 		}
 
-		//! 2x2 box average of a 4 byte per pixel level, the filter GenerateMips applies.
-		static void downsampleBox4(const u8* src, u32 srcW, u32 srcH, u8* dst, u32 dstW, u32 dstH)
+		//! The sRGB curve, for the average of downsampleBox4().
+		struct SRGBTables
 		{
+			f32 Linear[256]; // of a byte
+			u8 Encoded[4097]; // of a linear value in steps of 1/4096
+
+			SRGBTables()
+			{
+				for (u32 i = 0; i < 256; ++i)
+				{
+					const f32 v = i / 255.f;
+					Linear[i] = v <= 0.04045f ? v / 12.92f : powf((v + 0.055f) / 1.055f, 2.4f);
+				}
+				for (u32 i = 0; i <= 4096; ++i)
+				{
+					const f32 v = i / 4096.f;
+					Encoded[i] = (u8)(255.f * (v <= 0.0031308f ? v * 12.92f : 1.055f * powf(v, 1 / 2.4f) - 0.055f) + 0.5f);
+				}
+			}
+		};
+
+		//! 2x2 box average of a 4 byte per pixel level, the filter GenerateMips applies: in linear for sRGB colors.
+		static void downsampleBox4(const u8* src, u32 srcW, u32 srcH, u8* dst, u32 dstW, u32 dstH, bool srgb)
+		{
+			static const SRGBTables tables;
 			for (u32 y = 0; y < dstH; ++y)
 			{
 				const u32 y0 = (2 * y < srcH) ? 2 * y : srcH - 1;
@@ -948,7 +970,9 @@ namespace irr
 					const u8* d = src + (y1 * srcW + x1) * 4;
 					u8* o = dst + (y * dstW + x) * 4;
 					for (u32 k = 0; k < 4; ++k)
-						o[k] = (u8)((a[k] + b[k] + c[k] + d[k] + 2) >> 2);
+						o[k] = (srgb && k < 3) ?
+							tables.Encoded[(u32)((tables.Linear[a[k]] + tables.Linear[b[k]] + tables.Linear[c[k]] + tables.Linear[d[k]]) * 1024.f + 0.5f)] :
+							(u8)((a[k] + b[k] + c[k] + d[k] + 2) >> 2);
 				}
 			}
 		}
@@ -993,6 +1017,8 @@ namespace irr
 			}
 
 			format = getSampledDXGIFormat(format);
+			if (IImage::isIntegerFormat(Driver->getColorFormatFromD3DFormat(format)))
+				MipMaps = false; // integers can't be averaged
 			// Check hardware support for automatic mipmap support
 			if (MipMaps && Driver->queryFeature(EVDF_MIP_MAP_AUTO_UPDATE))
 			{
@@ -1061,7 +1087,7 @@ namespace irr
 				// Building the chain on the CPU keeps that true for auto-mipped textures too: GenerateMips
 				// needs MipLevels 0, which forbids initial data and puts every loader back on the context.
 				bool buildMipChain = false;
-				if (image && desc.MipLevels == 0 && desc.ArraySize == 1 && dstFormat == ECF_A8R8G8B8
+				if (image && desc.MipLevels == 0 && desc.ArraySize == 1 && (dstFormat == ECF_A8R8G8B8 || dstFormat == ECF_A8R8G8B8_SRGB)
 					&& !image->isCompressedFormat(image->getColorFormat()))
 				{
 					desc.MipLevels = fullMipCount(desc.Width, desc.Height);
@@ -1092,7 +1118,7 @@ namespace irr
 
 						for (u32 m = 1; m < desc.MipLevels; ++m)
 							downsampleBox4(initialPixels.pointer() + offsets[m - 1], mipExtent(desc.Width, m - 1), mipExtent(desc.Height, m - 1),
-								initialPixels.pointer() + offsets[m], mipExtent(desc.Width, m), mipExtent(desc.Height, m));
+								initialPixels.pointer() + offsets[m], mipExtent(desc.Width, m), mipExtent(desc.Height, m), IImage::isSRGBFormat(dstFormat));
 
 						initialData.reallocate(desc.MipLevels);
 						initialData.set_used(desc.MipLevels);
@@ -1375,25 +1401,7 @@ namespace irr
 			{
 				IsDepthStencil = true;
 
-				DXGI_FORMAT dformat = format;
-
-				switch (ColorFormat)
-				{
-				case ECF_DF32S8:
-					dformat = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
-					break;
-				case ECF_D32:
-					dformat = DXGI_FORMAT_D32_FLOAT;
-					break;
-				case ECF_D24S8:
-					dformat = DXGI_FORMAT_D24_UNORM_S8_UINT;
-					break;
-				case ECF_D16:
-					dformat = DXGI_FORMAT_D16_UNORM;
-					break;
-				default:
-					break;
-				}
+				const DXGI_FORMAT dformat = getDXGIFormat(ColorFormat);
 
 				D3D11_DEPTH_STENCIL_VIEW_DESC dsDesc;
 				::ZeroMemory(&dsDesc, sizeof(dsDesc));
@@ -1428,23 +1436,7 @@ namespace irr
 
 					return NULL;
 				}
-				switch (ColorFormat)
-				{
-				case ECF_DF32S8:
-					format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
-					break;
-				case ECF_D32:
-					format = DXGI_FORMAT_R32_FLOAT;
-					break;
-				case ECF_D24S8:
-					format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
-					break;
-				case ECF_D16:
-					format = DXGI_FORMAT_R16_UNORM;
-					break;
-				default:
-					break;
-				}
+				format = getDepthViewDXGIFormat(ColorFormat);
 				IsRenderTarget = false;
 			}
 			else if (IsRenderTarget)

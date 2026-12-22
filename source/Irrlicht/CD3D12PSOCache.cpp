@@ -8,6 +8,8 @@
 #include "CD3D12Helpers.h"
 #include "CDriverProfile.h"
 #include "CD3D12PipelineLibrary.h"
+#include "CDXGIFormats.h"
+#include "IImage.h"
 
 namespace irr
 {
@@ -245,6 +247,17 @@ namespace irr
 					slot.BlendOpAlpha = D3D12_BLEND_OP_ADD;
 					slot.RenderTargetWriteMask = key.TargetWriteMask[i];
 				}
+			}
+
+			// Blending into integers is refused; the other targets keep theirs.
+			for (UINT i = 0; i < desc.NumRenderTargets && !key.LogicOpEnable; ++i)
+			{
+				if (!IImage::isIntegerFormat(getColorFormatOfDXGI(key.RTVFormats[i])))
+					continue;
+				for (UINT slot = 1; slot < 8 && !desc.BlendState.IndependentBlendEnable; ++slot)
+					desc.BlendState.RenderTarget[slot] = rtBlend;
+				desc.BlendState.IndependentBlendEnable = TRUE;
+				desc.BlendState.RenderTarget[i].BlendEnable = FALSE;
 			}
 		}
 

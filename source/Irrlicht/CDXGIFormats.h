@@ -101,6 +101,19 @@ namespace irr
 			}
 		}
 
+		//! What a shader reads the depth of a depth format as.
+		inline DXGI_FORMAT getDepthViewDXGIFormat(ECOLOR_FORMAT format)
+		{
+			switch (format)
+			{
+			case ECF_D16:    return DXGI_FORMAT_R16_UNORM;
+			case ECF_D32:    return DXGI_FORMAT_R32_FLOAT;
+			case ECF_D24S8:  return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+			case ECF_DF32S8: return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+			default:         return DXGI_FORMAT_UNKNOWN;
+			}
+		}
+
 		//! The color format of a DXGI format, typeless and view formats included, or ECF_UNKNOWN.
 		inline ECOLOR_FORMAT getColorFormatOfDXGI(DXGI_FORMAT format)
 		{
