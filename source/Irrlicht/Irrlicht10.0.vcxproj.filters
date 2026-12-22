@@ -1442,6 +1442,9 @@
     <ClInclude Include="CDXGIFrameLatency.h">
       <Filter>Irrlicht\video</Filter>
     </ClInclude>
+    <ClInclude Include="CDXGIVideoMemory.h">
+      <Filter>Irrlicht\video</Filter>
+    </ClInclude>
     <ClInclude Include="CTextureRegionHelpers.h">
       <Filter>Irrlicht\video</Filter>
     </ClInclude>

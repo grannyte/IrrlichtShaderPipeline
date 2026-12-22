@@ -301,6 +301,7 @@ namespace irr
 			virtual bool setMaxFrameLatency(u32 frames) _IRR_OVERRIDE_;
 			virtual void waitForNextFrame() _IRR_OVERRIDE_ { FrameLatency.wait(); }
 			virtual bool setHDRMetadata(const SHDRMetadata& metadata) _IRR_OVERRIDE_;
+			virtual bool getVideoMemoryInfo(SVideoMemoryInfo& out) const _IRR_OVERRIDE_;
 			virtual bool getDisplayColorInfo(SDisplayColorInfo& out) const _IRR_OVERRIDE_;
 
 			// --- IVideoDriver: vertex/index buffers ---

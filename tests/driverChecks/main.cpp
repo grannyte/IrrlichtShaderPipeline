@@ -1,6 +1,6 @@
 // Command ordering check: every result has to be what an immediate context would give, i.e. each
 // upload, dispatch, copy and readback takes effect exactly where it was issued.
-//   driverChecks.exe [vulkan|d3d11|d3d12] [devices|materials|capabilities|state|transfers|presentation|window], see README.md
+//   driverChecks.exe [vulkan|d3d11|d3d12] [devices|materials|capabilities|state|transfers|presentation|sharing|window], see README.md
 #include <irrlicht.h>
 #include <IDeferredContext.h>
 #include <ComputeBuffer.h>
@@ -210,6 +210,7 @@ static bool close(long a, long b) { return a >= b - 1 && a <= b + 1; }
 #include "state.inl"
 #include "transfers.inl"
 #include "presentation.inl"
+#include "sharing.inl"
 
 int main(int argc, char** argv)
 {
@@ -260,6 +261,12 @@ int main(int argc, char** argv)
 	{
 		presentationChecks(params.DriverType);
 		printf("%s PRESENTATION CHECK %s (%d failures)\n", name, failures ? "FAILED" : "PASSED", failures);
+		return failures ? 1 : 0;
+	}
+	if (argc > 2 && !strcmp(argv[2], "sharing"))
+	{
+		sharingChecks(params.DriverType);
+		printf("%s SHARING CHECK %s (%d failures)\n", name, failures ? "FAILED" : "PASSED", failures);
 		return failures ? 1 : 0;
 	}
 	if (argc > 2) // the checks that create devices of their own, as a process beside the others

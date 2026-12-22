@@ -106,7 +106,7 @@ Formats without an `ECF_*` value: every UINT/SINT format, `R10G10B10A2`, `R11G11
 | Depth bounds test | opt | opt | |
 | Programmable sample positions | opt | opt | |
 | Rendering several views in one draw (view instancing, multiview) | opt | opt | Shadow cascades, cube maps, VR |
-| Memory budget and residency priority | yes | opt | |
+| Residency priority | yes | opt | The memory budget is reported by `getVideoMemoryInfo()` |
 | Resource aliasing (transient targets sharing memory) | yes | yes | |
 | CPU-visible video memory for uploads | opt | opt | |
 | Application-visible fences / timeline semaphores | yes | opt | |

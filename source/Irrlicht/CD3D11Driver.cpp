@@ -21,6 +21,7 @@
 #include "CD3D11VertexDescriptor.h"
 #include "CDriverProfile.h"
 #include "CDXGISwapchainColorSpace.h"
+#include "CDXGIVideoMemory.h"
 #include "HDROutput.h"
 #include <iostream>
 #include <vector>
@@ -1406,6 +1407,7 @@ namespace irr
 			case EVDF_BLEND_SEPARATE:
 			case EVDF_SCISSOR:
 			case EVDF_TEXTURE_REGIONS:
+			case EVDF_VIDEO_MEMORY_INFO:
 			// Vertex and pixel targets below 4.0 are compiled as 5.0.
 			case EVDF_VERTEX_SHADER_1_1:
 			case EVDF_VERTEX_SHADER_2_0:
@@ -5470,6 +5472,11 @@ namespace irr
 			}
 			HDRMetadata = std::make_unique<SHDRMetadata>(metadata);
 			return setSwapchainHDRMetadata(SwapChain, metadata);
+		}
+
+		bool CD3D11Driver::getVideoMemoryInfo(SVideoMemoryInfo& out) const
+		{
+			return getDXGIVideoMemoryInfo(Adapter, out);
 		}
 
 		bool CD3D11Driver::getDisplayColorInfo(SDisplayColorInfo& out) const

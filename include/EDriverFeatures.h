@@ -237,6 +237,9 @@ namespace video
 		//! setHDRMetadata(), on a HDR swapchain.
 		EVDF_HDR_METADATA,
 
+		//! getVideoMemoryInfo().
+		EVDF_VIDEO_MEMORY_INFO,
+
 		//! Only used for counting the elements of this enum
 		EVDF_COUNT
 	};

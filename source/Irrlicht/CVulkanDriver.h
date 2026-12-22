@@ -439,6 +439,7 @@ namespace irr
 			virtual bool setMaxFrameLatency(u32 frames) _IRR_OVERRIDE_;
 			virtual void waitForNextFrame() _IRR_OVERRIDE_;
 			virtual bool setHDRMetadata(const SHDRMetadata& metadata) _IRR_OVERRIDE_;
+			virtual bool getVideoMemoryInfo(SVideoMemoryInfo& out) const _IRR_OVERRIDE_;
 
 			//! The last finished frame, also while the next scene is already open. An HDR one is converted
 			//! to SDR, except scRGB asked for as ECF_A16B16G16R16F.

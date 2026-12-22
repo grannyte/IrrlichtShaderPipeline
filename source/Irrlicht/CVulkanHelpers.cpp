@@ -36,6 +36,7 @@ namespace irr
 			PFN_vkEnumerateDeviceExtensionProperties EnumerateDeviceExtensionProperties = nullptr;
 			PFN_vkGetPhysicalDeviceFeatures2 GetPhysicalDeviceFeatures2 = nullptr;
 			PFN_vkGetPhysicalDeviceProperties2 GetPhysicalDeviceProperties2 = nullptr;
+			PFN_vkGetPhysicalDeviceMemoryProperties2 GetPhysicalDeviceMemoryProperties2 = nullptr;
 			PFN_vkGetPhysicalDeviceSparseImageFormatProperties GetPhysicalDeviceSparseImageFormatProperties = nullptr;
 			PFN_vkCreateDevice CreateDevice = nullptr;
 			PFN_vkGetDeviceProcAddr GetDeviceProcAddr = nullptr;
@@ -281,6 +282,7 @@ namespace irr
 			vk::EnumerateDeviceExtensionProperties = nullptr;
 			vk::GetPhysicalDeviceFeatures2 = nullptr;
 			vk::GetPhysicalDeviceProperties2 = nullptr;
+			vk::GetPhysicalDeviceMemoryProperties2 = nullptr;
 			vk::GetPhysicalDeviceSparseImageFormatProperties = nullptr;
 			vk::CreateDevice = nullptr;
 			vk::GetDeviceProcAddr = nullptr;
@@ -465,6 +467,8 @@ namespace irr
 			if (!vk::GetPhysicalDeviceFeatures2)
 				vk::GetPhysicalDeviceFeatures2 = (PFN_vkGetPhysicalDeviceFeatures2)
 					vk::GetInstanceProcAddr(instance, "vkGetPhysicalDeviceFeatures2KHR");
+			vk::GetPhysicalDeviceMemoryProperties2 = (PFN_vkGetPhysicalDeviceMemoryProperties2)
+				vk::GetInstanceProcAddr(instance, "vkGetPhysicalDeviceMemoryProperties2");
 			vk::GetPhysicalDeviceProperties2 = (PFN_vkGetPhysicalDeviceProperties2)
 				vk::GetInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties2");
 			if (!vk::GetPhysicalDeviceProperties2)

@@ -1591,6 +1591,7 @@
     <ClInclude Include="CTiledResourceHelpers.h" />
     <ClInclude Include="CTextureRegionHelpers.h" />
     <ClInclude Include="CDXGIFrameLatency.h" />
+    <ClInclude Include="CDXGIVideoMemory.h" />
     <ClInclude Include="CVulkanTexture.h">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
     </ClInclude>

@@ -81,6 +81,7 @@ marked "probed", fails when the answer differs from what the driver does.
 | `DEPTH_CLAMP` | level 10.0 | yes | device | by the `state` run |
 | `SCISSOR` | yes | yes | yes | by the `state` run |
 | `TEXTURE_REGIONS` | yes | yes | yes | yes, and by the `transfers` run |
+| `VIDEO_MEMORY_INFO` | yes | yes | device | by the `sharing` run |
 | `HDR_METADATA` | immediate driver | immediate driver | immediate driver, device | by the `presentation` run |
 | `FRAME_LATENCY` | immediate driver | immediate driver | immediate driver | by the `presentation` run |
 
@@ -119,6 +120,8 @@ marked "probed", fails when the answer differs from what the driver does.
   Not for depth and multisampled textures. A copy needs the same format on both sides, and an `ECF_A8R8G8B8`
   render target or UAV texture holds its bytes as RGBA where a plain texture has BGRA, so there is no copy between them.
   Deferred contexts do all but `tryReadTexture()`.
+- `VIDEO_MEMORY_INFO`: `getVideoMemoryInfo()`, the memory of the card. An application can use it to pick texture sizes; the
+  drivers don't act on it.
 - `HDR_METADATA`: `setHDRMetadata()`, while the swapchain is a HDR one. Tested on D3D, where the calls
   succeed. The Vulkan call needs a HDR surface, which neither driver at hand offers, and what a HDR screen makes of the values
   was never looked at.

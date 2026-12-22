@@ -1199,6 +1199,11 @@ namespace irr
 				extensions.push_back(VK_EXT_HDR_METADATA_EXTENSION_NAME);
 				Context.HasHdrMetadata = true;
 			}
+			if (hasExtension(available, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) && vk::GetPhysicalDeviceMemoryProperties2)
+			{
+				extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+				Context.HasMemoryBudget = true;
+			}
 
 			// Extensions with a feature structure that has to be queried and then enabled.
 			VkPhysicalDeviceCustomBorderColorFeaturesEXT customBorder = {};
@@ -1644,6 +1649,26 @@ namespace irr
 			info.maxContentLightLevel = HDRMetadata->MaxContentLight;
 			info.maxFrameAverageLightLevel = HDRMetadata->MaxFrameAverageLight;
 			vk::SetHdrMetadataEXT(Context.Device, 1, &Swapchain, &info);
+		}
+
+		bool CVulkanDriver::getVideoMemoryInfo(SVideoMemoryInfo& out) const
+		{
+			if (!Context.HasMemoryBudget)
+				return false;
+			VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {};
+			budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+			VkPhysicalDeviceMemoryProperties2 properties = {};
+			properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+			properties.pNext = &budget;
+			vk::GetPhysicalDeviceMemoryProperties2(Context.PhysicalDevice, &properties);
+			out = SVideoMemoryInfo();
+			for (u32 i = 0; i < properties.memoryProperties.memoryHeapCount; ++i)
+				if (properties.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+				{
+					out.Budget += budget.heapBudget[i];
+					out.Usage += budget.heapUsage[i];
+				}
+			return true;
 		}
 
 		bool CVulkanDriver::getDisplayColorInfo(SDisplayColorInfo& out) const
@@ -2886,6 +2911,8 @@ namespace irr
 				return Context.HasConditionalRendering && Occlusion && Occlusion->isValid();
 			case EVDF_FRAME_LATENCY:
 				return OwnsDevice;
+			case EVDF_VIDEO_MEMORY_INFO:
+				return Context.HasMemoryBudget;
 			case EVDF_HDR_METADATA:
 				return OwnsDevice && Context.HasHdrMetadata;
 			case EVDF_TIMER_QUERY:

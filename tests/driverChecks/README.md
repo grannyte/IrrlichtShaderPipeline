@@ -13,10 +13,11 @@ driverChecks.exe <driver> capabilities        every EVDF_* flag beside what the 
 driverChecks.exe <driver> state               stencil, blend equations, depth bias and clamp, scissors, depth ranges
 driverChecks.exe <driver> transfers           parts of textures updated, copied and read back, slices through lock()
 driverChecks.exe <driver> presentation        frame latency and HDR metadata
+driverChecks.exe <driver> sharing             video memory in use
 driverChecks.exe <driver> window              window modes; takes the whole screen, run one at a time
 ```
 
-The first seven may run side by side, and so may the three drivers.
+The first eight may run side by side, and so may the three drivers.
 
 - `layout.inl`: C++ structs in constant and structured buffers, packed as Direct3D packs them
 - `deferred.inl`, `draw2d.inl`, `limits.inl`, `samplers.inl`, `shapes.inl`: what their names say
@@ -31,6 +32,7 @@ The first seven may run side by side, and so may the three drivers.
   refusals, and textures that go away with a readback on its way
 - `presentation.inl`: how many frames may wait for the GPU, over changes of vsync, size and colour space, and what
   `setHDRMetadata()` takes
+- `sharing.inl`: the video memory reported, before and after a large texture
 - `windowmode.inl`: `IrrlichtDevice::setWindowMode()` and the size of everything after it
 - `crash.cpp`: prints a stack on a crash, or after 60 seconds without a finished check
 

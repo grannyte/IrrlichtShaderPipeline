@@ -60,6 +60,7 @@ namespace irr
 			//! Core in 1.1 (KHR alias otherwise); may stay null on a 1.0 loader, callers check.
 			extern PFN_vkGetPhysicalDeviceFeatures2 GetPhysicalDeviceFeatures2;
 			extern PFN_vkGetPhysicalDeviceProperties2 GetPhysicalDeviceProperties2;
+			extern PFN_vkGetPhysicalDeviceMemoryProperties2 GetPhysicalDeviceMemoryProperties2;
 			extern PFN_vkGetPhysicalDeviceSparseImageFormatProperties GetPhysicalDeviceSparseImageFormatProperties;
 			extern PFN_vkCreateDevice CreateDevice;
 			extern PFN_vkGetDeviceProcAddr GetDeviceProcAddr;
@@ -295,6 +296,7 @@ namespace irr
 			bool HasDepthBiasClamp = false;		//!< depthBiasClamp feature: SMaterial::PolygonOffsetClamp
 			bool HasSamplerFilterMinmax = false;	//!< samplerFilterMinmax (1.2 core feature / EXT)
 			bool HasConditionalRendering = false;	//!< VK_EXT_conditional_rendering: predication
+			bool HasMemoryBudget = false;		//!< VK_EXT_memory_budget: getVideoMemoryInfo()
 			bool HasHdrMetadata = false;		//!< VK_EXT_hdr_metadata: setHDRMetadata()
 			bool HasPipelineStatistics = false;	//!< pipelineStatisticsQuery feature
 			bool HasFragmentStores = false;		//!< fragmentStoresAndAtomics feature: pixel-stage UAVs

@@ -1973,6 +1973,19 @@ namespace irr
 			set again when the swapchain returns to one of these colour spaces.
 			\return false when nothing was changed: the swapchain is not a HDR one or SHDRMetadata::isValid() fails. */
 			virtual bool setHDRMetadata(const SHDRMetadata& metadata) { return false; }
+
+			//! Memory of the graphics card, in bytes.
+			struct SVideoMemoryInfo
+			{
+				u64 Budget = 0;	//!< what the operating system lets this process use now; other programs change it
+				u64 Usage = 0;	//!< what this process uses now
+			};
+
+			//! Asks the operating system for the video memory in use. EVDF_VIDEO_MEMORY_INFO.
+			/** Above the budget textures get moved to system memory and rendering slows down. A texture counts until the
+			GPU is done with it, a few frames after it was removed. Cheap enough for every frame.
+			\return false when unknown, out is then left as it was. */
+			virtual bool getVideoMemoryInfo(SVideoMemoryInfo& out) const { return false; }
 		};
 
 	} // end namespace video

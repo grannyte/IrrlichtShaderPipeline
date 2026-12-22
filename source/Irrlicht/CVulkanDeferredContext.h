@@ -50,6 +50,7 @@ namespace irr
 			virtual bool setMaxFrameLatency(u32 frames) _IRR_OVERRIDE_ { return false; }
 			virtual void waitForNextFrame() _IRR_OVERRIDE_ {}
 			virtual bool setHDRMetadata(const SHDRMetadata& metadata) _IRR_OVERRIDE_ { return false; }
+			virtual bool getVideoMemoryInfo(SVideoMemoryInfo& out) const _IRR_OVERRIDE_ { return ImmediateDriver->getVideoMemoryInfo(out); }
 
 			//! Refused: readbacks are fetched on the immediate driver, the recording has to be executed first.
 			virtual bool tryReadTexture(ITexture* texture, u32 slot, void* dst, u32 bytes, bool wait = false) _IRR_OVERRIDE_;

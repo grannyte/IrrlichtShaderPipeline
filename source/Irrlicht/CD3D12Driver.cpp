@@ -25,6 +25,7 @@
 #include "coreutil.h"
 #include "CDriverProfile.h"
 #include "CDXGISwapchainColorSpace.h"
+#include "CDXGIVideoMemory.h"
 #include "HDROutput.h"
 
 namespace irr
@@ -702,6 +703,11 @@ namespace irr
 			}
 			HDRMetadata = std::make_unique<SHDRMetadata>(metadata);
 			return setSwapchainHDRMetadata(SwapChain.Get(), metadata);
+		}
+
+		bool CD3D12Driver::getVideoMemoryInfo(SVideoMemoryInfo& out) const
+		{
+			return getDXGIVideoMemoryInfo(Adapter.Get(), out);
 		}
 
 		bool CD3D12Driver::getDisplayColorInfo(SDisplayColorInfo& out) const
@@ -7120,6 +7126,7 @@ namespace irr
 			case EVDF_DEPTH_CLAMP:
 			case EVDF_SCISSOR:
 			case EVDF_TEXTURE_REGIONS:
+			case EVDF_VIDEO_MEMORY_INFO:
 				return true;
 			// Always there on a feature level 11 device: setRenderTarget(array) with per-target
 			// IRenderTarget blend/mask (IndependentBlendEnable), AlphaToCoverageEnable, multisampled
