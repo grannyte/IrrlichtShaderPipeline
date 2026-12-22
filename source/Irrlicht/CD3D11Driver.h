@@ -318,6 +318,7 @@ namespace irr
 			virtual void setViewPorts(const core::array<core::rect<s32> >& areas) _IRR_OVERRIDE_;
 			virtual bool setViewPortRanges(const core::array<SViewport>& viewports) _IRR_OVERRIDE_;
 			virtual bool setScissorRects(const core::array<core::rect<s32> >& rects) _IRR_OVERRIDE_;
+			virtual bool queryTextureFormat(ECOLOR_FORMAT format, u32 usage = EFU_SAMPLE) const _IRR_OVERRIDE_;
 
 			//! GPU timers by id and per-frame pipeline statistics, in the ring of the named timers.
 			virtual void beginTimer(u32 id) _IRR_OVERRIDE_;
@@ -767,6 +768,10 @@ namespace irr
 			//! To call after each OMSetRenderTargets(): makes the bridge bind these and the previous outputs
 			//! again, and binds the pixel-stage UAVs that call dropped.
 			void noteOutputTextures(ITexture* const* colors, u32 count, ITexture* depth);
+			//! One bit per bound render target of an integer format.
+			u32 IntegerOutputMask = 0;
+			//! BlendDesc to the context, with blending off on those.
+			void sendBlendState();
 
 			// Buffers for dynamic data
 			ID3D11Buffer* DynVertexBuffer;

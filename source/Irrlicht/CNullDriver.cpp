@@ -270,13 +270,11 @@ namespace irr
 			case ECF_R5G6B5:
 			case ECF_R8G8B8:
 			case ECF_B32G32R32F:
+			case ECF_R9G9B9E5:
+			case ECF_UNKNOWN:
 				return 0;
-			case ECF_R8S:
-				return 1;
-			case ECF_A8R8G8B8S:
-				return 4;
 			default:
-				return IImage::isCompressedFormat(format) || IImage::isDepthFormat(format) ? 0 :
+				return IImage::isSRGBFormat(format) || IImage::isCompressedFormat(format) || IImage::isDepthFormat(format) ? 0 :
 					IImage::getBitsPerPixelFromFormat(format) / 8;
 			}
 		}
@@ -826,7 +824,7 @@ namespace irr
 		ITexture* CNullDriver::addTexture(const core::dimension2d<u32>& size,
 			const io::path& name, ECOLOR_FORMAT format)
 		{
-			if (IImage::isRenderTargetOnlyFormat(format))
+			if (IImage::isRenderTargetOnlyFormat(format) && (IImage::isDepthFormat(format) || !queryTextureFormat(format)))
 			{
 				os::Printer::log("Could not create ITexture, format only supported for render target textures.", ELL_WARNING);
 				return 0;
@@ -844,6 +842,29 @@ namespace irr
 				t->drop();
 
 			return t;
+		}
+
+		bool CNullDriver::checkTextureFormat(ECOLOR_FORMAT format, u32 usage, const io::path& name) const
+		{
+			// Unknown is the driver's own choice.
+			if (format == ECF_UNKNOWN || queryTextureFormat(format, usage))
+				return true;
+			os::Printer::log("The device cannot create such a texture of this format",
+				(core::stringc(name) + ", format " + core::stringc((s32)format)).c_str(), ELL_ERROR);
+			return false;
+		}
+
+		bool CNullDriver::checkRenderTargetFormat(ECOLOR_FORMAT format, u32& sampleCount, u32& mipLevels, const io::path& name) const
+		{
+			if (!checkTextureFormat(format, EFU_RENDER_TARGET, name))
+				return false;
+			if (IImage::isIntegerFormat(format) && (sampleCount > 1 || mipLevels != 1))
+			{
+				os::Printer::log("An integer render target has one sample and one mip level", name, ELL_WARNING);
+				sampleCount = 1;
+				mipLevels = 1;
+			}
+			return true;
 		}
 
 		//! returns a device dependent texture from a software surface (IImage)
@@ -1796,39 +1817,30 @@ namespace irr
 		//! Creates a software image from part of a texture.
 		IImage* CNullDriver::createImage(ITexture* texture, const core::position2d<s32>& pos, const core::dimension2d<u32>& size)
 		{
-			if ((pos == core::position2di(0, 0)) && (size == texture->getSize()))
+			// make sure to avoid buffer overruns
+			// make the vector a separate variable for g++ 3.x
+			const core::dimension2d<u32>& whole = texture->getSize();
+			const core::vector2d<u32> leftUpper(core::min_(static_cast<u32>(pos.X), whole.Width),
+				core::min_(static_cast<u32>(pos.Y), whole.Height));
+			const core::rect<u32> clamped(leftUpper,
+				core::dimension2du(core::min_(size.Width, whole.Width - leftUpper.X), core::min_(size.Height, whole.Height - leftUpper.Y)));
+			if (!clamped.getArea())
+				return 0;
+			u8* src = static_cast<u8*>(texture->lock(ETLM_READ_ONLY));
+			if (!src)
+				return 0;
+			IImage* image = new CImage(texture->getColorFormat(), clamped.getSize());
+			u8* dst = static_cast<u8*>(image->lock());
+			src += clamped.UpperLeftCorner.Y * texture->getPitch() + image->getBytesPerPixel() * clamped.UpperLeftCorner.X;
+			for (u32 i = 0; i < clamped.getHeight(); ++i)
 			{
-				IImage* image = new CImage(texture->getColorFormat(), size, texture->lock(ETLM_READ_ONLY), false);
-				texture->unlock();
-				return image;
+				memcpy(dst, src, clamped.getWidth() * image->getBytesPerPixel());
+				src += texture->getPitch();
+				dst += image->getPitch();
 			}
-			else
-			{
-				// make sure to avoid buffer overruns
-				// make the vector a separate variable for g++ 3.x
-				const core::vector2d<u32> leftUpper(core::clamp(static_cast<u32>(pos.X), 0u, texture->getSize().Width),
-					core::clamp(static_cast<u32>(pos.Y), 0u, texture->getSize().Height));
-				const core::rect<u32> clamped(leftUpper,
-					core::dimension2du(core::clamp(static_cast<u32>(size.Width), 0u, texture->getSize().Width),
-						core::clamp(static_cast<u32>(size.Height), 0u, texture->getSize().Height)));
-				if (!clamped.isValid())
-					return 0;
-				u8* src = static_cast<u8*>(texture->lock(ETLM_READ_ONLY));
-				if (!src)
-					return 0;
-				IImage* image = new CImage(texture->getColorFormat(), clamped.getSize());
-				u8* dst = static_cast<u8*>(image->lock());
-				src += clamped.UpperLeftCorner.Y * texture->getPitch() + image->getBytesPerPixel() * clamped.UpperLeftCorner.X;
-				for (u32 i = 0; i < clamped.getHeight(); ++i)
-				{
-					video::CColorConverter::convert_viaFormat(src, texture->getColorFormat(), clamped.getWidth(), dst, image->getColorFormat());
-					src += texture->getPitch();
-					dst += image->getPitch();
-				}
-				image->unlock();
-				texture->unlock();
-				return image;
-			}
+			image->unlock();
+			texture->unlock();
+			return image;
 		}
 
 		//! Sets the fog mode.

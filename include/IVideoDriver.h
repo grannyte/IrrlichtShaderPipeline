@@ -251,6 +251,23 @@ namespace irr
 			0
 		};
 
+		//! What a texture format can be used for, see IVideoDriver::queryTextureFormat().
+		enum E_FORMAT_USAGE
+		{
+			//! A shader can read it. Integer formats with Load(), or as Texture2D<uint4> and Texture2D<int4>.
+			EFU_SAMPLE = 1,
+			//! A sampler can filter it. Never true for integer formats.
+			EFU_FILTER = 2,
+			//! addRenderTargetTexture() can create it, for depth formats as a depth buffer.
+			EFU_RENDER_TARGET = 4,
+			//! Materials can blend into such a render target. On others they draw as if they were opaque.
+			EFU_BLEND = 8,
+			//! addUAVTexture() can create it, for a shader to write to.
+			/** The atomic functions, and reading it back as a RWTexture2D on every device, are for
+			ECF_R32_UINT and ECF_R32_SINT. */
+			EFU_UNORDERED_ACCESS = 16
+		};
+
 		struct SOverrideMaterial
 		{
 			//! The Material values
@@ -555,7 +572,9 @@ namespace irr
 			getTexture() with this name will return this texture
 			\param format Desired color format of the texture. Please note
 			that the driver may choose to create the texture in another
-			color format.
+			color format. Formats that images cannot have work as well where
+			queryTextureFormat() says so, depth formats excepted; fill the
+			texture with ITexture::lock().
 			\return Pointer to the newly created texture. This pointer
 			should not be dropped. See IReferenceCounted::drop() for more
 			information. */
@@ -593,6 +612,9 @@ namespace irr
 			shares the zbuffer with the screen buffer.
 			\param name An optional name for the RTT.
 			\param format The color format of the render target. Floating point formats are supported.
+			An integer format has one sample and one mip level whatever is asked for, is never blended into,
+			and is cleared to the values of the clear color itself: red 0 to 255 into the first channel, then
+			green, blue and alpha, up to 127 where a channel is 8 bits with a sign.
 			\return Pointer to the created texture or 0 if the texture
 			could not be created. This pointer should not be dropped. See
 			IReferenceCounted::drop() for more information. */
@@ -1920,6 +1942,12 @@ namespace irr
 			render target change.
 			\return false when nothing was changed. */
 			virtual bool setScissorRects(const core::array<core::rect<s32> >& rects) { return false; }
+
+			//! Whether textures of a format can be created, and used in all the ways asked for.
+			/** Direct3D 11, 12 and Vulkan; the other drivers answer false.
+			\param usage Any E_FORMAT_USAGE values together. addTexture(size, name, format), addRenderTargetTexture()
+			and addUAVTexture() return 0 for a format without the usage they need. */
+			virtual bool queryTextureFormat(ECOLOR_FORMAT format, u32 usage = EFU_SAMPLE) const { return false; }
 
 			//! Draw a part of a mesh buffer, so that several meshes can share one vertex and one index buffer. EVDF_DRAW_RANGE.
 			/** Otherwise as drawMeshBuffer(). See SDrawRange for what SV_VertexID and SV_InstanceID are then.

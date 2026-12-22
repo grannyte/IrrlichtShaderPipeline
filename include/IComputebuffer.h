@@ -50,10 +50,11 @@ namespace irr
 			To be set before the first use, like the flags. The buffer is then no StructuredBuffer any more
 			and has no append counter.
 
-			Usable are the uncompressed color formats of 8, 16, 32, 64 and 128 bits with 8 bits or more per
-			channel. They are stored from the lowest byte up in the order red, green, blue, alpha. That
-			includes ECF_A8R8G8B8, as in a render target and unlike an SColor. Which formats a shader can
-			write, or read back through an RWBuffer<T>, depends on the device.
+			Usable are the uncompressed color formats without sRGB encoding, except ECF_A1R5G5B5,
+			ECF_R5G6B5, ECF_R8G8B8, ECF_B32G32R32F and ECF_R9G9B9E5. The integer ones are for Buffer<uint4>,
+			Buffer<int4> and the like. All are stored from the lowest bit up in the order red, green, blue,
+			alpha. That includes ECF_A8R8G8B8, as in a render target and unlike an SColor. Which formats a
+			shader can write, or read back through an RWBuffer<T>, depends on the device.
 			ECF_UNKNOWN, the default, makes no typed buffer. Vulkan can still use it as one, in the format
 			that the shader declares; Direct3D can not. */
 			void setElementFormat(video::ECOLOR_FORMAT format)

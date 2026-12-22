@@ -181,6 +181,48 @@ namespace irr
 				case 4: return VK_FORMAT_R32G32B32A32_SFLOAT;
 				default: return VK_FORMAT_UNDEFINED;
 				}
+			case EVAT_HALF:
+				switch (elementCount)
+				{
+				case 1: return VK_FORMAT_R16_SFLOAT;
+				case 2: return VK_FORMAT_R16G16_SFLOAT;
+				case 4: return VK_FORMAT_R16G16B16A16_SFLOAT;
+				default: return VK_FORMAT_UNDEFINED;
+				}
+			case EVAT_UINT_10_10_10_2:
+				return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+			case EVAT_SHORT_NORM:
+				switch (elementCount)
+				{
+				case 1: return VK_FORMAT_R16_SNORM;
+				case 2: return VK_FORMAT_R16G16_SNORM;
+				case 4: return VK_FORMAT_R16G16B16A16_SNORM;
+				default: return VK_FORMAT_UNDEFINED;
+				}
+			case EVAT_USHORT_NORM:
+				switch (elementCount)
+				{
+				case 1: return VK_FORMAT_R16_UNORM;
+				case 2: return VK_FORMAT_R16G16_UNORM;
+				case 4: return VK_FORMAT_R16G16B16A16_UNORM;
+				default: return VK_FORMAT_UNDEFINED;
+				}
+			case EVAT_BYTE_INT:
+				switch (elementCount)
+				{
+				case 1: return VK_FORMAT_R8_SINT;
+				case 2: return VK_FORMAT_R8G8_SINT;
+				case 4: return VK_FORMAT_R8G8B8A8_SINT;
+				default: return VK_FORMAT_UNDEFINED;
+				}
+			case EVAT_UBYTE_INT:
+				switch (elementCount)
+				{
+				case 1: return VK_FORMAT_R8_UINT;
+				case 2: return VK_FORMAT_R8G8_UINT;
+				case 4: return VK_FORMAT_R8G8B8A8_UINT;
+				default: return VK_FORMAT_UNDEFINED;
+				}
 			default:
 				return VK_FORMAT_UNDEFINED;
 			}

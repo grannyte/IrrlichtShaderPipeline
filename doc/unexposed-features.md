@@ -32,6 +32,9 @@ instance step rates, patches of 1 to 32 control points, adjacency, and stream ou
 statistics: `drawMeshBufferRange()`, `drawMeshBufferIndirect()`, `setInstanceDataStepRate()`, `E_PRIMITIVE_TYPE`,
 `setStreamOutputBuffers()` and `getStreamOutputResult()`.
 
+And so have the integer, packed, 16 bit normalized and sRGB texture formats, `queryTextureFormat()`, and the vertex
+attributes with half floats, 10:10:10:2, normalized 16 bit and integer 8 bit values.
+
 One gap remains behind the flags:
 
 | Where | Problem |
@@ -61,12 +64,6 @@ Partly exposed, or different from one driver to the next:
 |---|---|---|---|---|
 | Rasterizing with more samples than the target has | yes | yes | opt | `ForcedSampleCount` is always 0 |
 
-### Geometry and draws
-
-| Feature | D3D11 | D3D12 | Vulkan | Today |
-|---|---|---|---|---|
-| Vertex formats: half float, 10:10:10:2, normalized 16 bit, integer 8 bit | yes | yes | yes | 8-bit is always normalized, 16-bit always integer |
-
 ### Textures, views and samplers
 
 | Feature | D3D11 | D3D12 | Vulkan | Today |
@@ -80,10 +77,6 @@ Partly exposed, or different from one driver to the next:
 | Texture readback without a stall | yes | yes | yes | Compute buffers only (`beginComputeReadback`) |
 | 1D textures | yes | yes | yes | `ETT_1D` exists, no driver creates one |
 | More than 16 textures per material | yes | yes | yes | `_IRR_MATERIAL_MAX_TEXTURES_` |
-
-Formats without an `ECF_*` value: every UINT/SINT format, `R10G10B10A2`, `R11G11B10_FLOAT`,
-`R9G9B9E5`, `R16G16B16A16_UNORM/SNORM`, and sRGB for uncompressed textures. The example in
-`d3d11-feature-api.md` uses `ECF_R32_UINT`, which does not exist. Atomics on a UAV texture need it.
 
 ### Presentation
 
@@ -136,7 +129,7 @@ Video decode/encode and protected content exist in all three families and are no
 2. Buffers readable from graphics shaders: done.
 3. Stencil state, scissor, read-only depth and free depth bias: small, on every API, and common in
    ordinary rendering code.
-4. UINT/SINT and packed formats, starting with `R32_UINT`.
+4. UINT/SINT and packed formats, starting with `R32_UINT`: done.
 5. Mip and slice targets, Vulkan layered rendering, partial texture updates and async texture readback.
 6. Async compute. Draw ranges and multi-draw indirect: done.
 7. Bindless, mesh shaders, ray tracing and variable rate shading: large, and they need a use first.

@@ -1038,6 +1038,10 @@ static inline tExecuteBlit getBlitter2( eBlitter operation,const video::IImage *
 {
 	video::ECOLOR_FORMAT sourceFormat = (video::ECOLOR_FORMAT) ( source ? source->getColorFormat() : -1 );
 	video::ECOLOR_FORMAT destFormat = (video::ECOLOR_FORMAT) ( dest ? dest->getColorFormat() : -1 );
+	if ( sourceFormat == video::ECF_A8R8G8B8_SRGB )
+		sourceFormat = video::ECF_A8R8G8B8;
+	if ( destFormat == video::ECF_A8R8G8B8_SRGB )
+		destFormat = video::ECF_A8R8G8B8;
 
 	const blitterTable * b = blitTable;
 
@@ -1251,6 +1255,7 @@ static void drawLine(video::IImage* img, const core::position2d<s32>& from,
 				}
 				break;
 		case video::ECF_A8R8G8B8:
+		case video::ECF_A8R8G8B8_SRGB:
 				if (alpha == 256)
 				{
 					RenderLine32_Decal(img, p[0], p[1], color.color);

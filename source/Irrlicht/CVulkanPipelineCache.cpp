@@ -413,6 +413,19 @@ namespace irr
 				target.alphaBlendOp = key.TargetAlphaBlendOp[i];
 				target.colorWriteMask = key.TargetWriteMask[i];
 			}
+			for (u32 i = 0; i < colorCount; ++i)
+			{
+				if (!blendAttachments[i].blendEnable)
+					continue;
+				VkFormatProperties properties = {};
+				vk::GetPhysicalDeviceFormatProperties(context.PhysicalDevice, key.ColorFormats[i], &properties);
+				if (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT)
+					continue;
+				// An integer format, say. Without independentBlend all have to stay the same.
+				blendAttachments[i].blendEnable = VK_FALSE;
+				for (u32 other = 0; other < colorCount && !context.HasIndependentBlend; ++other)
+					blendAttachments[other].blendEnable = VK_FALSE;
+			}
 
 			VkPipelineColorBlendStateCreateInfo colorBlend = {};
 			colorBlend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
