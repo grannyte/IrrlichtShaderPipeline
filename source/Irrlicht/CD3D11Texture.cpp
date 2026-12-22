@@ -6,6 +6,7 @@
 #ifdef _IRR_COMPILE_WITH_DIRECT3D_11_
 
 #include "CD3D11Driver.h"
+#include "CDXGIFormats.h"
 #include "CD3D11Texture.h"
 #include "CD3D11CallBridge.h"
 #include "os.h"
@@ -174,8 +175,8 @@ namespace irr
 			// The channel order createTexture() / createRenderTarget() would pick: a sampled-only
 			// texture stores B8G8R8A8 (what ECF_A8R8G8B8 is in memory), a render target R8G8B8A8.
 			DXGI_FORMAT d3dformat = Driver->getD3DFormatFromColorFormat(ColorFormat);
-			if (!renderTarget && d3dformat == DXGI_FORMAT_R8G8B8A8_UNORM)
-				d3dformat = DXGI_FORMAT_B8G8R8A8_UNORM;
+			if (!renderTarget)
+				d3dformat = getSampledDXGIFormat(d3dformat);
 			setPitch(d3dformat);
 
 			D3D11_TEXTURE2D_DESC desc;
@@ -837,14 +838,10 @@ namespace irr
 			if (IsUnorderedAccess)
 				bindflags |= D3D11_BIND_UNORDERED_ACCESS;
 
+			if (IImage::hasAlphaFormat(ColorFormat))
+				HasAlpha = true;
 			switch (ColorFormat)
 			{
-			case ECF_A8R8G8B8:
-			case ECF_A1R5G5B5:
-			case ECF_A16B16G16R16F:
-			case ECF_A32B32G32R32F:
-				HasAlpha = true;
-				break;
 			case ECF_D16:
 			case ECF_D32:
 			case ECF_D24S8:
@@ -995,10 +992,7 @@ namespace irr
 				}
 			}
 
-			if (((!isRenderTarget()) || (!isDeptStencil())) && (format == DXGI_FORMAT_R8G8B8A8_UNORM))
-			{
-				format = DXGI_FORMAT_B8G8R8A8_UNORM;
-			}
+			format = getSampledDXGIFormat(format);
 			// Check hardware support for automatic mipmap support
 			if (MipMaps && Driver->queryFeature(EVDF_MIP_MAP_AUTO_UPDATE))
 			{
@@ -1446,7 +1440,7 @@ namespace irr
 					format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
 					break;
 				case ECF_D16:
-					format = DXGI_FORMAT_R16_FLOAT;
+					format = DXGI_FORMAT_R16_UNORM;
 					break;
 				default:
 					break;
@@ -1494,10 +1488,8 @@ namespace irr
 					return false;
 				}
 			}
-			else if (format == DXGI_FORMAT_R8G8B8A8_UNORM)
-			{
-				format = DXGI_FORMAT_B8G8R8A8_UNORM;
-			}
+			else
+				format = getSampledDXGIFormat(format);
 
 			// A multisampled colour target cannot be sampled as a Texture2D: it gets a single-sample
 			// twin that getShaderResourceView() resolves into on every shader bind, the explicit

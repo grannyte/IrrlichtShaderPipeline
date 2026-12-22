@@ -13,6 +13,23 @@ namespace irr
 namespace video
 {
 
+// Applications store these numbers in their files: a value must never change, new formats go before ECF_UNKNOWN.
+static_assert(ECF_A1R5G5B5 == 0 && ECF_R5G6B5 == 1 && ECF_R8G8B8 == 2 && ECF_A8R8G8B8 == 3 && ECF_R16F == 4 &&
+	ECF_G16R16F == 5 && ECF_A16B16G16R16F == 6 && ECF_R32F == 7 && ECF_G32R32F == 8 && ECF_B32G32R32F == 9 &&
+	ECF_A32B32G32R32F == 10 && ECF_D16 == 11 && ECF_D32 == 12 && ECF_D24S8 == 13 && ECF_DF32S8 == 14 &&
+	ECF_R8 == 15 && ECF_R8G8 == 16 && ECF_R16 == 17 && ECF_R16G16 == 18 && ECF_R8S == 19 &&
+	ECF_A8R8G8B8S == 20 && ECF_DXT1 == 21 && ECF_DXT2 == 22 && ECF_DXT3 == 23 && ECF_DXT4 == 24 &&
+	ECF_DXT5 == 25 && ECF_BC6_U == 26 && ECF_BC6_S == 27 && ECF_BC7_U == 28 && ECF_BC7_S == 29 &&
+	ECF_DXT1_SRGB == 30 && ECF_DXT3_SRGB == 31 && ECF_DXT5_SRGB == 32 && ECF_BC4_U == 33 &&
+	ECF_BC4_S == 34 && ECF_BC5_U == 35 && ECF_BC5_S == 36 && ECF_R8_UINT == 37 && ECF_R8G8_UINT == 38 &&
+	ECF_R8G8B8A8_UINT == 39 && ECF_R16_UINT == 40 && ECF_R16G16_UINT == 41 && ECF_R16G16B16A16_UINT == 42 &&
+	ECF_R32_UINT == 43 && ECF_R32G32_UINT == 44 && ECF_R32G32B32A32_UINT == 45 && ECF_R8_SINT == 46 &&
+	ECF_R8G8_SINT == 47 && ECF_R8G8B8A8_SINT == 48 && ECF_R16_SINT == 49 && ECF_R16G16_SINT == 50 &&
+	ECF_R16G16B16A16_SINT == 51 && ECF_R32_SINT == 52 && ECF_R32G32_SINT == 53 &&
+	ECF_R32G32B32A32_SINT == 54 && ECF_R10G10B10A2 == 55 && ECF_R11G11B10F == 56 && ECF_R9G9B9E5 == 57 &&
+	ECF_R16G16B16A16 == 58 && ECF_R16G16B16A16S == 59 && ECF_A8R8G8B8_SRGB == 60,
+	"the value of an ECOLOR_FORMAT has changed");
+
 //! Constructor of empty image
 CImage::CImage(ECOLOR_FORMAT format, const core::dimension2d<u32>& size)
 :Data(0), Size(size), Format(format), IsCompressed(false), MipMaps(false), DeleteMemory(true)
@@ -121,6 +138,7 @@ u32 CImage::getRedMask() const
 	case ECF_R8G8B8:
 		return 0x00FF0000;
 	case ECF_A8R8G8B8:
+	case ECF_A8R8G8B8_SRGB:
 		return 0x00FF0000;
 	default:
 		return 0x0;
@@ -140,6 +158,7 @@ u32 CImage::getGreenMask() const
 	case ECF_R8G8B8:
 		return 0x0000FF00;
 	case ECF_A8R8G8B8:
+	case ECF_A8R8G8B8_SRGB:
 		return 0x0000FF00;
 	default:
 		return 0x0;
@@ -159,6 +178,7 @@ u32 CImage::getBlueMask() const
 	case ECF_R8G8B8:
 		return 0x000000FF;
 	case ECF_A8R8G8B8:
+	case ECF_A8R8G8B8_SRGB:
 		return 0x000000FF;
 	default:
 		return 0x0;
@@ -178,6 +198,7 @@ u32 CImage::getAlphaMask() const
 	case ECF_R8G8B8:
 		return 0x0;
 	case ECF_A8R8G8B8:
+	case ECF_A8R8G8B8_SRGB:
 		return 0xFF000000;
 	default:
 		return 0x0;
@@ -220,6 +241,7 @@ void CImage::setPixel(u32 x, u32 y, const SColor &color, bool blend)
 		} break;
 
 		case ECF_A8R8G8B8:
+		case ECF_A8R8G8B8_SRGB:
 		{
 			u32 * dest = (u32*) (Data + ( y * Pitch ) + ( x << 2 ));
 			*dest = blend ? PixelBlend32 ( *dest, color.color ) : color.color;
@@ -251,6 +273,7 @@ SColor CImage::getPixel(u32 x, u32 y) const
 	case ECF_R5G6B5:
 		return R5G6B5toA8R8G8B8(((u16*)Data)[y*Size.Width + x]);
 	case ECF_A8R8G8B8:
+	case ECF_A8R8G8B8_SRGB:
 		return ((u32*)Data)[y*Size.Width + x];
 	case ECF_R8G8B8:
 		{
@@ -463,6 +486,7 @@ void CImage::fill(const SColor &color)
 			c |= c << 16;
 			break;
 		case ECF_A8R8G8B8:
+		case ECF_A8R8G8B8_SRGB:
 			c = color.color;
 			break;
 		case ECF_R8G8B8:

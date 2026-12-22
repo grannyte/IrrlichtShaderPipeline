@@ -5,6 +5,7 @@
 #include "CD3D12Texture.h"
 #ifdef _IRR_COMPILE_WITH_DIRECT3D_12_
 #include "CD3D12Driver.h"
+#include "CDXGIFormats.h"
 #include "DDSTextureLoader12.h"
 #include "CImage.h"
 #include "coreutil.h"
@@ -17,78 +18,10 @@ namespace irr
 	{
 		DXGI_FORMAT getD3D12ColorFormat(ECOLOR_FORMAT format)
 		{
-			switch (format)
-			{
-				// Returns R8G8B8A8_UNORM for ECF_A8R8G8B8; not final for an ordinary
-				// texture, applyNonRenderTargetChannelOrder() below swaps it to BGRA.
-				case ECF_A8R8G8B8:       return DXGI_FORMAT_R8G8B8A8_UNORM;
-				case ECF_A1R5G5B5:       return DXGI_FORMAT_B5G5R5A1_UNORM;
-				case ECF_R5G6B5:         return DXGI_FORMAT_B5G6R5_UNORM;
-				case ECF_R16F:           return DXGI_FORMAT_R16_FLOAT;
-				case ECF_G16R16F:        return DXGI_FORMAT_R16G16_FLOAT;
-				case ECF_A16B16G16R16F:  return DXGI_FORMAT_R16G16B16A16_FLOAT;
-				case ECF_R32F:           return DXGI_FORMAT_R32_FLOAT;
-				case ECF_G32R32F:        return DXGI_FORMAT_R32G32_FLOAT;
-				case ECF_A32B32G32R32F:  return DXGI_FORMAT_R32G32B32A32_FLOAT;
-				// R,G,B memory order matches DXGI_FORMAT_R32G32B32_FLOAT directly, no
-				// conversion needed on upload (unlike ECF_R8G8B8 below).
-				case ECF_B32G32R32F:     return DXGI_FORMAT_R32G32B32_FLOAT;
-				// No 24-bit DXGI equivalent: promoted to R8G8B8A8_UNORM (alpha=0xFF on
-				// upload). Caller must update ColorFormat to ECF_A8R8G8B8 accordingly.
-				case ECF_R8G8B8:         return DXGI_FORMAT_R8G8B8A8_UNORM;
-				// Block-compressed formats. ECF_DXT2/4 (premultiplied alpha) share DXT3/5's
-				// DXGI format; there's no dedicated one for them.
-				case ECF_DXT1:           return DXGI_FORMAT_BC1_UNORM;
-				case ECF_DXT1_SRGB:      return DXGI_FORMAT_BC1_UNORM_SRGB;
-				case ECF_DXT2:
-				case ECF_DXT3:           return DXGI_FORMAT_BC2_UNORM;
-				case ECF_DXT3_SRGB:      return DXGI_FORMAT_BC2_UNORM_SRGB;
-				case ECF_DXT4:
-				case ECF_DXT5:           return DXGI_FORMAT_BC3_UNORM;
-				case ECF_DXT5_SRGB:      return DXGI_FORMAT_BC3_UNORM_SRGB;
-				case ECF_BC4_U:          return DXGI_FORMAT_BC4_UNORM;
-				case ECF_BC4_S:          return DXGI_FORMAT_BC4_SNORM;
-				case ECF_BC5_U:          return DXGI_FORMAT_BC5_UNORM;
-				case ECF_BC5_S:          return DXGI_FORMAT_BC5_SNORM;
-				case ECF_BC6_U:          return DXGI_FORMAT_BC6H_UF16;
-				case ECF_BC6_S:          return DXGI_FORMAT_BC6H_SF16;
-				case ECF_BC7_U:          return DXGI_FORMAT_BC7_UNORM;
-				case ECF_BC7_S:          return DXGI_FORMAT_BC7_UNORM_SRGB;
-				// Extended engine formats used by the deferred renderer's G-buffer.
-				case ECF_A8R8G8B8S:      return DXGI_FORMAT_R8G8B8A8_SNORM;
-				case ECF_R8:             return DXGI_FORMAT_R8_UNORM;
-				case ECF_R8S:            return DXGI_FORMAT_R8_SNORM;
-				case ECF_R8G8:           return DXGI_FORMAT_R8G8_UNORM;
-				case ECF_R16:            return DXGI_FORMAT_R16_UNORM;
-				case ECF_R16G16:         return DXGI_FORMAT_R16G16_UNORM;
-				// Depth formats. A depth/stencil resource is created typeless and viewed via
-				// a DSV (typed) + SRV (read format); this table returns the view's typed format.
-				case ECF_D16:            return DXGI_FORMAT_D16_UNORM;
-				case ECF_D32:            return DXGI_FORMAT_D32_FLOAT;
-				case ECF_D24S8:          return DXGI_FORMAT_D24_UNORM_S8_UINT;
-				case ECF_DF32S8:         return DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
-				default:
-					// R10G10B10A2/R11G11B10_FLOAT/R9G9B9E5_SHAREDEXP have no corresponding
-					// ECOLOR_FORMAT value in SColor.h.
-					os::Printer::log("getD3D12ColorFormat: unsupported ECOLOR_FORMAT", ELL_ERROR);
-				return DXGI_FORMAT_UNKNOWN;
-			}
-		}
-
-		//! A non-render-target texture goes from R8G8B8A8_UNORM to B8G8R8A8_UNORM.
-		//! A render target texture keeps R8G8B8A8_UNORM, like the back buffer.
-		//!
-		//! This is the channel-order convention engine content is written against:
-		//!   - an ordinary texture arrives at the shader in true RGB order (ECF_A8R8G8B8
-		//!     is 0xAARRGGBB, i.e. B,G,R,A in memory, and B8G8R8A8_UNORM reads byte 0 as
-		//!     blue); no shader swizzles a texture.
-		//!   - the vertex color attribute stays R8G8B8A8_UNORM, so it arrives at the
-		//!     shader with R and B swapped - hence the ".bgra" every engine shader that
-		//!     reads vertex color carries (IrrRocketRenderer, Star, noise2...). The
-		//!     built-in shaders (CD3D12DefaultShaders.h) don't need it.
-		DXGI_FORMAT applyNonRenderTargetChannelOrder(DXGI_FORMAT format)
-		{
-			return (format == DXGI_FORMAT_R8G8B8A8_UNORM) ? DXGI_FORMAT_B8G8R8A8_UNORM : format;
+			const DXGI_FORMAT result = getDXGIFormat(format);
+			if (result == DXGI_FORMAT_UNKNOWN)
+				os::Printer::log("getD3D12ColorFormat: unsupported ECOLOR_FORMAT", ELL_ERROR);
+			return result;
 		}
 
 		//! True if `format` is a depth/stencil format. Such textures need
@@ -156,56 +89,6 @@ namespace irr
 			return (support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0;
 		}
 
-		//! Reverse mapping restricted to formats DDSTextureLoader12 can produce, used
-		//! only to populate ITexture::ColorFormat for the .dds loading path. An
-		//! "exotic" uncompressed .dds format falls back to ECF_UNKNOWN.
-		static ECOLOR_FORMAT getColorFormatFromD3D12Format(DXGI_FORMAT format)
-		{
-			switch (format)
-			{
-			case DXGI_FORMAT_BC1_TYPELESS:
-			case DXGI_FORMAT_BC1_UNORM:       return ECF_DXT1;
-			case DXGI_FORMAT_BC1_UNORM_SRGB:  return ECF_DXT1_SRGB;
-			case DXGI_FORMAT_BC2_TYPELESS:
-			case DXGI_FORMAT_BC2_UNORM:       return ECF_DXT3;
-			case DXGI_FORMAT_BC2_UNORM_SRGB:  return ECF_DXT3_SRGB;
-			case DXGI_FORMAT_BC3_TYPELESS:
-			case DXGI_FORMAT_BC3_UNORM:       return ECF_DXT5;
-			case DXGI_FORMAT_BC3_UNORM_SRGB:  return ECF_DXT5_SRGB;
-			case DXGI_FORMAT_BC4_TYPELESS:
-			case DXGI_FORMAT_BC4_UNORM:       return ECF_BC4_U;
-			case DXGI_FORMAT_BC4_SNORM:       return ECF_BC4_S;
-			case DXGI_FORMAT_BC5_TYPELESS:
-			case DXGI_FORMAT_BC5_UNORM:       return ECF_BC5_U;
-			case DXGI_FORMAT_BC5_SNORM:       return ECF_BC5_S;
-			case DXGI_FORMAT_BC6H_TYPELESS:
-			case DXGI_FORMAT_BC6H_UF16:       return ECF_BC6_U;
-			case DXGI_FORMAT_BC6H_SF16:       return ECF_BC6_S;
-			case DXGI_FORMAT_BC7_TYPELESS:
-			case DXGI_FORMAT_BC7_UNORM:       return ECF_BC7_U;
-			case DXGI_FORMAT_BC7_UNORM_SRGB:  return ECF_BC7_S;
-			case DXGI_FORMAT_B8G8R8A8_UNORM:
-			case DXGI_FORMAT_B8G8R8X8_UNORM:
-			case DXGI_FORMAT_R8G8B8A8_UNORM:  return ECF_A8R8G8B8;
-			case DXGI_FORMAT_R8G8B8A8_SNORM:  return ECF_A8R8G8B8S;
-			case DXGI_FORMAT_B5G5R5A1_UNORM:  return ECF_A1R5G5B5;
-			case DXGI_FORMAT_B5G6R5_UNORM:    return ECF_R5G6B5;
-			case DXGI_FORMAT_R8_UNORM:        return ECF_R8;
-			case DXGI_FORMAT_R8_SNORM:        return ECF_R8S;
-			case DXGI_FORMAT_R8G8_UNORM:      return ECF_R8G8;
-			case DXGI_FORMAT_R16_UNORM:       return ECF_R16;
-			case DXGI_FORMAT_R16G16_UNORM:    return ECF_R16G16;
-			case DXGI_FORMAT_R16_FLOAT:       return ECF_R16F;
-			case DXGI_FORMAT_R16G16_FLOAT:    return ECF_G16R16F;
-			case DXGI_FORMAT_R16G16B16A16_FLOAT: return ECF_A16B16G16R16F;
-			case DXGI_FORMAT_R32_FLOAT:       return ECF_R32F;
-			case DXGI_FORMAT_R32G32_FLOAT:    return ECF_G32R32F;
-			case DXGI_FORMAT_R32G32B32A32_FLOAT: return ECF_A32B32G32R32F;
-			default:
-				return ECF_UNKNOWN;
-			}
-		}
-
 		// ------------------------------------------------------------------------------
 
 		CD3D12Texture::CD3D12Texture(IImage* image, CD3D12Driver* driver, u32 flags, const io::path& name)
@@ -247,8 +130,7 @@ namespace irr
 			OriginalSize = Size = image->getDimension();
 			const ECOLOR_FORMAT sourceFormat = image->getColorFormat();
 			DxgiFormat = getD3D12ColorFormat(sourceFormat);
-			HasAlpha = (sourceFormat == ECF_A8R8G8B8 || sourceFormat == ECF_A1R5G5B5 ||
-				sourceFormat == ECF_A16B16G16R16F || sourceFormat == ECF_A32B32G32R32F);
+			HasAlpha = IImage::hasAlphaFormat(sourceFormat);
 
 			if (DxgiFormat == DXGI_FORMAT_UNKNOWN)
 				return; // error already logged by getD3D12ColorFormat
@@ -261,7 +143,7 @@ namespace irr
 
 			// Non-render-target texture: applied after expandR8G8B8, which tests the
 			// pre-correction format.
-			DxgiFormat = applyNonRenderTargetChannelOrder(DxgiFormat);
+			DxgiFormat = getSampledDXGIFormat(DxgiFormat);
 
 			// Reads Driver->getTextureCreationFlag(), not this constructor's flags
 			// parameter (unused).
@@ -305,7 +187,7 @@ namespace irr
 				((ddsResult.ArraySize > 1) ? ETT_2D_ARRAY : ETT_2D);
 			// ECF_UNKNOWN for an exotic DXGI format, still sampleable. Pitch stays unset: lock() sets it.
 			// The loader's format wins for DXT2/DXT4, which share BC2/BC3 with DXT3/DXT5.
-			ColorFormat = getColorFormatFromD3D12Format(DxgiFormat);
+			ColorFormat = getColorFormatOfDXGI(DxgiFormat);
 			if (loaded == ECF_DXT2 || loaded == ECF_DXT4)
 				ColorFormat = loaded;
 			HasAlpha = IImage::hasAlphaFormat(ColorFormat);
@@ -349,7 +231,7 @@ namespace irr
 			// Only a non-render-target texture reorders its channels; an RTT keeps
 			// R8G8B8A8_UNORM, like the back buffer.
 			if (!renderTarget)
-				DxgiFormat = applyNonRenderTargetChannelOrder(DxgiFormat);
+				DxgiFormat = getSampledDXGIFormat(DxgiFormat);
 			Pitch = size.Width * (video::IImage::getBitsPerPixelFromFormat(ColorFormat) / 8);
 
 			// Multisampling only applies to a render-target-texture; an empty texture
@@ -414,7 +296,7 @@ namespace irr
 				? ECF_A8R8G8B8 : requestedFormat;
 			IsRenderTarget = renderTarget;
 			if (!renderTarget)
-				DxgiFormat = applyNonRenderTargetChannelOrder(DxgiFormat);
+				DxgiFormat = getSampledDXGIFormat(DxgiFormat);
 			Pitch = size.Width * (video::IImage::getBitsPerPixelFromFormat(ColorFormat) / 8);
 
 			if (DxgiFormat != DXGI_FORMAT_UNKNOWN)
@@ -932,7 +814,7 @@ namespace irr
 			if (expandR8G8B8ToRGBA8)
 			{
 				// Source is ECF_R8G8B8 (3 bytes/pixel, R,G,B order). DxgiFormat was already
-				// switched to B8G8R8A8_UNORM by applyNonRenderTargetChannelOrder(), so the
+				// switched to B8G8R8A8_UNORM by getSampledDXGIFormat(), so the
 				// destination expects B,G,R,A order - hence the swap below (alpha forced to 0xFF).
 				for (UINT row = 0; row < numRows; ++row)
 				{
@@ -1433,8 +1315,7 @@ namespace irr
 
 			const ECOLOR_FORMAT sourceFormat = first->getColorFormat();
 			DxgiFormat = getD3D12ColorFormat(sourceFormat);
-			HasAlpha = (sourceFormat == ECF_A8R8G8B8 || sourceFormat == ECF_A1R5G5B5 ||
-				sourceFormat == ECF_A16B16G16R16F || sourceFormat == ECF_A32B32G32R32F);
+			HasAlpha = IImage::hasAlphaFormat(sourceFormat);
 
 			if (DxgiFormat == DXGI_FORMAT_UNKNOWN)
 				return; // error already logged by getD3D12ColorFormat
@@ -1444,7 +1325,7 @@ namespace irr
 			Pitch = expandR8G8B8 ? Size.Width * 4 : Size.Width * (IImage::getBitsPerPixelFromFormat(ColorFormat) / 8);
 			// Non-render-target: same channel reorientation as the plain IImage*
 			// constructor.
-			DxgiFormat = applyNonRenderTargetChannelOrder(DxgiFormat);
+			DxgiFormat = getSampledDXGIFormat(DxgiFormat);
 
 			if (!createResource(false))
 				return;
