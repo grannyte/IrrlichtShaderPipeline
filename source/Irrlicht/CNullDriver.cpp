@@ -2317,9 +2317,16 @@ namespace irr
 			attr->addInt("StencilWriteMask", material.Stencil.WriteMask);
 			attr->addInt("StencilFront", packStencilFace(material.Stencil.Front));
 			attr->addInt("StencilBack", packStencilFace(material.Stencil.Back));
-			attr->addBool("Blend", material.Blend.Enable);
-			attr->addInt("BlendColor", material.Blend.SrcColor | material.Blend.DstColor << 8 | material.Blend.ColorOp << 16);
-			attr->addInt("BlendAlpha", material.Blend.SrcAlpha | material.Blend.DstAlpha << 8 | material.Blend.AlphaOp << 16);
+			// The factors as bits: they are packed, and written as a number they would be lost.
+			attr->addInt("BlendOperation", material.BlendOperation & 0xf);
+			attr->addInt("BlendFactor", (s32)IR(material.BlendFactor));
+			attr->addInt("TargetBlendOperation", (s32)material.TargetBlendOperation);
+			if (material.TargetBlendOperation)
+			{
+				prefix = "TargetBlendFactor";
+				for (i = 0; i < MATERIAL_MAX_BLEND_TARGETS - 1; ++i)
+					attr->addInt((prefix + core::stringc(i + 1)).c_str(), (s32)material.TargetBlendFactor[i]);
+			}
 			attr->addColorf("BlendConstant", material.BlendConstant);
 
 			prefix = "BilinearFilter";
@@ -2447,18 +2454,16 @@ namespace irr
 				outMaterial.Stencil.Front = unpackStencilFace(attr->getAttributeAsInt("StencilFront"));
 				outMaterial.Stencil.Back = unpackStencilFace(attr->getAttributeAsInt("StencilBack"));
 			}
-			if (attr->existsAttribute("Blend"))
+			if (attr->existsAttribute("BlendOperation"))
 			{
-				outMaterial.Blend.Enable = attr->getAttributeAsBool("Blend");
-				const s32 color = attr->getAttributeAsInt("BlendColor");
-				outMaterial.Blend.SrcColor = color & 0xff;
-				outMaterial.Blend.DstColor = (color >> 8) & 0xff;
-				outMaterial.Blend.ColorOp = (color >> 16) & 0xff;
-				const s32 alpha = attr->getAttributeAsInt("BlendAlpha");
-				outMaterial.Blend.SrcAlpha = alpha & 0xff;
-				outMaterial.Blend.DstAlpha = (alpha >> 8) & 0xff;
-				outMaterial.Blend.AlphaOp = (alpha >> 16) & 0xff;
+				outMaterial.BlendOperation = (E_BLEND_OPERATION)(attr->getAttributeAsInt("BlendOperation") & 0xf);
+				outMaterial.BlendFactor = FR((u32)attr->getAttributeAsInt("BlendFactor"));
 				outMaterial.BlendConstant = attr->getAttributeAsColorf("BlendConstant");
+				outMaterial.TargetBlendOperation = (u32)attr->getAttributeAsInt("TargetBlendOperation");
+				prefix = "TargetBlendFactor";
+				for (i = 0; i < MATERIAL_MAX_BLEND_TARGETS - 1; ++i)
+					outMaterial.TargetBlendFactor[i] = outMaterial.TargetBlendOperation ?
+						(u32)attr->getAttributeAsInt((prefix + core::stringc(i + 1)).c_str()) : 0;
 			}
 			prefix = "BilinearFilter";
 			if (attr->existsAttribute(prefix.c_str())) // legacy

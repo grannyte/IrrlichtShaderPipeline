@@ -71,8 +71,8 @@ is reported, the behaviour is opted into, existing programs render as before.
 
 ### Blend factors (section 2)
 
-Four values appended to `E_BLEND_FACTOR`; they fit the 4 bits `pack_textureBlendFunc()` and
-`IRenderTarget` reserve per factor (11 values today, 15 after):
+Four values appended to `E_BLEND_FACTOR`; they fit the 4 bits `pack_textureBlendFunc()` reserves
+per factor (11 values before, 15 after):
 
 ```cpp
 EBF_SRC1_COLOR,            //!< second pixel shader output (SV_Target1), colour
@@ -81,7 +81,7 @@ EBF_SRC1_ALPHA,
 EBF_ONE_MINUS_SRC1_ALPHA
 ```
 
-Legal on render target 0 only; a driver seeing one in an `IRenderTarget` for slot 1..7 falls back
+Legal on render target 0 only; a driver seeing one in an `IRenderTarget` or in `SMaterial::setTargetBlend()` for slot 1..7 falls back
 to `EBF_ONE` and warns. The pixel shader declares the second source as `SV_Target1` (HLSL for all
 three drivers; on Vulkan DXC needs `[[vk::location(0), vk::index(1)]]` on that output, documented
 next to `addHighLevelShaderMaterial()`).

@@ -42,9 +42,9 @@ namespace video
 		EBF_SRC1_ALPHA,			//!< src & dest	(src1A, src1A, src1A, src1A)
 		EBF_ONE_MINUS_SRC1_ALPHA,	//!< src & dest	(1-src1A, 1-src1A, 1-src1A, 1-src1A)
 
-		// SBlendState only: the packed factors of pack_textureBlendFunc() and IRenderTarget have no room left.
-		EBF_CONSTANT,			//!< src & dest	SMaterial::BlendConstant
-		EBF_ONE_MINUS_CONSTANT		//!< src & dest	1 - SMaterial::BlendConstant
+		// SMaterial::BlendConstant. Only D3D11, D3D12 and Vulkan know them.
+		EBF_CONSTANT,			//!< src & dest	the constant
+		EBF_ONE_MINUS_CONSTANT		//!< src & dest	1 - the constant
 	};
 
 	//! Logic operation applied in place of blending (SMaterial::LogicOp, EVDF_LOGIC_OP).
@@ -149,42 +149,32 @@ namespace video
 		EAS_TEXTURE
 	};
 
+	//! Pack srcRGBFact, dstRGBFact, srcAlphaFact, dstAlphaFact, Modulate and alpha source to MaterialTypeParam or BlendFactor
+	/** alpha source can be an OR'ed combination of E_ALPHA_SOURCE values.
+	alphaOperation is for BlendFactor only: the operation of the alpha channel, EBO_NONE for that of the color.
+	D3D11, D3D12 and Vulkan; the older drivers ignore it. */
+	inline f32 pack_textureBlendFuncSeparate(const E_BLEND_FACTOR srcRGBFact, const E_BLEND_FACTOR dstRGBFact,
+			const E_BLEND_FACTOR srcAlphaFact, const E_BLEND_FACTOR dstAlphaFact,
+			const E_MODULATE_FUNC modulate=EMFN_MODULATE_1X, const u32 alphaSource=EAS_TEXTURE,
+			const E_BLEND_OPERATION alphaOperation=EBO_NONE)
+	{
+		// The fifth bit of each factor has a place of its own, so that values packed before it existed stay valid.
+		const u32 high = ((u32)srcAlphaFact >> 4 << 3) | ((u32)dstAlphaFact >> 4 << 2) |
+			((u32)srcRGBFact >> 4 << 1) | ((u32)dstRGBFact >> 4);
+		const u32 tmp = ((u32)alphaOperation << 28) | (high << 24) | (alphaSource << 20) | ((u32)modulate << 16) |
+			((srcAlphaFact & 0xfu) << 12) | ((dstAlphaFact & 0xfu) << 8) | ((srcRGBFact & 0xfu) << 4) | (dstRGBFact & 0xfu);
+		return FR(tmp);
+	}
+
 	//! Pack srcFact, dstFact, Modulate and alpha source to MaterialTypeParam or BlendFactor
 	/** alpha source can be an OR'ed combination of E_ALPHA_SOURCE values. */
 	inline f32 pack_textureBlendFunc(const E_BLEND_FACTOR srcFact, const E_BLEND_FACTOR dstFact,
 			const E_MODULATE_FUNC modulate=EMFN_MODULATE_1X, const u32 alphaSource=EAS_TEXTURE)
 	{
-		_IRR_DEBUG_BREAK_IF(srcFact >= EBF_CONSTANT || dstFact >= EBF_CONSTANT)
-		const u32 tmp = (alphaSource << 20) | (modulate << 16) | (srcFact << 12) | (dstFact << 8) | (srcFact << 4) | dstFact;
-		return FR(tmp);
-	}
-
-	//! Pack srcRGBFact, dstRGBFact, srcAlphaFact, dstAlphaFact, Modulate and alpha source to MaterialTypeParam or BlendFactor
-	/** alpha source can be an OR'ed combination of E_ALPHA_SOURCE values. */
-	inline f32 pack_textureBlendFuncSeparate(const E_BLEND_FACTOR srcRGBFact, const E_BLEND_FACTOR dstRGBFact,
-			const E_BLEND_FACTOR srcAlphaFact, const E_BLEND_FACTOR dstAlphaFact,
-			const E_MODULATE_FUNC modulate=EMFN_MODULATE_1X, const u32 alphaSource=EAS_TEXTURE)
-	{
-		_IRR_DEBUG_BREAK_IF(srcRGBFact >= EBF_CONSTANT || dstRGBFact >= EBF_CONSTANT ||
-			srcAlphaFact >= EBF_CONSTANT || dstAlphaFact >= EBF_CONSTANT)
-		const u32 tmp = (alphaSource << 20) | (modulate << 16) | (srcAlphaFact << 12) | (dstAlphaFact << 8) | (srcRGBFact << 4) | dstRGBFact;
-		return FR(tmp);
-	}
-
-	//! Unpack srcFact, dstFact, modulo and alphaSource factors
-	/** The fields don't use the full byte range, so we could pack even more... */
-	inline void unpack_textureBlendFunc(E_BLEND_FACTOR &srcFact, E_BLEND_FACTOR &dstFact,
-			E_MODULATE_FUNC &modulo, u32& alphaSource, const f32 param)
-	{
-		const u32 state = IR(param);
-		alphaSource = (state & 0x00F00000) >> 20;
-		modulo = E_MODULATE_FUNC( ( state & 0x000F0000 ) >> 16 );
-		srcFact = E_BLEND_FACTOR ( ( state & 0x000000F0 ) >> 4 );
-		dstFact = E_BLEND_FACTOR ( ( state & 0x0000000F ) );
+		return pack_textureBlendFuncSeparate(srcFact, dstFact, srcFact, dstFact, modulate, alphaSource);
 	}
 
 	//! Unpack srcRGBFact, dstRGBFact, srcAlphaFact, dstAlphaFact, modulo and alphaSource factors
-	/** The fields don't use the full byte range, so we could pack even more... */
 	inline void unpack_textureBlendFuncSeparate(E_BLEND_FACTOR &srcRGBFact, E_BLEND_FACTOR &dstRGBFact,
 			E_BLEND_FACTOR &srcAlphaFact, E_BLEND_FACTOR &dstAlphaFact,
 			E_MODULATE_FUNC &modulo, u32& alphaSource, const f32 param)
@@ -192,10 +182,24 @@ namespace video
 		const u32 state = IR(param);
 		alphaSource = (state & 0x00F00000) >> 20;
 		modulo = E_MODULATE_FUNC( ( state & 0x000F0000 ) >> 16 );
-		srcAlphaFact = E_BLEND_FACTOR ( ( state & 0x0000F000 ) >> 12 );
-		dstAlphaFact = E_BLEND_FACTOR ( ( state & 0x00000F00 ) >> 8 );
-		srcRGBFact = E_BLEND_FACTOR ( ( state & 0x000000F0 ) >> 4 );
-		dstRGBFact = E_BLEND_FACTOR ( ( state & 0x0000000F ) );
+		srcAlphaFact = E_BLEND_FACTOR ( ( ( state & 0x0000F000 ) >> 12 ) | ( ( state & 0x08000000 ) >> 23 ) );
+		dstAlphaFact = E_BLEND_FACTOR ( ( ( state & 0x00000F00 ) >> 8 ) | ( ( state & 0x04000000 ) >> 22 ) );
+		srcRGBFact = E_BLEND_FACTOR ( ( ( state & 0x000000F0 ) >> 4 ) | ( ( state & 0x02000000 ) >> 21 ) );
+		dstRGBFact = E_BLEND_FACTOR ( ( state & 0x0000000F ) | ( ( state & 0x01000000 ) >> 20 ) );
+	}
+
+	//! Unpack srcFact, dstFact, modulo and alphaSource factors
+	inline void unpack_textureBlendFunc(E_BLEND_FACTOR &srcFact, E_BLEND_FACTOR &dstFact,
+			E_MODULATE_FUNC &modulo, u32& alphaSource, const f32 param)
+	{
+		E_BLEND_FACTOR srcAlphaFact, dstAlphaFact;
+		unpack_textureBlendFuncSeparate(srcFact, dstFact, srcAlphaFact, dstAlphaFact, modulo, alphaSource, param);
+	}
+
+	//! Unpack the operation of the alpha channel, EBO_NONE for that of the color
+	inline E_BLEND_OPERATION unpack_textureBlendAlphaOperation(const f32 param)
+	{
+		return E_BLEND_OPERATION ( IR(param) >> 28 );
 	}
 
 	//! has blend factor alphablending
@@ -342,43 +346,8 @@ namespace video
 		bool operator!=(const SStencilState& b) const { return !(*this == b); }
 	};
 
-	//! Blending with separate color and alpha equations (SMaterial::Blend, EVDF_BLEND_STATE)
-	/** result = source * Src OP target * Dst, in the target's color space. Factors are from E_BLEND_FACTOR; one of
-	the color factors in an alpha slot means its alpha counterpart. Operations are from E_BLEND_OPERATION:
-	EBO_NONE counts as EBO_ADD, EBO_MIN and EBO_MAX ignore the factors, and so do their _FACTOR and _ALPHA variants. */
-	struct SBlendState
-	{
-		//! false: the material type, BlendOperation and BlendFactor decide
-		bool Enable = false;
-		u8 SrcColor = EBF_ONE;
-		u8 DstColor = EBF_ZERO;
-		u8 ColorOp = EBO_ADD;
-		u8 SrcAlpha = EBF_ONE;
-		u8 DstAlpha = EBF_ZERO;
-		u8 AlphaOp = EBO_ADD;
-
-		//! Whether a factor takes SMaterial::BlendConstant
-		bool usesConstant() const
-		{
-			return Enable && (SrcColor >= EBF_CONSTANT || DstColor >= EBF_CONSTANT ||
-				SrcAlpha >= EBF_CONSTANT || DstAlpha >= EBF_CONSTANT);
-		}
-
-		//! Whether the color drawn depends on the color already there
-		bool readsTargetColor() const
-		{
-			return Enable && (DstColor != EBF_ZERO || ColorOp >= EBO_MIN || SrcColor == EBF_DST_COLOR ||
-				SrcColor == EBF_ONE_MINUS_DST_COLOR || SrcColor == EBF_DST_ALPHA ||
-				SrcColor == EBF_ONE_MINUS_DST_ALPHA || SrcColor == EBF_SRC_ALPHA_SATURATE);
-		}
-
-		bool operator==(const SBlendState& b) const
-		{
-			return Enable == b.Enable && SrcColor == b.SrcColor && DstColor == b.DstColor && ColorOp == b.ColorOp &&
-				SrcAlpha == b.SrcAlpha && DstAlpha == b.DstAlpha && AlphaOp == b.AlphaOp;
-		}
-		bool operator!=(const SBlendState& b) const { return !(*this == b); }
-	};
+	//! The render targets a material can blend into one by one, see SMaterial::setTargetBlend()
+	const u32 MATERIAL_MAX_BLEND_TARGETS = 8;
 
 	//! Pixels shaded together, width x height (SMaterial::ShadingRate)
 	enum E_SHADING_RATE
@@ -405,7 +374,7 @@ namespace video
 			EmissiveColor(0,0,0,0), SpecularColor(255,255,255,255),
 			Shininess(0.0f), MaterialTypeParam(0.0f), MaterialTypeParam2(0.0f), EntityId(-1), Thickness(1.0f),
 			ZBuffer(ECFN_GREATER), AntiAliasing(EAAM_SIMPLE), ColorMask(ECP_ALL),
-			ColorMaterial(ECM_DIFFUSE), BlendOperation(EBO_NONE), BlendFactor(0.0f),
+			ColorMaterial(ECM_DIFFUSE), BlendOperation(EBO_NONE), BlendFactor(0.0f), TargetBlendOperation(0),
 			PolygonOffsetFactor(0), PolygonOffsetDirection(EPO_FRONT),
 			Wireframe(false), PointCloud(false), GouraudShading(true),
 			Lighting(true), ZWriteEnable(true), BackfaceCulling(true), FrontfaceCulling(false),
@@ -413,7 +382,10 @@ namespace video
 			LogicOp(ELO_NONE), ConservativeRaster(false), SampleMask(0xffffffffu),
 			PolygonOffsetDepthBias(0.f), PolygonOffsetSlopeScale(0.f), PolygonOffsetClamp(0.f),
 			DepthBoundsMin(0.f), DepthBoundsMax(1.f), DepthClamp(false), ShadingRate(ESR_1X1)
-		{ }
+		{
+			for (u32 i=0; i<MATERIAL_MAX_BLEND_TARGETS-1; ++i)
+				TargetBlendFactor[i] = 0;
+		}
 
 		//! Copy constructor
 		/** \param other Material to copy from. */
@@ -471,8 +443,10 @@ namespace video
 			ConservativeRaster = other.ConservativeRaster;
 			SampleMask = other.SampleMask;
 			Stencil = other.Stencil;
-			Blend = other.Blend;
 			BlendConstant = other.BlendConstant;
+			TargetBlendOperation = other.TargetBlendOperation;
+			for (u32 i=0; i<MATERIAL_MAX_BLEND_TARGETS-1; ++i)
+				TargetBlendFactor[i] = other.TargetBlendFactor[i];
 			PolygonOffsetDepthBias = other.PolygonOffsetDepthBias;
 			PolygonOffsetSlopeScale = other.PolygonOffsetSlopeScale;
 			PolygonOffsetClamp = other.PolygonOffsetClamp;
@@ -589,7 +563,9 @@ namespace video
 		//! Store the blend factors
 		/** textureBlendFunc/textureBlendFuncSeparate functions should be used to write
 		properly blending factors to this parameter. If you use EMT_ONETEXTURE_BLEND
-		type for this material, this field should be equal to MaterialTypeParam. */
+		type for this material, this field should be equal to MaterialTypeParam.
+		With 0 the material type keeps its own blending. This and BlendOperation are for
+		render target 0 and all others without a setting of their own, see setTargetBlend(). */
 		f32 BlendFactor;
 
 		//! Factor specifying how far the polygon offset should be made
@@ -656,12 +632,59 @@ namespace video
 		//! Stencil test and operations. Default: off
 		SStencilState Stencil;
 
-		//! Blending in place of that of the material type. Default: off
-		/** The first render target; per-target settings of setRenderTarget(array) stay in force on the others. */
-		SBlendState Blend;
-
 		//! The color EBF_CONSTANT stands for, in the channels the pixel shader writes. Cheap to change between draws.
+		/** One for all render targets, the APIs have no more. */
 		SColorf BlendConstant;
+
+		//! Blending of the render targets 1 to 7, 4 bits each from bit 4 on. Use setTargetBlend().
+		u32 TargetBlendOperation;
+
+		//! BlendFactor of the render targets 1 to 7, as bits. Use setTargetBlend().
+		u32 TargetBlendFactor[MATERIAL_MAX_BLEND_TARGETS - 1];
+
+		//! Blend one of several render targets in its own way
+		/** Materials drawn into the same targets can each blend differently. A target not set here blends like
+		target 0, or by its IRenderTarget entry after IVideoDriver::setPerTargetBlend(). To write a target without
+		blending while others blend, use EBO_ADD with EBF_ONE and EBF_ZERO. The factors of a second pixel shader
+		output (EBF_SRC1_*) are for target 0 alone. EVDF_MRT_BLEND; D3D11, D3D12 and Vulkan.
+		\param target 0 to 7; 0 is the same as setting BlendOperation and BlendFactor
+		\param operation A value from E_BLEND_OPERATION, EBO_NONE to take the setting back
+		\param factor From pack_textureBlendFunc() or pack_textureBlendFuncSeparate(). 0 counts as not set. */
+		void setTargetBlend(u32 target, E_BLEND_OPERATION operation, f32 factor)
+		{
+			if (!target)
+			{
+				BlendOperation = operation;
+				BlendFactor = factor;
+			}
+			else if (target < MATERIAL_MAX_BLEND_TARGETS)
+			{
+				TargetBlendOperation = (TargetBlendOperation & ~(0xfu << (4 * target))) | ((operation & 0xfu) << (4 * target));
+				TargetBlendFactor[target - 1] = IR(factor);
+			}
+		}
+
+		//! The operation setTargetBlend() has set, EBO_NONE for none
+		E_BLEND_OPERATION getTargetBlendOperation(u32 target) const
+		{
+			if (target >= MATERIAL_MAX_BLEND_TARGETS)
+				return EBO_NONE;
+			return E_BLEND_OPERATION((target ? TargetBlendOperation >> (4 * target) : (u32)BlendOperation) & 0xf);
+		}
+
+		//! The packed factors setTargetBlend() has set
+		f32 getTargetBlendFactor(u32 target) const
+		{
+			if (target >= MATERIAL_MAX_BLEND_TARGETS)
+				return 0.f;
+			return target ? FR(TargetBlendFactor[target - 1]) : BlendFactor;
+		}
+
+		//! Whether the material itself says how to blend into a target, with an operation and factors
+		bool hasTargetBlend(u32 target) const
+		{
+			return getTargetBlendOperation(target) != EBO_NONE && IR(getTargetBlendFactor(target)) != 0;
+		}
 
 		//! Constant depth offset, in the smallest steps of the depth buffer: positive is away from the viewer
 		/** With this or PolygonOffsetSlopeScale set, PolygonOffsetFactor and PolygonOffsetDirection are ignored.
@@ -806,7 +829,10 @@ namespace video
 				case EMF_USE_MIP_MAPS:
 					UseMipMaps = value; break;
 				case EMF_BLEND_OPERATION:
-					BlendOperation = value?EBO_ADD:EBO_NONE; break;
+					BlendOperation = value?EBO_ADD:EBO_NONE;
+					if (!value)
+						TargetBlendOperation = 0;
+					break;
 				case EMF_BLEND_FACTOR:
 					break;
 				case EMF_POLYGON_OFFSET:
@@ -819,8 +845,6 @@ namespace video
 					ConservativeRaster = value; break;
 				case EMF_STENCIL:
 					Stencil.Enable = value; break;
-				case EMF_BLEND_STATE:
-					Blend.Enable = value; break;
 				case EMF_DEPTH_CLAMP:
 					DepthClamp = value; break;
 				default:
@@ -892,8 +916,6 @@ namespace video
 					return ConservativeRaster;
 				case EMF_STENCIL:
 					return Stencil.Enable;
-				case EMF_BLEND_STATE:
-					return Blend.Enable;
 				case EMF_DEPTH_CLAMP:
 					return DepthClamp;
 			}
@@ -931,7 +953,7 @@ namespace video
 				ColorMask != b.ColorMask ||
 				ColorMaterial != b.ColorMaterial ||
 				BlendOperation != b.BlendOperation ||
-				BlendFactor != b.BlendFactor ||
+				IR(BlendFactor) != IR(b.BlendFactor) || // bits, packed values are denormal numbers
 				PolygonOffsetFactor != b.PolygonOffsetFactor ||
 				PolygonOffsetDirection != b.PolygonOffsetDirection ||
 				UseMipMaps != b.UseMipMaps ||
@@ -939,7 +961,7 @@ namespace video
 				ConservativeRaster != b.ConservativeRaster ||
 				SampleMask != b.SampleMask ||
 				Stencil != b.Stencil ||
-				Blend != b.Blend ||
+				TargetBlendOperation != b.TargetBlendOperation ||
 				!(BlendConstant == b.BlendConstant) ||
 				PolygonOffsetDepthBias != b.PolygonOffsetDepthBias ||
 				PolygonOffsetSlopeScale != b.PolygonOffsetSlopeScale ||
@@ -948,6 +970,9 @@ namespace video
 				DepthBoundsMax != b.DepthBoundsMax ||
 				DepthClamp != b.DepthClamp ||
 				ShadingRate != b.ShadingRate;
+			if (TargetBlendOperation)
+				for (u32 i=0; i<MATERIAL_MAX_BLEND_TARGETS-1; ++i)
+					different |= TargetBlendFactor[i] != b.TargetBlendFactor[i];
 			for (u32 i=0; (i<MATERIAL_MAX_TEXTURES) && !different; ++i)
 			{
 				different |= (TextureLayer[i] != b.TextureLayer[i]);
@@ -963,12 +988,9 @@ namespace video
 
 		bool isTransparent() const
 		{
-			if (Blend.Enable)
-				return Blend.readsTargetColor();
-
 			bool status = false;
 
-			if (BlendOperation != EBO_NONE && BlendFactor != 0.f)
+			if (hasTargetBlend(0))
 			{
 				E_BLEND_FACTOR srcRGBFact = EBF_ZERO;
 				E_BLEND_FACTOR dstRGBFact = EBF_ZERO;
@@ -980,7 +1002,8 @@ namespace video
 				unpack_textureBlendFuncSeparate(srcRGBFact, dstRGBFact, srcAlphaFact, dstAlphaFact, modulo, alphaSource, BlendFactor);
 
 				if (textureBlendFunc_hasAlpha(srcRGBFact) || textureBlendFunc_hasAlpha(dstRGBFact) ||
-					textureBlendFunc_hasAlpha(srcAlphaFact) || textureBlendFunc_hasAlpha(dstAlphaFact))
+					textureBlendFunc_hasAlpha(srcAlphaFact) || textureBlendFunc_hasAlpha(dstAlphaFact) ||
+					srcRGBFact >= EBF_CONSTANT || dstRGBFact >= EBF_CONSTANT)
 				{
 					status = true;
 				} 

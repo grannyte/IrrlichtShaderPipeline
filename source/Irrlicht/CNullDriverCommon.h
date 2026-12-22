@@ -34,6 +34,61 @@ namespace irr
 		class IImageLoader;
 		class IImageWriter;
 
+		//! The blending a material asks for on one render target
+		struct SMaterialBlend
+		{
+			E_BLEND_FACTOR SrcColor, DstColor, SrcAlpha, DstAlpha;
+			E_BLEND_OPERATION ColorOp, AlphaOp;
+			//! EBF_SRC1_* on another target than the first, replaced by EBF_ONE
+			bool BadSource;
+
+			//! \return False if the material leaves this target to the material type or to target 0.
+			bool read(const SMaterial& material, u32 target)
+			{
+				if (!material.hasTargetBlend(target))
+					return false;
+				const f32 packed = material.getTargetBlendFactor(target);
+				E_MODULATE_FUNC modulate;
+				u32 alphaSource;
+				unpack_textureBlendFuncSeparate(SrcColor, DstColor, SrcAlpha, DstAlpha, modulate, alphaSource, packed);
+				ColorOp = material.getTargetBlendOperation(target);
+				AlphaOp = unpack_textureBlendAlphaOperation(packed);
+				if (AlphaOp == EBO_NONE)
+					AlphaOp = ColorOp;
+				BadSource = false;
+				if (target)
+					for (E_BLEND_FACTOR* factor : { &SrcColor, &DstColor, &SrcAlpha, &DstAlpha })
+						if (isSecondSource(*factor))
+						{
+							*factor = EBF_ONE;
+							BadSource = true;
+						}
+				return true;
+			}
+
+			bool usesSecondSource() const
+			{
+				return isSecondSource(SrcColor) || isSecondSource(DstColor) || isSecondSource(SrcAlpha) || isSecondSource(DstAlpha);
+			}
+
+			//! Whether a factor takes SMaterial::BlendConstant
+			bool usesConstant() const
+			{
+				return isConstant(SrcColor) || isConstant(DstColor) || isConstant(SrcAlpha) || isConstant(DstAlpha);
+			}
+
+			static bool isConstant(E_BLEND_FACTOR factor)
+			{
+				return factor == EBF_CONSTANT || factor == EBF_ONE_MINUS_CONSTANT;
+			}
+
+			//! The second output of the pixel shader, which the APIs allow on a single target only
+			static bool isSecondSource(E_BLEND_FACTOR factor)
+			{
+				return factor >= EBF_SRC1_COLOR && factor <= EBF_ONE_MINUS_SRC1_ALPHA;
+			}
+		};
+
 		class CNullDriverCommon : public IVideoDriver, public IGPUProgrammingServices
 		{
 		public:
