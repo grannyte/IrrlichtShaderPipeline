@@ -1085,6 +1085,8 @@ namespace irr
 			static const u32 MaxPixelUAVSlots = 8;
 			SVulkanComputeSlot PixelUAV[MaxPixelUAVSlots];
 			bool setPixelUAV(u32 slot, scene::IComputeBuffer* buffer, ITexture* texture, const c8* caller);
+			//! What a draw reads at t<slot>: bindGraphicsBuffer(), else the slot of bindComputeBuffer(). Null for zeros.
+			CVulkanHardwareBuffer* getGraphicsBuffer(u32 slot) const;
 			//! A draw of the running pass may have written a UAV: endRendering() makes it visible.
 			bool PixelUavWritten = false;
 

@@ -77,6 +77,8 @@ static const char* const kFeatureNames[] =
 	"STREAM_OUTPUT_BUFFERS",
 	"MULTI_DRAW_INDIRECT",
 	"INDIRECT_COUNT",
+	"GRAPHICS_BUFFERS",
+	"TYPED_BUFFERS",
 };
 static_assert(sizeof(kFeatureNames) / sizeof(kFeatureNames[0]) == video::EVDF_COUNT, "a name for every EVDF_* flag");
 
@@ -91,6 +93,10 @@ static const char* kSecondSlice = VS_FLAT
 static const char* kThirdMip = VS_FLAT
 	"Texture2D tex : register(t0);\n"
 	"float4 psMain(VSOut i) : SV_Target { return tex.Load(int3(0, 0, 2)); }\n";
+
+static const char* kTypedTexel = VS_FLAT
+	"Buffer<float4> texels : register(t2);\n"
+	"float4 psMain(VSOut i) : SV_Target { return texels[3]; }\n";
 
 // An override changes the fields of its flags and no other.
 static void overrideChecks()
@@ -232,6 +238,18 @@ static void capabilityChecks(video::E_DRIVER_TYPE type)
 	works[video::EVDF_BOUND_COMPUTE_PIPELINE] = works[video::EVDF_COMPUTING_SHADER_5_0];
 	works[video::EVDF_PIXEL_SHADER_UAV] = d->bindPixelShaderBuffer(1, buffer);
 	d->unbindPixelShaderResources();
+	buffer->SetElement(3, 180);
+	buffer->setDirty();
+	works[video::EVDF_GRAPHICS_BUFFERS] = d->bindGraphicsBuffer(2, buffer) &&
+		close(drawn(flat(material(kBufferRead, video::EVST_VS_5_0, video::EPST_PS_5_0)), 0, 0), 180);
+	buffer->drop();
+	buffer = new Buffer();
+	buffer->setElementFormat(video::ECF_A8R8G8B8);
+	buffer->set_used(4);
+	buffer->SetElement(3, 0xff00b400);
+	works[video::EVDF_TYPED_BUFFERS] = d->bindGraphicsBuffer(2, buffer) &&
+		close(drawn(flat(material(kTypedTexel, video::EVST_VS_5_0, video::EPST_PS_5_0)), 0, 0), 180);
+	d->unbindGraphicsBuffers();
 	buffer->drop();
 
 	// Textures.

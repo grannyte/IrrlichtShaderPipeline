@@ -101,6 +101,8 @@ namespace irr
 			D3D12_CPU_DESCRIPTOR_HANDLE getUnorderedAccessView() const { return UAVHandle; }
 			bool hasShaderResourceView() const { return HasSRV; }
 			D3D12_CPU_DESCRIPTOR_HANDLE getShaderResourceView() const { return SRVHandle; }
+			//! Whether they are those of a Buffer<T>/RWBuffer<T>, see IComputeBuffer::setElementFormat().
+			bool isTyped() const { return ElementSize != 0; }
 
 			//! The append/consume counter: D3D12 keeps it in a resource of its own rather than inside
 			//! the view, so copyStructureCount()/resetStructureCount() copy 4 bytes from/into it.
@@ -152,6 +154,10 @@ namespace irr
 			//! should end up in (VERTEX_AND_CONSTANT_BUFFER/INDEX_BUFFER for static geometry,
 			//! UNORDERED_ACCESS for a compute buffer).
 			bool createStaticOrComputeResource(const void* initialData, bool asUAV, D3D12_RESOURCE_STATES finalState);
+
+			DXGI_FORMAT ElementFormat = DXGI_FORMAT_UNKNOWN;
+			UINT ElementSize = 0;
+			bool ElementWritable = false;	//!< the device has a typed UAV of ElementFormat
 
 			//! Upload staging for one copy on the open pending list (UploadMutex held): the driver's
 			//! ring up to PendingRingCopyMaxBytes, else `dedicated`, which the caller retires.

@@ -86,6 +86,8 @@ marked "probed", fails when the answer differs from what the driver does.
 | `STREAM_OUTPUT_BUFFERS` | level 11.0 | yes | device | by the `draws` run |
 | `MULTI_DRAW_INDIRECT` | level 11.0 | yes | device | by the `draws` run |
 | `INDIRECT_COUNT` | no | yes | device | by the `draws` run |
+| `GRAPHICS_BUFFERS` | level 11.0 | yes | yes | yes, and by the `buffers` run |
+| `TYPED_BUFFERS` | level 11.0 | yes | device | yes, and by the `buffers` run |
 
 ## Why a flag is "no"
 
@@ -118,6 +120,11 @@ marked "probed", fails when the answer differs from what the driver does.
   can each blend differently. A target the material doesn't set follows target 0, or its `IRenderTarget` entry
   after `setPerTargetBlend(true)`. `LogicOp` replaces all blending.
 - `DEPTH_CLAMP`: `SMaterial::DepthClamp`.
+- `GRAPHICS_BUFFERS`: `bindGraphicsBuffer()`, for `StructuredBuffer`, `ByteAddressBuffer` and `Buffer<T>` in the
+  five graphics stages.
+- `TYPED_BUFFERS`: `IComputeBuffer::setElementFormat()`, for `Buffer<T>` and `RWBuffer<T>` in compute and graphics
+  shaders. Vulkan needs storage images without a format in the shader. Without them the format is the one that the
+  shader declares, 32 bit per channel for a plain `Buffer<float4>`.
 - `SCISSOR`: `setScissorRects()` and `setViewPortRanges()`. Both last until the next viewport or render target.
 - `DRAW_RANGE`: `drawMeshBufferRange()`. On Vulkan it needs `shaderDrawParameters`, with which HLSL is compiled so
   that `SV_VertexID` and `SV_InstanceID` leave out the first vertex, base vertex and first instance as on D3D.

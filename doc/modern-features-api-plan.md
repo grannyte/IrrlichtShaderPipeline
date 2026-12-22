@@ -1,10 +1,10 @@
 # API plan for the features the engine does not expose
 
 Proposal of 2026-12-22. Phases 0 and 1 are implemented, with two fields nobody honors yet: the depth bounds and the
-shading rate. So are the draws of section 4: `SDrawRange`, `SIndirectDraw`, step rates, primitives and stream output.
-The rest is not. It says how the public headers would grow to cover
-the gaps listed in `unexposed-features.md`. The conventions of `d3d11-feature-api.md` stay in force; the
-signatures below are drafts to be settled when each phase starts.
+shading rate. So are the draws of section 4 (`SDrawRange`, `SIndirectDraw`, step rates, primitives and stream output)
+and its buffers (`bindGraphicsBuffer()` and `setElementFormat()`). The rest is not. It says how the public headers
+would grow to cover the gaps listed in `unexposed-features.md`. The conventions of `d3d11-feature-api.md` stay in
+force; the signatures below are drafts to be settled when each phase starts.
 
 Pixel-stage UAVs, predication, timers by id, pipeline statistics and tiled resources were ported to the
 three drivers separately and are not planned here.
@@ -182,13 +182,16 @@ void setElementFormat(video::ECOLOR_FORMAT format);
 - **Slots.** Buffers and the material's textures share the numbers `t0` to `t15`. The shader's declaration
   decides which one a slot reads: `StructuredBuffer`, `ByteAddressBuffer` and `Buffer` take the bound
   buffer, a texture type takes the material layer. A buffer left bound therefore never hides a texture of
-  the next material. Vulkan works this way already; D3D11 and D3D12 need it added to their shader
-  reflection. The driver reserves no `t#` for itself.
+  the next material. The driver reserves no `t#` for itself. A slot without a buffer reads zero, and so does one
+  whose buffer is also bound for the pixel stage to write.
 - **Same number in two stages.** A `t#` means one resource for all graphics stages, as for textures today.
   A material whose vertex shader declares a buffer at `t0` and whose pixel shader declares a texture at
   `t0` is refused at creation with an error naming the register, on every driver. D3D11 alone could run it.
   The check compares the kind of resource found by shader reflection, not the HLSL name: a texture called
-  `heightMap` in one stage and `baseMap` in another is the same resource and stays valid.
+  `heightMap` in one stage and `baseMap` in another is the same resource and stays valid. There are three kinds:
+  texture, `Buffer<T>`, and structured or raw buffer. Two types of texture in one slot are accepted, as before.
+- **Typed buffers.** Direct3D reads zero when a `Buffer<T>` meets a buffer without an element format, or a
+  `StructuredBuffer` one with it. Vulkan reads the data in the format that the shader declares.
 - **Limit.** 16 textures and buffers together. Vulkan maps `t#` to bindings 0 to 15 and `u#` to 16 and up,
   so `t16` would be taken for `u0` there. A shader that needs more uses bindless (section 7).
 - **Draw identity.** The APIs disagree on whether an instance ID includes `FirstInstance`. The portable

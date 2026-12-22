@@ -1294,6 +1294,13 @@ namespace irr
 			//! CD3D11Driver::prepareComputeBuffer(). Must be called OUTSIDE an UploadScope: creating
 			//! or updating a buffer opens one of its own and UploadMutex is not recursive.
 			CD3D12HardwareBuffer* prepareComputeBuffer(scene::IComputeBuffer* buffer);
+			//! Brings the graphics buffers up to date that `material` reads. Before a draw takes anything of
+			//! the scene's command list: an upload can submit it and start another one.
+			void prepareGraphicsBuffers(const SMaterial& material);
+			//! What a draw with `renderer` reads at t<slot>, null for zeros.
+			CD3D12HardwareBuffer* getGraphicsBuffer(u32 slot, const CD3D12MaterialRenderer& renderer);
+			//! PIXEL and NON_PIXEL_SHADER_RESOURCE when `material` reads the buffer at a graphics slot, else 0.
+			D3D12_RESOURCE_STATES getGraphicsReadState(const scene::IComputeBuffer* buffer, const SMaterial& material);
 
 			//! The shared tail of every compute dispatch: prepares the slots' buffers, transitions
 			//! them, fills the three descriptor tables (16 SRV, 16 UAV, 8 CBV) from

@@ -159,6 +159,7 @@ namespace irr
 				if (uav.Texture)
 					uav.Texture->drop();
 			}
+			unbindGraphicsBuffers();
 			removeAllHardwareBuffers();
 
 			if (BridgeCalls)
@@ -1452,6 +1453,8 @@ namespace irr
 			case EVDF_GEOMETRY_SHADER_5_0:
 			case EVDF_COMPUTING_SHADER_5_0:
 			case EVDF_BOUND_COMPUTE_PIPELINE:
+			case EVDF_GRAPHICS_BUFFERS:
+			case EVDF_TYPED_BUFFERS:
 				return FeatureLevel >= D3D_FEATURE_LEVEL_11_0;
 
 			case EVDF_COMPUTING_SHADER_4_0:
@@ -1756,18 +1759,8 @@ namespace irr
 				return;
 			setComputeState();
 
-			// check if the src buffer has a hardware buffer and if the src buffer has more than 0 elements
-			if (!Src->getHardwareBuffer())
-				createHardwareBuffer(Src);
-			else if (Src->getHardwareBuffer()->isRequiredUpdate())
-				Src->getHardwareBuffer()->update(Src->getHardwareMappingHint(), Src->getStructureCount() * Src->getStructureStride(), Src->getBufferPointer());
-
-
-			// check if the dst buffer has a hardware buffer and if the dst buffer has more than 0 elements
-			if (!Dst->getHardwareBuffer())
-				createHardwareBuffer(Dst);
-			else if (Dst->getHardwareBuffer()->isRequiredUpdate())
-				Dst->getHardwareBuffer()->update(Dst->getHardwareMappingHint(), Dst->getStructureCount() * Dst->getStructureStride(), Dst->getBufferPointer());
+			prepareComputeBuffer(Src);
+			prepareComputeBuffer(Dst);
 
 			ID3D11ShaderResourceView* ppSRV[1] = { std::static_pointer_cast<CD3D11HardwareBuffer>(Src->getHardwareBuffer())->getShaderResourceView() };
 			Context->CSSetShaderResources(0, 1, ppSRV);
@@ -1795,10 +1788,7 @@ namespace irr
 				return;
 			setComputeState();
 
-			if (!Src->getHardwareBuffer())
-				createHardwareBuffer(Src);
-			else if (Src->getHardwareBuffer()->isRequiredUpdate())
-				Src->getHardwareBuffer()->update(Src->getHardwareMappingHint(), Src->getStructureCount() * Src->getStructureStride(), Src->getBufferPointer());
+			prepareComputeBuffer(Src);
 
 			ID3D11ShaderResourceView* ppSRV[1] = { std::static_pointer_cast<CD3D11HardwareBuffer>(Src->getHardwareBuffer())->getShaderResourceView() };
 			Context->CSSetShaderResources(0, 1, ppSRV);
@@ -1825,6 +1815,10 @@ namespace irr
 			if (!buffer || buffer->getStructureCount() == 0)
 				return NULL;
 
+			// While recording, an upload belongs into the recording and not on the immediate context.
+			if (buffer->getHardwareBuffer())
+				static_cast<CD3D11HardwareBuffer*>(buffer->getHardwareBuffer().get())->setUploadDriver(this);
+
 			if (!buffer->getHardwareBuffer())
 				createHardwareBuffer(buffer);
 			else if (buffer->getHardwareBuffer()->isRangedUpdate())
@@ -1835,6 +1829,31 @@ namespace irr
 					buffer->getStructureCount() * buffer->getStructureStride(), buffer->getBufferPointer());
 
 			return std::static_pointer_cast<CD3D11HardwareBuffer>(buffer->getHardwareBuffer()).get();
+		}
+
+		ID3D11ShaderResourceView* CD3D11Driver::getGraphicsBufferView(u32 slot, bool typed)
+		{
+			scene::IComputeBuffer* const buffer = GraphicsBuffers[slot];
+			for (u32 i = 0; buffer && PixelUAVBoundCount && i < MaxPixelUAVSlots; ++i)
+				if (PixelUAV[i].Buffer == buffer)
+					return NULL;
+			CD3D11HardwareBuffer* const hw = prepareComputeBuffer(buffer);
+			if (!hw)
+				return NULL;
+			if (hw->isTyped() != typed)
+			{
+				warnBufferKind(slot);
+				return NULL;
+			}
+			// A dispatch leaves its UAVs on the context, and D3D11 would bind null for one of them. The
+			// next dispatch sets them all again.
+			if (ComputeUAVBoundCount)
+			{
+				ID3D11UnorderedAccessView* const none[EMCS_MAX_COMPUTE_UAV_SLOTS] = {};
+				Context->CSSetUnorderedAccessViews(0, ComputeUAVBoundCount, none, NULL);
+				ComputeUAVBoundCount = 0;
+			}
+			return hw->getShaderResourceView();
 		}
 
 		void CD3D11Driver::bindComputeBuffer(u32 slot, scene::IComputeBuffer* buffer, E_HARDWARE_BUFFER_TYPE binding)
@@ -1913,6 +1932,7 @@ namespace irr
 			}
 			if (ComputeUAVCount)
 				Context->CSSetUnorderedAccessViews(0, ComputeUAVCount, ComputeUAV, ComputeUAVInitialCounts);
+			ComputeUAVBoundCount = core::max_(ComputeUAVBoundCount, ComputeUAVCount);
 
 			Context->Dispatch(groupCount.X, groupCount.Y, groupCount.Z);
 
@@ -1944,6 +1964,7 @@ namespace irr
 			}
 			if (ComputeUAVCount)
 				Context->CSSetUnorderedAccessViews(0, ComputeUAVCount, ComputeUAV, ComputeUAVInitialCounts);
+			ComputeUAVBoundCount = core::max_(ComputeUAVBoundCount, ComputeUAVCount);
 
 			Context->DispatchIndirect(args->getBuffer(), byteOffset);
 
@@ -2008,6 +2029,7 @@ namespace irr
 		{
 			if (!Context)
 				return;
+			BridgeCalls->unbindBuffers();
 			ID3D11UnorderedAccessView* views[MaxPixelUAVSlots] = {};
 			UINT counts[MaxPixelUAVSlots];
 			u32 first = MaxPixelUAVSlots, end = 0;
@@ -3386,6 +3408,8 @@ namespace irr
 		{
 			if (!Device)
 				return false;
+
+			BridgeCalls->unbindBuffers();
 
 			if (CurrentRenderMode != ERM_COMPUTE)
 			{

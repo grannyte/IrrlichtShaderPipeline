@@ -12,6 +12,7 @@ driverChecks.exe <driver> materials           what one material leaves behind fo
 driverChecks.exe <driver> capabilities        every EVDF_* flag beside what the driver does
 driverChecks.exe <driver> state               stencil, blend equations, depth bias and clamp, scissors, depth ranges
 driverChecks.exe <driver> draws               draw ranges, step rates, indirect draws, patches, adjacency, stream output
+driverChecks.exe <driver> buffers             buffers read by graphics shaders, typed buffers
 driverChecks.exe <driver> window              window modes; takes the whole screen, run one at a time
 ```
 
@@ -28,6 +29,8 @@ The first six may run side by side, and so may the three drivers.
   targets at once, scissors and samplers, on the driver and in a deferred context
 - `draws.inl`: `drawMeshBufferRange()`, `drawMeshBufferIndirect()`, the primitive types and `setStreamOutputBuffers()`,
   on the driver and in a deferred context
+- `buffers.inl`: `bindGraphicsBuffer()` in every stage, between dispatches, beside textures, on the driver and in a
+  deferred context; `IComputeBuffer::setElementFormat()`; prints what a draw costs with and without a buffer
 - `windowmode.inl`: `IrrlichtDevice::setWindowMode()` and the size of everything after it
 - `crash.cpp`: prints a stack on a crash, or after 60 seconds without a finished check
 

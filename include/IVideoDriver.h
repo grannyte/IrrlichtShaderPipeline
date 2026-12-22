@@ -1208,6 +1208,9 @@ namespace irr
 			* \param slot Register index (t# for EHBT_SHADER_RESOURCE, u# for EHBT_COMPUTE)
 			* \param buffer Buffer to bind, or 0 to clear the slot
 			* \param binding EHBT_SHADER_RESOURCE for a read-only SRV, EHBT_COMPUTE for a UAV
+			*
+			* On Vulkan the read-only slots also serve the graphics stages where bindGraphicsBuffer() bound
+			* nothing. Portable code calls that one for a draw.
 			*/
 			virtual void bindComputeBuffer(u32 slot, scene::IComputeBuffer* buffer,
 				E_HARDWARE_BUFFER_TYPE binding) {};
@@ -1945,6 +1948,26 @@ namespace irr
 			\param wait Wait for the last capture that has ended. Not in a deferred context, which has no results.
 			\return false while there is no result. */
 			virtual bool getStreamOutputResult(SStreamOutputResult& out, u32 stream = 0, bool wait = false) { return false; }
+
+			//! Buffer read by the vertex, hull, domain, geometry and pixel shader at t<slot>. EVDF_GRAPHICS_BUFFERS.
+			/** For StructuredBuffer, ByteAddressBuffer and, with IComputeBuffer::setElementFormat(),
+			Buffer<T>. Stays bound, for every material, until it is replaced or unbindGraphicsBuffers() is
+			called; the driver holds a reference until then. It is brought up to date by each draw that reads
+			it, so it may be written by a dispatch, changed or resized in between without binding it again.
+			A deferred context has slots of its own.
+
+			The slots t0 to t15 are shared with the textures of the material, and the shader decides which of
+			the two a slot reads: a buffer type takes the bound buffer, a texture type the material layer. A
+			slot without a buffer reads zero. It does so as well while the buffer is bound with
+			bindPixelShaderBuffer(). A material is refused at creation when one stage declares a buffer
+			and another a texture at the same t#, or one a Buffer<T> and another a StructuredBuffer.
+			\param slot Register number, below EMCS_MAX_COMPUTE_SRV_SLOTS.
+			\param buffer Buffer to bind, 0 to clear the slot.
+			\return false when nothing was changed. */
+			virtual bool bindGraphicsBuffer(u32 slot, scene::IComputeBuffer* buffer) { return false; }
+
+			//! Clears every slot of bindGraphicsBuffer().
+			virtual void unbindGraphicsBuffers() {}
 		};
 
 	} // end namespace video

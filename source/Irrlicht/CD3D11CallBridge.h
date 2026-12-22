@@ -252,6 +252,9 @@ namespace irr
 			//! compute material binds its own again.
 			void forgetComputeTextures(u32 count);
 
+			//! Takes the buffers of the last draw off the graphics stages: they may be written next.
+			void unbindBuffers();
+
 			void setViewPorts(const D3D11_VIEWPORT* viewports, u32 count);
 			//! One per viewport; none switches the scissor test off.
 			void setScissors(const D3D11_RECT* scissors, u32 count);
@@ -271,7 +274,9 @@ namespace irr
 			//! Binds what a stage does not have yet out of the given slots of the current textures and
 			//! samplers. Every stage has bindings of its own, and one without a shader gets none, so what
 			//! changed since the last material says nothing about what a stage still holds.
-			void bindResources(E_SHADER_TYPE stage, u32 textures, u32 samplers);
+			void bindResources(E_SHADER_TYPE stage, const SShader* shader, u32 textures, u32 samplers);
+			//! What the shader declares as a buffer: the driver's graphics slots, not the material's textures.
+			void bindBuffers(E_SHADER_TYPE stage, const SShader* shader);
 
 			ID3D11DeviceContext* Context;
 			ID3D11Device* Device;
@@ -285,6 +290,7 @@ namespace irr
 
 			//! What the context has in each stage. UnknownTexture: changed behind this cache.
 			ITexture* StageTextures[EST_COUNT][MATERIAL_MAX_TEXTURES];
+			bool HoldsBuffers = false; //!< a graphics stage does; its StageTextures say UnknownTexture
 			ID3D11SamplerState* StageSamplers[EST_COUNT][MATERIAL_MAX_TEXTURES];
 
 			SD3D11_DEPTH_STENCIL_DESC DepthStencilDesc;

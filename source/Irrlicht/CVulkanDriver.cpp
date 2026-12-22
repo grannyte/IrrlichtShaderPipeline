@@ -327,6 +327,7 @@ namespace irr
 				vk::DeviceWaitIdle(Context.Device);
 			for (u32 i = 0; i < MaxPixelUAVSlots; ++i)
 				setPixelUAV(i, nullptr, nullptr, "");
+			unbindGraphicsBuffers();
 
 			// A deferred context shares the device, the loader and the compiler state with the
 			// immediate driver: it tears down what it created (frames, caches, its own pools) and
@@ -2811,11 +2812,15 @@ namespace irr
 			case EVDF_POLYGON_OFFSET:
 			case EVDF_STENCIL_STATE:
 			case EVDF_SCISSOR:
+			case EVDF_GRAPHICS_BUFFERS:
 			// alphaToCoverageEnable is core pipeline state; multisampled render targets resolve
 			// into their sampled image at the end of the pass (see CVulkanTexture).
 			case EVDF_ALPHA_TO_COVERAGE:
 			case EVDF_TEXTURE_MULTISAMPLING:
 				return true;
+			// Else an RWBuffer<T> has the format that the shader declares, whatever the buffer holds.
+			case EVDF_TYPED_BUFFERS:
+				return Context.HasFormatlessStorage;
 			// The per-target IRenderTarget blend/mask of setRenderTarget(array) needs independentBlend.
 			case EVDF_MRT_BLEND:
 			case EVDF_MRT_COLOR_MASK:
@@ -3555,6 +3560,27 @@ namespace irr
 			return isBoundForOutput(native) ? zero : native;
 		}
 
+		static CVulkanHardwareBuffer* getNativeBuffer(scene::IComputeBuffer* buffer)
+		{
+			const std::shared_ptr<IHardwareBuffer> hardware = buffer ? buffer->getHardwareBuffer() : nullptr;
+			return (hardware && hardware->getDriverType() == EDT_VULKAN) ?
+				static_cast<CVulkanHardwareBuffer*>(hardware.get()) : nullptr;
+		}
+
+		CVulkanHardwareBuffer* CVulkanDriver::getGraphicsBuffer(u32 slot) const
+		{
+			if (slot >= EMCS_MAX_COMPUTE_SRV_SLOTS)
+				return nullptr;
+			scene::IComputeBuffer* const buffer = GraphicsBuffers[slot];
+			if (!buffer)
+				return getNativeBuffer(ComputeSRV[slot].Buffer);
+			// As on Direct3D, which has no buffer read and written by one draw.
+			for (u32 i = 0; i < MaxPixelUAVSlots; ++i)
+				if (PixelUAV[i].Buffer == buffer)
+					return nullptr;
+			return buffer->getStructureCount() ? getNativeBuffer(buffer) : nullptr;
+		}
+
 		void CVulkanDriver::prepareDrawResources(const SMaterial& material, const CVulkanUserMaterial* shader)
 		{
 			SVulkanFrameContext& frame = Frames[CurrentFrameIndex];
@@ -3563,8 +3589,7 @@ namespace irr
 			// Buffers first: bringing one up to date may move on to another command buffer.
 			if (shader && shader->ReadsStorageBuffers)
 				for (u32 i = 0; i < EMCS_MAX_COMPUTE_SRV_SLOTS; ++i)
-					if (ComputeSRV[i].Buffer)
-						prepareComputeBuffer(ComputeSRV[i].Buffer);
+					prepareComputeBuffer(GraphicsBuffers[i] ? GraphicsBuffers[i] : ComputeSRV[i].Buffer);
 			if (shader && shader->UsesUnorderedAccess)
 				for (u32 i = 0; i < MaxPixelUAVSlots; ++i)
 				{
@@ -3733,17 +3758,10 @@ namespace irr
 						for (u32 element = 0; element < binding.Count; ++element)
 						{
 							const u32 slot = binding.Binding + element - (unorderedAccess ? VulkanComputeUavBindingBase : 0);
-							scene::IComputeBuffer* bound = nullptr;
-							if (unorderedAccess && slot < MaxPixelUAVSlots)
-								bound = PixelUAV[slot].Buffer;
-							else if (!unorderedAccess && slot < EMCS_MAX_COMPUTE_SRV_SLOTS)
-								bound = ComputeSRV[slot].Buffer;
-
-							VkBufferView view = VK_NULL_HANDLE;
-							if (bound && bound->getHardwareBuffer() &&
-								bound->getHardwareBuffer()->getDriverType() == EDT_VULKAN)
-								view = static_cast<CVulkanHardwareBuffer*>(bound->getHardwareBuffer().get())->
-									getTexelView(binding.TexelFormat, unorderedAccess);
+							CVulkanHardwareBuffer* const native = !unorderedAccess ? getGraphicsBuffer(slot) :
+								slot < MaxPixelUAVSlots ? getNativeBuffer(PixelUAV[slot].Buffer) : nullptr;
+							VkBufferView view = native ?
+								native->getTexelView(binding.TexelFormat, binding.AnyTexelFormat, unorderedAccess) : VK_NULL_HANDLE;
 							if (view == VK_NULL_HANDLE && ResourceOwner->Compute)
 								view = ResourceOwner->Compute->getNullTexelView(binding.TexelFormat, unorderedAccess);
 							if (view == VK_NULL_HANDLE)
@@ -3754,8 +3772,8 @@ namespace irr
 					}
 					else if (binding.Type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
 					{
-						// By register, as in the compute stage: u# is a pixel-stage UAV slot, t# a slot of
-						// bindComputeBuffer(). prepareDrawResources() brought the buffers up to date.
+						// By register, as in the compute stage: u# is a pixel-stage UAV slot, t# a graphics
+						// buffer slot. prepareDrawResources() brought the buffers up to date.
 						const SVulkanUserDescriptorBinding* source = binding.CounterOf.size() ?
 							shader.findDescriptorBinding(binding.CounterOf.c_str()) : &binding;
 						const bool unorderedAccess = source != &binding ||
@@ -3764,25 +3782,20 @@ namespace irr
 						write.pBufferInfo = buffers.data() + buffers.size();
 						for (u32 element = 0; element < binding.Count; ++element)
 						{
-							scene::IComputeBuffer* bound = nullptr;
+							CVulkanHardwareBuffer* native = nullptr;
 							if (source && unorderedAccess)
 							{
 								const u32 slot = source->Binding - VulkanComputeUavBindingBase + element;
 								if (source->Binding >= VulkanComputeUavBindingBase && slot < MaxPixelUAVSlots)
-									bound = PixelUAV[slot].Buffer;
+									native = getNativeBuffer(PixelUAV[slot].Buffer);
 							}
-							else if (source && source->Binding + element < EMCS_MAX_COMPUTE_SRV_SLOTS)
-								bound = ComputeSRV[source->Binding + element].Buffer;
+							else if (source)
+								native = getGraphicsBuffer(source->Binding + element);
 
 							VkDescriptorBufferInfo info = {};
 							info.range = VK_WHOLE_SIZE;
-							if (bound && bound->getHardwareBuffer() &&
-								bound->getHardwareBuffer()->getDriverType() == EDT_VULKAN)
-							{
-								CVulkanHardwareBuffer* native =
-									static_cast<CVulkanHardwareBuffer*>(bound->getHardwareBuffer().get());
+							if (native)
 								info.buffer = binding.CounterOf.size() ? native->getCounterBuffer(true) : native->getBuffer();
-							}
 							if (info.buffer == VK_NULL_HANDLE && ResourceOwner->Compute)
 								info.buffer = ResourceOwner->Compute->getNullBuffer(unorderedAccess);
 							if (info.buffer == VK_NULL_HANDLE)
@@ -6467,6 +6480,12 @@ namespace irr
 				computeBuffer->getStructureStride(), computeBuffer->getBufferPointer());
 			if (buffer->getBuffer() == VK_NULL_HANDLE)
 				return nullptr;
+			const ECOLOR_FORMAT element = computeBuffer->getElementFormat();
+			if (getElementFormatSize(element))
+				buffer->setElementFormat(element == ECF_A8R8G8B8 ? VK_FORMAT_R8G8B8A8_UNORM : // red first, as on Direct3D
+					CVulkanTexture::getVulkanFormat(element));
+			else if (element != ECF_UNKNOWN)
+				os::Printer::log("CVulkanDriver::createHardwareBuffer: the element format can not be used for a buffer", ELL_ERROR);
 
 			computeBuffer->setHardwareBuffer(buffer);
 			return buffer;

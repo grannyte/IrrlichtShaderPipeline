@@ -121,6 +121,8 @@ namespace irr
 			{
 				samplersUsed = 0;
 				texturesUsed = 0;
+				buffersUsed = 0;
+				typedBuffersUsed = 0;
 			}
 
 			~SShader()
@@ -208,6 +210,9 @@ namespace irr
 			//
 			u32 samplersUsed;
 			u32 texturesUsed;
+			//! t# registers of a StructuredBuffer, ByteAddressBuffer or Buffer<T>; the last kind again apart.
+			u32 buffersUsed;
+			u32 typedBuffersUsed;
 
 			// all vars in all buffers
 			// all vars are in one array for quicker access (no searching is needed)
