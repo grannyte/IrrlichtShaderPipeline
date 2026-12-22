@@ -327,7 +327,7 @@ namespace irr
 			depthStencil.back.compareOp = key.StencilBackCompareOp;
 
 			// Blend - one set of parameters from the material, replicated to every active attachment
-			// unless an IRenderTarget override (TargetOverrideMask) replaces it on that slot, the
+			// unless a blend of its own (TargetOverrideMask) replaces it on that slot, the
 			// per-target form CD3D11Driver::setRenderTarget(array) offers. Four material modes are
 			// covered (see SVulkanPipelineKey::EBlendMode); anything else falls back to None.
 			VkPipelineColorBlendAttachmentState blendAttachment = {};
@@ -354,7 +354,7 @@ namespace irr
 				blendAttachment.alphaBlendOp = VK_BLEND_OP_ADD;
 				break;
 			case SVulkanPipelineKey::EBlendMode::Custom:
-				// EMT_ONETEXTURE_BLEND, SMaterial::BlendFactor or SMaterial::Blend, decoded by the caller.
+				// EMT_ONETEXTURE_BLEND, or SMaterial::BlendFactor, decoded by the caller.
 				blendAttachment.blendEnable = VK_TRUE;
 				blendAttachment.srcColorBlendFactor = key.CustomSrcColorFactor;
 				blendAttachment.dstColorBlendFactor = key.CustomDstColorFactor;
@@ -388,10 +388,10 @@ namespace irr
 				target.blendEnable = key.TargetBlendEnable[i] ? VK_TRUE : VK_FALSE;
 				target.srcColorBlendFactor = key.TargetSrcFactor[i];
 				target.dstColorBlendFactor = key.TargetDstFactor[i];
-				target.colorBlendOp = VK_BLEND_OP_ADD;
-				target.srcAlphaBlendFactor = key.TargetSrcFactor[i];
-				target.dstAlphaBlendFactor = key.TargetDstFactor[i];
-				target.alphaBlendOp = VK_BLEND_OP_ADD;
+				target.colorBlendOp = key.TargetBlendOp[i];
+				target.srcAlphaBlendFactor = key.TargetSrcAlphaFactor[i];
+				target.dstAlphaBlendFactor = key.TargetDstAlphaFactor[i];
+				target.alphaBlendOp = key.TargetAlphaBlendOp[i];
 				target.colorWriteMask = key.TargetWriteMask[i];
 			}
 			for (u32 i = 0; i < colorCount; ++i)

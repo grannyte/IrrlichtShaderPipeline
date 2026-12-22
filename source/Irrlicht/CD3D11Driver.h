@@ -761,8 +761,8 @@ namespace irr
 			void noteOutputTextures(ITexture* const* colors, u32 count, ITexture* depth);
 			//! One bit per bound render target of an integer format.
 			u32 IntegerOutputMask = 0;
-			//! BlendDesc with blending off on those.
-			void applyBlendState();
+			//! BlendDesc to the context, with blending off on those.
+			void sendBlendState();
 
 			// Buffers for dynamic data
 			ID3D11Buffer* DynVertexBuffer;
@@ -784,8 +784,10 @@ namespace irr
 
 			//! The state behind the setViewPort() family. Takes the scissor away.
 			void applyViewPorts(const SViewport* viewports, u32 count);
-			//! SMaterial::Blend or BlendOperation with BlendFactor, over what the renderer of the material type has set.
+			//! BlendOperation with BlendFactor and the blending per target, over what the renderer of the material type has set.
 			void applyBlendState(const SMaterial& material);
+			static bool blendsWithSecondSource(const D3D11_RENDER_TARGET_BLEND_DESC& target);
+			void warnSecondSource();
 			//! Triangles with the current transformations; the current material is as before afterwards.
 			void drawWithMaterial(const SMaterial& material, const core::array<S3DVertex>& vertices, const core::array<u32>& indices);
 

@@ -1141,15 +1141,19 @@ namespace irr
 				bool Enable[8] = {};
 				VkBlendFactor Src[8] = {};
 				VkBlendFactor Dst[8] = {};
+				VkBlendFactor SrcAlpha[8] = {};
+				VkBlendFactor DstAlpha[8] = {};
 				VkColorComponentFlags Write[8] = {};
 				void reset() { Mask = 0; }
 			};
 			SVulkanMrtBlend MrtBlend;
-			bool WarnedNoIndependentBlend = false;
+			mutable bool WarnedNoIndependentBlend = false;
+			void warnNoIndependentBlend() const;
+			void warnSecondSource() const;
 			//! One-time warnings for the D3D11.x material state a device lacks (const key builder).
 			mutable bool WarnedNoLogicOp = false;
 			mutable bool WarnedNoConservativeRaster = false;
-			bool WarnedSrc1OnMrtSlot = false;
+			mutable bool WarnedSrc1OnMrtSlot = false;
 			//! setViewPorts(): the count baked into the pipeline key (1 without multiViewport).
 			u32 ViewportCount = 1;
 			VkViewport Viewports[16] = {};
