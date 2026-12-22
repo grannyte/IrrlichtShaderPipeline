@@ -72,6 +72,12 @@ static const char* const kFeatureNames[] =
 	"BLEND_STATE",
 	"DEPTH_CLAMP",
 	"SCISSOR",
+	"DRAW_RANGE",
+	"INSTANCE_STEP_RATE",
+	"TESSELLATION",
+	"STREAM_OUTPUT_BUFFERS",
+	"MULTI_DRAW_INDIRECT",
+	"INDIRECT_COUNT",
 };
 static_assert(sizeof(kFeatureNames) / sizeof(kFeatureNames[0]) == video::EVDF_COUNT, "a name for every EVDF_* flag");
 
