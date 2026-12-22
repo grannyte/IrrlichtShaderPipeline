@@ -1384,6 +1384,7 @@
     <ClInclude Include="..\..\include\IVertexBuffer.h" />
     <ClInclude Include="..\..\include\IVertexDescriptor.h" />
     <ClInclude Include="..\..\include\Keycodes.h" />
+    <ClInclude Include="..\..\include\SDisplayColorInfo.h" />
     <ClInclude Include="..\..\include\SIrrCreationParameters.h" />
     <ClInclude Include="..\..\include\SKeyMap.h" />
     <ClInclude Include="..\..\include\EDriverTypes.h" />
@@ -1830,6 +1831,9 @@
     <ClInclude Include="CIrrDeviceLinux.h" />
     <ClInclude Include="CIrrDeviceSDL.h" />
     <ClInclude Include="CIrrDeviceStub.h" />
+    <ClInclude Include="CDisplayHDRInfo.h" />
+    <ClInclude Include="CDXGISwapchainColorSpace.h" />
+    <ClInclude Include="HDROutput.h" />
     <ClInclude Include="CIrrDeviceWin32.h" />
     <ClInclude Include="CIrrDeviceWinCE.h" />
     <ClInclude Include="CAttributeImpl.h" />
@@ -2248,6 +2252,7 @@
     <ClCompile Include="CIrrDeviceLinux.cpp" />
     <ClCompile Include="CIrrDeviceSDL.cpp" />
     <ClCompile Include="CIrrDeviceStub.cpp" />
+    <ClCompile Include="CDisplayHDRInfo.cpp" />
     <ClCompile Include="CIrrDeviceWin32.cpp" />
     <ClCompile Include="CIrrDeviceWinCE.cpp" />
     <ClCompile Include="CAttributes.cpp" />

@@ -20,6 +20,9 @@
 #include "CD3D11ParallaxMapRenderer.h"
 #include "CD3D11VertexDescriptor.h"
 #include "CDriverProfile.h"
+#include "CDXGISwapchainColorSpace.h"
+#include "CDisplayHDRInfo.h"
+#include "HDROutput.h"
 #include <iostream>
 #include <vector>
 #include <chrono>
@@ -513,7 +516,8 @@ namespace irr
 			::ZeroMemory(&present, sizeof(DXGI_SWAP_CHAIN_DESC));
 			present.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
 			present.BufferCount = 2;
-			present.BufferDesc.Format = D3DColorFormat;
+			// Not D3DColorFormat, which render targets of unspecified format also use.
+			present.BufferDesc.Format = getSwapchainBufferFormat(ESCS_SRGB_NONLINEAR);
 			present.BufferDesc.Width = Params.WindowSize.Width;
 			present.BufferDesc.Height = Params.WindowSize.Height;
 			present.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
@@ -538,31 +542,9 @@ namespace irr
 			if (TearingSupported)
 				present.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
 
-			// check anti alias, ONLY if driver is pure hardware (just for performance reasons)
-			if (Params.AntiAlias > 0 && DriverType != D3D_DRIVER_TYPE_WARP)
-			{
-				if (Params.AntiAlias > 32)
-					Params.AntiAlias = 32;
-
-				UINT qualityLevels = 0;
-
-				while (Params.AntiAlias > 0)
-				{
-					if (SUCCEEDED(Device->CheckMultisampleQualityLevels(present.BufferDesc.Format, Params.AntiAlias, &qualityLevels)))
-					{
-						present.SampleDesc.Count = Params.AntiAlias;
-						present.SampleDesc.Quality = qualityLevels - 1;
-						present.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-						break;
-					}
-					--Params.AntiAlias;
-				}
-
-				if (Params.AntiAlias == 0)
-				{
-					os::Printer::log("Anti aliasing disabled because hardware/driver lacks necessary caps.", ELL_WARNING);
-				}
-			}
+			// DXGI refuses multisampled buffers in a flip-model swapchain.
+			if (Params.AntiAlias > 1)
+				os::Printer::log("CD3D11Driver: the back buffer is not multisampled, anti-aliasing needs a multisampled render target", ELL_WARNING);
 
 			// Create swap chain
 			hr = DXGIFactory->CreateSwapChain(DXGIDevice, &present, &SwapChain);
@@ -582,24 +564,11 @@ namespace irr
 			// The device owns window modes; DXGI's own Alt+Enter would fight it (same as D3D12).
 			DXGIFactory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
 
+			resizeBackBuffers(core::dimension2d<u32>(present.BufferDesc.Width, present.BufferDesc.Height), Params.ColorSpace);
+
 			// Get default render target
-			ID3D11Texture2D* backBuffer = NULL;
-			hr = SwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&backBuffer));
-			if (FAILED(hr))
-			{
-				logFormatError(hr, "Could not get back buffer");
-
+			if (!createBackBufferView())
 				return false;
-			}
-
-			hr = Device->CreateRenderTargetView(backBuffer, NULL, &DefaultBackBuffer);
-			if (FAILED(hr))
-			{
-				logFormatError(hr, "Could not create render target view");
-
-				return false;
-			}
-			backBuffer->Release();
 
 			// set exposed data
 			ExposedData.D3D11.D3DDev11 = Device;
@@ -1067,6 +1036,10 @@ namespace irr
 			}
 			beginGpuTimer(GPU_TIMER_WHOLE_FRAME);
 
+			// Present() unbinds the back buffer of a flip-model swapchain; every frame starts on it, as on D3D12.
+			if (DefaultBackBuffer && !SavedImmediateContext)
+				setRenderTarget(static_cast<video::ITexture*>(0), false, false, color, 0);
+
 			if (backBuffer && DefaultBackBuffer)
 			{
 				SColorf fCol(color);
@@ -1188,6 +1161,11 @@ namespace irr
 			{
 				ResizePending = false;
 				applyResize(PendingResize);
+			}
+			if (ColorSpacePending)
+			{
+				ColorSpacePending = false;
+				setSwapchainColorSpace(PendingColorSpace);
 			}
 			return true;
 		}
@@ -3045,7 +3023,7 @@ namespace irr
 			present.BufferDesc.Height = size.Height;
 			ScreenSize = size;
 
-			reset();
+			reset(SwapchainColorSpace);
 		}
 
 		bool CD3D11Driver::setComputeState()
@@ -3671,9 +3649,10 @@ namespace irr
 
 			const bool bgra = desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
 			const bool rgba = desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM || desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
-			if (!bgra && !rgba)
+			const bool hdrBuffer = isHDRColorSpace(SwapchainColorSpace) && desc.Format == getSwapchainBufferFormat(SwapchainColorSpace);
+			if (!bgra && !rgba && !hdrBuffer)
 			{
-				os::Printer::log("createScreenShot: back buffer format is not 8-bit RGBA/BGRA", ELL_WARNING);
+				os::Printer::log("createScreenShot: unsupported back buffer format", ELL_WARNING);
 				backBuffer->Release();
 				return NULL;
 			}
@@ -3708,14 +3687,29 @@ namespace irr
 			}
 
 			// Rows are RowPitch apart in the staging copy and getPitch() apart in the image.
+			// An HDR back buffer is converted to SDR, except scRGB asked for as 16-bit float: copied raw.
 			const core::dimension2du size(desc.Width, desc.Height);
-			IImage* argb = new CImage(video::ECF_A8R8G8B8, size);
+			const bool rawFloat = hdrBuffer && SwapchainColorSpace == ESCS_SCRGB_LINEAR && format == video::ECF_A16B16G16R16F;
+			SDisplayColorInfo display;
+			if (hdrBuffer && !rawFloat)
+				queryDisplayColorInfo(static_cast<HWND>(ExposedData.D3D11.HWnd), display);
+			IImage* argb = new CImage(rawFloat ? format : video::ECF_A8R8G8B8, size);
 			u8* dst = static_cast<u8*>(argb->lock());
 			const u32 dstPitch = argb->getPitch();
 			for (u32 y = 0; y < size.Height; ++y)
 			{
 				const u8* srcRow = static_cast<const u8*>(mappedData.pData) + y * mappedData.RowPitch;
 				u8* dstRow = dst + y * dstPitch;
+				if (rawFloat)
+				{
+					memcpy(dstRow, srcRow, size.Width * 8);
+					continue;
+				}
+				if (hdrBuffer)
+				{
+					hdr::convertRowToA8R8G8B8(srcRow, SwapchainColorSpace, size.Width, display.SdrWhiteLuminance, dstRow);
+					continue;
+				}
 				if (bgra)
 				{
 					memcpy(dstRow, srcRow, size.Width * 4);
@@ -3733,7 +3727,7 @@ namespace irr
 			Context->Unmap(bufftex, 0);
 			bufftex->Release();
 
-			if (format == video::ECF_A8R8G8B8)
+			if (format == video::ECF_A8R8G8B8 || rawFloat)
 			{
 				argb->unlock();
 				return argb;
@@ -4504,7 +4498,65 @@ namespace irr
 			return DeptStencil;
 		}
 
-		void CD3D11Driver::reset()
+		void CD3D11Driver::resizeBackBuffers(const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space)
+		{
+			const HRESULT hr = resizeSwapchainBuffers(SwapChain, present.BufferCount, size, SwapChainFlags, space, SwapchainColorSpace);
+			if (FAILED(hr))
+				logFormatError(hr, "Could not resize back buffer");
+			present.BufferDesc.Format = getSwapchainBufferFormat(SwapchainColorSpace);
+			DriverAttributes->setAttribute("SwapchainColorSpace", (s32)SwapchainColorSpace);
+		}
+
+		bool CD3D11Driver::setSwapchainColorSpace(E_SWAPCHAIN_COLOR_SPACE space)
+		{
+			if (!Device || !SwapChain || space > ESCS_HDR10_ST2084)
+				return false;
+			if (SceneOpen)
+			{
+				PendingColorSpace = space;
+				ColorSpacePending = true;
+				return true;
+			}
+			if (space != SwapchainColorSpace)
+				reset(space);
+			return SwapchainColorSpace == space;
+		}
+
+		bool CD3D11Driver::getDisplayColorInfo(SDisplayColorInfo& out) const
+		{
+			return queryDisplayColorInfo(static_cast<HWND>(ExposedData.D3D11.HWnd), out);
+		}
+
+		bool CD3D11Driver::createBackBufferView(D3D11_TEXTURE2D_DESC* outDesc)
+		{
+			ID3D11Texture2D* backBuffer = NULL;
+			HRESULT hr = SwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&backBuffer));
+			if (FAILED(hr))
+			{
+				logFormatError(hr, "Could not get back buffer");
+				return false;
+			}
+			D3D11_TEXTURE2D_DESC desc;
+			backBuffer->GetDesc(&desc);
+			if (outDesc)
+				*outDesc = desc;
+
+			// The view format differs from the buffer's for ESCS_SRGB_LINEAR.
+			D3D11_RENDER_TARGET_VIEW_DESC viewDesc;
+			::ZeroMemory(&viewDesc, sizeof(viewDesc));
+			viewDesc.Format = getSwapchainViewFormat(SwapchainColorSpace);
+			viewDesc.ViewDimension = desc.SampleDesc.Count > 1 ? D3D11_RTV_DIMENSION_TEXTURE2DMS : D3D11_RTV_DIMENSION_TEXTURE2D;
+			hr = Device->CreateRenderTargetView(backBuffer, &viewDesc, &DefaultBackBuffer);
+			backBuffer->Release();
+			if (FAILED(hr))
+			{
+				logFormatError(hr, "Could not create render target view");
+				return false;
+			}
+			return true;
+		}
+
+		void CD3D11Driver::reset(E_SWAPCHAIN_COLOR_SPACE space)
 		{
 			u32 i;
 			u32 size;
@@ -4535,32 +4587,12 @@ namespace irr
 			// Deferred destruction may still hold the old back buffer; ResizeBuffers needs it gone.
 			Context->Flush();
 
-			HRESULT hr = SwapChain->ResizeBuffers(present.BufferCount, ScreenSize.Width, ScreenSize.Height,
-				present.BufferDesc.Format, SwapChainFlags);
-			if (FAILED(hr))
-				logFormatError(hr, "Could not resize back buffer");
+			resizeBackBuffers(ScreenSize, space);
 
 			// Get default render target
-			ID3D11Texture2D* backBuffer = NULL;
-			hr = SwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&backBuffer));
-			if (FAILED(hr))
-			{
-				logFormatError(hr, "Could not get back buffer");
-
-				return;
-			}
-
-			hr = Device->CreateRenderTargetView(backBuffer, NULL, &DefaultBackBuffer);
-			if (FAILED(hr))
-			{
-				logFormatError(hr, "Could not create render target view");
-
-				return;
-			}
 			D3D11_TEXTURE2D_DESC tdesc;
-			ZeroMemory(&tdesc, sizeof(D3D11_TEXTURE2D_DESC));
-			backBuffer->GetDesc(&tdesc);
-			backBuffer->Release();
+			if (!createBackBufferView(&tdesc))
+				return;
 			// create depth buffer
 
 			DefaultDepthBuffer = createDepthStencilView(core::dimension2du(tdesc.Width, tdesc.Height), getColorFormatFromD3DFormat(DepthStencilFormat));

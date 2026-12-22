@@ -138,6 +138,11 @@ namespace irr
 			virtual void setAnisotropyLimit(u8 limit) _IRR_OVERRIDE_ { ImmediateDriver->setAnisotropyLimit(limit); }
 			virtual u8 getAnisotropyLimit() const _IRR_OVERRIDE_ { return ImmediateDriver->getAnisotropyLimit(); }
 
+			//! Refused: the swapchain belongs to the immediate driver.
+			virtual bool setSwapchainColorSpace(E_SWAPCHAIN_COLOR_SPACE space) _IRR_OVERRIDE_ { return false; }
+			virtual E_SWAPCHAIN_COLOR_SPACE getSwapchainColorSpace() const _IRR_OVERRIDE_ { return ImmediateDriver->getSwapchainColorSpace(); }
+			virtual bool getDisplayColorInfo(SDisplayColorInfo& out) const _IRR_OVERRIDE_ { return ImmediateDriver->getDisplayColorInfo(out); }
+
 			// --- Material renderer registry: delegated to the immediate driver, same reason ---
 			//! Not a copy: a material registered on the immediate driver AFTER this context was
 			//! constructed (e.g. a user shader via addHighLevelShaderMaterial()) must still be

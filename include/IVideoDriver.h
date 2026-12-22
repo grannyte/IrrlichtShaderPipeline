@@ -19,6 +19,8 @@
 #include "EDriverTypes.h"
 #include "EDriverFeatures.h"
 #include "SExposedVideoData.h"
+#include "SDisplayColorInfo.h"
+#include "SIrrCreationParameters.h"
 
 #include "IHardwareBuffer.h"
 #include "IComputebuffer.h"
@@ -1852,6 +1854,22 @@ namespace irr
 			/** Applies from the next draw, deferred contexts included. Never raises a layer's own level. */
 			virtual void setAnisotropyLimit(u8 limit) {}
 			virtual u8 getAnisotropyLimit() const { return 16; }
+
+			//! Changes the colour space of the swapchain, at first SIrrlichtCreationParameters::ColorSpace.
+			/** Rebuilds the back buffers like a resize does: at once between two scenes, in endScene()
+			when a scene is open. When it is refused the previous colour space stays in use.
+			\return false when refused. Inside a scene, true only means that the change is queued: ask
+			getSwapchainColorSpace() after endScene(). */
+			virtual bool setSwapchainColorSpace(E_SWAPCHAIN_COLOR_SPACE space) { return false; }
+
+			//! The colour space in use now. A resize can also end in the default, when HDR gets refused.
+			virtual E_SWAPCHAIN_COLOR_SPACE getSwapchainColorSpace() const { return ESCS_SRGB_NONLINEAR; }
+
+			//! What the monitor showing the window can display.
+			/** Asks the operating system on every call, because the user can switch HDR or move the
+			window at any time: call it when a menu opens or the window moved, not every frame.
+			\return false when unknown, out is then left at its defaults. */
+			virtual bool getDisplayColorInfo(SDisplayColorInfo& out) const { return false; }
 		};
 
 	} // end namespace video

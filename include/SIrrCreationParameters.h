@@ -23,6 +23,7 @@ namespace irr
 		//! 8-bit sRGB back buffer: the hardware encodes linear values on write.
 		ESCS_SRGB_LINEAR,
 		//! 16-bit float back buffer, linear scRGB, values above 1 allowed (HDR displays).
+		/** 1.0 is 80 nits; SDR content belongs at SDisplayColorInfo::SdrWhiteLuminance / 80. */
 		ESCS_SCRGB_LINEAR,
 		//! 10-bit back buffer, ST.2084 (PQ) transfer, Rec.2020 primaries (HDR10 displays).
 		ESCS_HDR10_ST2084
@@ -335,7 +336,7 @@ namespace irr
 		/** Default ESCS_SRGB_NONLINEAR is today's 8-bit back buffer. The value actually obtained
 		is getDriverAttributes() "SwapchainColorSpace": a driver falls back to the default with a
 		warning when the display or the API refuses. Unrelated to HandleSRGB, which is about
-		textures. */
+		textures. IVideoDriver::setSwapchainColorSpace() changes it later. */
 		E_SWAPCHAIN_COLOR_SPACE ColorSpace;
 
 		//! D3D12 only: compile user shaders as shader model 6 through DXC when dxcompiler.dll

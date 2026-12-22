@@ -144,6 +144,9 @@
     <ClInclude Include="..\..\include\Keycodes.h">
       <Filter>include</Filter>
     </ClInclude>
+    <ClInclude Include="..\..\include\SDisplayColorInfo.h">
+      <Filter>include</Filter>
+    </ClInclude>
     <ClInclude Include="..\..\include\SIrrCreationParameters.h">
       <Filter>include</Filter>
     </ClInclude>
@@ -1136,6 +1139,15 @@
     </ClInclude>
     <ClInclude Include="CIrrDeviceStub.h">
       <Filter>Irrlicht\irr\device</Filter>
+    </ClInclude>
+    <ClInclude Include="CDisplayHDRInfo.h">
+      <Filter>Irrlicht\irr\device</Filter>
+    </ClInclude>
+    <ClInclude Include="CDXGISwapchainColorSpace.h">
+      <Filter>Irrlicht\video</Filter>
+    </ClInclude>
+    <ClInclude Include="HDROutput.h">
+      <Filter>Irrlicht\video</Filter>
     </ClInclude>
     <ClInclude Include="CIrrDeviceWin32.h">
       <Filter>Irrlicht\irr\device</Filter>
@@ -2267,6 +2279,9 @@
       <Filter>Irrlicht\irr\device</Filter>
     </ClCompile>
     <ClCompile Include="CIrrDeviceStub.cpp">
+      <Filter>Irrlicht\irr\device</Filter>
+    </ClCompile>
+    <ClCompile Include="CDisplayHDRInfo.cpp">
       <Filter>Irrlicht\irr\device</Filter>
     </ClCompile>
     <ClCompile Include="CIrrDeviceWin32.cpp">

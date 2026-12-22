@@ -73,6 +73,11 @@ namespace irr
 			virtual void setAnisotropyLimit(u8 limit) override { ImmediateDriver->setAnisotropyLimit(limit); }
 			virtual u8 getAnisotropyLimit() const override { return ImmediateDriver->getAnisotropyLimit(); }
 
+			//! Refused: the swapchain belongs to the immediate driver.
+			virtual bool setSwapchainColorSpace(E_SWAPCHAIN_COLOR_SPACE space) override { return false; }
+			virtual E_SWAPCHAIN_COLOR_SPACE getSwapchainColorSpace() const override { return ImmediateDriver->getSwapchainColorSpace(); }
+			virtual bool getDisplayColorInfo(SDisplayColorInfo& out) const override { return ImmediateDriver->getDisplayColorInfo(out); }
+
 			// Same table as getRendererFor() below -- this object's own count is always 0.
 			virtual u32 getMaterialRendererCount() const override
 			{

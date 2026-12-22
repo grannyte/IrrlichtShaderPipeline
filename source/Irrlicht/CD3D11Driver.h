@@ -408,6 +408,10 @@ namespace irr
 			//! the window was resized.
 			virtual void OnResize(const core::dimension2d<u32>& size);
 
+			virtual bool setSwapchainColorSpace(E_SWAPCHAIN_COLOR_SPACE space) _IRR_OVERRIDE_;
+			virtual E_SWAPCHAIN_COLOR_SPACE getSwapchainColorSpace() const _IRR_OVERRIDE_ { return SwapchainColorSpace; }
+			virtual bool getDisplayColorInfo(SDisplayColorInfo& out) const _IRR_OVERRIDE_;
+
 			//! Can be called by an IMaterialRenderer to make its work easier.
 			virtual void setBasicRenderStates(const SMaterial& material, const SMaterial& lastMaterial,
 				bool resetAllRenderstates);
@@ -659,10 +663,18 @@ namespace irr
 			//! Creation flags; ResizeBuffers() must repeat them.
 			UINT SwapChainFlags = 0;
 			bool TearingSupported = false;
-			//! beginScene()..endScene(); a resize arriving inside waits for endScene().
+			//! The colour space obtained; the buffers use present.BufferDesc.Format.
+			E_SWAPCHAIN_COLOR_SPACE SwapchainColorSpace = ESCS_SRGB_NONLINEAR;
+			//! Resizes the swapchain and updates SwapchainColorSpace, while no reference to a buffer is held.
+			void resizeBackBuffers(const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space);
+			//! Creates DefaultBackBuffer on the swapchain's buffer 0.
+			bool createBackBufferView(D3D11_TEXTURE2D_DESC* outDesc = NULL);
+			//! beginScene()..endScene(); a resize or colour space change arriving inside waits for endScene().
 			bool SceneOpen = false;
 			bool ResizePending = false;
 			core::dimension2d<u32> PendingResize;
+			bool ColorSpacePending = false;
+			E_SWAPCHAIN_COLOR_SPACE PendingColorSpace = ESCS_SRGB_NONLINEAR;
 
 			// D3D 11 Device objects
 			D3D_DRIVER_TYPE DriverType;
@@ -1008,8 +1020,8 @@ namespace irr
 				const void* indices, u32 indexCount,
 				E_VERTEX_TYPE vType, E_INDEX_TYPE iType);
 
-			//! handle screen resize
-			void reset();
+			//! Rebuilds the back buffers at ScreenSize, in the given colour space if possible.
+			void reset(E_SWAPCHAIN_COLOR_SPACE space);
 
 			/** @brief Resizes the swap chain and its default targets to size.
 			 *  @param size New client size. */

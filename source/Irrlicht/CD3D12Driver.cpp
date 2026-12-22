@@ -23,6 +23,9 @@
 #include "CMeshManipulator.h"
 #include "coreutil.h"
 #include "CDriverProfile.h"
+#include "CDXGISwapchainColorSpace.h"
+#include "CDisplayHDRInfo.h"
+#include "HDROutput.h"
 
 namespace irr
 {
@@ -560,7 +563,7 @@ namespace irr
 			DXGI_SWAP_CHAIN_DESC1 desc = {};
 			desc.Width = width;
 			desc.Height = height;
-			desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+			desc.Format = getSwapchainBufferFormat(ESCS_SRGB_NONLINEAR); // resizeBackBuffers() below changes it
 			desc.Stereo = FALSE;
 			desc.SampleDesc = { 1, 0 };
 			desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
@@ -584,12 +587,53 @@ namespace irr
 			if (FAILED(hr))
 				return false;
 
+			resizeBackBuffers(core::dimension2d<u32>(width, height), Params.ColorSpace);
+			CurrentRTVFormats[0] = getSwapchainViewFormat(SwapchainColorSpace);
 			CurrentFrameIndex = SwapChain->GetCurrentBackBufferIndex();
 			return true;
 		}
 
+		void CD3D12Driver::resizeBackBuffers(const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space)
+		{
+			const HRESULT resized = resizeSwapchainBuffers(SwapChain.Get(), NativeFrameCount, size,
+				TearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0, space, SwapchainColorSpace);
+			if (FAILED(resized))
+			{
+				core::stringc message = "CD3D12Driver::resizeBackBuffers: ResizeBuffers failed, hr=0x";
+				char hex[16];
+				snprintf(hex, sizeof(hex), "%08lX", static_cast<unsigned long>(resized));
+				message += hex;
+				os::Printer::log(message.c_str(), ELL_ERROR);
+			}
+			DriverAttributes->setAttribute("SwapchainColorSpace", (s32)SwapchainColorSpace);
+		}
+
+		bool CD3D12Driver::setSwapchainColorSpace(E_SWAPCHAIN_COLOR_SPACE space)
+		{
+			if (!SwapChain || space > ESCS_HDR10_ST2084)
+				return false;
+			if (SceneOpen)
+			{
+				PendingColorSpace = space;
+				ColorSpacePending = true;
+				return true;
+			}
+			if (space != SwapchainColorSpace)
+				applyResize(WindowSize, space);
+			return SwapchainColorSpace == space;
+		}
+
+		bool CD3D12Driver::getDisplayColorInfo(SDisplayColorInfo& out) const
+		{
+			return queryDisplayColorInfo(static_cast<HWND>(ExposedData.D3D12.HWnd), out);
+		}
+
 		void CD3D12Driver::updateRenderTargetViews()
 		{
+			// The view format differs from the buffer's for ESCS_SRGB_LINEAR.
+			D3D12_RENDER_TARGET_VIEW_DESC viewDesc = {};
+			viewDesc.Format = getSwapchainViewFormat(SwapchainColorSpace);
+			viewDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
 			for (UINT i = 0; i < NativeFrameCount; ++i)
 			{
 				HRESULT hr = SwapChain->GetBuffer(i, IID_PPV_ARGS(&Frames[i].BackBuffer));
@@ -605,7 +649,7 @@ namespace irr
 					RTVHeap.allocate(rtvIndex, handle);
 					Frames[i].RTVHandle = handle;
 				}
-				Device->CreateRenderTargetView(Frames[i].BackBuffer.Get(), nullptr, Frames[i].RTVHandle);
+				Device->CreateRenderTargetView(Frames[i].BackBuffer.Get(), &viewDesc, Frames[i].RTVHandle);
 			}
 			BackBufferRTVsAllocated = true;
 		}
@@ -4172,7 +4216,7 @@ namespace irr
 			{
 				rtv = Frames[CurrentFrameIndex].RTVHandle;
 				CurrentRTVCount = 1;
-				CurrentRTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+				CurrentRTVFormats[0] = getSwapchainViewFormat(SwapchainColorSpace);
 				// The back buffer always stays single-sample in this pass (see the
 				// CurrentRTVSampleCount comment) -- without this explicit reset, returning to the back
 				// buffer after drawing into an MSAA RTT would leave CurrentRTVSampleCount > 1,
@@ -5586,7 +5630,7 @@ namespace irr
 			CurrentRenderTarget = nullptr;
 			CurrentRenderTargetSize = WindowSize;
 			CurrentRTVCount = 1;
-			CurrentRTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+			CurrentRTVFormats[0] = getSwapchainViewFormat(SwapchainColorSpace);
 			CurrentRTVSampleCount = 1; // voir le commentaire de CurrentRTVSampleCount
 			CurrentDSVHandle = DSVHandle;
 			CurrentDSVFormat = DepthStencilFormat; // une frame reprend sur le depth buffer du back buffer
@@ -5772,7 +5816,12 @@ namespace irr
 			if (ResizePending)
 			{
 				ResizePending = false;
-				applyResize(PendingResize);
+				applyResize(PendingResize, SwapchainColorSpace);
+			}
+			if (ColorSpacePending)
+			{
+				ColorSpacePending = false;
+				setSwapchainColorSpace(PendingColorSpace);
 			}
 
 			// La frame a ete presentee avec succes, c'est ce que ce retour signifie par convention
@@ -5963,14 +6012,27 @@ namespace irr
 			// bytes), but R and B are swapped, hence the channel swap below rather than a plain
 			// memcpy. CD3D11Driver::createScreenShot() does the exact same swap.
 			// Any other format goes through an A8R8G8B8 row, then convertColor() (as CD3D11Driver).
+			// An HDR back buffer is converted to SDR, except scRGB asked for as 16-bit float: copied raw.
+			const bool hdrBuffer = isHDRColorSpace(SwapchainColorSpace);
+			const bool rawFloat = SwapchainColorSpace == ESCS_SCRGB_LINEAR && format == video::ECF_A16B16G16R16F;
+			SDisplayColorInfo display;
+			if (hdrBuffer && !rawFloat)
+				queryDisplayColorInfo(static_cast<HWND>(ExposedData.D3D12.HWnd), display);
 			std::vector<u8> argbRow;
 			if (format != video::ECF_A8R8G8B8)
 				argbRow.resize(static_cast<size_t>(width) * 4);
 			for (UINT y = 0; y < numRows; ++y)
 			{
 				const u8* srcRow = src + y * footprint.Footprint.RowPitch;
+				if (rawFloat)
+				{
+					memcpy(dst + y * dstPitch, srcRow, static_cast<size_t>(width) * 8);
+					continue;
+				}
 				u8* dstRow = format == video::ECF_A8R8G8B8 ? dst + y * dstPitch : argbRow.data();
-				for (UINT x = 0; x < width; ++x)
+				if (hdrBuffer)
+					hdr::convertRowToA8R8G8B8(srcRow, SwapchainColorSpace, width, display.SdrWhiteLuminance, dstRow);
+				else for (UINT x = 0; x < width; ++x)
 				{
 					dstRow[x * 4 + 0] = srcRow[x * 4 + 2]; // B <- R
 					dstRow[x * 4 + 1] = srcRow[x * 4 + 1]; // G <- G
@@ -6002,12 +6064,12 @@ namespace irr
 				ResizePending = true;
 				return;
 			}
-			applyResize(size);
+			applyResize(size, SwapchainColorSpace);
 		}
 
-		void CD3D12Driver::applyResize(const core::dimension2d<u32>& size)
+		void CD3D12Driver::applyResize(const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space)
 		{
-			if (!SwapChain || size == WindowSize)
+			if (!SwapChain || (size == WindowSize && space == SwapchainColorSpace))
 				return;
 
 			UINT64 finalValue = signalFence();
@@ -6021,17 +6083,9 @@ namespace irr
 			// The presented back buffer createScreenShot() reads is gone with the old buffers.
 			HasPresentedFrame = false;
 
-			const HRESULT resized = SwapChain->ResizeBuffers(NativeFrameCount, size.Width, size.Height,
-				DXGI_FORMAT_R8G8B8A8_UNORM,
-				TearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
-			if (FAILED(resized))
-			{
-				core::stringc message = "CD3D12Driver::applyResize: ResizeBuffers failed, hr=0x";
-				char hex[16];
-				snprintf(hex, sizeof(hex), "%08lX", static_cast<unsigned long>(resized));
-				message += hex;
-				os::Printer::log(message.c_str(), ELL_ERROR);
-			}
+			resizeBackBuffers(size, space);
+			if (!CurrentRenderTarget)
+				CurrentRTVFormats[0] = getSwapchainViewFormat(SwapchainColorSpace);
 			DXGI_SWAP_CHAIN_DESC1 actual = {};
 			SwapChain->GetDesc1(&actual);
 			const core::dimension2d<u32> applied(actual.Width, actual.Height);
