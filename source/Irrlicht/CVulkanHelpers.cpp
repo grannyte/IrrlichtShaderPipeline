@@ -142,7 +142,10 @@ namespace irr
 			PFN_vkCmdBindIndexBuffer CmdBindIndexBuffer = nullptr;
 			PFN_vkCmdDraw CmdDraw = nullptr;
 			PFN_vkCmdDrawIndexed CmdDrawIndexed = nullptr;
+			PFN_vkCmdDrawIndirect CmdDrawIndirect = nullptr;
 			PFN_vkCmdDrawIndexedIndirect CmdDrawIndexedIndirect = nullptr;
+			PFN_vkCmdDrawIndirectCountKHR CmdDrawIndirectCountKHR = nullptr;
+			PFN_vkCmdDrawIndexedIndirectCountKHR CmdDrawIndexedIndirectCountKHR = nullptr;
 			PFN_vkCmdDispatch CmdDispatch = nullptr;
 			PFN_vkCmdDispatchIndirect CmdDispatchIndirect = nullptr;
 			PFN_vkCmdSetViewport CmdSetViewport = nullptr;
@@ -184,6 +187,8 @@ namespace irr
 			PFN_vkCmdBeginTransformFeedbackEXT CmdBeginTransformFeedbackEXT = nullptr;
 			PFN_vkCmdEndTransformFeedbackEXT CmdEndTransformFeedbackEXT = nullptr;
 			PFN_vkCmdDrawIndirectByteCountEXT CmdDrawIndirectByteCountEXT = nullptr;
+			PFN_vkCmdBeginQueryIndexedEXT CmdBeginQueryIndexedEXT = nullptr;
+			PFN_vkCmdEndQueryIndexedEXT CmdEndQueryIndexedEXT = nullptr;
 		}
 
 		namespace
@@ -377,7 +382,10 @@ namespace irr
 			vk::CmdBindIndexBuffer = nullptr;
 			vk::CmdDraw = nullptr;
 			vk::CmdDrawIndexed = nullptr;
+			vk::CmdDrawIndirect = nullptr;
 			vk::CmdDrawIndexedIndirect = nullptr;
+			vk::CmdDrawIndirectCountKHR = nullptr;
+			vk::CmdDrawIndexedIndirectCountKHR = nullptr;
 			vk::CmdDispatch = nullptr;
 			vk::CmdDispatchIndirect = nullptr;
 			vk::CmdSetViewport = nullptr;
@@ -414,6 +422,8 @@ namespace irr
 			vk::CmdBeginTransformFeedbackEXT = nullptr;
 			vk::CmdEndTransformFeedbackEXT = nullptr;
 			vk::CmdDrawIndirectByteCountEXT = nullptr;
+			vk::CmdBeginQueryIndexedEXT = nullptr;
+			vk::CmdEndQueryIndexedEXT = nullptr;
 		}
 
 		bool loadInstanceFunctions(VkInstance instance)
@@ -576,6 +586,7 @@ namespace irr
 			IRR_VK_DEVICE_PROC(CmdBindIndexBuffer)
 			IRR_VK_DEVICE_PROC(CmdDraw)
 			IRR_VK_DEVICE_PROC(CmdDrawIndexed)
+			IRR_VK_DEVICE_PROC(CmdDrawIndirect)
 			IRR_VK_DEVICE_PROC(CmdDrawIndexedIndirect)
 			IRR_VK_DEVICE_PROC(CmdDispatch)
 			IRR_VK_DEVICE_PROC(CmdDispatchIndirect)
@@ -628,6 +639,12 @@ namespace irr
 			IRR_VK_OPTIONAL_DEVICE_PROC(CmdBeginTransformFeedbackEXT)
 			IRR_VK_OPTIONAL_DEVICE_PROC(CmdEndTransformFeedbackEXT)
 			IRR_VK_OPTIONAL_DEVICE_PROC(CmdDrawIndirectByteCountEXT)
+			IRR_VK_OPTIONAL_DEVICE_PROC(CmdBeginQueryIndexedEXT)
+			IRR_VK_OPTIONAL_DEVICE_PROC(CmdEndQueryIndexedEXT)
+
+			// VK_KHR_draw_indirect_count: null without the extension.
+			IRR_VK_OPTIONAL_DEVICE_PROC(CmdDrawIndirectCountKHR)
+			IRR_VK_OPTIONAL_DEVICE_PROC(CmdDrawIndexedIndirectCountKHR)
 
 			return ok;
 		}

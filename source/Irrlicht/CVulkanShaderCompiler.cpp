@@ -410,6 +410,11 @@ namespace irr
 				}
 				if (options && options->InvertY)
 					arguments.push_back(L"-fvk-invert-y");
+				if (options && options->DrawParameters && stage == EST_VERTEX_SHADER)
+				{
+					arguments.push_back(L"-fvk-support-nonzero-base-vertex");
+					arguments.push_back(L"-fvk-support-nonzero-base-instance");
+				}
 				if (options && options->DirectXLayout)
 					arguments.push_back(L"-fvk-use-dx-layout");
 				if (reflectSemantics)

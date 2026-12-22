@@ -90,6 +90,9 @@ namespace video
 
 		virtual E_INSTANCE_DATA_STEP_RATE getInstanceDataStepRate(u32 bufferID) const = 0;
 
+		//! Whether a buffer holds a record per vertex or per instance, once it has an attribute.
+		/** \param IRate Instances that use the same record before the next one, up to 65535. 0 is 1. More than
+		1 needs EVDF_INSTANCE_STEP_RATE; drawMeshBuffer() then draws that many times the records. */
 		virtual void setInstanceDataStepRate(E_INSTANCE_DATA_STEP_RATE rate, u32 bufferID, u32 IRate = 0) = 0;
 
 		virtual bool addAttribute(const core::stringc& name, u32 elementCount, E_VERTEX_ATTRIBUTE_SEMANTIC semantic, E_VERTEX_ATTRIBUTE_TYPE type, u32 bufferID) = 0;
@@ -105,6 +108,15 @@ namespace video
 		virtual bool removeAttribute(u32 id) = 0;
 
 		virtual void removeAllAttribute() = 0;
+
+		//! How many instances use one record of a per-instance buffer: IRate of setInstanceDataStepRate(), at least 1.
+		virtual u32 getInstancesPerRecord(u32 bufferID) const { return 1; }
+
+		//! For the output descriptor of a geometry shader: the stream (0 to 3) that fills a buffer, at first 0.
+		/** Call it before the material is created. A stream may fill several buffers. With more than one stream
+		they all have to be PointStream, and no semantic may be in two of them. */
+		virtual void setOutputStream(u32 bufferID, u32 stream) {}
+		virtual u32 getOutputStream(u32 bufferID) const { return 0; }
 	};
 }
 }

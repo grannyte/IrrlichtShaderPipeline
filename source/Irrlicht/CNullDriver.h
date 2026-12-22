@@ -812,6 +812,9 @@ namespace irr
 				return offset;
 			}
 
+			//! For getPrimitiveCountDrawn(), with the counts resolveDrawRange() filled in.
+			void countPrimitives(const scene::IMeshBuffer* mb, const SDrawRange& range);
+
 			//! The scissor of one viewport as IVideoDriver::setScissorRects() defines it, within `bounds`.
 			static core::rect<s32> getScissor(const core::array<core::rect<s32> >& rects, u32 viewport,
 				const core::rect<s32>& bounds)

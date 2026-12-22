@@ -354,6 +354,26 @@ bool CCommandBufferDriver::setStreamOutputBuffer(scene::IVertexBuffer* buffer)
 	return true;
 }
 
+bool CCommandBufferDriver::setStreamOutputBuffers(const core::array<scene::IVertexBuffer*>& buffers)
+{
+	const bool accepted = resolveStreamOutput(buffers);
+	const core::array<scene::IVertexBuffer*> bound = accepted ? buffers : core::array<scene::IVertexBuffer*>();
+	for (u32 i = 0; i < bound.size(); ++i)
+		bound[i]->grab();
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([bound](IVideoDriver* driver) {
+		driver->setStreamOutputBuffers(bound);
+		for (u32 i = 0; i < bound.size(); ++i)
+			bound[i]->drop();
+		});
+	return accepted;
+}
+
+bool CCommandBufferDriver::getStreamOutputResult(SStreamOutputResult&, u32, bool)
+{
+	return refuse("getStreamOutputResult", "a deferred context has no results");
+}
+
 void CCommandBufferDriver::setViewPort(const core::rect<s32>& area)
 {
 	CNullDriverCommon::setViewPort(area);
@@ -642,6 +662,57 @@ void CCommandBufferDriver::drawMeshBuffer(const scene::IMeshBuffer* mb)
 	deferedcalls.push([mb](IVideoDriver* driver) {
 		driver->drawMeshBuffer(mb);
 		mb->drop();
+		});
+}
+
+bool CCommandBufferDriver::drawMeshBufferRange(const scene::IMeshBuffer* mb, const SDrawRange& range)
+{
+	SDrawRange draw = range;
+	if (!resolveDrawRange(mb, draw))
+		return false;
+	mb->grab();
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([mb, draw](IVideoDriver* driver) {
+		driver->drawMeshBufferRange(mb, draw);
+		mb->drop();
+		});
+	return true;
+}
+
+bool CCommandBufferDriver::drawMeshBufferIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw)
+{
+	SIndirectDraw resolved = draw;
+	if (!resolveIndirectDraw(mb, resolved))
+		return false;
+	const IReferenceCounted* const used[] = { mb, resolved.Arguments, resolved.Count, resolved.InstanceBuffer };
+	for (const IReferenceCounted* object : used)
+		if (object)
+			object->grab();
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([mb, resolved](IVideoDriver* driver) {
+		driver->drawMeshBufferIndirect(mb, resolved);
+		mb->drop();
+		resolved.Arguments->drop();
+		if (resolved.Count) resolved.Count->drop();
+		if (resolved.InstanceBuffer) resolved.InstanceBuffer->drop();
+		});
+	return true;
+}
+
+void CCommandBufferDriver::drawMeshBufferInstancedIndirect(const scene::IMeshBuffer* mb,
+	scene::IComputeBuffer* instanceBuffer, u32 instanceStride, scene::IComputeBuffer* argBuffer, u32 byteOffset)
+{
+	if (!mb || !instanceBuffer || !argBuffer)
+		return;
+	mb->grab();
+	instanceBuffer->grab();
+	argBuffer->grab();
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([=](IVideoDriver* driver) {
+		driver->drawMeshBufferInstancedIndirect(mb, instanceBuffer, instanceStride, argBuffer, byteOffset);
+		mb->drop();
+		instanceBuffer->drop();
+		argBuffer->drop();
 		});
 }
 
