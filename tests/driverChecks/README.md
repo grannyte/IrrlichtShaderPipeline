@@ -26,8 +26,8 @@ The first six may run side by side, and so may the three drivers.
 - `capabilities.inl`: a probe per flag where there is a cheap one, and the direction of the polygon offset
 - `state.inl`: the material state behind `EVDF_STENCIL_STATE` and `EVDF_DEPTH_CLAMP`, blending, also into several render
   targets at once, scissors and samplers, on the driver and in a deferred context
-- `formats.inl`: compact vertex attributes, and every texture format created as `queryTextureFormat()` says, locked, copied, cleared, rendered to and read in a
-  shader, on the driver and in a deferred context
+- `formats.inl`: every texture format created as `queryTextureFormat()` says, locked, copied, cleared, rendered to and
+  read in a shader, `.dds` files, and compact vertex attributes, on the driver and in a deferred context
 - `windowmode.inl`: `IrrlichtDevice::setWindowMode()` and the size of everything after it
 - `crash.cpp`: prints a stack on a crash, or after 60 seconds without a finished check
 

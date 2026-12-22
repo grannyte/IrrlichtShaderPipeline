@@ -630,7 +630,7 @@ static void formatShaderChecks(SFormatTest& t)
 	check(same, "R9G9B9E5 read as floats", t.result(0), 0x3F800000);
 
 	// .dds files with a DX10 header: 1.0, 0.5 and 0.25 again, and two integers.
-	u32 dds[37 + 64] = { 0x20534444, 124, 0x1007, 8, 8 };
+	u32 dds[37 + 256] = { 0x20534444, 124, 0x1007, 8, 8 };
 	dds[19] = 32; // size and flags of the pixel format
 	dds[20] = 4;
 	dds[21] = 0x30315844; // "DX10"
@@ -653,6 +653,26 @@ static void formatShaderChecks(SFormatTest& t)
 			check(t.result(0) == 19 && t.result(1) == 60019, "the integers of a .dds file", t.result(1), 60019);
 		else
 			check(t.result(0) == 0x3F800000 && t.result(1) == 0x3F000000 && t.result(2) == 0x3E800000, "the floats of a .dds file", t.result(2), 0x3E800000);
+	}
+	const u32 others[][2] = { { DXGI_FORMAT_R8_SNORM, ECF_R8S }, { DXGI_FORMAT_R8G8B8A8_SNORM, ECF_A8R8G8B8S }, { DXGI_FORMAT_R16G16_FLOAT, ECF_G16R16F },
+		{ DXGI_FORMAT_R32G32B32_FLOAT, ECF_B32G32R32F }, { DXGI_FORMAT_R8_UINT, ECF_R8_UINT }, { DXGI_FORMAT_R16G16B16A16_SINT, ECF_R16G16B16A16_SINT },
+		{ DXGI_FORMAT_R32G32B32A32_UINT, ECF_R32G32B32A32_UINT }, { DXGI_FORMAT_R10G10B10A2_UNORM, ECF_R10G10B10A2 }, { DXGI_FORMAT_R9G9B9E5_SHAREDEXP, ECF_R9G9B9E5 },
+		{ DXGI_FORMAT_R16G16B16A16_UNORM, ECF_R16G16B16A16 }, { DXGI_FORMAT_R16G16B16A16_SNORM, ECF_R16G16B16A16S }, { DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, ECF_A8R8G8B8 } };
+	for (u32 i = 0; i < sizeof(others) / sizeof(others[0]); ++i)
+	{
+		const ECOLOR_FORMAT format = (ECOLOR_FORMAT)others[i][1];
+		if (!d->queryTextureFormat(format))
+		{
+			printf("SKIP: no .dds file of format %u, the device can't sample it\n", others[i][1]);
+			continue;
+		}
+		dds[32] = others[i][0];
+		char name[32];
+		sprintf_s(name, "other%u.dds", i);
+		io::IReadFile* file = t.Device->getFileSystem()->createMemoryReadFile(dds, sizeof(dds), name);
+		ITexture* loaded = d->getTexture(file);
+		file->drop();
+		check(loaded && loaded->getColorFormat() == format, "a .dds file keeps its format", loaded ? loaded->getColorFormat() : -1, format);
 	}
 
 	// What an integer target is not given. Each is refused with a line in the log.
