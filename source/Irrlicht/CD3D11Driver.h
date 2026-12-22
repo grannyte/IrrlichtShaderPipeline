@@ -16,6 +16,7 @@
 
 #include "CNullDriver.h"
 #include "SIrrCreationParameters.h"
+#include "CDisplayHDRInfo.h"
 #include "IMaterialRendererServices.h"
 #include "ID3D11MaterialRendererServices.h"
 #include "CD3D11CallBridge.h"
@@ -670,6 +671,7 @@ namespace irr
 			bool TearingSupported = false;
 			//! The colour space obtained; the buffers use present.BufferDesc.Format.
 			E_SWAPCHAIN_COLOR_SPACE SwapchainColorSpace = ESCS_SRGB_NONLINEAR;
+			mutable CDisplayHDRInfo DisplayHDRInfo;
 			//! Resizes the swapchain and updates SwapchainColorSpace, while no reference to a buffer is held.
 			void resizeBackBuffers(const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space);
 			//! Creates DefaultBackBuffer on the swapchain's buffer 0.

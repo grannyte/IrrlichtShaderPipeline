@@ -38,6 +38,7 @@
 #include "CVulkanSamplerCache.h"
 #include "IDeferredContext.h"
 #include "SIrrCreationParameters.h"
+#include "CDisplayHDRInfo.h"
 #include <atomic>
 #include <deque>
 #include <mutex>
@@ -971,6 +972,7 @@ namespace irr
 			VkImageView SwapchainMsaaView = VK_NULL_HANDLE;
 
 			E_SWAPCHAIN_COLOR_SPACE SwapchainColorSpace = ESCS_SRGB_NONLINEAR;
+			mutable CDisplayHDRInfo DisplayHDRInfo;
 			//! VK_EXT_swapchain_colorspace: without it no surface lists an HDR colour space.
 			bool HasSwapchainColorSpaceExtension = false;
 

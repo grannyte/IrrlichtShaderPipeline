@@ -17,7 +17,6 @@
 #include "IReadFile.h"
 #include "IFileSystem.h"
 #include "os.h"
-#include "CDisplayHDRInfo.h"
 #include "HDROutput.h"
 #include <vector>
 #include <string.h>
@@ -1583,7 +1582,7 @@ namespace irr
 
 		bool CVulkanDriver::getDisplayColorInfo(SDisplayColorInfo& out) const
 		{
-			return queryDisplayColorInfo(Window, out);
+			return DisplayHDRInfo.get(Window, out);
 		}
 
 		bool CVulkanDriver::setVsync(bool enabled)

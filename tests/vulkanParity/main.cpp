@@ -1700,6 +1700,18 @@ int main(int argc, char** argv)
 				(int)displayKnown, (int)display.HdrSupported, (int)display.HdrActive, display.MinLuminance,
 				display.MaxLuminance, display.MaxFullFrameLuminance, display.SdrWhiteLuminance);
 			check(display.SdrWhiteLuminance >= 80.f && (display.HdrSupported || !display.HdrActive), "getDisplayColorInfo is consistent");
+			// Asking the system every time would take several seconds.
+			const u32 queryStart = hdrDevice->getTimer()->getRealTime();
+			bool sameAnswer = true;
+			for (u32 i = 0; i < 10000; ++i)
+			{
+				video::SDisplayColorInfo again;
+				sameAnswer = hdrDriver->getDisplayColorInfo(again) == displayKnown && again.HdrActive == display.HdrActive &&
+					again.MaxLuminance == display.MaxLuminance && sameAnswer;
+			}
+			const u32 queryTime = hdrDevice->getTimer()->getRealTime() - queryStart;
+			printf("INFO: 10000 getDisplayColorInfo calls in %u ms\n", queryTime);
+			check(sameAnswer && queryTime < 1000, "getDisplayColorInfo can be called every frame");
 
 			io::IAttributes& hdrAttrs = const_cast<io::IAttributes&>(hdrDriver->getDriverAttributes());
 			const s32 obtained = hdrAttrs.getAttributeAsInt("SwapchainColorSpace");

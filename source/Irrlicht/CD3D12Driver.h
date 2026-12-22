@@ -24,6 +24,7 @@
 
 #include "CNullDriver.h"
 #include "SIrrCreationParameters.h"
+#include "CDisplayHDRInfo.h"
 #include "IMaterialRendererServices.h"
 #include "IMaterialRenderer.h"
 #include "IShaderConstantSetCallBack.h"
@@ -1615,6 +1616,7 @@ namespace irr
 			ComPtr<IDXGISwapChain4> SwapChain;
 			//! The colour space obtained; decides the back buffer formats.
 			E_SWAPCHAIN_COLOR_SPACE SwapchainColorSpace = ESCS_SRGB_NONLINEAR;
+			mutable CDisplayHDRInfo DisplayHDRInfo;
 			//! Resizes the swapchain and updates SwapchainColorSpace, while no reference to a buffer is held.
 			void resizeBackBuffers(const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space);
 			ComPtr<ID3D12GraphicsCommandList> CommandList;

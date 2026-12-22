@@ -21,7 +21,6 @@
 #include "CD3D11VertexDescriptor.h"
 #include "CDriverProfile.h"
 #include "CDXGISwapchainColorSpace.h"
-#include "CDisplayHDRInfo.h"
 #include "HDROutput.h"
 #include <iostream>
 #include <vector>
@@ -3770,7 +3769,7 @@ namespace irr
 			const bool rawFloat = hdrBuffer && SwapchainColorSpace == ESCS_SCRGB_LINEAR && format == video::ECF_A16B16G16R16F;
 			SDisplayColorInfo display;
 			if (hdrBuffer && !rawFloat)
-				queryDisplayColorInfo(static_cast<HWND>(ExposedData.D3D11.HWnd), display);
+				getDisplayColorInfo(display);
 			IImage* argb = new CImage(rawFloat ? format : video::ECF_A8R8G8B8, size);
 			u8* dst = static_cast<u8*>(argb->lock());
 			const u32 dstPitch = argb->getPitch();
@@ -4603,7 +4602,7 @@ namespace irr
 
 		bool CD3D11Driver::getDisplayColorInfo(SDisplayColorInfo& out) const
 		{
-			return queryDisplayColorInfo(static_cast<HWND>(ExposedData.D3D11.HWnd), out);
+			return DisplayHDRInfo.get(static_cast<HWND>(ExposedData.D3D11.HWnd), out);
 		}
 
 		bool CD3D11Driver::createBackBufferView(D3D11_TEXTURE2D_DESC* outDesc)

@@ -1866,8 +1866,9 @@ namespace irr
 			virtual E_SWAPCHAIN_COLOR_SPACE getSwapchainColorSpace() const { return ESCS_SRGB_NONLINEAR; }
 
 			//! What the monitor showing the window can display.
-			/** Asks the operating system on every call, because the user can switch HDR or move the
-			window at any time: call it when a menu opens or the window moved, not every frame.
+			/** Cheap enough for every frame: the operating system is asked again only when the window is
+			on another monitor or the display setup changed, HDR being switched included, and once a
+			second for what it does not announce, such as the SDR white level.
 			\return false when unknown, out is then left at its defaults. */
 			virtual bool getDisplayColorInfo(SDisplayColorInfo& out) const { return false; }
 

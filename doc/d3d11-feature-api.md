@@ -356,6 +356,9 @@ showing the window: `HdrSupported` (display and connection can do HDR), `HdrActi
 in Windows), the luminance range, and `SdrWhiteLuminance`. The swapchain's colour space says what the
 swapchain accepted, which is not the same thing: Windows takes HDR swapchains on an SDR desktop too and
 clips them. Offer HDR when `HdrSupported`, use it when `HdrActive`.
+It can be called every frame: the answer is kept, and Windows is asked again when the window is on another
+monitor or the display setup changed (switching HDR included), and once a second for the rest, so a new SDR
+white level can take up to a second to show.
 
 **What the application draws.** The driver does not encode: whatever is drawn into the back buffer,
 2D images and the GUI included, has to be in the space obtained. The usual arrangement is to render

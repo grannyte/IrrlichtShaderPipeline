@@ -25,7 +25,6 @@
 #include "coreutil.h"
 #include "CDriverProfile.h"
 #include "CDXGISwapchainColorSpace.h"
-#include "CDisplayHDRInfo.h"
 #include "HDROutput.h"
 
 namespace irr
@@ -673,7 +672,7 @@ namespace irr
 
 		bool CD3D12Driver::getDisplayColorInfo(SDisplayColorInfo& out) const
 		{
-			return queryDisplayColorInfo(static_cast<HWND>(ExposedData.D3D12.HWnd), out);
+			return DisplayHDRInfo.get(static_cast<HWND>(ExposedData.D3D12.HWnd), out);
 		}
 
 		void CD3D12Driver::updateRenderTargetViews()
@@ -6231,7 +6230,7 @@ namespace irr
 			const bool rawFloat = SwapchainColorSpace == ESCS_SCRGB_LINEAR && format == video::ECF_A16B16G16R16F;
 			SDisplayColorInfo display;
 			if (hdrBuffer && !rawFloat)
-				queryDisplayColorInfo(static_cast<HWND>(ExposedData.D3D12.HWnd), display);
+				getDisplayColorInfo(display);
 			std::vector<u8> argbRow;
 			if (format != video::ECF_A8R8G8B8)
 				argbRow.resize(static_cast<size_t>(width) * 4);

@@ -17,55 +17,45 @@ namespace irr
 {
 namespace
 {
+	//! How long a change the system does not announce, such as the SDR white level, can go unnoticed.
+	const ULONGLONG RefreshIntervalMs = 1000;
+
 #ifdef _IRR_HAS_DXGI_1_6_
 	//! Colour space in use and luminance range, from the DXGI output driving the monitor.
-	bool readDXGIOutput(HMONITOR monitor, video::SDisplayColorInfo& info)
+	bool readDXGIOutput(IDXGIFactory1* factory, HMONITOR monitor, video::SDisplayColorInfo& info)
 	{
-		typedef HRESULT(WINAPI * CreateFactoryFunc)(REFIID, void**);
-		const HMODULE library = LoadLibraryW(L"dxgi.dll");
-		if (!library)
-			return false;
-		const CreateFactoryFunc createFactory =
-			reinterpret_cast<CreateFactoryFunc>(GetProcAddress(library, "CreateDXGIFactory1"));
-
-		// A new factory each time: an existing one keeps the output state it was created with.
-		IDXGIFactory1* factory = NULL;
 		bool found = false;
-		if (createFactory && SUCCEEDED(createFactory(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))))
+		IDXGIAdapter1* adapter = NULL;
+		for (UINT a = 0; !found && factory->EnumAdapters1(a, &adapter) == S_OK; ++a)
 		{
-			IDXGIAdapter1* adapter = NULL;
-			for (UINT a = 0; !found && factory->EnumAdapters1(a, &adapter) == S_OK; ++a)
+			IDXGIOutput* output = NULL;
+			for (UINT o = 0; !found && adapter->EnumOutputs(o, &output) == S_OK; ++o)
 			{
-				IDXGIOutput* output = NULL;
-				for (UINT o = 0; !found && adapter->EnumOutputs(o, &output) == S_OK; ++o)
+				IDXGIOutput6* output6 = NULL;
+				DXGI_OUTPUT_DESC1 desc = {};
+				if (SUCCEEDED(output->QueryInterface(__uuidof(IDXGIOutput6), reinterpret_cast<void**>(&output6))))
 				{
-					IDXGIOutput6* output6 = NULL;
-					DXGI_OUTPUT_DESC1 desc = {};
-					if (SUCCEEDED(output->QueryInterface(__uuidof(IDXGIOutput6), reinterpret_cast<void**>(&output6))))
+					if (SUCCEEDED(output6->GetDesc1(&desc)) && desc.Monitor == monitor)
 					{
-						if (SUCCEEDED(output6->GetDesc1(&desc)) && desc.Monitor == monitor)
-						{
-							found = true;
-							info.HdrActive = desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
-							info.MinLuminance = desc.MinLuminance;
-							info.MaxLuminance = desc.MaxLuminance;
-							info.MaxFullFrameLuminance = desc.MaxFullFrameLuminance;
-						}
-						output6->Release();
+						found = true;
+						info.HdrActive = desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+						info.MinLuminance = desc.MinLuminance;
+						info.MaxLuminance = desc.MaxLuminance;
+						info.MaxFullFrameLuminance = desc.MaxFullFrameLuminance;
 					}
-					output->Release();
+					output6->Release();
 				}
-				adapter->Release();
+				output->Release();
 			}
-			factory->Release();
+			adapter->Release();
 		}
-		FreeLibrary(library);
 		return found;
 	}
 #endif
 
 	//! HDR capability and SDR white level, from the display configuration path showing the monitor.
-	bool readDisplayConfig(HMONITOR monitor, video::SDisplayColorInfo& info)
+	/** \param advancedColor Whether HDR or another advanced colour mode is switched on. */
+	bool readDisplayConfig(HMONITOR monitor, video::SDisplayColorInfo& info, bool& advancedColor)
 	{
 		MONITORINFOEXW monitorInfo = {};
 		monitorInfo.cbSize = sizeof(monitorInfo);
@@ -108,7 +98,10 @@ namespace
 			color.header.adapterId = paths[i].targetInfo.adapterId;
 			color.header.id = paths[i].targetInfo.id;
 			if (DisplayConfigGetDeviceInfo(&color.header) == ERROR_SUCCESS)
+			{
 				info.HdrSupported = color.advancedColorSupported && !color.advancedColorForceDisabled;
+				advancedColor = color.advancedColorEnabled != 0;
+			}
 #if defined(NTDDI_WIN11_GE) && NTDDI_VERSION >= NTDDI_WIN11_GE
 			// "Advanced colour" above includes wide gamut SDR displays; Windows 11 24H2 tells them apart.
 			DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2 color2 = {};
@@ -134,22 +127,93 @@ namespace
 	}
 } // end anonymous namespace
 
-	bool queryDisplayColorInfo(HWND window, video::SDisplayColorInfo& info)
+	CDisplayHDRInfo::~CDisplayHDRInfo()
+	{
+#ifdef _IRR_HAS_DXGI_1_6_
+		if (Factory)
+			Factory->Release();
+#endif
+		if (Library)
+			FreeLibrary(Library);
+	}
+
+	bool CDisplayHDRInfo::isFactoryCurrent() const
+	{
+#ifdef _IRR_HAS_DXGI_1_6_
+		// Without a factory only the refresh interval is left, there is nothing to ask.
+		return !Factory || Factory->IsCurrent();
+#else
+		return true;
+#endif
+	}
+
+	void CDisplayHDRInfo::recreateFactory()
+	{
+#ifdef _IRR_HAS_DXGI_1_6_
+		if (Factory)
+			Factory->Release();
+		Factory = NULL;
+
+		if (!Library)
+			Library = LoadLibraryW(L"dxgi.dll");
+		if (!Library)
+			return;
+		typedef HRESULT(WINAPI * CreateFactoryFunc)(REFIID, void**);
+		const CreateFactoryFunc createFactory =
+			reinterpret_cast<CreateFactoryFunc>(GetProcAddress(Library, "CreateDXGIFactory1"));
+		if (!createFactory || FAILED(createFactory(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&Factory))))
+			Factory = NULL;
+#endif
+	}
+
+	void CDisplayHDRInfo::refresh(HMONITOR monitor)
+	{
+		Info = video::SDisplayColorInfo();
+		bool advancedColor = false;
+		Known = readDisplayConfig(monitor, Info, advancedColor);
+
+#ifdef _IRR_HAS_DXGI_1_6_
+		// The display configuration can show HDR being switched when that did not outdate the factory.
+		const bool switched = monitor == Monitor && advancedColor != AdvancedColor;
+		const bool outdated = !Factory || !Factory->IsCurrent() || switched;
+		if (outdated)
+			recreateFactory();
+		if (outdated || monitor != Monitor)
+		{
+			Output = video::SDisplayColorInfo();
+			OutputKnown = Factory && readDXGIOutput(Factory, monitor, Output);
+		}
+#endif
+		if (OutputKnown)
+		{
+			Info.HdrActive = Output.HdrActive;
+			Info.MinLuminance = Output.MinLuminance;
+			Info.MaxLuminance = Output.MaxLuminance;
+			Info.MaxFullFrameLuminance = Output.MaxFullFrameLuminance;
+			Known = true;
+		}
+		if (Info.HdrActive)
+			Info.HdrSupported = true;
+		else
+			Info.SdrWhiteLuminance = 80.f; // the compositor maps scRGB 1.0 to SDR white
+
+		Monitor = monitor;
+		AdvancedColor = advancedColor;
+		RefreshTime = GetTickCount64();
+	}
+
+	bool CDisplayHDRInfo::get(HWND window, video::SDisplayColorInfo& info)
 	{
 		info = video::SDisplayColorInfo();
 		const HMONITOR monitor = window ? MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) : NULL;
 		if (!monitor)
 			return false;
 
-		bool known = readDisplayConfig(monitor, info);
-#ifdef _IRR_HAS_DXGI_1_6_
-		known = readDXGIOutput(monitor, info) || known;
-#endif
-		if (info.HdrActive)
-			info.HdrSupported = true;
-		else
-			info.SdrWhiteLuminance = 80.f; // the compositor maps scRGB 1.0 to SDR white
-		return known;
+		std::lock_guard<std::mutex> lock(Mutex);
+		if (monitor != Monitor || !isFactoryCurrent() || GetTickCount64() - RefreshTime >= RefreshIntervalMs)
+			refresh(monitor);
+		info = Info;
+		return Known;
 	}
 
 } // end namespace irr
