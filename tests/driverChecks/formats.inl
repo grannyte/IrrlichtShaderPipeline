@@ -629,6 +629,32 @@ static void formatShaderChecks(SFormatTest& t)
 	}
 	check(same, "R9G9B9E5 read as floats", t.result(0), 0x3F800000);
 
+	// .dds files with a DX10 header: 1.0, 0.5 and 0.25 again, and two integers.
+	u32 dds[37 + 64] = { 0x20534444, 124, 0x1007, 8, 8 };
+	dds[19] = 32; // size and flags of the pixel format
+	dds[20] = 4;
+	dds[21] = 0x30315844; // "DX10"
+	dds[27] = 0x1000;
+	dds[33] = 3; // 2D
+	dds[35] = 1; // one slice
+	for (u32 i = 0; i < 2; ++i)
+	{
+		dds[32] = i ? DXGI_FORMAT_R16G16_UINT : DXGI_FORMAT_R11G11B10_FLOAT;
+		for (u32 n = 0; n < 64; ++n)
+			dds[37 + n] = i ? n | (60000 + n) << 16 : 0x3C0 | 0x380 << 11 | 0x1A0u << 22;
+		io::IReadFile* file = t.Device->getFileSystem()->createMemoryReadFile(dds, sizeof(dds), i ? "integers.dds" : "floats.dds");
+		ITexture* loaded = d->getTexture(file);
+		file->drop();
+		check(loaded && loaded->getColorFormat() == (i ? ECF_R16G16_UINT : ECF_R11G11B10F), "the format of a .dds file");
+		if (!loaded)
+			continue;
+		t.frame([&] { t.compute(i ? loadUint : loadFloat, loaded, false); }, [&] { t.Data->downloadFromGPU(); });
+		if (i)
+			check(t.result(0) == 19 && t.result(1) == 60019, "the integers of a .dds file", t.result(1), 60019);
+		else
+			check(t.result(0) == 0x3F800000 && t.result(1) == 0x3F000000 && t.result(2) == 0x3E800000, "the floats of a .dds file", t.result(2), 0x3E800000);
+	}
+
 	// What an integer target is not given. Each is refused with a line in the log.
 	ITexture* single = d->addRenderTargetTexture(size, "samplesRefused", ECF_R32_UINT, 4, 0, 1, ETT_2D);
 	ITexture* flatOne = d->addRenderTargetTexture(size, "mipsRefused", ECF_R16_UINT, 1, 0, 1, ETT_2D, 0);
