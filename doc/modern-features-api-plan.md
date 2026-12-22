@@ -1,0 +1,383 @@
+# API plan for the features the engine does not expose
+
+Proposal of 2026-12-22, nothing here is implemented. It says how the public headers would grow to cover
+the gaps listed in `unexposed-features.md`. The conventions of `d3d11-feature-api.md` stay in force; the
+signatures below are drafts to be settled when each phase starts.
+
+Pixel-stage UAVs, predication, timers by id, pipeline statistics and tiled resources were ported to the
+three drivers separately and are not planned here.
+
+## 1. Design
+
+**State goes to one of four places.**
+
+| Kind | Where | Examples |
+|---|---|---|
+| Pipeline state of a draw | `SMaterial`, `SMaterialLayer` | stencil, depth bias, shading rate |
+| What a pass renders to | new `SRenderPassDesc` | mips, slices, read-only depth, views |
+| What a draw covers | new `SDrawRange`, `SIndirectDraw` | first index, base vertex, draw count |
+| Resources that outlive a draw | slots on the driver | buffers, acceleration structures |
+
+**Structs instead of long parameter lists.** Each new entry point takes a struct with defaults. Read-only
+depth, layered rendering, multiview, rate images and passes without a target then become fields of one
+struct instead of five virtuals.
+
+**Upstream names.** Irrlicht trunk (r6955, December 2026) has no D3D11, D3D12 or Vulkan driver, but it already
+has a few of these features for D3D9 and OpenGL. Where it does, this plan uses its names, so a later merge
+has less to reconcile:
+- `SMaterial::PolygonOffsetDepthBias` and `PolygonOffsetSlopeScale`, under the existing `EVDF_POLYGON_OFFSET`
+  and `EMF_POLYGON_OFFSET`
+- `SMaterialLayer::TextureWrapW`
+- `queryTextureFormat()`, here with an added usage argument
+- `EVDF_DEPTH_CLAMP`, only a capability there
+- `ITexture::lock()` with a `layer` argument, for the slice of an array
+- `addRenderTargetTexture()` with `multiSamples`, and `ITexture::getNumMultiSamples()`
+
+Trunk also has an `IRenderTarget` object that picks one cube face per color texture. It has no mip, array
+slice, read-only depth or multiview, so section 3 still adds a pass description.
+
+**Unchanged rules**
+- New virtuals go last in `IVideoDriver`, with a default body, so the older drivers compile untouched.
+- Each capability has an `EVDF_*` value. A call on a driver without it logs once and does nothing.
+- Defaults reproduce today's picture.
+- D3D register numbers are the slot numbers on every driver.
+- The software command recorder copies the struct and replays the call. A native deferred context
+  implements the call, or refuses it with one log line.
+
+**Rebuilds.** Any new field in `SMaterial` changes its size, so every application has to be rebuilt. All
+the material and layer fields below therefore land in one header change, in phase 1. Until a driver honors a
+field, its capability stays absent.
+
+## 2. Material state
+
+```cpp
+enum E_STENCIL_OP { ESO_KEEP = 0, ESO_ZERO, ESO_REPLACE, ESO_INCR_SAT, ESO_DECR_SAT,
+	ESO_INVERT, ESO_INCR, ESO_DECR };
+
+struct SStencilFace
+{
+	u8 Func = ECFN_ALWAYS;		// E_COMPARISON_FUNC
+	u8 FailOp = ESO_KEEP;
+	u8 DepthFailOp = ESO_KEEP;
+	u8 PassOp = ESO_KEEP;
+};
+
+struct SStencilState
+{
+	bool Enable = false;
+	u8 Ref = 0;			// dynamic state, not part of a pipeline key
+	u8 ReadMask = 0xff;
+	u8 WriteMask = 0xff;
+	SStencilFace Front, Back;
+};
+
+struct SBlendState
+{
+	bool Enable = false;		// false: BlendOperation and BlendFactor decide, as today
+	u8 SrcColor = EBF_ONE, DstColor = EBF_ZERO, ColorOp = EBO_ADD;
+	u8 SrcAlpha = EBF_ONE, DstAlpha = EBF_ZERO, AlphaOp = EBO_ADD;
+};
+
+// SMaterial
+SStencilState Stencil;
+SBlendState Blend;
+SColorf BlendConstant;			// dynamic state
+f32 PolygonOffsetDepthBias = 0.f;	// upstream names; both 0: PolygonOffsetFactor decides
+f32 PolygonOffsetSlopeScale = 0.f;
+f32 PolygonOffsetClamp = 0.f;
+bool DepthClamp = false;
+f32 DepthBoundsMin = 0.f, DepthBoundsMax = 1.f;	// 0..1 = off
+u8 ShadingRate = ESR_1X1;		// E_SHADING_RATE
+
+// SMaterialLayer
+u8 TextureWrapW:4;			// upstream name; ETC_REPEAT, as today
+f32 MaxLod;				// no limit, as today
+```
+
+- `E_BLEND_FACTOR` gains `EBF_CONSTANT` and `EBF_ONE_MINUS_CONSTANT`. The packed `BlendFactor` has 4 bits
+  per factor and one free value, so these two are valid in `SBlendState` only, and the pack functions
+  assert on them. `SBlendState` also replaces the packed fields of a render target entry in section 3.
+- The bias means what it means upstream: positive pushes away from the camera, negative pulls closer. The
+  APIs add it to the stored depth, so the driver negates it when depth is reversed. It tells from the
+  material's depth test: `ECFN_GREATER` and `ECFN_GREATEREQUAL` are reversed, `ECFN_LESS` and
+  `ECFN_LESSEQUAL` are not, anything else follows the engine's default, reversed.
+- `SMaterial::isTransparent()` has to look at `Blend` too, or such materials are sorted as solid.
+- New override flags start at `0x400000`: `EMF_STENCIL`, `EMF_BLEND_STATE`,
+  `EMF_DEPTH_CLAMP`.
+- To extend with the fields: assignment, comparison, attribute reading and writing, and the pipeline and
+  sampler keys. The D3D12 key already has stencil fields, used by the shadow volumes.
+
+## 3. Render passes
+
+```cpp
+struct SRenderPassTarget
+{
+	ITexture* Texture = 0;
+	u32 MipLevel = 0;
+	u32 FirstSlice = 0;		// slice of an array or cube, depth slice of a 3D texture
+	u32 SliceCount = 1;		// more than 1: layered rendering; 0: all from FirstSlice
+	bool Clear = false;
+	SColorf ClearColor;		// integer formats: converted to the nearest integer
+	u8 ColorMask = ECP_ALL;
+	SBlendState Blend;		// Enable = false: this target follows the material
+};
+
+struct SRenderPassDesc
+{
+	core::array<SRenderPassTarget> Color;	// empty: depth only, or no target at all
+	SRenderPassTarget DepthStencil;
+	bool ClearDepth = false, ClearStencil = false;
+	bool ReadOnlyDepth = false;		// the depth texture may be sampled in this pass
+	bool ReadOnlyStencil = false;
+	u32 ViewMask = 0;			// multiview, bit n = slice n
+	ITexture* ShadingRateImage = 0;
+	core::dimension2d<u32> Size;		// used only without any target
+	u32 SampleCount = 1;			// used only without any target
+};
+
+virtual bool setRenderPass(const SRenderPassDesc& desc) { return false; }
+
+struct SViewport { core::rect<s32> Area; f32 MinDepth = 0.f, MaxDepth = 1.f; };
+virtual bool setViewPortRanges(const core::array<SViewport>& viewports) { return false; }
+virtual bool setScissorRects(const core::array<core::rect<s32> >& rects) { return false; }
+```
+
+- The pass ends at the next `setRenderPass()` or `setRenderTarget()`. The existing `setRenderTarget()`
+  calls and `setRenderTargetSlice()` keep working, and the drivers route them through the same code.
+- A scissor lasts until the next viewport or target change, which resets it to the viewport as today.
+- Rendering to one mip while sampling another needs a texture view (section 5) for the sampled part, and
+  state tracking per subresource in D3D12 and Vulkan. This is the largest internal change of the first
+  phases.
+
+## 4. Draws and buffers
+
+```cpp
+struct SDrawRange
+{
+	u32 ElementCount = 0;		// indices, or vertices without an index buffer; 0: all
+	u32 FirstElement = 0;
+	s32 BaseVertex = 0;
+	u32 InstanceCount = 0;		// 0: as drawMeshBuffer() decides
+	u32 FirstInstance = 0;
+};
+virtual bool drawMeshBufferRange(const scene::IMeshBuffer* mb, const SDrawRange& range) { return false; }
+
+struct SIndirectDraw
+{
+	scene::IComputeBuffer* Arguments = 0;
+	u32 ArgumentOffset = 0;
+	u32 ArgumentStride = 0;		// 0: tightly packed
+	u32 MaxDrawCount = 1;
+	scene::IComputeBuffer* Count = 0;	// 0: exactly MaxDrawCount draws
+	u32 CountOffset = 0;
+	scene::IComputeBuffer* InstanceBuffer = 0;	// as drawMeshBufferInstancedIndirect()
+	u32 InstanceStride = 0;
+};
+virtual bool drawMeshBufferIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw) { return false; }
+
+//! Buffer read by every graphics stage at t<slot>, until unbindGraphicsBuffers().
+virtual bool bindGraphicsBuffer(u32 slot, scene::IComputeBuffer* buffer) { return false; }
+virtual void unbindGraphicsBuffers() {}
+
+// IComputeBuffer, non-virtual: format of a Buffer<T> / RWBuffer<T>, set before the first bind
+void setElementFormat(video::ECOLOR_FORMAT format);
+```
+
+- **Slots.** Buffers and the material's textures share the numbers `t0` to `t15`. The shader's declaration
+  decides which one a slot reads: `StructuredBuffer`, `ByteAddressBuffer` and `Buffer` take the bound
+  buffer, a texture type takes the material layer. A buffer left bound therefore never hides a texture of
+  the next material. Vulkan works this way already; D3D11 and D3D12 need it added to their shader
+  reflection. The driver reserves no `t#` for itself.
+- **Same number in two stages.** A `t#` means one resource for all graphics stages, as for textures today.
+  A material whose vertex shader declares a buffer at `t0` and whose pixel shader declares a texture at
+  `t0` is refused at creation with an error naming the register, on every driver. D3D11 alone could run it.
+  The check compares the kind of resource found by shader reflection, not the HLSL name: a texture called
+  `heightMap` in one stage and `baseMap` in another is the same resource and stays valid.
+- **Limit.** 16 textures and buffers together. Vulkan maps `t#` to bindings 0 to 15 and `u#` to 16 and up,
+  so `t16` would be taken for `u0` there. A shader that needs more uses bindless (section 7).
+- **Draw identity.** The APIs disagree on whether an instance ID includes `FirstInstance`. The portable
+  way is a per-instance vertex stream holding 0, 1, 2 and so on: `FirstInstance` then selects the draw's
+  number. It works on the three drivers, and also inside a multi-draw.
+- **Multi-draw on D3D11** is a loop over `MaxDrawCount`. A count buffer can't be honored, so unused
+  draws need an instance count of 0.
+- **Primitives.** `E_PRIMITIVE_TYPE` gains the four adjacency types and `EPT_PATCHES_1` to `EPT_PATCHES_32`.
+  `EPT_CONTROL_POINT` stays a patch of 3.
+- **Vertex formats.** `E_VERTEX_ATTRIBUTE_TYPE` gains half float, packed 10:10:10:2, normalized 16 bit
+  and integer 8 bit. `IVertexDescriptor` gains a getter for the instance step rate it already stores.
+- **Stream output.** `setStreamOutputBuffers(buffers, count)`, and `getStreamOutputResult()` with the
+  written and needed counts.
+
+## 5. Textures
+
+```cpp
+struct STextureViewDesc
+{
+	E_TEXTURE_TYPE Type = ETT_2D;
+	ECOLOR_FORMAT Format = ECF_UNKNOWN;	// unknown: that of the texture
+	u32 FirstMip = 0, MipCount = 0;		// 0: all the rest
+	u32 FirstSlice = 0, SliceCount = 0;
+};
+//! An ITexture on the same memory. It keeps the texture alive; the caller drops it.
+virtual ITexture* createTextureView(ITexture* texture, const STextureViewDesc& desc) { return 0; }
+
+struct STextureRegion
+{
+	u32 MipLevel = 0, ArraySlice = 0;
+	u32 X = 0, Y = 0, Z = 0;
+	u32 Width = 0, Height = 0, Depth = 1;	// 0: to the edge of the mip
+};
+virtual bool updateTextureRegion(ITexture* dst, const STextureRegion& region,
+	const void* data, u32 rowPitch, u32 slicePitch = 0) { return false; }
+virtual bool copyTextureRegion(ITexture* dst, const STextureRegion& dstRegion,
+	ITexture* src, const STextureRegion& srcRegion) { return false; }
+
+// ITexture, upstream's signature. The only lock flag concerns OpenGL render targets.
+virtual void* lock(E_TEXTURE_LOCK_MODE mode = ETLM_READ_WRITE, u32 mipmapLevel = 0, u32 layer = 0,
+	E_TEXTURE_LOCK_FLAGS lockFlags = ETLF_FLIP_Y_UP_RTT) = 0;
+
+//! Same scheme as beginComputeReadback() / tryReadComputeBuffer().
+virtual bool beginTextureReadback(ITexture* src, const STextureRegion& region, u32 slot) { return false; }
+virtual bool tryReadTexture(ITexture* src, u32 slot, void* dst, u32 bytes, bool wait) { return false; }
+
+enum E_FORMAT_USAGE { EFU_SAMPLE = 1, EFU_FILTER = 2, EFU_RENDER_TARGET = 4, EFU_BLEND = 8,
+	EFU_UNORDERED_ACCESS = 16, EFU_VERTEX = 32 };
+virtual bool queryTextureFormat(ECOLOR_FORMAT format, u32 usage = EFU_SAMPLE) const { return false; }
+```
+
+- One format query replaces a capability flag per format.
+- **Multisampled textures read sample by sample** are a second kind of render target, with the API upstream
+  has for OpenGL:
+
+  ```cpp
+  virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size, const io::path& name,
+  	const ECOLOR_FORMAT format, u32 multiSamples, bool mipmap = false) { return 0; }
+  u32 ITexture::getNumMultiSamples() const;	// 0 for every other texture
+  ```
+
+  A shader reads it as `Texture2DMS`, no averaged copy exists, and depth formats work too. An unsupported
+  sample count returns 0. The existing overloads with `sampleCount` and `sampleQuality` keep giving a target
+  that is averaged automatically and read as `Texture2D`. On `IVideoDriver` the new overload takes 4 or 5
+  arguments and the existing ones 3 or at least 6, so no existing call changes meaning. `CD3D11Driver`
+  declares default arguments that would make 4 and 5 ambiguous; they go away with this change.
+- New formats go before `ECF_UNKNOWN`, as the last block-compressed ones did: 8, 16 and 32-bit integers
+  with 1, 2 and 4 channels, `R11G11B10F`, `R10G10B10A2`, `R9G9B9E5`, 16-bit normalized RGBA, and
+  `ECF_A8R8G8B8_SRGB`. Existing textures don't become sRGB on their own.
+- Existing formats keep their numeric values, because applications may store them in files. A compile-time
+  check in the engine pins them. Only `ECF_UNKNOWN` moves.
+- A view is an ordinary `ITexture`, so materials, compute slots and render passes take it unchanged.
+
+## 6. Queues, presentation and memory
+
+```cpp
+enum E_GPU_QUEUE { EGQ_GRAPHICS = 0, EGQ_COMPUTE, EGQ_COPY };
+
+//! Compute calls go to this queue until endQueue(). Draws are refused in between.
+virtual bool beginQueue(E_GPU_QUEUE queue) { return false; }
+//! Submits, and returns a ticket for the end of that work. 0: failed.
+virtual u64 endQueue() { return 0; }
+//! A ticket for everything recorded so far on the graphics queue.
+virtual u64 insertFence() { return 0; }
+virtual bool isTicketDone(u64 ticket) const { return true; }
+//! The queue waits on the GPU, the CPU does not.
+virtual void queueWait(E_GPU_QUEUE queue, u64 ticket) {}
+
+virtual bool setMaxFrameLatency(u32 frames) { return false; }
+virtual void waitForNextFrame() {}
+virtual bool setHDRMetadata(const SHDRMetadata& metadata) { return false; }
+
+struct SVideoMemoryInfo { u64 Budget = 0, Usage = 0; };
+virtual bool getVideoMemoryInfo(SVideoMemoryInfo& out) const { return false; }
+```
+
+- A ticket is a number rather than an object, so there is nothing to release.
+- On D3D11, or without the hardware queue, `beginQueue()` succeeds and the work runs on the main queue in
+  call order. The application has one code path, and `EVDF_ASYNC_COMPUTE` tells whether it runs in parallel.
+- Uploads through the copy queue and through CPU-visible video memory stay internal to the drivers.
+- Transient targets and shared textures are designed in their phase, when there is a first user.
+
+## 7. Features of D3D12 and Vulkan
+
+```cpp
+// Bindless: an index valid until the resource is destroyed. ~0u: unsupported.
+virtual u32 getBindlessIndex(ITexture* texture) { return ~0u; }
+virtual u32 getBindlessIndex(scene::IComputeBuffer* buffer) { return ~0u; }
+
+// Mesh shaders, in IGPUProgrammingServices
+struct SShaderStage { const c8* Source = 0; const c8* EntryPoint = "main"; };
+struct SMeshShaderDesc
+{
+	SShaderStage Amplification;	// optional
+	SShaderStage Mesh, Pixel;
+	IShaderConstantSetCallBack* Callback = 0;
+	E_MATERIAL_TYPE BaseMaterial = EMT_SOLID;
+	s32 UserData = 0;
+};
+virtual s32 addMeshShaderMaterial(const SMeshShaderDesc& desc) { return -1; }
+
+// on the driver, with the material of setMaterial()
+virtual bool dispatchMesh(const core::vector3d<u32>& groupCount) { return false; }
+virtual bool dispatchMeshIndirect(const SIndirectDraw& draw) { return false; }
+
+// Ray tracing, inline queries only
+struct SRayInstance { IAccelerationStructure* Mesh; core::matrix4 Transform; u32 Id = 0; u8 Mask = 0xff; };
+virtual IAccelerationStructure* createMeshAccelerationStructure(
+	const core::array<const scene::IMeshBuffer*>& buffers, bool allowUpdate) { return 0; }
+virtual IAccelerationStructure* createSceneAccelerationStructure(u32 maxInstances) { return 0; }
+virtual bool updateAccelerationStructure(IAccelerationStructure* mesh) { return false; }
+virtual bool buildSceneAccelerationStructure(IAccelerationStructure* scene,
+	const SRayInstance* instances, u32 count) { return false; }
+virtual bool bindAccelerationStructure(u32 slot, IAccelerationStructure* scene) { return false; }
+```
+
+- **Bindless** uses unbounded arrays in reserved register spaces (`Texture2D Textures[] : register(t0,
+  space100)`), with the space mapped to its own descriptor set on Vulkan. `ResourceDescriptorHeap` would be
+  shorter to write, but it needs shader model 6.6 and, on Vulkan, another descriptor extension. The engine
+  provides the declarations as an HLSL include.
+- **Shader models.** `getDriverAttributes()` gains `"ShaderModel"` (66 = 6.6), next to `EVDF_SHADER_MODEL_6`.
+- **Variable rate shading, multiview and depth bounds** need no call of their own: they are fields of the
+  material and the render pass. Sample positions get `setSamplePositions(positions, count)`.
+- **Full ray tracing pipelines** wait until inline queries prove insufficient.
+
+## 8. Capabilities
+
+Appended before `EVDF_COUNT`:
+
+| Phase | Flags |
+|---|---|
+| 1 | `EVDF_STENCIL_STATE`, `EVDF_BLEND_STATE`, `EVDF_DEPTH_CLAMP`, `EVDF_SCISSOR` |
+| 2 | `EVDF_GRAPHICS_BUFFERS`, `EVDF_TYPED_BUFFERS`, `EVDF_DRAW_RANGE`, `EVDF_TEXTURE_REGIONS` |
+| 3 | `EVDF_RENDER_PASS`, `EVDF_READ_ONLY_DEPTH`, `EVDF_TEXTURE_VIEWS`, `EVDF_MULTISAMPLE_TEXTURES`, `EVDF_LAYERED_RENDERING`, `EVDF_LAYER_FROM_VERTEX_SHADER` |
+| 4 | `EVDF_MULTI_DRAW_INDIRECT`, `EVDF_INDIRECT_COUNT`, `EVDF_ASYNC_COMPUTE`, `EVDF_BINDLESS` |
+| 5 | `EVDF_MESH_SHADER`, `EVDF_RAY_QUERY`, `EVDF_VARIABLE_RATE_SHADING`, `EVDF_MULTIVIEW`, `EVDF_DEPTH_BOUNDS`, `EVDF_SAMPLE_POSITIONS` |
+
+## 9. Phases
+
+| Phase | Content | Needs |
+|---|---|---|
+| 0 | Correct capability flags, and the test that checks them | nothing |
+| 1 | All new material and layer fields in one header change; stencil, blend, bias, clamp, scissor, W address | 0 |
+| 2 | Integer and packed formats, buffers in graphics shaders, draw ranges, texture updates and readback | 1 |
+| 3 | Render passes, texture views, multisampled textures, layered rendering on Vulkan, read-only depth | 1 |
+| 4 | Vulkan shader model 6, tickets and async compute, multi-draw indirect, bindless | 2 |
+| 5 | Multiview, variable rate shading, mesh shaders, ray queries | 3 and 4 |
+
+Vertex formats, adjacency, larger patches, stream output, frame latency, HDR metadata, the memory budget
+and transient targets depend on little else and can fill gaps from phase 2 on.
+
+Each phase ends with:
+- a parity check per feature in `tests/vulkanParity`: same picture or same values on the three drivers
+- a capability probe in `tests/driverChecks`, run in Debug and Release
+- no message from the D3D debug layers or the Vulkan validation layers
+- the software recorder and the native deferred contexts covered by one check each
+
+The test machine runs Vulkan on a software device. Async compute gains, frame latency and most of phase 5
+have to be measured on real hardware.
+
+## 10. Risks
+
+- **The packed blend factors** are read in many places. `SBlendState` stays opt-in so none of them changes.
+- **State tracking per subresource** touches every barrier of the D3D12 and Vulkan drivers. It goes in as
+  its own change, before `setRenderPass()`.
+- **Shader caches.** A new Vulkan target environment changes the compiled code, so the cache version has to
+  change with it.
+- **`SMaterial` size.** It grows by roughly 80 bytes. Most of its size is the 16 texture layers.
