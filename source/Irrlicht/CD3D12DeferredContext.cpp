@@ -114,6 +114,7 @@ namespace irr
 				CommandList = nullptr;
 				return;
 			}
+			CommandList.As(&CommandList5);
 			ResourceOwner->RecordedStates[RecorderSlot].List = CommandList.Get();
 			++ResourceOwner->RecordedListCount;
 			// An ID3D12GraphicsCommandList is created already open (ready to record) --

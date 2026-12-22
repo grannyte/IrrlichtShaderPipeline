@@ -1084,6 +1084,8 @@ namespace irr
 			Context.HasDepthBiasClamp = supported.depthBiasClamp == VK_TRUE;
 			features.depthClamp = supported.depthClamp;
 			Context.HasDepthClamp = supported.depthClamp == VK_TRUE;
+			features.depthBounds = supported.depthBounds;
+			Context.HasDepthBounds = supported.depthBounds == VK_TRUE;
 			// Both are user-shader territory: no built-in material declares either stage.
 			features.geometryShader = supported.geometryShader;
 			features.tessellationShader = supported.tessellationShader;
@@ -2880,6 +2882,8 @@ namespace irr
 				return Context.HasFragmentShaderInterlock && queryFeature(EVDF_PIXEL_SHADER_UAV);
 			case EVDF_DEPTH_CLAMP:
 				return Context.HasDepthClamp;
+			case EVDF_DEPTH_BOUNDS:
+				return Context.HasDepthBounds;
 			case EVDF_MULTIPLE_VIEWPORTS:
 				return Context.HasMultiViewport;
 			case EVDF_MINMAX_FILTER:
@@ -3300,6 +3304,7 @@ namespace irr
 			key.DepthBiasSlope = offset.Slope;
 			key.DepthBiasClamp = Context.HasDepthBiasClamp ? offset.Clamp : 0.0f;
 			key.DepthClamp = material.DepthClamp && Context.HasDepthClamp;
+			key.DepthBounds = hasDepth && usesDepthBounds(material);
 
 			// A stencil state against a depth-only attachment is refused by the pipeline, so it is
 			// dropped rather than baked when the target carries none.
@@ -3960,6 +3965,8 @@ namespace irr
 			if (program.Layout == VK_NULL_HANDLE)
 				return false;
 
+			if (usesDepthBounds(material) && material.DepthBoundsMin > material.DepthBoundsMax)
+				return false; // as on D3D12, which refuses such limits
 			SVulkanPipelineKey key = buildPipelineKeyFromMaterial(material, program,
 				*input, topology, stencil);
 			if (key.Topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST)
@@ -4015,6 +4022,9 @@ namespace irr
 					material.BlendConstant.b, material.BlendConstant.a };
 				vk::CmdSetBlendConstants(Frames[CurrentFrameIndex].CommandBuffer, constants);
 			}
+			if (key.DepthBounds)
+				vk::CmdSetDepthBounds(Frames[CurrentFrameIndex].CommandBuffer, core::clamp(material.DepthBoundsMin, 0.f, 1.f),
+					core::clamp(material.DepthBoundsMax, 0.f, 1.f));
 
 			if (!bindDriverUniforms(material, world, view, proj, program.Layout))
 				return false;

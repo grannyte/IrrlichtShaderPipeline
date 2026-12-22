@@ -79,6 +79,7 @@ static const char* const kFeatureNames[] =
 	"INDIRECT_COUNT",
 	"GRAPHICS_BUFFERS",
 	"TYPED_BUFFERS",
+	"DEPTH_BOUNDS",
 };
 static_assert(sizeof(kFeatureNames) / sizeof(kFeatureNames[0]) == video::EVDF_COUNT, "a name for every EVDF_* flag");
 
@@ -355,6 +356,11 @@ static void capabilityChecks(video::E_DRIVER_TYPE type)
 		if (!close(got, offset.Want))
 			works[video::EVDF_POLYGON_OFFSET] = 0;
 	}
+
+	// Outside the range of the 0 a cleared depth buffer holds.
+	video::SMaterial bounds = flat(flatMat);
+	bounds.DepthBoundsMin = .5f;
+	works[video::EVDF_DEPTH_BOUNDS] = close(drawn(bounds, 200, 30), 30);
 
 	video::ITilePool* pool = d->createTilePool(4);
 	works[video::EVDF_TILED_RESOURCES] = pool && pool->getTileCount() == 4;

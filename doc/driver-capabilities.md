@@ -88,6 +88,7 @@ marked "probed", fails when the answer differs from what the driver does.
 | `INDIRECT_COUNT` | no | yes | device | by the `draws` run |
 | `GRAPHICS_BUFFERS` | level 11.0 | yes | yes | yes, and by the `buffers` run |
 | `TYPED_BUFFERS` | level 11.0 | yes | device | yes, and by the `buffers` run |
+| `DEPTH_BOUNDS` | no | device | device | yes, and by the `raster` run |
 
 ## Why a flag is "no"
 
@@ -95,6 +96,7 @@ marked "probed", fails when the answer differs from what the driver does.
 - `ARB_GLSL`: the D3D drivers have no GLSL compiler.
 - `TEXTURE_MATRIX`: none of the built-in shaders applies the texture matrix of a material.
 - `INDIRECT_COUNT` on D3D11: the API has no draw that reads its count from a buffer.
+- `DEPTH_BOUNDS` on D3D11: only through vendor extensions.
 - `SHADER_MODEL_6` on D3D11: the API stops at 5.0. On Vulkan, HLSL is compiled for `vulkan1.0`, which has no
   wave intrinsics.
 
@@ -135,3 +137,5 @@ marked "probed", fails when the answer differs from what the driver does.
   `setStreamOutputBuffer()` works without it.
 - `MULTI_DRAW_INDIRECT`: `drawMeshBufferIndirect()`. On D3D11 a loop over the draws on the CPU.
 - `INDIRECT_COUNT`: `SIndirectDraw::Count`.
+- `DEPTH_BOUNDS`: `SMaterial::DepthBoundsMin` and `DepthBoundsMax`, compared with the depth in the buffer, which is
+  reversed: 0 is far and cleared.

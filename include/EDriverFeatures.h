@@ -252,6 +252,9 @@ namespace video
 		//! IComputeBuffer::setElementFormat(), for Buffer<T> and RWBuffer<T>.
 		EVDF_TYPED_BUFFERS,
 
+		//! SMaterial::DepthBoundsMin and DepthBoundsMax.
+		EVDF_DEPTH_BOUNDS,
+
 		//! Only used for counting the elements of this enum
 		EVDF_COUNT
 	};

@@ -121,6 +121,8 @@ namespace irr
 			f32 DepthBiasClamp = 0.0f;
 			//! SMaterial::DepthClamp (depthClamp feature).
 			bool DepthClamp = false;
+			//! SMaterial::DepthBoundsMin/Max ask for the test. The limits are set per draw.
+			bool DepthBounds = false;
 
 			//! SMaterial::AntiAliasing & EAAM_ALPHA_TO_COVERAGE: the fragment's alpha becomes its
 			//! sample coverage mask. Meaningful on a multisampled target, harmless on a single-sample one.
@@ -229,7 +231,7 @@ namespace irr
 					StencilBackDepthFailOp == other.StencilBackDepthFailOp &&
 					StencilBackPassOp == other.StencilBackPassOp &&
 					StencilBackCompareOp == other.StencilBackCompareOp &&
-					DepthClamp == other.DepthClamp &&
+					DepthClamp == other.DepthClamp && DepthBounds == other.DepthBounds &&
 					DepthBiasClamp == other.DepthBiasClamp &&
 					DepthBiasConstant == other.DepthBiasConstant &&
 					DepthBiasSlope == other.DepthBiasSlope;
@@ -279,6 +281,7 @@ namespace irr
 				combine(static_cast<size_t>(StencilBackPassOp));
 				combine(static_cast<size_t>(StencilBackCompareOp));
 				combine(static_cast<size_t>(DepthClamp));
+				combine(static_cast<size_t>(DepthBounds));
 				// static_cast<size_t> on a negative f32 is UB - go through a same-width signed int.
 				combine(static_cast<size_t>(*reinterpret_cast<const s32*>(&DepthBiasConstant)));
 				combine(static_cast<size_t>(*reinterpret_cast<const s32*>(&DepthBiasSlope)));

@@ -17,7 +17,7 @@ namespace irr
 namespace video
 {
 
-bool CNullDriverCommon::refuse(const c8* call, const c8* reason)
+bool CNullDriverCommon::refuse(const c8* call, const c8* reason) const
 {
 	if (std::find(LoggedRefusals.begin(), LoggedRefusals.end(), reason) == LoggedRefusals.end())
 	{

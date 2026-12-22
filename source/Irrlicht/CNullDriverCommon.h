@@ -178,9 +178,9 @@ namespace irr
 			}
 
 			//! Logs why a call does nothing, each reason once. Always false.
-			bool refuse(const c8* call, const c8* reason);
+			bool refuse(const c8* call, const c8* reason) const;
 
-			std::vector<const c8*> LoggedRefusals;
+			mutable std::vector<const c8*> LoggedRefusals;
 
 			core::rect<s32> ViewPort;
 			core::matrix4 TransformationMatrix;

@@ -1,7 +1,6 @@
 # API plan for the features the engine does not expose
 
-Proposal of 2026-12-22. Phases 0 and 1 are implemented, with two fields nobody honors yet: the depth bounds and the
-shading rate. So are the draws of section 4 (`SDrawRange`, `SIndirectDraw`, step rates, primitives and stream output)
+Proposal of 2026-12-22. Phases 0 and 1 are implemented, with one field nobody honors yet, the shading rate. So are the draws of section 4 (`SDrawRange`, `SIndirectDraw`, step rates, primitives and stream output)
 and its buffers (`bindGraphicsBuffer()` and `setElementFormat()`). The rest is not. It says how the public headers
 would grow to cover the gaps listed in `unexposed-features.md`. The conventions of `d3d11-feature-api.md` stay in
 force; the signatures below are drafts to be settled when each phase starts.
@@ -81,7 +80,7 @@ f32 PolygonOffsetDepthBias = 0.f;	// upstream names; both 0: PolygonOffsetFactor
 f32 PolygonOffsetSlopeScale = 0.f;
 f32 PolygonOffsetClamp = 0.f;
 bool DepthClamp = false;
-f32 DepthBoundsMin = 0.f, DepthBoundsMax = 1.f;	// 0..1 = off
+f32 DepthBoundsMin = 0.f, DepthBoundsMax = 1.f;	// 0..1 = off, of the depth in the buffer (reversed)
 u8 ShadingRate = ESR_1X1;		// E_SHADING_RATE
 
 // SMaterialLayer
@@ -99,6 +98,8 @@ f32 MaxLod;				// no limit, as today
   APIs add it to the stored depth, so the driver negates it when depth is reversed. It tells from the
   material's depth test: `ECFN_GREATER` and `ECFN_GREATEREQUAL` are reversed, `ECFN_LESS` and
   `ECFN_LESSEQUAL` are not, anything else follows the engine's default, reversed.
+- The depth bounds are dynamic state; whether the test is on belongs to the pipeline. A draw whose minimum is above
+  its maximum is skipped, since D3D12 refuses such limits. Without a depth buffer the test passes.
 - New override flags start at `0x800000`: `EMF_STENCIL`, `EMF_DEPTH_CLAMP`.
   `EMF_BLEND_OPERATION` and `EMF_BLEND_FACTOR` cover all render targets.
 - To extend with the fields: assignment, comparison, attribute reading and writing, and the pipeline and

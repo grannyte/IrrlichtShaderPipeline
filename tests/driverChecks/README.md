@@ -13,10 +13,11 @@ driverChecks.exe <driver> capabilities        every EVDF_* flag beside what the 
 driverChecks.exe <driver> state               stencil, blend equations, depth bias and clamp, scissors, depth ranges
 driverChecks.exe <driver> draws               draw ranges, step rates, indirect draws, patches, adjacency, stream output
 driverChecks.exe <driver> buffers             buffers read by graphics shaders, typed buffers
+driverChecks.exe <driver> raster              depth bounds
 driverChecks.exe <driver> window              window modes; takes the whole screen, run one at a time
 ```
 
-The first six may run side by side, and so may the three drivers.
+All but the last may run side by side, and so may the three drivers.
 
 - `layout.inl`: C++ structs in constant and structured buffers, packed as Direct3D packs them
 - `deferred.inl`, `draw2d.inl`, `limits.inl`, `samplers.inl`, `shapes.inl`: what their names say
@@ -31,6 +32,8 @@ The first six may run side by side, and so may the three drivers.
   on the driver and in a deferred context
 - `buffers.inl`: `bindGraphicsBuffer()` in every stage, between dispatches, beside textures, on the driver and in a
   deferred context; `IComputeBuffer::setElementFormat()`; prints what a draw costs with and without a buffer
+- `raster.inl`: rasterizer state only Direct3D 12 and Vulkan have, on the driver, across a submission in the middle of a
+  scene and in a deferred context
 - `windowmode.inl`: `IrrlichtDevice::setWindowMode()` and the size of everything after it
 - `crash.cpp`: prints a stack on a crash, or after 60 seconds without a finished check
 

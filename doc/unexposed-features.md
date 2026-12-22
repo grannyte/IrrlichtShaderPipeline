@@ -103,7 +103,6 @@ Formats without an `ECF_*` value: every UINT/SINT format, `R10G10B10A2`, `R11G11
 | Mesh and amplification/task shaders | opt | opt | |
 | Ray tracing: pipelines and inline ray queries | opt | opt | |
 | Variable rate shading | opt | opt | |
-| Depth bounds test | opt | opt | |
 | Programmable sample positions | opt | opt | |
 | Rendering several views in one draw (view instancing, multiview) | opt | opt | Shadow cascades, cube maps, VR |
 | Memory budget and residency priority | yes | opt | |

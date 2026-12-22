@@ -831,6 +831,13 @@ namespace irr
 				return offset;
 			}
 
+			//! Whether a draw with this material tests the depth bounds. Says so once when the driver cannot.
+			bool usesDepthBounds(const SMaterial& material) const
+			{
+				return (material.DepthBoundsMin > 0.f || material.DepthBoundsMax < 1.f) &&
+					(queryFeature(EVDF_DEPTH_BOUNDS) || refuse("SMaterial::DepthBoundsMin", "EVDF_DEPTH_BOUNDS is absent"));
+			}
+
 			//! For getPrimitiveCountDrawn(), with the counts resolveDrawRange() filled in.
 			void countPrimitives(const scene::IMeshBuffer* mb, const SDrawRange& range);
 

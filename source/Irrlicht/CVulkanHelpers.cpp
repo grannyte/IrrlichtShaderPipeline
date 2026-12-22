@@ -153,6 +153,7 @@ namespace irr
 			PFN_vkCmdSetScissor CmdSetScissor = nullptr;
 			PFN_vkCmdSetStencilReference CmdSetStencilReference = nullptr;
 			PFN_vkCmdSetBlendConstants CmdSetBlendConstants = nullptr;
+			PFN_vkCmdSetDepthBounds CmdSetDepthBounds = nullptr;
 			PFN_vkCmdPushConstants CmdPushConstants = nullptr;
 			PFN_vkCmdPipelineBarrier CmdPipelineBarrier = nullptr;
 			PFN_vkCmdCopyBuffer CmdCopyBuffer = nullptr;
@@ -393,6 +394,7 @@ namespace irr
 			vk::CmdSetScissor = nullptr;
 			vk::CmdSetStencilReference = nullptr;
 			vk::CmdSetBlendConstants = nullptr;
+			vk::CmdSetDepthBounds = nullptr;
 			vk::CmdPushConstants = nullptr;
 			vk::CmdPipelineBarrier = nullptr;
 			vk::CmdCopyBuffer = nullptr;
@@ -595,6 +597,7 @@ namespace irr
 			IRR_VK_DEVICE_PROC(CmdSetScissor)
 			IRR_VK_DEVICE_PROC(CmdSetStencilReference)
 			IRR_VK_DEVICE_PROC(CmdSetBlendConstants)
+			IRR_VK_DEVICE_PROC(CmdSetDepthBounds)
 			IRR_VK_DEVICE_PROC(CmdPushConstants)
 			IRR_VK_DEVICE_PROC(CmdPipelineBarrier)
 			IRR_VK_DEVICE_PROC(CmdCopyBuffer)

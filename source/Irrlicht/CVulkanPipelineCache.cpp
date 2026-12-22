@@ -277,13 +277,15 @@ namespace irr
 			viewportState.viewportCount = key.ViewportCount ? key.ViewportCount : 1;
 			viewportState.scissorCount = viewportState.viewportCount;
 
-			VkDynamicState dynamicStates[4] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+			VkDynamicState dynamicStates[5] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
 			u32 dynamicStateCount = 2;
 			// Only where they are read, since a draw has to set every state its pipeline declares.
 			if (key.StencilTestEnable)
 				dynamicStates[dynamicStateCount++] = VK_DYNAMIC_STATE_STENCIL_REFERENCE;
 			if (key.usesBlendConstants())
 				dynamicStates[dynamicStateCount++] = VK_DYNAMIC_STATE_BLEND_CONSTANTS;
+			if (key.DepthBounds)
+				dynamicStates[dynamicStateCount++] = VK_DYNAMIC_STATE_DEPTH_BOUNDS;
 			VkPipelineDynamicStateCreateInfo dynamicState = {};
 			dynamicState.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
 			dynamicState.dynamicStateCount = dynamicStateCount;
@@ -329,7 +331,7 @@ namespace irr
 			depthStencil.depthTestEnable = key.DepthTestEnable ? VK_TRUE : VK_FALSE;
 			depthStencil.depthWriteEnable = key.DepthWriteEnable ? VK_TRUE : VK_FALSE;
 			depthStencil.depthCompareOp = key.DepthCompareOp;
-			depthStencil.depthBoundsTestEnable = VK_FALSE;
+			depthStencil.depthBoundsTestEnable = key.DepthBounds ? VK_TRUE : VK_FALSE;
 			depthStencil.stencilTestEnable = key.StencilTestEnable ? VK_TRUE : VK_FALSE;
 			depthStencil.front.failOp = key.StencilFailOp;
 			depthStencil.front.passOp = key.StencilPassOp;

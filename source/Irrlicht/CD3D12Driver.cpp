@@ -151,7 +151,10 @@ namespace irr
 			WindowSize = params.WindowSize;
 			CurrentRenderTargetSize = WindowSize;
 			if (sharedResources)
+			{
 				FeatureOptions = sharedResources->FeatureOptions; // same device, and draws depend on it
+				FeatureOptions2 = sharedResources->FeatureOptions2;
+			}
 
 			// Initial "back buffer" state (1 target, swap chain format) -- see
 			// CurrentRTVCount/CurrentRTVFormats.
@@ -308,6 +311,7 @@ namespace irr
 				os::Printer::log("CD3D12Driver: CreateCommandList a echoue", ELL_ERROR);
 				return false;
 			}
+			CommandList.As(&CommandList5);
 			CommandList->Close();
 
 			hr = Device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&UploadAllocator));
@@ -503,6 +507,8 @@ namespace irr
 			}
 			if (FAILED(Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &FeatureOptions, sizeof(FeatureOptions))))
 				::ZeroMemory(&FeatureOptions, sizeof(FeatureOptions));
+			if (FAILED(Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS2, &FeatureOptions2, sizeof(FeatureOptions2))))
+				FeatureOptions2 = {};
 			// The D3D11.x additions, see doc/d3d11-feature-api.md.
 			DriverAttributes->setAttribute("ShaderFloat64", FeatureOptions.DoublePrecisionFloatShaderOps != 0);
 			if (Params.PreferShaderModel6)
@@ -1920,6 +1926,7 @@ namespace irr
 			// CurrentDSVFormat, not DepthStencilFormat: the bound depth target isn't
 			// necessarily the driver's depth buffer (see CurrentDSVFormat).
 			key.DSVFormat = CurrentSceneHasDepthStencil ? CurrentDSVFormat : DXGI_FORMAT_UNKNOWN;
+			key.DepthBounds = usesDepthBounds(material) && key.DSVFormat != DXGI_FORMAT_UNKNOWN;
 
 			// Without a stencil plane the pipeline would be refused.
 			if (material.Stencil.Enable && queryFeature(EVDF_STENCIL_STATE))
@@ -3777,6 +3784,8 @@ namespace irr
 				}
 				return false;
 			}
+			if (usesDepthBounds(material) && material.DepthBoundsMin > material.DepthBoundsMax)
+				return false; // nothing would pass, and the runtime refuses such limits
 			const SSceneSplitLock splitLock(SceneSplitLocks);
 			prepareOutputs();
 
@@ -3844,6 +3853,9 @@ namespace irr
 					material.BlendConstant.b, material.BlendConstant.a };
 				CommandList->OMSetBlendFactor(constant);
 			}
+			if (usesDepthBounds(material))
+				CommandList5->OMSetDepthBounds(core::clamp(material.DepthBoundsMin, 0.f, 1.f),
+					core::clamp(material.DepthBoundsMax, 0.f, 1.f));
 
 			if (activeRenderer && activeRenderer->CallBack)
 			{
@@ -7061,6 +7073,8 @@ namespace irr
 				return FeatureOptions.ConservativeRasterizationTier != D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;
 			case EVDF_PIXEL_SHADER_STENCIL_REF:
 				return FeatureOptions.PSSpecifiedStencilRefSupported != 0;
+			case EVDF_DEPTH_BOUNDS:
+				return FeatureOptions2.DepthBoundsTestSupported != 0 && CommandList5;
 			case EVDF_RASTERIZER_ORDERED_VIEWS:
 				return FeatureOptions.ROVsSupported != 0 && queryFeature(EVDF_PIXEL_SHADER_UAV);
 			case EVDF_TIMER_QUERY:

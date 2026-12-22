@@ -181,6 +181,7 @@ namespace irr
 			extern PFN_vkCmdSetScissor CmdSetScissor;
 			extern PFN_vkCmdSetStencilReference CmdSetStencilReference;
 			extern PFN_vkCmdSetBlendConstants CmdSetBlendConstants;
+			extern PFN_vkCmdSetDepthBounds CmdSetDepthBounds;
 			extern PFN_vkCmdPushConstants CmdPushConstants;
 			extern PFN_vkCmdPipelineBarrier CmdPipelineBarrier;
 			extern PFN_vkCmdCopyBuffer CmdCopyBuffer;
@@ -302,6 +303,7 @@ namespace irr
 			bool HasStencilExport = false;		//!< VK_EXT_shader_stencil_export (SV_StencilRef capability)
 			bool HasMultiViewport = false;		//!< multiViewport feature: setViewPorts()
 			bool HasDepthClamp = false;			//!< depthClamp feature: SMaterial::DepthClamp
+			bool HasDepthBounds = false;		//!< depthBounds feature: SMaterial::DepthBoundsMin
 			bool HasDepthBiasClamp = false;		//!< depthBiasClamp feature: SMaterial::PolygonOffsetClamp
 			bool HasSamplerFilterMinmax = false;	//!< samplerFilterMinmax (1.2 core feature / EXT)
 			bool HasConditionalRendering = false;	//!< VK_EXT_conditional_rendering: predication

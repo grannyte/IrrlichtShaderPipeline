@@ -1677,6 +1677,8 @@ namespace irr
 			//! D3D12_FEATURE_D3D12_OPTIONS of Device, queried once in initDriver(): logic ops,
 			//! conservative rasterization tier, ROVs, pixel-shader stencil ref, tiled resources tier.
 			D3D12_FEATURE_DATA_D3D12_OPTIONS FeatureOptions = {};
+			//! D3D12_FEATURE_D3D12_OPTIONS2: the depth bounds test.
+			D3D12_FEATURE_DATA_D3D12_OPTIONS2 FeatureOptions2 = {};
 			//! How user shaders compile, see SIrrlichtCreationParameters::PreferShaderModel6.
 			SD3D12DxilSupport Dxil;
 			//! One-time warnings for a material asking for what the device lacks (const key builder).
@@ -1698,6 +1700,8 @@ namespace irr
 			//! Resizes the swapchain and updates SwapchainColorSpace, while no reference to a buffer is held.
 			void resizeBackBuffers(const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space);
 			ComPtr<ID3D12GraphicsCommandList> CommandList;
+			//! The same list, for the depth bounds. Null before Windows 10 1903.
+			ComPtr<ID3D12GraphicsCommandList5> CommandList5;
 
 			// The driver this CD3D12Driver shares resources with (Owned*Heap/OwnedTextureCache/
 			// Owned*Upload*) -- itself for an immediate driver (self-owning), the immediate driver for a

@@ -700,8 +700,11 @@ namespace video
 		/** Positive limits an offset away from the viewer, negative one towards the viewer. */
 		f32 PolygonOffsetClamp;
 
-		//! Draw only where the depth already stored is in this range. Default: 0 to 1, off
-		/** Not honoured by any driver yet. */
+		//! Draw only where the depth already stored is in this range, limits included. Default: 0 to 1, off
+		/** Compared is the depth in the buffer, not that of the pixel drawn, whatever ZBuffer says, also ECFN_DISABLED.
+		With the engine's projections depth is reversed: 0 is the far plane and a cleared buffer, 1 the near plane. The
+		limits are clamped to 0..1. A draw with DepthBoundsMin above DepthBoundsMax is skipped. Without a depth buffer the
+		test passes everywhere. Needs EVDF_DEPTH_BOUNDS, ignored with a warning elsewhere. */
 		f32 DepthBoundsMin;
 		f32 DepthBoundsMax;
 
