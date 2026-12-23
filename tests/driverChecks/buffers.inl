@@ -801,7 +801,15 @@ static void bufferRefusals()
 		ctx->getDeferredContextControl()->beginRecording();
 		ctx->bindGraphicsBuffer(0, buffer);
 		ctx->unbindGraphicsBuffers();
+		check(!ctx->bindPixelShaderBuffer(1, buffer) && !ctx->bindPixelShaderTexture(1, 0), "null driver: no pixel stage UAVs in a deferred context");
+		ctx->unbindPixelShaderResources();
+		ctx->bindComputeBuffer(0, buffer, video::EHBT_COMPUTE);
+		check(buffer->getReferenceCount() == 2, "null driver: a recording keeps what it binds", buffer->getReferenceCount(), 2);
 		d->executeDeferredContext(ctx->getDeferredContextControl());
+		check(buffer->getReferenceCount() == 1, "null driver: until it was executed", buffer->getReferenceCount(), 1);
+		ctx->bindComputeBuffer(0, buffer, video::EHBT_COMPUTE);
+		ctx->getDeferredContextControl()->beginRecording();
+		check(buffer->getReferenceCount() == 1, "null driver: or was discarded", buffer->getReferenceCount(), 1);
 		ctx->drop();
 	}
 	check(buffer->getReferenceCount() == 1, "null driver: a recording releases what it copied", buffer->getReferenceCount(), 1);

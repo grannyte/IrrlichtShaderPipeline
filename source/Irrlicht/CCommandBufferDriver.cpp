@@ -436,13 +436,11 @@ bool CCommandBufferDriver::bindGraphicsBuffer(u32 slot, scene::IComputeBuffer* b
 		os::Printer::log("bindGraphicsBuffer: slot out of range", ELL_ERROR);
 		return false;
 	}
-	if (buffer)
-		buffer->grab();
+	SResourceSlot held;
+	held.set(buffer, 0);
 	std::lock_guard<std::mutex> lock(QueueMutex);
-	deferedcalls.push([slot, buffer](IVideoDriver* driver) {
-		driver->bindGraphicsBuffer(slot, buffer);
-		if (buffer)
-			buffer->drop();
+	deferedcalls.push([slot, held](IVideoDriver* driver) {
+		driver->bindGraphicsBuffer(slot, held.Buffer);
 		});
 	return true;
 }
@@ -452,6 +450,40 @@ void CCommandBufferDriver::unbindGraphicsBuffers()
 	std::lock_guard<std::mutex> lock(QueueMutex);
 	deferedcalls.push([](IVideoDriver* driver) {
 		driver->unbindGraphicsBuffers();
+		});
+}
+
+bool CCommandBufferDriver::bindPixelShaderBuffer(u32 slot, scene::IComputeBuffer* buffer)
+{
+	if (!Driver->queryFeature(EVDF_PIXEL_SHADER_UAV))
+		return Driver->bindPixelShaderBuffer(slot, buffer);
+	SResourceSlot held;
+	held.set(buffer, 0);
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([slot, held](IVideoDriver* driver) {
+		driver->bindPixelShaderBuffer(slot, held.Buffer);
+		});
+	return true;
+}
+
+bool CCommandBufferDriver::bindPixelShaderTexture(u32 slot, ITexture* texture)
+{
+	if (!Driver->queryFeature(EVDF_PIXEL_SHADER_UAV))
+		return Driver->bindPixelShaderTexture(slot, texture);
+	SResourceSlot held;
+	held.set(0, texture);
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([slot, held](IVideoDriver* driver) {
+		driver->bindPixelShaderTexture(slot, held.Texture);
+		});
+	return true;
+}
+
+void CCommandBufferDriver::unbindPixelShaderResources()
+{
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([](IVideoDriver* driver) {
+		driver->unbindPixelShaderResources();
 		});
 }
 
@@ -1281,17 +1313,21 @@ void CCommandBufferDriver::dispatchComputeShader(const core::vector3d<u32>& grou
 
 void CCommandBufferDriver::bindComputeBuffer(u32 slot, scene::IComputeBuffer* buffer, E_HARDWARE_BUFFER_TYPE binding)
 {
+	SResourceSlot held;
+	held.set(buffer, 0);
 	std::lock_guard<std::mutex> lock(QueueMutex);
-	deferedcalls.push([slot, buffer, binding](IVideoDriver* driver) {
-		driver->bindComputeBuffer(slot, buffer, binding);
+	deferedcalls.push([slot, held, binding](IVideoDriver* driver) {
+		driver->bindComputeBuffer(slot, held.Buffer, binding);
 		});
 }
 
 void CCommandBufferDriver::bindComputeTexture(u32 slot, ITexture* texture, bool asUAV, u32 mipSlice)
 {
+	SResourceSlot held;
+	held.set(0, texture);
 	std::lock_guard<std::mutex> lock(QueueMutex);
-	deferedcalls.push([slot, texture, asUAV, mipSlice](IVideoDriver* driver) {
-		driver->bindComputeTexture(slot, texture, asUAV, mipSlice);
+	deferedcalls.push([slot, held, asUAV, mipSlice](IVideoDriver* driver) {
+		driver->bindComputeTexture(slot, held.Texture, asUAV, mipSlice);
 		});
 }
 
