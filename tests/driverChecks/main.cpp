@@ -325,6 +325,8 @@ int main(int argc, char** argv)
 		transientChecks(params.DriverType, false);
 		transientChecks(params.DriverType, true);
 		printf("%s TRANSIENT CHECK %s (%d failures)\n", name, failures ? "FAILED" : "PASSED", failures);
+		return failures ? 1 : 0;
+	}
 	if (argc > 2 && !strcmp(argv[2], "mesh"))
 	{
 		meshChecks(params.DriverType);
