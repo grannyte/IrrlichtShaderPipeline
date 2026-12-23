@@ -1593,6 +1593,7 @@
     <ClInclude Include="CTiledResourceHelpers.h" />
     <ClInclude Include="CTextureRegionHelpers.h" />
     <ClInclude Include="CSharedTextureHelpers.h" />
+    <ClInclude Include="CTransientTargetHelpers.h" />
     <ClInclude Include="CDXGIFrameLatency.h" />
     <ClInclude Include="CDXGIVideoMemory.h" />
     <ClInclude Include="CSubresourceStates.h" />

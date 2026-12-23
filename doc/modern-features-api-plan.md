@@ -3,8 +3,8 @@
 Proposal of 2026-12-22. Phases 0 and 1 are implemented. So are section 3 except the view mask and the shading rate
 image, which are refused, the draws of section 4 (`SDrawRange`, `SIndirectDraw`, step rates, primitives and stream
 output) and its buffers (`bindGraphicsBuffer()` and `setElementFormat()`), the texture views and multisampled textures
-of section 5, shader model 6 on Vulkan, sample positions, and all of section 6 except transient targets. The rest is
-not. It says how the public headers would grow to cover the gaps listed in `unexposed-features.md`. The conventions of
+of section 5, shader model 6 on Vulkan, sample positions, and all of section 6. The rest is not. It says how the
+public headers would grow to cover the gaps listed in `unexposed-features.md`. The conventions of
 `d3d11-feature-api.md` stay in force; the signatures below are drafts to be settled when each phase starts.
 
 Pixel-stage UAVs, predication, timers by id, pipeline statistics and tiled resources were ported to the
@@ -327,6 +327,12 @@ virtual ITexture* addSharedTexture(const core::dimension2d<u32>& size, const io:
 virtual ITexture* openSharedTexture(const SSharedTexture& shared, const io::path& name) { return 0; }
 virtual u64 sendSharedTexture(ITexture* texture, u64 after = 0) { return 0; }
 virtual u64 receiveSharedTexture(ITexture* texture, u64 after) { return 0; }
+
+struct STransientTarget { core::dimension2d<u32> Size; ECOLOR_FORMAT Format; io::path Name; u32 SampleCount = 1, ArraySlices = 1, MipLevels = 1; };
+struct STransientMemory { u64 Bytes = 0, SeparateBytes = 0; };
+virtual bool addTransientTargets(const core::array<STransientTarget>& wanted, core::array<ITexture*>& targets,
+	STransientMemory* memory = 0) { return false; }
+virtual bool startTransientTarget(ITexture* target) { return false; }
 ```
 
 - **Tickets** (done, `EVDF_FENCES`). A ticket is a number rather than an object, so there is nothing to release.
@@ -372,7 +378,34 @@ virtual u64 receiveSharedTexture(ITexture* texture, u64 after) { return 0; }
   tracking of ordinary textures does not know. It also lets both sides keep their picture. The tickets are values of one
   fence that both devices wait for and signal on the GPU. They belong to that texture: `isTicketDone()` and
   `waitForTicket()` know those of `insertFence()` and `endQueue()` only, and neither kind can stand in for the other.
-- Transient targets are designed in their phase, when there is a first user.
+- **Transient targets** are done (`EVDF_TRANSIENT_TARGETS`). The targets of one `addTransientTargets()` all begin at the
+  same byte, so one of them is in use at a time and the set takes as much as its largest. `startTransientTarget()` says
+  which one. An application puts the steps of a chain in two sets in turn, as each step reads the one before it.
+  - *Why no offsets.* Packing several targets that live at the same time beside a larger one saves a little more, but
+    then the call has to be told which ones overlap in time, and that is the frame graph this leaves out. More sets do
+    the same.
+  - *Why no call for the end.* The start of the next one is the end of the one before. A target whose use goes on over
+    frames needs nothing.
+  - *D3D11* has tiled resources only, which not every device has for render targets and which need a barrier of their
+    own. There the call makes ordinary targets and starting one does nothing, as `beginQueue()` does without its queue:
+    one code path, and the flag and `STransientMemory` tell that nothing is saved. A refusal would have meant a second
+    path in every application, for the same picture.
+  - *D3D12.* Placed resources at the start of a heap for render targets only, which is what heap tier 1 allows, color and
+    depth together. Targets that are not in use wait in the state they are drawn to in. A start brings the one before
+    back to that state while it still has the memory, then come the aliasing barrier and `DiscardResource()`, which wants
+    that state and counts as the clear a placed target needs before a draw. In a deferred context the states are those of
+    the recording, as for any texture.
+  - *Vulkan.* Images bound to the start of one allocation, of a memory type all of them allow. A start ends the pass that
+    is bound, then one barrier covers all earlier writes to the memory and brings the image from `UNDEFINED` to the
+    sampled layout. `VK_IMAGE_CREATE_ALIAS_BIT` is for images that read each other's texels, which these never do.
+  - *Lifetime.* Every texture holds the memory, and gives it to the retire list with its own handles.
+  - *Wrong use.* The immediate driver knows which target of a set started last and logs one line when a pass or a
+    material uses another. The order of recordings is only known on the GPU, so sets that a deferred context starts are
+    left alone, and so are copies and compute shaders. `disableFeature(EVDF_TRANSIENT_TARGETS)` before the targets are
+    made shows the picture without sharing.
+  - A chain of 7 targets, 256 x 256 and smaller, with depth, mips, slices and 4 samples: 904 KB instead of 1817 on Vulkan
+    (Radeon Pro V620), 4672 KB instead of 5760 on D3D12, where the multisampled one alone takes 4096. Four targets of
+    32 MB each raise the video memory in use by 32 MB instead of 129.
 
 ## 7. Features of D3D12 and Vulkan
 
@@ -432,7 +465,7 @@ Appended before `EVDF_COUNT`:
 | 1 | `EVDF_STENCIL_STATE`, `EVDF_DEPTH_CLAMP`, `EVDF_SCISSOR` |
 | 2 | `EVDF_GRAPHICS_BUFFERS`, `EVDF_TYPED_BUFFERS`, `EVDF_DRAW_RANGE`, `EVDF_INSTANCE_STEP_RATE`, `EVDF_TEXTURE_REGIONS` |
 | 3 | `EVDF_RENDER_PASS`, `EVDF_READ_ONLY_DEPTH`, `EVDF_TEXTURE_VIEWS`, `EVDF_MULTISAMPLE_TEXTURES`, `EVDF_LAYERED_RENDERING`, `EVDF_LAYER_FROM_VERTEX_SHADER` |
-| any | `EVDF_FRAME_LATENCY`, `EVDF_HDR_METADATA`, `EVDF_VIDEO_MEMORY_INFO`, `EVDF_SHARED_TEXTURES` |
+| any | `EVDF_FRAME_LATENCY`, `EVDF_HDR_METADATA`, `EVDF_VIDEO_MEMORY_INFO`, `EVDF_SHARED_TEXTURES`, `EVDF_TRANSIENT_TARGETS` |
 | 4 | `EVDF_MULTI_DRAW_INDIRECT`, `EVDF_INDIRECT_COUNT`, `EVDF_FENCES`, `EVDF_ASYNC_COMPUTE`, `EVDF_BINDLESS` |
 | any | `EVDF_TESSELLATION`, `EVDF_STREAM_OUTPUT_BUFFERS` |
 | 5 | `EVDF_MESH_SHADER`, `EVDF_RAY_QUERY`, `EVDF_VARIABLE_RATE_SHADING`, `EVDF_MULTIVIEW`, `EVDF_DEPTH_BOUNDS`, `EVDF_SAMPLE_POSITIONS` |
@@ -448,8 +481,8 @@ Appended before `EVDF_COUNT`:
 | 4 | Vulkan shader model 6, tickets and async compute, multi-draw indirect (done), bindless | 2 |
 | 5 | Multiview, variable rate shading (per draw: done), mesh shaders, ray queries | 3 and 4 |
 
-Vertex formats, adjacency, larger patches and stream output are done. Frame latency, HDR metadata, the memory budget
-and transient targets depend on little else and can fill gaps from phase 2 on.
+Vertex formats, adjacency, larger patches, stream output, frame latency, HDR metadata, the memory budget and transient
+targets are done.
 
 Each phase ends with:
 - a parity check per feature in `tests/vulkanParity`: same picture or same values on the three drivers

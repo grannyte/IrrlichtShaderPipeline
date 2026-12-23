@@ -117,6 +117,8 @@ namespace irr
 			virtual bool setRenderTarget(E_RENDER_TARGET target, bool clearTarget = true, bool clearZBuffer = true, SColor color = video::SColor(0, 0, 0, 0)) override;
 			virtual bool setRenderPass(const SRenderPassDesc& desc) override;
 			virtual ITexture* createTextureView(ITexture* texture, const STextureViewDesc& desc) override;
+			virtual bool addTransientTargets(const core::array<STransientTarget>& wanted, core::array<ITexture*>& targets, STransientMemory* memory = 0) override;
+			virtual bool startTransientTarget(ITexture* target) override;
 			virtual bool setStreamOutputBuffer(scene::IVertexBuffer* buffer) override;
 			virtual bool setStreamOutputBuffers(const core::array<scene::IVertexBuffer*>& buffers) override;
 			virtual bool getStreamOutputResult(SStreamOutputResult& out, u32 stream = 0, bool wait = false) override;

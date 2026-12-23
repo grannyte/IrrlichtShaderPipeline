@@ -260,8 +260,8 @@ namespace irr
 		CVulkanTexture::CVulkanTexture(const SVulkanContext& context, IVulkanUploadContext& upload,
 			const core::dimension2d<u32>& size, ECOLOR_FORMAT format, bool renderTarget,
 			const io::path& name, u32 arrayLayers, bool storage, u32 sampleCount, E_TEXTURE_TYPE type,
-			u32 mipLevels, bool readSamples)
-			: ITexture(name), Context(context), Upload(upload)
+			u32 mipLevels, bool readSamples, const std::shared_ptr<SVulkanTransientBlock>& block)
+			: ITexture(name), Context(context), Upload(upload), Block(block)
 		{
 			DriverType = EDT_VULKAN;
 			LayerCount = arrayLayers ? arrayLayers : 1;
@@ -340,7 +340,7 @@ namespace irr
 			}
 
 			// The slices of a volume are attached as layers.
-			if (!createImage(usage, (TextureType == ETT_3D) ? VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT : 0) || !createImageView())
+			if (!createImage(usage, (TextureType == ETT_3D) ? VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT : 0) || Block || !createImageView())
 				return;
 			if (SampleCount > ImageSamples &&
 				!createMultisampleImage(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
@@ -747,6 +747,7 @@ namespace irr
 			self.Sampler = Sampler;
 			self.Image = Owner ? VK_NULL_HANDLE : Image;
 			self.Memory = Memory;
+			self.Held = std::move(Block);
 			Upload.retire(self);
 
 			View = VK_NULL_HANDLE;
@@ -864,6 +865,13 @@ namespace irr
 
 			VkMemoryRequirements requirements = {};
 			vk::GetImageMemoryRequirements(Context.Device, Image, &requirements);
+			if (Block)
+			{
+				// At the start of the memory any alignment is right.
+				Block->add(requirements.size);
+				Block->MemoryTypes &= requirements.memoryTypeBits;
+				return true;
+			}
 
 			VkMemoryAllocateInfo allocInfo = {};
 			allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
@@ -1357,6 +1365,41 @@ namespace irr
 					transitionImageLayout(commandBuffer, Image, before, newLayout, Aspect, part.MipCount, part.SliceCount,
 						part.FirstMip, part.FirstSlice);
 			});
+		}
+
+		bool CVulkanTexture::placeInBlock()
+		{
+			if (vulkanFailed("vkBindImageMemory", vk::BindImageMemory(Context.Device, Image, Block->Memory, 0)) || !createImageView())
+				return false;
+			// As good as true: startTransient() comes before any use.
+			Layouts.reset(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, MipLevelCount, LayerCount);
+			return createSampler(true, MipLevelCount > 1, 0, ETC_CLAMP_TO_EDGE);
+		}
+
+		void CVulkanTexture::startTransient(VkCommandBuffer commandBuffer)
+		{
+			Upload.noteUse(commandBuffer, getComputeUse(), true);
+			// The image barrier covers what is written through this image only, so another one is for the
+			// target that had the memory.
+			VkMemoryBarrier memory = {};
+			memory.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+			memory.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+			memory.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+			VkImageMemoryBarrier image = {};
+			image.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+			image.srcAccessMask = memory.srcAccessMask;
+			image.dstAccessMask = memory.dstAccessMask;
+			image.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+			image.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+			image.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			image.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			image.image = Image;
+			image.subresourceRange.aspectMask = Aspect;
+			image.subresourceRange.levelCount = MipLevelCount;
+			image.subresourceRange.layerCount = LayerCount;
+			vk::CmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
+				1, &memory, 0, nullptr, 1, &image);
+			Layouts.reset(image.newLayout, MipLevelCount, LayerCount);
 		}
 
 		bool CVulkanTexture::isForComputeQueue() const

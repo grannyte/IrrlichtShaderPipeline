@@ -87,6 +87,7 @@
 #include "CTextureRegionHelpers.h"
 #include "CSharedTextureHelpers.h"
 #include "CSubresourceStates.h"
+#include "CTransientTargetHelpers.h"
 #include "IImage.h"
 
 namespace irr
@@ -102,6 +103,17 @@ namespace irr
 		//! Converts an Irrlicht color format to a DXGI format. Returns DXGI_FORMAT_UNKNOWN
 		//! (and logs an error) for formats not currently supported.
 		DXGI_FORMAT getD3D12ColorFormat(ECOLOR_FORMAT format);
+
+		class CD3D12Texture;
+
+		//! Each target holds it. Those that are not in use wait in the state they are drawn to in.
+		struct SD3D12TransientBlock : STransientBlock
+		{
+			ComPtr<ID3D12Heap> Heap;	//!< Null while the targets are measured.
+			UINT64 Alignment = 0;
+			std::mutex Mutex;
+			std::vector<CD3D12Texture*> Targets;	//!< With a resource. Behind the mutex.
+		};
 
 		class CD3D12Texture : public ITexture, private IDeviceObject
 		{
@@ -135,7 +147,8 @@ namespace irr
 			CD3D12Texture(CD3D12Driver* driver, const core::dimension2d<u32>& size,
 				const io::path& name, ECOLOR_FORMAT format, bool renderTarget,
 				u32 sampleCount = 1, u32 sampleQuality = 0, u32 arraySlices = 1,
-				bool unorderedAccess = false, E_TEXTURE_TYPE type = ETT_2D, u32 mipLevels = 1, bool readSamples = false);
+				bool unorderedAccess = false, E_TEXTURE_TYPE type = ETT_2D, u32 mipLevels = 1, bool readSamples = false,
+				const std::shared_ptr<SD3D12TransientBlock>& block = nullptr);
 
 			//! 2D array / cube / cube array / 3D texture (depth = images.size() for
 			//! ETT_3D), built from N already-loaded 2D images (one per slice/face/Z-layer).
@@ -184,6 +197,14 @@ namespace irr
 			{
 				return getOwner() == other->getOwner() && getOwnerRange().overlaps(other->getOwnerRange(range));
 			}
+
+			//! CD3D12Driver::addTransientTargets(): the constructor given a block has only added its size to it.
+			//! This makes the resource, in the heap.
+			bool placeInBlock() { return createResource(true); }
+			//! What a transient target shares, null for every other texture.
+			SD3D12TransientBlock* getTransientBlock() const { return getOwner()->Block.get(); }
+			//! Takes over the memory of the block. Not for a view.
+			void startTransient(ID3D12GraphicsCommandList* cmdList);
 
 			//! Shape and tile mappings of a tiled texture; null for every other one.
 			STiledTextureRecord* getTiledRecord() const { return Tiled.get(); }
@@ -374,6 +395,7 @@ namespace irr
 			CLiveDeviceObjects::CLink Link{ getLiveObjects(Driver), *this };
 			ComPtr<ID3D12Resource> Resource;
 			std::unique_ptr<STiledTextureRecord> Tiled;
+			std::shared_ptr<SD3D12TransientBlock> Block;
 			CSubresourceStates<D3D12_RESOURCE_STATES> States{ D3D12_RESOURCE_STATE_COMMON };
 			//! The one subresource a flat index names, as lock() takes it.
 			SSubresourceRange subresource(UINT index) const

@@ -281,7 +281,9 @@ namespace irr
 			}
 
 			// The recording executes here, after everything the immediate driver was told before this
-			// call: what its open frame has so far goes first.
+			// call: what its open frame has so far goes first. The recording expects every texture in the
+			// sampled layout, and may start a transient target on the memory of one that is bound there.
+			ImmediateDriver->restRenderTarget();
 			ImmediateDriver->submitOpenFrame(VK_NULL_HANDLE);
 			// What the recording uses is not known here, so it waits for all of the compute queue.
 			ImmediateDriver->submitCompute();

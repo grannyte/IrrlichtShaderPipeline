@@ -183,8 +183,9 @@ namespace irr
 
 		CD3D12Texture::CD3D12Texture(CD3D12Driver* driver, const core::dimension2d<u32>& size,
 			const io::path& name, ECOLOR_FORMAT format, bool renderTarget,
-			u32 sampleCount, u32 sampleQuality, u32 arraySlices, bool unorderedAccess, E_TEXTURE_TYPE type, u32 mipLevels, bool readSamples)
-			: ITexture(name), Driver(driver)
+			u32 sampleCount, u32 sampleQuality, u32 arraySlices, bool unorderedAccess, E_TEXTURE_TYPE type, u32 mipLevels, bool readSamples,
+			const std::shared_ptr<SD3D12TransientBlock>& block)
+			: ITexture(name), Driver(driver), Block(block)
 		{
 			if (unorderedAccess && renderTarget)
 				os::Printer::log("CD3D12Texture: unorderedAccess ignore (renderTarget=true)", ELL_WARNING);
@@ -365,6 +366,16 @@ namespace irr
 			// may also be referenced by a copy still in flight.
 			Driver->retireResource(std::move(Resource));
 			Driver->retireResource(std::move(ResolvedResource));
+			if (Block)
+			{
+				{
+					std::lock_guard<std::mutex> lock(Block->Mutex);
+					Block->Targets.erase(std::remove(Block->Targets.begin(), Block->Targets.end(), this), Block->Targets.end());
+				}
+				// Each target holds the heap until the GPU is done with it.
+				Driver->retireResource(ComPtr<ID3D12Heap>(Block->Heap));
+				Block.reset();
+			}
 			for (SReadbackSlot& readback : Readbacks)
 				readback = SReadbackSlot();
 			Driver->retireResource(std::move(StagingResource));
@@ -452,15 +463,32 @@ namespace irr
 			States.reset(state, MipLevelCount,
 				(desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? 1 : NumberOfArraySlices, hasStencil(DxgiFormat) ? 2 : 1);
 
+			if (Block && !Block->Heap)
+			{
+				const D3D12_RESOURCE_ALLOCATION_INFO info = device->GetResourceAllocationInfo(0, 1, &desc);
+				if (info.SizeInBytes == UINT64_MAX)
+					return false;
+				Block->add(info.SizeInBytes);
+				Block->Alignment = core::max_(Block->Alignment, info.Alignment);
+				return true;
+			}
+
 			HRESULT hr = Tiled ?
 				device->CreateReservedResource(&desc, state, pClearValue, IID_PPV_ARGS(&Resource)) :
+				Block ? device->CreatePlacedResource(Block->Heap.Get(), 0, &desc, state, pClearValue, IID_PPV_ARGS(&Resource)) :
 				device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc,
 					state, pClearValue, IID_PPV_ARGS(&Resource));
 			if (FAILED(hr))
 			{
 				os::Printer::log(Tiled ? "CD3D12Texture: CreateReservedResource failed" :
+					Block ? "CD3D12Texture: CreatePlacedResource failed" :
 					"CD3D12Texture: CreateCommittedResource a echoue", ELL_ERROR);
 				return false;
+			}
+			if (Block)
+			{
+				std::lock_guard<std::mutex> lock(Block->Mutex);
+				Block->Targets.push_back(this);
 			}
 
 			// A depth texture always gets a DSV + SRV, never an RTV, regardless of
@@ -959,6 +987,18 @@ namespace irr
 			Driver->getDevice()->GetCopyableFootprints(&desc, 0, 1, 0, nullptr, nullptr, &rowBytes, nullptr);
 			shape.BlockBytes = static_cast<u32>(rowBytes / (shape.alignToBlocks(shape.Width) / shape.BlockSize));
 			return shape;
+		}
+
+		void CD3D12Texture::startTransient(ID3D12GraphicsCommandList* cmdList)
+		{
+			// The one that had the memory goes back to where the others wait, while it still may.
+			std::lock_guard<std::mutex> lock(Block->Mutex);
+			for (CD3D12Texture* target : Block->Targets)
+				target->transitionTo(cmdList, target->IsDepth ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET);
+			const CD3DX12_RESOURCE_BARRIER aliasing = CD3DX12_RESOURCE_BARRIER::Aliasing(nullptr, Resource.Get());
+			cmdList->ResourceBarrier(1, &aliasing);
+			// Has to come before a draw or a partial copy.
+			cmdList->DiscardResource(Resource.Get(), nullptr);
 		}
 
 		void CD3D12Texture::orderAfterScene(D3D12_RESOURCE_STATES newState, const SSubresourceRange& range)

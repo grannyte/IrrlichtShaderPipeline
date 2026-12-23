@@ -23,6 +23,7 @@
 #include "SExposedVideoData.h"
 #include "CNullDriverCommon.h"
 #include "CCommandBufferDriver.h"
+#include "CTransientTargetHelpers.h"
 #include <atomic>
 #include <shared_mutex>
 #include <concrt.h>
@@ -541,6 +542,12 @@ namespace irr
 			virtual s32 addMaterialRenderer(IMaterialRenderer* renderer,
 				const char* name = 0) _IRR_OVERRIDE_;
 
+			//! Ordinary targets, without EVDF_TRANSIENT_TARGETS.
+			virtual bool addTransientTargets(const core::array<STransientTarget>& wanted, core::array<ITexture*>& targets,
+				STransientMemory* memory = 0) _IRR_OVERRIDE_;
+			//! Only checks the call: such a target has its memory all the time.
+			virtual bool startTransientTarget(ITexture* target) _IRR_OVERRIDE_;
+
 			//! Returns driver and operating system specific data about the IVideoDriver.
 			virtual const SExposedVideoData& getExposedVideoData() _IRR_OVERRIDE_;
 
@@ -924,6 +931,13 @@ namespace irr
 
 			//! Whether createTextureView() can make this, logged when not. Replaces what is left to the defaults.
 			bool checkTextureView(const ITexture* texture, STextureViewDesc& desc) const;
+
+			//! Whether addTransientTargets() was asked for something that exists, logged when not.
+			/** Replaces the values that stand for a default. The formats are left to the driver. */
+			bool checkTransientTargets(core::array<STransientTarget>& wanted) const;
+
+			//! Logs, once, that the memory of `target` belongs to another one. `block` is 0 for an ordinary texture.
+			void checkTransientUse(const STransientBlock* block, const ITexture* target) const;
 
 			//! The SRenderPassTarget::ColorMask of up to 8 targets, 4 bits each: red 1, green 2, blue 4, alpha 8.
 			/** Those bits mean the same in D3D11, D3D12 and Vulkan. */

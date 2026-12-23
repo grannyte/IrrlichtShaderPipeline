@@ -96,6 +96,7 @@ static const char* const kFeatureNames[] =
 	"READ_ONLY_DEPTH",
 	"TEXTURE_VIEWS",
 	"MULTISAMPLE_TEXTURES",
+	"TRANSIENT_TARGETS",
 };
 static_assert(sizeof(kFeatureNames) / sizeof(kFeatureNames[0]) == video::EVDF_COUNT, "a name for every EVDF_* flag");
 
@@ -389,6 +390,15 @@ static void capabilityChecks(video::E_DRIVER_TYPE type)
 	works[video::EVDF_TILED_RESOURCES] = pool && pool->getTileCount() == 4;
 	if (pool)
 		pool->drop();
+
+	core::array<video::STransientTarget> transient;
+	transient.push_back(video::STransientTarget());
+	transient[0].Size.set(64, 64);
+	transient.push_back(transient[0]);
+	core::array<video::ITexture*> transientTargets;
+	video::STransientMemory transientMemory;
+	works[video::EVDF_TRANSIENT_TARGETS] = d->addTransientTargets(transient, transientTargets, &transientMemory) &&
+		transientMemory.Bytes && transientMemory.Bytes < transientMemory.SeparateBytes;
 
 	for (u32 i = 0; i < video::EVDF_COUNT; ++i)
 	{
