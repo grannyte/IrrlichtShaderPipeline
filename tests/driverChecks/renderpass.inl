@@ -762,8 +762,8 @@ static void passNoTarget(SStateTest& t, const SPassMaterials& mat)
 			t.rect(flat(mat.Flat), 90, -1, 0);
 		});
 		buffer->downloadFromGPU();
-		t.expect(buffer->getElement(1), c.Pixels, "no target: pixels the shader ran for");
-		t.expect(buffer->getElement(0), c.Covered, "no target: samples covered");
+		t.expectTrue(buffer->getElement(1) == c.Pixels, "no target: pixels the shader ran for", buffer->getElement(1), c.Pixels);
+		t.expectTrue(buffer->getElement(0) == c.Covered, "no target: samples covered", buffer->getElement(0), c.Covered);
 		t.expect(t.P.at(5, 5), 90, "no target: a target again");
 		t.expect(t.P.at(26, 5), 40, "no target: which kept what it had");
 		buffer->drop();
@@ -1145,7 +1145,7 @@ static void passSamples(SStateTest& t, const SPassMaterials& mat)
 	u32 different = 0;
 	for (u32 x = 0; x < 16; ++x)
 		different += byHand.at(x, 5) > t.P.at(x, 5) + 1 || t.P.at(x, 5) > byHand.at(x, 5) + 1;
-	t.expect(different, 0, "samples: the same as the texture that the driver averages");
+	t.expectTrue(different == 0, "samples: the same as the texture that the driver averages", different, 0);
 	different = 0;
 	const u8* const texels = static_cast<const u8*>(averaged->lock(ETLM_READ_ONLY));
 	check(texels != 0, "samples: lock() of that texture");
@@ -1156,7 +1156,7 @@ static void passSamples(SStateTest& t, const SPassMaterials& mat)
 	}
 	if (texels)
 		averaged->unlock();
-	t.expect(different, 0, "samples: and lock() reads the average");
+	t.expectTrue(different == 0, "samples: and lock() reads the average", different, 0);
 	check(!color->lock(ETLM_READ_ONLY), "samples: no lock() without an average");
 	t.frame(0, [&] { show(mat.Show2D, averaged, 0, -1, 0); });
 	t.expect(t.P.at(1, 3), 100, "samples: drawn with after lock()");

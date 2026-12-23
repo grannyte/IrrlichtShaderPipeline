@@ -162,12 +162,6 @@ struct SDrawTest : public SStateTest
 	s32 Bezier, Patch1, Patch3, Patch32, TriangleAdjacency, LineAdjacency, Silhouette;
 	s32 TwoStreams, FourStreams, OneStream;
 
-	void expectTrue(bool ok, const char* what, long got = 0, long want = 1)
-	{
-		char text[160];
-		sprintf_s(text, "%s%s", Prefix, what);
-		check(ok, text, got, want);
-	}
 
 	s32 material(const char* source, bool geometry = false, bool tessellation = false, video::IVertexDescriptor* out = 0)
 	{
@@ -838,7 +832,7 @@ static void drawStreams(SDrawTest& t)
 	counted(0, 12, 30, "a capture over three passes: the first stream");
 	counted(1, 12, 15, "a capture over three passes: the second");
 	counted(2, 9, 9, "a capture over three passes: the third");
-	t.expect(t.P.at(4, 8), 1, "a draw after a capture over three passes");
+	t.expectTrue(t.P.at(4, 8) == 1, "a draw after a capture over three passes", t.P.at(4, 8), 1);
 
 	// ---- the classic call, which replaces a capture
 	t.frame(20, [&]

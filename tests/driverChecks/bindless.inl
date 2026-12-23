@@ -56,6 +56,20 @@ static const char* kBindlessSlow = BINDLESS_PARAMS
 	"	for (uint i = 0; i < which.w; ++i) v = v * 1664525u + 1013904223u + i;\n"
 	"	v = v == 77 ? 1 : 0;\n"
 	"	if (id.x == 0) outp[which.z] = IrrBuffers[which.x].Load(v * 4 + 12) + (uint)(IrrTextures2D[which.y].Load(int3(5, 5, v)).g * 255.0 + 0.5); }\n";
+// Keeps two of three meshes, writes a draw for each and counts them.
+static const char* kBindlessCull =
+	"RWByteAddressBuffer args : register(u0);\n"
+	"RWByteAddressBuffer count : register(u1);\n"
+	"[numthreads(256, 1, 1)] void main(uint3 id : SV_DispatchThreadID)\n"
+	"{	if (id.x % 3 == 2) return;\n"
+	"	uint at; count.InterlockedAdd(4, 1, at);\n"
+	"	args.Store4(at * 20, uint4(6, 1, id.x * 6, 0)); args.Store(at * 20 + 16, 0); }\n";
+// The mesh stands in the normal, its texture in the buffer `which.x`.
+static const char* kBindlessScene = BINDLESS_PARAMS
+	"struct VSIn { float3 pos : POSITION; float3 n : NORMAL; float4 col : COLOR; float2 uv : TEXCOORD0; };\n"
+	"struct VSOut { float4 pos : SV_Position; nointerpolation uint tex : TEXCOORD0; };\n"
+	"VSOut vsMain(VSIn i) { VSOut o; o.pos = float4(i.pos, 1.0); o.tex = IrrBuffers[which.x].Load((uint)i.n.x * 4); return o; }\n"
+	"float4 psMain(VSOut i) : SV_Target { return IrrTextures2D[NonUniformResourceIndex(i.tex)].Load(int3(1, 1, 0)); }\n";
 
 static u32 gWhich[4];
 static void which(u32 x, u32 y = 0, u32 z = 0, u32 w = 0)
@@ -79,11 +93,13 @@ struct SWhich : public video::IShaderConstantSetCallBack
 static const u32 BindlessTextures = 1000;
 struct SBindlessScene
 {
-	s32 Many, ManyCompute, Kinds, Half, Cube, Beside, Value, Gather, Slow, Flat, Textured, Fill, Add;
+	s32 Many, ManyCompute, Kinds, Half, Cube, Beside, Value, Gather, Slow, Flat, Textured, Fill, Add, Cull, Scene;
 	std::vector<video::ITexture*> Textures;
 	BufU32* List; // the index of texture n at n, ~0 behind them
 	video::ITexture *Slices, *Volume, *Faces, *Plain;
 	static u32 color(u32 n) { return 0xff000000 | (10 + 40 * (n >> 8)) << 16 | ((n * 7 + 3) & 255) << 8 | (n & 255); }
+	//! The same as lock() gives it for a render target, which has red first.
+	static u32 drawn(u32 n) { const u32 c = color(n); return (c & 0xff00ff00) | (c & 0xff) << 16 | (c >> 16 & 0xff); }
 };
 
 static void setTexels(video::ITexture* texture, u32 color)
@@ -125,10 +141,10 @@ static void bindlessDrawing(SStateTest& t, const SBindlessScene& s)
 	u32 wrong = 0;
 	for (u32 n = 0; n < BindlessTextures; ++n)
 	{
-		const u32 want = SBindlessScene::color(n);
+		const u32 want = SBindlessScene::drawn(n);
 		wrong += memcmp(t.P.Data[n / 32][n % 32], &want, 4) != 0;
 	}
-	t.expect(wrong == 0, 1, "one draw reads 1000 textures");
+	t.expectTrue(wrong == 0, "one draw reads 1000 textures", wrong, 0);
 	t.expect(t.P.at(31, 31), 0, "and nothing where the list ends");
 
 	BufU32* results = new BufU32();
@@ -142,11 +158,9 @@ static void bindlessDrawing(SStateTest& t, const SBindlessScene& s)
 	wrong = 0;
 	for (u32 n = 0; n < BindlessTextures; ++n)
 	{
-		// The shader sees red first, the texture has it third.
-		const u32 c = results->getElement(n), swapped = (c & 0xff00ff00) | (c & 0xff) << 16 | (c >> 16 & 0xff);
-		wrong += swapped != SBindlessScene::color(n) && c != SBindlessScene::color(n);
+		wrong += results->getElement(n) != SBindlessScene::drawn(n); // the shader puts red first as well
 	}
-	t.expect(wrong == 0, 1, "one dispatch reads 1000 textures");
+	t.expectTrue(wrong == 0, "one dispatch reads 1000 textures", wrong, 0);
 
 	// ---- the other kinds
 	t.frame(0, [&] { kind(1, index(s.Slices), -1, 0); kind(3, index(s.Volume), 0, 1); });
@@ -449,6 +463,60 @@ static void bindlessDrawing(SStateTest& t, const SBindlessScene& s)
 	});
 	t.expect(t.P.at(L, 5), 65, "an indirect draw reads its own arguments by index");
 	quad->drop();
+
+	// ---- one call draws the meshes a compute shader has picked, each with its own texture
+	if (d->queryFeature(EVDF_INDIRECT_COUNT))
+	{
+		const u32 meshes = 256;
+		Mesh* scene = new Mesh(d->getVertexDescriptor(0));
+		for (u32 n = 0; n < meshes; ++n)
+		{
+			const f32 x = (n % 16) / 8.f - 1, y = 1 - (n / 16) / 8.f, size = 1 / 8.f;
+			const S3DVertex corners[4] = { S3DVertex(x, y - size, .5f, (f32)n, 0, 0, SColor(~0u), 0, 1),
+				S3DVertex(x, y, .5f, (f32)n, 0, 0, SColor(~0u), 0, 0), S3DVertex(x + size, y, .5f, (f32)n, 0, 0, SColor(~0u), 1, 0),
+				S3DVertex(x + size, y - size, .5f, (f32)n, 0, 0, SColor(~0u), 1, 1) };
+			for (const S3DVertex& v : corners)
+				scene->getVertexBuffer(0)->addVertex(&v);
+			for (const u32 corner : { 0, 1, 2, 0, 2, 3 })
+				scene->getIndexBuffer()->addIndex(n * 4 + corner);
+		}
+		const u32 flags = EHBF_COMPUTE_RAW | EHBF_DRAW_INDIRECT_ARGS;
+		BufU32 *draws = bufMake({}, flags), *count = bufMake({ 0, 0 }, flags);
+		draws->set_used(meshes * 5);
+		for (u32 i = 0; i < meshes * 5; ++i)
+			draws->SetElement(i, 0);
+		bool drawn = false;
+		t.frame(0, [&]
+		{
+			t.On->setMaterial(flat(s.Cull));
+			t.On->bindComputeBuffer(0, draws, EHBT_COMPUTE);
+			t.On->bindComputeBuffer(1, count, EHBT_COMPUTE);
+			t.On->dispatchComputeShaderBound(core::vector3d<u32>(1, 1, 1));
+			t.On->unbindComputeResources();
+			which(index(s.List));
+			t.On->setMaterial(flat(s.Scene));
+			SIndirectDraw draw;
+			draw.Arguments = draws;
+			draw.Count = count;
+			draw.CountOffset = 4;
+			draw.MaxDrawCount = meshes;
+			drawn = t.On->drawMeshBufferIndirect(scene, draw);
+		});
+		t.expectTrue(drawn, "a draw count of the GPU with bindless textures accepted");
+		u32 differ = 0;
+		for (u32 y = 0; y < 32; ++y)
+			for (u32 x = 0; x < 32; ++x)
+			{
+				const u32 n = y / 2 * 16 + x / 2, want = n % 3 == 2 ? 0 : SBindlessScene::drawn(n);
+				differ += memcmp(t.P.Data[y][x], &want, 3) != 0;
+			}
+		t.expectTrue(differ == 0, "one call draws 171 meshes with a texture each, picked and counted by the GPU", differ, 0);
+		scene->drop();
+		draws->drop();
+		count->drop();
+	}
+	else
+		printf("SKIP: many meshes with their own textures in one call, no EVDF_INDIRECT_COUNT\n");
 
 	// ---- an index that comes in the middle, of what was used before
 	ITexture* const late = d->addRenderTargetTexture(core::dimension2d<u32>(32, 32), "bindlessLate", ECF_A8R8G8B8);
@@ -798,6 +866,8 @@ static void bindlessChecks(video::E_DRIVER_TYPE type, bool shaderModel6)
 	s.Textured = material(kTextured);
 	s.ManyCompute = gpu->addComputeShader(kBindlessManyCompute, "main", video::ECST_CS_5_0, callback);
 	s.Gather = gpu->addComputeShader(kBindlessGather, "main", video::ECST_CS_5_0, callback);
+	s.Scene = material(kBindlessScene);
+	s.Cull = gpu->addComputeShader(kBindlessCull);
 	s.Slow = gpu->addComputeShader(kBindlessSlow, "main", video::ECST_CS_5_0, callback);
 	SAmount* amount = new SAmount();
 	s.Fill = gpu->addComputeShader(kFillTexture, "main", video::ECST_CS_5_0, amount);

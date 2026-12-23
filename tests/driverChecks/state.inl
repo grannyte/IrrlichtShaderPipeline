@@ -42,11 +42,21 @@ struct SStateTest
 	const char* Prefix = "";
 	SStatePixels P;
 
+	//! For the values of pixels: one more or less is taken as well. Not for counts and conditions.
 	void expect(long got, long want, const char* what)
 	{
 		char text[160];
 		sprintf_s(text, "%s%s", Prefix, what);
 		check(close(got, want), text, got, want);
+	}
+	template<class T, class = typename std::enable_if<std::is_same<T, bool>::value>::type>
+	void expect(T ok, long want, const char* what) = delete; // false would pass for true
+
+	void expectTrue(bool ok, const char* what, long got = 0, long want = 1)
+	{
+		char text[200];
+		sprintf_s(text, "%s%s", Prefix, what);
+		check(ok, text, got, want);
 	}
 
 	//! A rectangle in clip space with a depth per side. `flip`: seen from behind.
