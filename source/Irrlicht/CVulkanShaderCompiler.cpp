@@ -202,6 +202,8 @@ namespace irr
 				case EST_HULL_SHADER: return L"hs_6_";
 				case EST_DOMAIN_SHADER: return L"ds_6_";
 				case EST_COMPUTE_SHADER: return L"cs_6_";
+				case EST_MESH_SHADER: return L"ms_6_";
+				case EST_AMPLIFICATION_SHADER: return L"as_6_";
 				default: return 0;
 				}
 			}
@@ -267,14 +269,15 @@ namespace irr
 				return haveWords;
 			}
 
-			//! Position of a graphics stage in the per-stage b# binding ranges.
+			//! Position of a graphics stage in the per-stage b# binding ranges. As the constant setters, a mesh
+			//! shader takes that of the vertex shader and an amplification shader that of the hull shader.
 			u32 graphicsStageIndex(E_SHADER_TYPE stage)
 			{
 				switch (stage)
 				{
 				case EST_PIXEL_SHADER: return 1;
 				case EST_GEOMETRY_SHADER: return 2;
-				case EST_HULL_SHADER: return 3;
+				case EST_HULL_SHADER: case EST_AMPLIFICATION_SHADER: return 3;
 				case EST_DOMAIN_SHADER: return 4;
 				default: return 0;
 				}
@@ -326,6 +329,7 @@ namespace irr
 					case 224: case 225: // barriers
 					case 246: case 251: case 252: // OpLoopMerge, OpSwitch, OpKill
 					case 4416: case 5364: case 5365: case 5380: // terminate, interlock, demote
+					case 5294: case 5295: // OpEmitMeshTasksEXT, OpSetMeshOutputsEXT
 						fixed = true;
 						break;
 					case 247: // OpSelectionMerge
@@ -392,12 +396,13 @@ namespace irr
 					utils = 0;
 
 				const bool graphics = stage != EST_COMPUTE_SHADER;
+				const bool legacy = graphics && stage != EST_MESH_SHADER && stage != EST_AMPLIFICATION_SHADER;
 				std::string text(source, length);
 				CVulkanHlslLegacyRewriter rewriter(stage, entryPoint);
-				if (graphics)
+				if (legacy)
 					rewriter.rewriteMain(text, options ? options->SourceName : 0);
 				CIrrDxcIncludeHandler includeHandler(utils, includeFileSystem, includeDirectory,
-					graphics ? [&rewriter](std::string& text) { rewriter.rewriteInclude(text); } : std::function<void(std::string&)>());
+					legacy ? [&rewriter](std::string& text) { rewriter.rewriteInclude(text); } : std::function<void(std::string&)>());
 
 				const std::wstring entry = widen(entryPoint);
 				const std::wstring maxTextures = L"MAX_TEXTURES=" + std::to_wstring(_IRR_MATERIAL_MAX_TEXTURES_);
@@ -477,6 +482,12 @@ namespace irr
 				if (compiled && !target.StageIO16 && declaresCapability(outSpirv, 4436)) // StorageInputOutput16
 				{
 					outError = "this device passes no 16 bit values between two stages, use 32 bit ones there";
+					return false;
+				}
+				// What shader model 6.5 adds and the device was not asked for.
+				if (compiled && target.Model >= 5 && (declaresCapability(outSpirv, 5297) || declaresCapability(outSpirv, 4472)))
+				{
+					outError = "WaveMultiPrefix*() and ray queries are not supported";
 					return false;
 				}
 #ifndef _DEBUG

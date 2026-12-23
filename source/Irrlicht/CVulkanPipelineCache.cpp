@@ -248,8 +248,9 @@ namespace irr
 				info.module = module;
 				info.pName = (entryPoint && entryPoint[0]) ? entryPoint : "main";
 			};
-			addStage(VK_SHADER_STAGE_VERTEX_BIT, vertexShader, entryPoints->Vertex);
-			addStage(VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, tessControlShader, entryPoints->TessControl);
+			addStage(key.Mesh ? VK_SHADER_STAGE_MESH_BIT_EXT : VK_SHADER_STAGE_VERTEX_BIT, vertexShader, entryPoints->Vertex);
+			addStage(key.Mesh ? VK_SHADER_STAGE_TASK_BIT_EXT : VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, tessControlShader,
+				entryPoints->TessControl);
 			addStage(VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, tessEvalShader, entryPoints->TessEval);
 			addStage(VK_SHADER_STAGE_GEOMETRY_BIT, geometryShader, entryPoints->Geometry);
 			addStage(VK_SHADER_STAGE_FRAGMENT_BIT, fragmentShader, entryPoints->Fragment);
@@ -474,8 +475,8 @@ namespace irr
 			desc.pNext = &renderingInfo;
 			desc.stageCount = stageCount;
 			desc.pStages = stages;
-			desc.pVertexInputState = &vertexInput;
-			desc.pInputAssemblyState = &inputAssembly;
+			desc.pVertexInputState = key.Mesh ? nullptr : &vertexInput;
+			desc.pInputAssemblyState = key.Mesh ? nullptr : &inputAssembly;
 			desc.pTessellationState = (tessControlShader && tessEvalShader) ? &tessellation : nullptr;
 			desc.pViewportState = &viewportState;
 			desc.pRasterizationState = &rasterization;

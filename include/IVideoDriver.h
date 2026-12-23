@@ -1972,7 +1972,8 @@ namespace irr
 
 			//! Statistics of the last completed frame. EVDF_TIMER_QUERY.
 			/** The first call arms a per-frame statistics query (beginScene() to endScene());
-			results follow one or two frames later, and the call returns false until then. */
+			results follow one or two frames later, and the call returns false until then.
+			Vulkan can't count what dispatchMesh() draws and leaves it out. */
 			virtual bool getPipelineStatistics(SPipelineStatistics& out) const { return false; }
 
 			//! Bind up to 16 viewports, each with a scissor equal to its rectangle. EVDF_MULTIPLE_VIEWPORTS.
@@ -2358,6 +2359,20 @@ namespace irr
 			whose order it does not know. Not inside beginQueue(). Does nothing for a target with memory of its own.
 			\return false when refused, the reason is in the log. */
 			virtual bool startTransientTarget(ITexture* target) { return false; }
+
+			//! Draws with a material of IGPUProgrammingServices::addMeshShaderMaterial(). EVDF_MESH_SHADER.
+			/** Transformations, material, textures, bindGraphicsBuffer() and the render target apply as for
+			drawMeshBuffer(). There are no vertices and no indices: the shaders make them. Nothing is added to
+			getPrimitiveCountDrawn(). While setStreamOutputBuffer() is on the call is refused.
+			\param groupCount Groups of the amplification shader, or of the mesh shader without one. At most 65535
+			in each direction and 4194304 in all.
+			\return false when nothing was drawn. */
+			virtual bool dispatchMesh(const core::vector3d<u32>& groupCount) { return false; }
+
+			//! dispatchMesh() with group counts the GPU reads from a buffer. EVDF_MESH_SHADER, with SIndirectDraw::Count also EVDF_INDIRECT_COUNT.
+			/** The limits of dispatchMesh() apply to every record, and are not checked.
+			\return false when nothing was drawn. */
+			virtual bool dispatchMeshIndirect(const SIndirectDraw& draw) { return false; }
 		};
 
 	} // end namespace video

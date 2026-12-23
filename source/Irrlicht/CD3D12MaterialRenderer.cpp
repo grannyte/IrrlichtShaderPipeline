@@ -82,27 +82,32 @@ namespace irr
 #endif
 		}
 
+		struct SD3D12StageSource
+		{
+			E_SHADER_TYPE Stage;
+			const c8* Label;
+			const c8* Source;
+			const c8* EntryPoint;
+			const c8* Profile;	//!< of FXC; 0: only DXC can compile the material
+			UINT Flags;
+			//! Where compileAndReflect() puts the results.
+			ComPtr<ID3DBlob>* Code;
+			std::vector<SD3D12UserShaderCBuffer>* Buffers;
+			std::vector<SD3D12UserShaderVariable>* Variables;
+		};
+
 		namespace
 		{
-			struct SStageSource
-			{
-				E_SHADER_TYPE Stage;
-				const c8* Label;
-				const c8* Source;
-				const c8* EntryPoint;
-				const c8* Profile;	//!< of FXC
-				UINT Flags;
-			};
-
 			const c8* entryOrMain(const c8* entryPoint)
 			{
 				return entryPoint && entryPoint[0] ? entryPoint : "main";
 			}
 
 			//! Every stage of a material by the same compiler: a pipeline does not take DXIL and DXBC together.
-			bool compileStages(const SStageSource* stages, u32 count, io::IFileSystem* fileSystem,
+			bool compileStages(const SD3D12StageSource* stages, u32 count, io::IFileSystem* fileSystem,
 				const SD3D12DxilSupport& dxil, ComPtr<ID3DBlob>* outCode)
 			{
+				const bool dxcOnly = !stages[0].Profile;
 				bool done = dxil.isEnabled();
 				for (u32 i = 0; i < count && done; ++i)
 				{
@@ -113,12 +118,12 @@ namespace irr
 					{
 						core::stringc message = "CD3D12MaterialRenderer: ";
 						message += stages[i].Label;
-						message += " does not compile as shader model 6, FXC takes the material: ";
-						os::Printer::log(message.c_str(), error.c_str(), ELL_WARNING);
+						message += dxcOnly ? " compilation: " : " does not compile as shader model 6, FXC takes the material: ";
+						os::Printer::log(message.c_str(), error.c_str(), dxcOnly ? ELL_ERROR : ELL_WARNING);
 					}
 				}
-				if (done)
-					return true;
+				if (done || dxcOnly)
+					return done;
 
 				// Without a file system a shader just has no #include.
 				CD3D12ShaderInclude includeHandler(fileSystem);
@@ -455,53 +460,27 @@ namespace irr
 			if (dsCompileTarget < EDST_DS_5_0 || dsCompileTarget >= EDST_COUNT)
 				dsCompileTarget = EDST_DS_5_0;
 
-			SStageSource stages[5];
-			ComPtr<ID3DBlob> code[5];
-			ComPtr<ID3DBlob>* targets[5];
-			std::vector<SD3D12UserShaderCBuffer>* buffers[5];
-			std::vector<SD3D12UserShaderVariable>* variables[5];
+			SD3D12StageSource stages[5];
 			u32 count = 0;
-			auto add = [&](const SStageSource& stage, ComPtr<ID3DBlob>& target,
-				std::vector<SD3D12UserShaderCBuffer>& stageBuffers, std::vector<SD3D12UserShaderVariable>& stageVariables)
-			{
-				stages[count] = stage;
-				targets[count] = &target;
-				buffers[count] = &stageBuffers;
-				variables[count] = &stageVariables;
-				++count;
-			};
-			add({ EST_VERTEX_SHADER, "user vertex shader", vertexShaderProgram, entryOrMain(vertexShaderEntryPointName),
-				VERTEX_SHADER_TYPE_NAMES[vsCompileTarget], vsFlags }, VS, VSBuffers, VSVariables);
+			stages[count++] = { EST_VERTEX_SHADER, "user vertex shader", vertexShaderProgram, entryOrMain(vertexShaderEntryPointName),
+				VERTEX_SHADER_TYPE_NAMES[vsCompileTarget], vsFlags, &VS, &VSBuffers, &VSVariables };
 			if (hasPixel)
-				add({ EST_PIXEL_SHADER, "user pixel shader", pixelShaderProgram, entryOrMain(pixelShaderEntryPointName),
-					PIXEL_SHADER_TYPE_NAMES[psCompileTarget], compileFlags }, PS, PSBuffers, PSVariables);
+				stages[count++] = { EST_PIXEL_SHADER, "user pixel shader", pixelShaderProgram, entryOrMain(pixelShaderEntryPointName),
+					PIXEL_SHADER_TYPE_NAMES[psCompileTarget], compileFlags, &PS, &PSBuffers, &PSVariables };
 			if (hasGeometry)
-				add({ EST_GEOMETRY_SHADER, "user geometry shader", geometryShaderProgram, entryOrMain(geometryShaderEntryPointName),
-					GEOMETRY_SHADER_TYPE_NAMES[gsCompileTarget], compileFlags }, GS, GSBuffers, GSVariables);
+				stages[count++] = { EST_GEOMETRY_SHADER, "user geometry shader", geometryShaderProgram, entryOrMain(geometryShaderEntryPointName),
+					GEOMETRY_SHADER_TYPE_NAMES[gsCompileTarget], compileFlags, &GS, &GSBuffers, &GSVariables };
 			if (hasHull)
 			{
-				add({ EST_HULL_SHADER, "user hull shader", hullShaderProgram, entryOrMain(hullShaderEntryPointName),
-					HULL_SHADER_TYPE_NAMES[hsCompileTarget], compileFlags }, HS, HSBuffers, HSVariables);
-				add({ EST_DOMAIN_SHADER, "user domain shader", domainShaderProgram, entryOrMain(domainShaderEntryPointName),
-					DOMAIN_SHADER_TYPE_NAMES[dsCompileTarget], compileFlags }, DS, DSBuffers, DSVariables);
+				stages[count++] = { EST_HULL_SHADER, "user hull shader", hullShaderProgram, entryOrMain(hullShaderEntryPointName),
+					HULL_SHADER_TYPE_NAMES[hsCompileTarget], compileFlags, &HS, &HSBuffers, &HSVariables };
+				stages[count++] = { EST_DOMAIN_SHADER, "user domain shader", domainShaderProgram, entryOrMain(domainShaderEntryPointName),
+					DOMAIN_SHADER_TYPE_NAMES[dsCompileTarget], compileFlags, &DS, &DSBuffers, &DSVariables };
 			}
 
 			// Without a pixel shader of its own the material is drawn with the built-in one, which is FXC's.
-			if (!compileStages(stages, count, fileSystem, hasPixel ? dxil : SD3D12DxilSupport(), code))
+			if (!compileAndReflect(stages, count, fileSystem, hasPixel ? dxil : SD3D12DxilSupport()))
 				return false;
-			TextureDimensions = {};
-			for (u32 i = 0; i < count; ++i)
-			{
-				if (!reflectCBuffer(code[i].Get(), *buffers[i], *variables[i]))
-					return false;
-				bool declaresUAV;
-				if (!reflectTextureDimensions(code[i].Get(), declaresUAV))
-					return false;
-				if (declaresUAV && stages[i].Stage == EST_PIXEL_SHADER)
-					UsesPixelUAVs = true;
-			}
-			for (u32 i = 0; i < count; ++i)
-				*targets[i] = code[i];
 
 #ifdef _DEBUG
 			DebugVSSource = vertexShaderProgram;
@@ -535,6 +514,43 @@ namespace irr
 			return true;
 		}
 
+		bool CD3D12MaterialRenderer::compileAndReflect(const SD3D12StageSource* stages, u32 count,
+			io::IFileSystem* fileSystem, const SD3D12DxilSupport& dxil)
+		{
+			ComPtr<ID3DBlob> code[5];
+			if (!compileStages(stages, count, fileSystem, dxil, code))
+				return false;
+			TextureDimensions = {};
+			for (u32 i = 0; i < count; ++i)
+			{
+				if (!reflectCBuffer(code[i].Get(), *stages[i].Buffers, *stages[i].Variables))
+					return false;
+				bool declaresUAV;
+				if (!reflectTextureDimensions(code[i].Get(), declaresUAV))
+					return false;
+				if (declaresUAV && stages[i].Stage == EST_PIXEL_SHADER)
+					UsesPixelUAVs = true;
+			}
+			for (u32 i = 0; i < count; ++i)
+				*stages[i].Code = code[i];
+			return true;
+		}
+
+		bool CD3D12MaterialRenderer::compileMeshFromHLSL(const SMeshShaderDesc& desc, io::IFileSystem* fileSystem,
+			const SD3D12DxilSupport& dxil)
+		{
+			const UINT flags = getOptimizationFlags(desc.Pixel.Source, desc.Pixel.EntryPoint, nullptr, false);
+			SD3D12StageSource stages[3] = {
+				{ EST_MESH_SHADER, "mesh shader", desc.Mesh.Source, entryOrMain(desc.Mesh.EntryPoint), nullptr, flags,
+					&VS, &VSBuffers, &VSVariables },
+				{ EST_PIXEL_SHADER, "pixel shader", desc.Pixel.Source, entryOrMain(desc.Pixel.EntryPoint), nullptr, flags,
+					&PS, &PSBuffers, &PSVariables },
+				{ EST_AMPLIFICATION_SHADER, "amplification shader", desc.Amplification.Source,
+					entryOrMain(desc.Amplification.EntryPoint), nullptr, flags, &HS, &HSBuffers, &HSVariables } };
+			Mesh = true;
+			return compileAndReflect(stages, desc.Amplification.isUsed() ? 3 : 2, fileSystem, dxil);
+		}
+
 		bool CD3D12MaterialRenderer::compileComputeFromHLSL(const c8* computeShaderProgram,
 			const c8* computeShaderEntryPointName, E_COMPUTE_SHADER_TYPE csCompileTarget,
 			io::IFileSystem* fileSystem, const SD3D12DxilSupport& dxil)
@@ -553,8 +569,8 @@ namespace irr
 			compileFlags |= getOptimizationFlags(nullptr, nullptr, computeShaderProgram, false);
 
 			ComPtr<ID3DBlob> cs;
-			const SStageSource stage = { EST_COMPUTE_SHADER, "user compute shader", computeShaderProgram,
-				entryOrMain(computeShaderEntryPointName), COMPUTE_SHADER_TYPE_NAMES[csCompileTarget], compileFlags };
+			const SD3D12StageSource stage = { EST_COMPUTE_SHADER, "user compute shader", computeShaderProgram,
+				entryOrMain(computeShaderEntryPointName), COMPUTE_SHADER_TYPE_NAMES[csCompileTarget], compileFlags, nullptr, nullptr, nullptr };
 			if (!compileStages(&stage, 1, fileSystem, dxil, &cs))
 				return false;
 
