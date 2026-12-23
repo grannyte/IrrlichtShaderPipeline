@@ -2322,10 +2322,12 @@ namespace irr
 
 			What has an index is brought into a readable state by the driver before each draw and dispatch whose
 			shader reads the arrays, whatever was done with it before: drawn to, written by a dispatch,
-			copied to. A target whose samples are averaged is averaged then. The exception is what the draw itself writes:
-			the bound render targets, depth texture, stream output and pixel shader UAVs must not be read by index in it, nor
-			a UAV of a dispatch in that dispatch. The driver does not know which of them a shader reads, so all of
-			them count as read: on the compute queue such a dispatch orders itself with everything that has an index.
+			copied to. A target whose samples are averaged is averaged then. The exception is what is bound for output:
+			a draw must not read its render targets, stream output and pixel shader UAVs by index, nor its depth texture,
+			for which a pass that has it read only takes a slot of the material; nor a dispatch its UAVs. The driver
+			does not know which of the others a shader reads, so all of them count as read: on the compute queue
+			such a dispatch orders itself with everything that has an index. On Vulkan it runs on the graphics
+			queue instead while a render target or depth texture has an index.
 
 			Materials whose shaders do not name the arrays cost what they did. Deferred contexts have the same
 			indices, and what they record sees the resources as they are when it is executed.

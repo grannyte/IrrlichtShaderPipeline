@@ -965,7 +965,7 @@ namespace irr
 			// Textures and buffers with a bindless index, see CD3D12Bindless.cpp.
 			//! Before changeState() for such a buffer.
 			void openBindlessState(ID3D12GraphicsCommandList* list, CD3D12HardwareBuffer* buffer);
-			//! After its state on `list` has changed. The texture is no view.
+			//! After its state on `list` has changed. The texture is no view. No list: that of the resource itself.
 			void noteBindlessState(ID3D12GraphicsCommandList* list, CD3D12HardwareBuffer* buffer, D3D12_RESOURCE_STATES state);
 			void noteBindlessState(ID3D12GraphicsCommandList* list, CD3D12Texture* texture, bool ready);
 			//! The buffer has another ID3D12Resource than before.
@@ -2065,11 +2065,12 @@ namespace irr
 			//! Everything, at `descriptor` of `heap`. The capacities are set already.
 			void fillBindlessTable(SD3D12BindlessTable& table, ID3D12DescriptorHeap* heap, UINT descriptor);
 			//! Before a draw or dispatch on CommandList: its table, the states and the order with the compute
-			//! queue. `otherDescriptors` stay free behind the table.
+			//! queue. `otherDescriptors` stay free behind the table. Takes UploadMutex.
 			bool prepareBindless(UINT otherDescriptors);
 			//! The same table for a compute stream. Replaces its heap if necessary.
 			bool prepareStreamBindlessLocked(SD3D12ComputeStream& stream);
 			bool isBoundForOutput(const CD3D12HardwareBuffer* buffer) const;
+			//! The owner's: whether readyBindless() would do something for the driver itself.
 			bool hasUnreadyBindless(bool texturesOnly);
 			//! Moves what is not ready to its state for a bindless read, except the bound outputs with `skipOutputs`.
 			void readyBindless(ID3D12GraphicsCommandList* list, bool textures, bool buffers, bool skipOutputs);

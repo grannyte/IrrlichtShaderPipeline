@@ -7205,8 +7205,8 @@ namespace irr
 					if (submitted && state != SRecordedStates::Untouched)
 						entry.first->setSubmittedState(state, part);
 				});
-				if (submitted && entry.first->getSceneUse().Indexed && !entry.first->isBindlessReady(entry.first->getStates()))
-					RecordedStates[0].UnreadyTextures.insert(entry.first);
+				if (submitted && entry.first->getSceneUse().Indexed)
+					noteBindlessState(nullptr, entry.first, entry.first->isBindlessReady(entry.first->getStates()));
 			}
 			recorded.Textures.clear();
 			recorded.Buffers.clear();

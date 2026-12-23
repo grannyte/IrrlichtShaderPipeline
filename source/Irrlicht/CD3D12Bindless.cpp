@@ -30,6 +30,27 @@ namespace irr
 		{
 			const D3D12_RESOURCE_STATES Sampled =
 				D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+			//! Calls f(range) for what a shader could read of a texture while bound(range) is written: one mip
+			//! or slice may be drawn to and another one read, through a view.
+			template <class B, class F>
+			void forFreeParts(const CD3D12Texture* texture, B bound, F f)
+			{
+				const SSubresourceRange all = texture->getSampledRange(), whole = texture->getStates().whole();
+				if (!bound(all))
+				{
+					f(all);
+					return;
+				}
+				if (whole.MipCount * whole.SliceCount > 1)
+					for (u32 slice = 0; slice < whole.SliceCount; ++slice)
+						for (u32 mip = 0; mip < whole.MipCount; ++mip)
+						{
+							const SSubresourceRange part(mip, 1, slice, 1, 0, all.PlaneCount);
+							if (!bound(part))
+								f(part);
+						}
+			}
 		}
 
 		u32 CD3D12Driver::getBindlessIndex(ITexture* texture)
@@ -180,7 +201,7 @@ namespace irr
 
 		void CD3D12Driver::noteBindlessState(ID3D12GraphicsCommandList* list, CD3D12Texture* texture, bool ready)
 		{
-			SRecordedStates* const recorded = findRecordedStates(list);
+			SRecordedStates* const recorded = list ? findRecordedStates(list) : nullptr;
 			std::lock_guard<std::recursive_mutex> lock(BindlessMutex);
 			std::set<CD3D12Texture*>& unready = (recorded ? *recorded : RecordedStates[0]).UnreadyTextures;
 			if (ready)
@@ -235,7 +256,7 @@ namespace irr
 		{
 			CD3D12Driver& owner = *ResourceOwner;
 			SD3D12FrameContext& frame = Frames[CurrentFrameIndex];
-			std::lock_guard<std::recursive_mutex> lock(owner.BindlessMutex);
+			std::unique_lock<std::recursive_mutex> lock(owner.BindlessMutex);
 			if (BindlessTable.Heap != frame.ShaderVisibleSRVHeap.Get() || !owner.updateBindlessTable(BindlessTable))
 			{
 				UINT count = 0;
@@ -268,6 +289,10 @@ namespace irr
 				}
 				recorded.BindlessSerial = serial;
 			}
+			lock.unlock();
+			std::unique_lock<std::mutex> uploads(UploadMutex, std::defer_lock);
+			if (&owner == this && hasUnreadyBindless(false))
+				uploads.lock(); // not in the middle of what another thread does to one of them
 			readyBindless(CommandList.Get(), true, true, true);
 			owner.noteBindlessRead(CommandList.Get());
 			return true;
@@ -309,9 +334,15 @@ namespace irr
 
 		bool CD3D12Driver::hasUnreadyBindless(bool texturesOnly)
 		{
-			std::lock_guard<std::recursive_mutex> lock(ResourceOwner->BindlessMutex);
-			const SRecordedStates& recorded = ResourceOwner->RecordedStates[RecorderSlot];
-			return !recorded.UnreadyTextures.empty() || (!texturesOnly && !recorded.UnreadyBuffers.empty());
+			std::lock_guard<std::recursive_mutex> lock(BindlessMutex);
+			bool unready = false;
+			for (const CD3D12Texture* const texture : RecordedStates[0].UnreadyTextures)
+				forFreeParts(texture, [&](const SSubresourceRange& part) { return isBoundForOutput(texture, part); },
+					[&](const SSubresourceRange& part) { unready = unready || texture->needsTransition(texture->getBindlessState(), part); });
+			if (!texturesOnly)
+				for (const CD3D12HardwareBuffer* const buffer : RecordedStates[0].UnreadyBuffers)
+					unready = unready || !isBoundForOutput(buffer);
+			return unready;
 		}
 
 		void CD3D12Driver::readyBindless(ID3D12GraphicsCommandList* list, bool textures, bool buffers, bool skipOutputs)
@@ -324,24 +355,12 @@ namespace irr
 				const std::set<CD3D12Texture*> unready(recorded.UnreadyTextures); // each transition changes the set
 				for (CD3D12Texture* const texture : unready)
 				{
-					if (skipOutputs && isBoundForOutput(texture))
-					{
-						// One mip or slice may be drawn to while a view of another is read.
-						const SSubresourceRange whole = texture->getStates().whole();
-						if (whole.MipCount * whole.SliceCount == 1)
-							continue;
-						for (u32 slice = 0; slice < whole.SliceCount; ++slice)
-							for (u32 mip = 0; mip < whole.MipCount; ++mip)
-							{
-								const SSubresourceRange part(mip, 1, slice, 1, 0, texture->getSampledRange().PlaneCount);
-								if (!isBoundForOutput(texture, part))
-									texture->transitionTo(list, texture->getSampledState(), part);
-							}
-						continue;
-					}
-					texture->resolveIfNeeded(list);
-					texture->transitionTo(list, texture->getBindlessState(), texture->getSampledRange());
-					recorded.UnreadyTextures.erase(texture);
+					forFreeParts(texture, [&](const SSubresourceRange& part) { return skipOutputs && isBoundForOutput(texture, part); },
+						[&](const SSubresourceRange& part)
+						{
+							texture->resolveIfNeeded(list);
+							texture->transitionTo(list, texture->getBindlessState(), part);
+						});
 				}
 			}
 			if (buffers && !recorded.UnreadyBuffers.empty())
