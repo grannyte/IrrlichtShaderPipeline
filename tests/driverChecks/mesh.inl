@@ -405,6 +405,15 @@ static void meshState(SMeshTest& t)
 	marked.Stencil.Front.Func = marked.Stencil.Back.Func = ECFN_EQUAL;
 	t.frame(20, [&] { t.mesh(marker, 2); t.rect(marked, 200); });
 	t.columns({ 200, 200, 20, 20 }, "stencil and color mask");
+	SMaterial masked = plain;
+	t.frame(20, [&]
+	{
+		masked.setTargetColorMask(0, ECP_ALL & ~ECP_GREEN);
+		t.mesh(masked, 2, 1, 1, 100);
+		masked.setTargetColorMask(0, ECP_GREEN);
+		t.mesh(masked, 1, 1, 1, 100);
+	});
+	t.columns({ 100, 20, 20 }, "color mask of a target");
 	SMaterial culled = plain;
 	culled.BackfaceCulling = true;
 	t.frame(20, [&]
