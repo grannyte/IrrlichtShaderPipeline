@@ -262,6 +262,7 @@ namespace irr
 			u32 SetCount = 0;         //!< One past the highest set declared.
 			u32 PushConstantSize = 0; //!< Bytes, 0 without a push constant block.
 			bool UsesSamplers = false; //!< Declares a sampler of its own or a combined one.
+			bool UsesBindless = false; //!< Reads the arrays of IrrBindless.hlsl.
 
 			//! Built lazily by CVulkanCompute::ensurePipeline() from Bindings; owned here so they die
 			//! with the module they were built for.
@@ -357,10 +358,12 @@ namespace irr
 			//! descriptor set, the image layout transitions the bound textures need, then
 			//! vkCmdDispatch -- or vkCmdDispatchIndirect when `indirectBuffer` is given, the group
 			//! count being read from it at `indirectOffset`. `cmd` must be recording and NOT inside a
-			//! rendering instance; the buffer barriers around it are the caller's.
+			//! rendering instance; the buffer barriers around it are the caller's. `bindless` are the two sets
+			//! for a material that UsesBindless.
 			bool dispatchBound(VkCommandBuffer cmd, CVulkanComputeArena& arena, CVulkanComputeMaterial* material,
 				const SVulkanComputeConstants& constants,
 				const SVulkanComputeResources& resources, const core::vector3d<u32>& groupCount,
+				const VkDescriptorSet* bindless,
 				VkBuffer indirectBuffer = VK_NULL_HANDLE, VkDeviceSize indirectOffset = 0);
 
 			//! The two-buffer form, ordinal as the file header explains: `src` on the lowest storage
@@ -368,7 +371,7 @@ namespace irr
 			bool dispatch(VkCommandBuffer cmd, CVulkanComputeArena& arena, CVulkanComputeMaterial* material,
 				const SVulkanComputeConstants& constants,
 				CVulkanHardwareBuffer* src, CVulkanHardwareBuffer* dst,
-				const core::vector3d<u32>& groupCount);
+				const core::vector3d<u32>& groupCount, const VkDescriptorSet* bindless);
 
 			//! Same with the output in a texture bound as a storage image, for a result sampled by
 			//! later draws rather than read back. Leaves the image in VK_IMAGE_LAYOUT_GENERAL; the
@@ -376,7 +379,7 @@ namespace irr
 			bool dispatchToTexture(VkCommandBuffer cmd, CVulkanComputeArena& arena, CVulkanComputeMaterial* material,
 				const SVulkanComputeConstants& constants,
 				CVulkanHardwareBuffer* src, CVulkanTexture* dst,
-				const core::vector3d<u32>& groupCount);
+				const core::vector3d<u32>& groupCount, const VkDescriptorSet* bindless);
 
 			// --- Barriers, the driver's to call. They record into `cmd` and cannot fail. ---
 

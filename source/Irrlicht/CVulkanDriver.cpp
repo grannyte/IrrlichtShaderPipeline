@@ -5,6 +5,7 @@
 #include "CVulkanDriver.h"
 #include "C2DPrimitiveList.h"
 #include "CVulkanDeferredContext.h"
+#include "BindlessShaderInclude.h"
 #ifdef _IRR_COMPILE_WITH_VULKAN_
 
 #include "CVulkanTexture.h"
@@ -416,6 +417,7 @@ namespace irr
 			destroySwapchain();
 			// Last: everything destroyed above may have retired something.
 			destroyUploads();
+			destroyBindless();
 
 			destroyComputeQueue();
 			destroyCopyQueue();
@@ -764,7 +766,8 @@ namespace irr
 			// cannot skip one, and those three are only used by layouts of user shaders.
 			EmptySetLayout = LayoutCache.getOrCreateDescriptorSetLayout(Context, nullptr, 0);
 
-			if (!MaterialTextureSetLayout || !DriverUniformSetLayout || !EmptySetLayout)
+			if (!MaterialTextureSetLayout || !DriverUniformSetLayout || !EmptySetLayout ||
+				(Context.HasBindless && !createBindlessLayouts()))
 				return false;
 
 			VkDescriptorSetLayout setLayouts[DriverDescriptorSet + 1];
@@ -1395,6 +1398,8 @@ namespace irr
 			VkPhysicalDeviceMultiviewFeatures multiview = {};
 			multiview.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES;
 			SViewSupport views;
+			VkPhysicalDeviceDescriptorIndexingFeatures indexing = {};
+			indexing.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
 			if (apiVersion >= VK_API_VERSION_1_1 && vk::GetPhysicalDeviceFeatures2 && vk::GetPhysicalDeviceProperties2)
 			{
 				// A structure is only known to the device with the extension that brought it.
@@ -1420,6 +1425,8 @@ namespace irr
 					chain(&dotProduct, &dotProduct.pNext);
 				if (offered(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME, VK_API_VERSION_1_2))
 					chain(&timeline, &timeline.pNext);
+				if (offered(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME, VK_API_VERSION_1_2))
+					chain(&indexing, &indexing.pNext);
 				// Fills in what is supported, and that is what gets enabled.
 				vk::GetPhysicalDeviceFeatures2(Context.PhysicalDevice, &features2);
 #ifdef VK_USE_PLATFORM_WIN32_KHR
@@ -1438,10 +1445,15 @@ namespace irr
 				VkPhysicalDeviceMultiviewProperties viewLimits = {};
 				viewLimits.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES;
 				subgroup.pNext = &viewLimits;
+				VkPhysicalDeviceDescriptorIndexingProperties indexingLimits = {};
+				indexingLimits.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES;
+				if (indexing.runtimeDescriptorArray)
+					viewLimits.pNext = &indexingLimits;
 				VkPhysicalDeviceProperties2 properties2 = {};
 				properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
 				properties2.pNext = &subgroup;
 				vk::GetPhysicalDeviceProperties2(Context.PhysicalDevice, &properties2);
+				Context.HasBindless = hasBindlessLimits(indexing, indexingLimits, Context.DeviceProperties.limits.maxBoundDescriptorSets);
 				const VkSubgroupFeatureFlags operations = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT |
 					VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
 					VK_SUBGROUP_FEATURE_QUAD_BIT;
@@ -2070,7 +2082,7 @@ namespace irr
 				if (frame.UniformRingMemory)
 					vk::FreeMemory(Context.Device, frame.UniformRingMemory, nullptr);
 				for (size_t r = 0; r < frame.Retired.size(); ++r)
-					destroyVulkanRetired(Context.Device, frame.Retired[r]);
+					destroyRetired(frame.Retired[r]);
 				delete frame.ComputeArena;
 				for (size_t p = 0; p < frame.DescriptorPools.size(); ++p)
 					vk::DestroyDescriptorPool(Context.Device, frame.DescriptorPools[p], nullptr);
@@ -2115,7 +2127,7 @@ namespace irr
 			frame.CurrentDescriptorPool = 0;
 			frame.UniformRingNext = 0;
 			for (size_t r = 0; r < frame.Retired.size(); ++r)
-				destroyVulkanRetired(Context.Device, frame.Retired[r]);
+				destroyRetired(frame.Retired[r]);
 			frame.Retired.clear();
 			if (frame.ComputeArena)
 				frame.ComputeArena->reset();
@@ -2810,7 +2822,7 @@ namespace irr
 
 				// Also reached on a lost device, whose fences never signal: nothing executes any more.
 				for (size_t i = 0; i < oldest.Retired.size(); ++i)
-					destroyVulkanRetired(Context.Device, oldest.Retired[i]);
+					destroyRetired(oldest.Retired[i]);
 				oldest.Retired.clear();
 				if (oldest.ComputeArena)
 					oldest.ComputeArena->reset();
@@ -2837,7 +2849,7 @@ namespace irr
 
 			std::lock_guard<std::mutex> lock(RetireMutex);
 			for (size_t i = 0; i < RetiredLoose.size(); ++i)
-				destroyVulkanRetired(Context.Device, RetiredLoose[i].Handles);
+				destroyRetired(RetiredLoose[i].Handles);
 			RetiredLoose.clear();
 			OpenRecordings.clear();
 		}
@@ -3178,10 +3190,14 @@ namespace irr
 				use.Used = ComputeSerial + 1;
 				if (writes)
 					use.Written = ComputeSerial + 1;
+				if (writes && use.Indexed)
+					BindlessUse.Written = ComputeSerial + 1;
 				return;
 			}
 
-			const u64 value = writes ? use.Used : use.Written;
+			// A bindless dispatch may have read it.
+			const u64 value = !writes ? use.Written.load() :
+				core::max_(use.Used.load(), use.Indexed ? BindlessUse.Used.load() : 0);
 			if (reachCompute(value, false))
 				return;
 			// What is not submitted yet can not be waited for on the GPU.
@@ -3329,8 +3345,9 @@ namespace irr
 
 		void CVulkanDriver::retire(const SVulkanRetired& retired)
 		{
-			if (!retired.Buffer && !retired.Image && !retired.View && !retired.TexelView && !retired.Sampler &&
-				!retired.Memory && !retired.Semaphore && !retired.Held)
+			if (!retired.Buffer && !retired.Image && !retired.View && !retired.Sampler && !retired.Memory &&
+				!retired.Semaphore && !retired.TexelView && !retired.DescriptorPool &&
+				retired.BindlessTexture == ~0u && retired.BindlessBuffer == ~0u && !retired.Held)
 				return;
 			CVulkanDriver& owner = *ResourceOwner;
 			std::lock_guard<std::mutex> lock(owner.RetireMutex);
@@ -3753,6 +3770,8 @@ namespace irr
 				return OwnsDevice && Context.DeviceProperties.limits.timestampComputeAndGraphics == VK_TRUE;
 			case EVDF_TILED_RESOURCES:
 				return Context.HasSparseResidency;
+			case EVDF_BINDLESS:
+				return Context.HasBindless;
 			case EVDF_NATIVE_DEFERRED_CONTEXT:
 				return true;
 			default:
@@ -4438,12 +4457,12 @@ namespace irr
 			return true;
 		}
 
-		bool CVulkanDriver::isBoundForOutput(const CVulkanTexture* texture) const
+		bool CVulkanDriver::isBoundForOutput(const CVulkanTexture* texture, const SSubresourceRange& range) const
 		{
-			if (RenderTargetActive && RenderTarget->uses(texture))
+			if (RenderTargetActive && RenderTarget->uses(texture, range))
 				return true;
 			for (u32 i = 0; i < MaxPixelUAVSlots; ++i)
-				if (PixelUAV[i].Texture && texture->overlaps(static_cast<CVulkanTexture*>(PixelUAV[i].Texture)))
+				if (PixelUAV[i].Texture && static_cast<CVulkanTexture*>(PixelUAV[i].Texture)->overlaps(texture, range))
 					return true;
 			return false;
 		}
@@ -4497,7 +4516,7 @@ namespace irr
 			return buffer->getStructureCount() ? getNativeBuffer(buffer) : nullptr;
 		}
 
-		void CVulkanDriver::prepareDrawResources(const SMaterial& material, const CVulkanUserMaterial* shader)
+		bool CVulkanDriver::prepareDrawResources(const SMaterial& material, const CVulkanUserMaterial* shader)
 		{
 			SVulkanFrameContext& frame = Frames[CurrentFrameIndex];
 
@@ -4549,6 +4568,7 @@ namespace irr
 				suspendRendering();
 				texture->transitionTo(frame.CommandBuffer, layout);
 			}
+			return !shader || !shader->UsesBindless || prepareBindless(frame.CommandBuffer);
 		}
 
 		// Per-draw upload of a user shader's uniform blocks, the counterpart of the D3D12 driver's
@@ -4813,6 +4833,10 @@ namespace irr
 					layout.PipelineLayout, set, 1, &descriptorSet, 0, nullptr);
 			}
 
+			if (shader.UsesBindless)
+				vk::CmdBindDescriptorSets(frame.CommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, layout.PipelineLayout,
+					BindlessTextureSet, BindlessKinds, CurrentBindlessSets, 0, nullptr);
+
 			if (shader.PushConstantSize)
 			{
 				// One range over every stage that declares a block; the setters keep the mirrors in
@@ -4933,7 +4957,8 @@ namespace irr
 
 			// The callback may have uploaded or read something back, which suspends the pass or even
 			// moves on to another command buffer: nothing is recorded for this draw before here.
-			prepareDrawResources(material, shader);
+			if (!prepareDrawResources(material, shader))
+				return false;
 			if (meshDraw ? StatsOpen : StatsPaused)
 			{
 				suspendRendering();
@@ -6416,12 +6441,16 @@ namespace irr
 					return false;
 			}
 
-			VkDescriptorSetLayout setLayouts[DriverDescriptorSet + 1];
+			VkDescriptorSetLayout setLayouts[BindlessBufferSet + 1];
 			for (u32 set = 0; set < MaxUserDescriptorSets; ++set)
 				setLayouts[set] = out.SetLayouts[set];
 			// The driver's own uniforms stay where the built-in shaders have them: a user shader
 			// reaching into that set was already rejected at reflection time.
 			setLayouts[DriverDescriptorSet] = DriverUniformSetLayout;
+			if (material.UsesBindless && !queryFeature(EVDF_BINDLESS))
+				return refuse("addHighLevelShaderMaterial", "the shader needs EVDF_BINDLESS");
+			setLayouts[BindlessTextureSet] = Context.BindlessLayouts[1];
+			setLayouts[BindlessBufferSet] = Context.BindlessLayouts[2];
 
 			VkPushConstantRange pushConstants = {};
 			pushConstants.stageFlags = material.PushConstantStages;
@@ -6434,7 +6463,7 @@ namespace irr
 			}
 
 			out.PipelineLayout = LayoutCache.getOrCreatePipelineLayout(Context, setLayouts,
-				DriverDescriptorSet + 1, pushConstants.size ? &pushConstants : nullptr);
+				(material.UsesBindless ? BindlessBufferSet : DriverDescriptorSet) + 1, pushConstants.size ? &pushConstants : nullptr);
 			return out.PipelineLayout != VK_NULL_HANDLE;
 		}
 
@@ -7691,6 +7720,11 @@ namespace irr
 		CVulkanHardwareBuffer* CVulkanDriver::prepareComputeBuffer(scene::IComputeBuffer* buffer)
 		{
 			followScene();
+			return updateComputeBuffer(buffer);
+		}
+
+		CVulkanHardwareBuffer* CVulkanDriver::updateComputeBuffer(scene::IComputeBuffer* buffer)
+		{
 			if (!buffer || buffer->getStructureCount() == 0)
 				return nullptr;
 
@@ -7764,7 +7798,7 @@ namespace irr
 				noteUse(cmd, dst->ComputeUse, true);
 				CVulkanCompute::barrierBeforeDispatch(cmd, src->getBuffer(), dst->getBuffer());
 				if (Compute->dispatch(cmd, getComputeArena(cmd), material, getConstants(*material),
-					src, dst, groupCount))
+					src, dst, groupCount, material->UsesBindless ? prepareBindless(cmd) : nullptr))
 					CVulkanCompute::barrierAfterDispatch(cmd, dst->getBuffer());
 				endOrdered(cmd);
 			}
@@ -7816,7 +7850,7 @@ namespace irr
 				noteUse(cmd, dstTexture->getComputeUse(), true);
 				CVulkanCompute::barrierBeforeDispatch(cmd, src->getBuffer(), VK_NULL_HANDLE);
 				Compute->dispatchToTexture(cmd, getComputeArena(cmd), material, getConstants(*material),
-					src, dstTexture, groupCount);
+					src, dstTexture, groupCount, material->UsesBindless ? prepareBindless(cmd) : nullptr);
 				// Left ready to be sampled by the next draw.
 				CVulkanCompute::barrierImageToShaderRead(cmd, dstTexture);
 				endOrdered(cmd);
@@ -7971,7 +8005,7 @@ namespace irr
 
 			runComputeCallback(material);
 
-			bool sharedTextures = true;
+			bool sharedTextures = !material->UsesBindless || isBindlessForComputeQueue();
 			for (size_t i = 0; i < readTextures.size(); ++i)
 				sharedTextures = sharedTextures && readTextures[i]->isForComputeQueue();
 			for (size_t i = 0; i < writeTextures.size(); ++i)
@@ -8004,7 +8038,7 @@ namespace irr
 						VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
 
 				const bool dispatched = Compute->dispatchBound(cmd, getComputeArena(cmd), material, getConstants(*material),
-					resources, groupCount,
+					resources, groupCount, material->UsesBindless ? prepareBindless(cmd) : nullptr,
 					indirectArgs ? indirectArgs->getBuffer() : VK_NULL_HANDLE, indirectOffset);
 
 				if (dispatched)
@@ -8280,7 +8314,8 @@ namespace irr
 			// An in-memory source has no directory of its own; its includes resolve against the
 			// working directory and media/shaders/, as on the D3D drivers.
 			if (!material->compileFromSource(Context, EGSL_DEFAULT, computeShaderProgram, 0,
-				computeShaderEntryPointName, FileSystem, nullptr))
+				computeShaderEntryPointName, FileSystem, nullptr) ||
+				(material->UsesBindless && !queryFeature(EVDF_BINDLESS) && !refuse("addComputeShader", "the shader needs EVDF_BINDLESS")))
 			{
 				material->drop();
 				return -1;
@@ -8333,7 +8368,8 @@ namespace irr
 			// Includes resolve against the file's own directory first.
 			const io::path includeDirectory = FileSystem ? FileSystem->getFileDir(computeShaderProgramFileName) : io::path();
 			if (!material->compileFromSource(Context, lang, bytes.data(), length, computeShaderEntryPointName,
-				FileSystem, includeDirectory.size() ? includeDirectory.c_str() : nullptr))
+				FileSystem, includeDirectory.size() ? includeDirectory.c_str() : nullptr) ||
+				(material->UsesBindless && !queryFeature(EVDF_BINDLESS) && !refuse("addComputeShader", "the shader needs EVDF_BINDLESS")))
 			{
 				material->drop();
 				return -1;

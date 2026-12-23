@@ -128,6 +128,8 @@ namespace irr
 			virtual bool setScissorRects(const core::array<core::rect<s32> >& rects) override;
 			virtual bool bindGraphicsBuffer(u32 slot, scene::IComputeBuffer* buffer) override;
 			virtual void unbindGraphicsBuffers() override;
+			virtual u32 getBindlessIndex(ITexture* texture) override;
+			virtual u32 getBindlessIndex(scene::IComputeBuffer* buffer) override;
 			virtual bool bindPixelShaderBuffer(u32 slot, scene::IComputeBuffer* buffer) override;
 			virtual bool bindPixelShaderTexture(u32 slot, ITexture* texture) override;
 			virtual void unbindPixelShaderResources() override;

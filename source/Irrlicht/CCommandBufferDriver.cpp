@@ -520,6 +520,16 @@ void CCommandBufferDriver::unbindGraphicsBuffers()
 		});
 }
 
+u32 CCommandBufferDriver::getBindlessIndex(ITexture* texture)
+{
+	return Driver->getBindlessIndex(texture);
+}
+
+u32 CCommandBufferDriver::getBindlessIndex(scene::IComputeBuffer* buffer)
+{
+	return Driver->getBindlessIndex(buffer);
+}
+
 bool CCommandBufferDriver::bindPixelShaderBuffer(u32 slot, scene::IComputeBuffer* buffer)
 {
 	if (!Driver->queryFeature(EVDF_PIXEL_SHADER_UAV))

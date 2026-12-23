@@ -270,6 +270,18 @@ namespace irr
 			//! open scene recorded with it when that has to run first (see CD3D12Driver::orderAfterScene()).
 			void orderAfterScene(D3D12_RESOURCE_STATES newState, const SSubresourceRange& range = SSubresourceRange());
 
+			SD3D12SceneUse& getSceneUse() { return const_cast<CD3D12Texture*>(getOwner())->SceneUse; }
+			//! See CD3D12Driver::getBindlessIndex(). A view has its own.
+			UINT BindlessIndex = ~0u;
+			//! Whether a shader can read all of it by index in these states, its own or those of a recording.
+			bool isBindlessReady(const CSubresourceStates<D3D12_RESOURCE_STATES>& states) const;
+			//! The state for that. A shader reads the averaged copy of a multisampled target; the samples stay
+			//! behind in the state they were averaged in.
+			D3D12_RESOURCE_STATES getBindlessState() const
+			{
+				return ResolvedResource ? D3D12_RESOURCE_STATE_RESOLVE_SOURCE : getSampledState();
+			}
+
 			//! The state to be read by shaders in. A shader reads the depth plane only, and the depth test
 			//! may do so at the same time.
 			D3D12_RESOURCE_STATES getSampledState() const

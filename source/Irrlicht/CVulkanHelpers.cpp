@@ -1098,6 +1098,8 @@ namespace irr
 				vk::FreeMemory(device, retired.Memory, 0);
 			if (retired.Semaphore != VK_NULL_HANDLE)
 				vk::DestroySemaphore(device, retired.Semaphore, 0);
+			if (retired.DescriptorPool != VK_NULL_HANDLE)
+				vk::DestroyDescriptorPool(device, retired.DescriptorPool, 0);
 		}
 
 		namespace

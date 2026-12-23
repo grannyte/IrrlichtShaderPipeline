@@ -108,6 +108,8 @@ namespace irr
 		{
 			// No longer any driver's: a mesh drawn by a later one gets a new buffer.
 			DriverType = EDT_NULL;
+			if (ComputeUse.Indexed)
+				Upload.forgetBindless(nullptr, this, BindlessIndex);
 			releaseStagingBuffer();
 			releaseReadbackSlots();
 			releaseCounterBuffer();
@@ -305,6 +307,8 @@ namespace irr
 			RegionOffset = 0;
 			if (Renames)
 				useRegion(0, Size);
+			if (ComputeUse.Indexed)
+				Upload.replaceBindless();
 
 			RequiredUpdate = false;
 			return true;

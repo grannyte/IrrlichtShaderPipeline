@@ -3,9 +3,9 @@
 Proposal of 2026-12-22. Phases 0 and 1 are implemented. So are section 3, the draws of section 4
 (`SDrawRange`, `SIndirectDraw`, step rates, primitives and stream output) and its buffers (`bindGraphicsBuffer()` and
 `setElementFormat()`), the texture views and multisampled textures of section 5, shader model 6 on Vulkan, sample
-positions, mesh shaders, and all of section 6. The rest is not. It says how the public headers would grow to cover the
-gaps listed in `unexposed-features.md`. The conventions of `d3d11-feature-api.md` stay in force; the signatures below
-are drafts to be settled when each phase starts.
+positions, mesh shaders, bindless textures and buffers, and all of section 6. The rest is not. It says how the public
+headers would grow to cover the gaps listed in `unexposed-features.md`. The conventions of `d3d11-feature-api.md` stay in
+force; the signatures below are drafts to be settled when each phase starts.
 
 Pixel-stage UAVs, predication, timers by id, pipeline statistics and tiled resources were ported to the
 three drivers separately and are not planned here.
@@ -416,7 +416,7 @@ virtual bool startTransientTarget(ITexture* target) { return false; }
 ## 7. Features of D3D12 and Vulkan
 
 ```cpp
-// Bindless: an index valid until the resource is destroyed. ~0u: unsupported.
+// Bindless (done): an index valid until the resource is destroyed. ~0u: unsupported.
 virtual u32 getBindlessIndex(ITexture* texture) { return ~0u; }
 virtual u32 getBindlessIndex(scene::IComputeBuffer* buffer) { return ~0u; }
 
@@ -447,10 +447,22 @@ virtual bool buildSceneAccelerationStructure(IAccelerationStructure* scene,
 virtual bool bindAccelerationStructure(u32 slot, IAccelerationStructure* scene) { return false; }
 ```
 
-- **Bindless** uses unbounded arrays in reserved register spaces (`Texture2D Textures[] : register(t0,
-  space100)`), with the space mapped to its own descriptor set on Vulkan. `ResourceDescriptorHeap` would be
-  shorter to write, but it needs shader model 6.6 and, on Vulkan, another descriptor extension. The engine
-  provides the declarations as an HLSL include.
+- **Bindless** (done) uses unbounded arrays in reserved register spaces (`Texture2D IrrTextures2D[] : register(t0,
+  space100)`). `ResourceDescriptorHeap` would be shorter to write, but it needs shader model 6.6 and, on Vulkan,
+  another descriptor extension. `#include "IrrBindless.hlsl"` declares the arrays; the drivers have the file built in.
+  - There are arrays for 2D, 2D array, cube and 3D textures, and one of `ByteAddressBuffer`. Depth textures and render
+    targets are 2D textures there. Cube arrays, integer formats and textures whose samples are read one by one are
+    refused, and so are transient targets, which must be left alone while another one has the memory. A texture view has
+    an index of its own.
+  - On Vulkan the textures share one descriptor set, with a binding for each kind, and the buffers have another. A set for
+    each space would make ten with those of a material, and a device need only allow eight at once.
+  - The arrays are in the root signature or pipeline layout of the shaders that read them only.
+  - The rule for states: before a draw or dispatch that reads the arrays, the driver makes everything with an index
+    readable, except what that draw or dispatch has bound for output, which it must not read by index. Each
+    recorder keeps a list of what has an index and is not readable, so this costs nothing per indexed resource. A depth
+    texture that a pass has read only is in neither state, and is read through a slot of the material.
+  - The driver can not tell what is read, so for the order between the two queues all indexed resources count as
+    one. Render targets belong to the graphics queue on Vulkan: while one has an index, such a dispatch runs there.
 - **Mesh shaders** (done, `EVDF_MESH_SHADER`). The callback sets the constants of the mesh stage with the calls for the vertex
   shader and those of the amplification stage with the calls for the hull shader, whose places in the pipeline they take.
   The pixel stage has to be there. `SIndirectDraw` works as for `drawMeshBufferIndirect()`, count buffer included, with
@@ -489,7 +501,7 @@ Appended before `EVDF_COUNT`:
 | 1 (done) | All new material and layer fields in one header change; stencil, blend, bias, clamp, scissor, W address | 0 |
 | 2 | Integer and packed formats (done), buffers in graphics shaders, draw ranges (done), texture updates and readback | 1 |
 | 3 (done) | Render passes, texture views, multisampled textures, layered rendering on Vulkan, read-only depth | 1 |
-| 4 | Vulkan shader model 6, tickets and async compute, multi-draw indirect (done), bindless | 2 |
+| 4 (done) | Vulkan shader model 6, tickets and async compute, multi-draw indirect, bindless | 2 |
 | 5 | Multiview (done), variable rate shading (done), mesh shaders (done), ray queries | 3 and 4 |
 
 Vertex formats, adjacency, larger patches, stream output, frame latency, HDR metadata, the memory budget and transient

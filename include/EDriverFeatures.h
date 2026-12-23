@@ -320,6 +320,9 @@ namespace video
 		/** EVDF_VARIABLE_RATE_SHADING is about SMaterial::ShadingRate, which more devices have. */
 		EVDF_SHADING_RATE_IMAGE,
 
+		//! IVideoDriver::getBindlessIndex() and the shader include "IrrBindless.hlsl".
+		EVDF_BINDLESS,
+
 		//! Only used for counting the elements of this enum
 		EVDF_COUNT
 	};

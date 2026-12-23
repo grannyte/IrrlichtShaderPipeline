@@ -160,6 +160,8 @@ namespace irr
 			virtual bool waitForTicket(u64 ticket) override;
 			virtual bool beginQueue(E_GPU_QUEUE queue) override;
 			virtual u64 endQueue() override;
+			virtual u32 getBindlessIndex(ITexture* texture) override;
+			virtual u32 getBindlessIndex(scene::IComputeBuffer* buffer) override;
 
 				//! Create a named GPU timer. No-op here; EVDF_GPU_TIMER is off unless overridden.
 				virtual void addGpuTimer(const core::stringc& name) override
@@ -236,6 +238,8 @@ namespace irr
 
 			//! Logs why a call does nothing, each reason once. Always false.
 			bool refuse(const c8* call, const c8* reason) const;
+			//! What of `texture` no driver gives an index, logged. Its driver is not checked.
+			bool canBeBindless(const ITexture* texture) const;
 
 			//! Bit values as the counts themselves: 4 for 4 samples. 0 without EVDF_SAMPLE_POSITIONS.
 			u32 SamplePositionCounts = 0;

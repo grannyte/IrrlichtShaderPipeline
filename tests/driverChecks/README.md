@@ -14,6 +14,7 @@ driverChecks.exe <driver> state               stencil, blend equations, depth bi
 driverChecks.exe <driver> formats             integer, packed, 16 bit and sRGB textures and render targets, compact vertices
 driverChecks.exe <driver> draws               draw ranges, step rates, indirect draws, patches, adjacency, stream output
 driverChecks.exe <driver> buffers             buffers read by graphics shaders, typed buffers
+driverChecks.exe <driver> bindless            textures and buffers that shaders pick by index
 driverChecks.exe <driver> queues              tickets for the progress of the GPU, compute work beside the frames
 driverChecks.exe <driver> transfers           parts of textures updated, copied and read back, slices through lock()
 driverChecks.exe <driver> presentation        frame latency and HDR metadata
@@ -45,6 +46,9 @@ All but the last may run side by side, and so may the three drivers.
   on the driver and in a deferred context
 - `buffers.inl`: `bindGraphicsBuffer()` in every stage, between dispatches, beside textures, on the driver and in a
   deferred context; `IComputeBuffer::setElementFormat()`; prints what a draw costs with and without a buffer
+- `bindless.inl`: `getBindlessIndex()`: 1000 textures in one draw and one dispatch, every kind of texture, reads behind
+  all that writes, buffers that grow, indices that come back while the GPU is busy, the compute queue, a deferred
+  context, threads that take turns or load; with FXC and as shader model 6; prints what a draw costs with and without
 - `queues.inl`: `insertFence()` and what goes with it, while the GPU is busy; `beginQueue()` and what the two queues
   share; textures that another thread loads. The Direct3D 12 debug layer runs one queue at a time, so a debug build
   skips the checks for the overlap there

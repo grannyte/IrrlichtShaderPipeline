@@ -16,6 +16,7 @@
 
 #include "CVulkanShaderCompiler.h"
 #include "CVulkanHelpers.h"
+#include "BindlessShaderInclude.h"
 #ifdef _IRR_COMPILE_WITH_VULKAN_
 
 #include <string.h>
@@ -426,6 +427,12 @@ namespace irr
 					arguments.push_back(L"IRR_VULKAN_PIXEL=1");
 					arguments.push_back(L"-fvk-use-dx-position-w");
 				}
+				const bool bindless = options && options->Bindless && namesBindless(text.c_str());
+				if (bindless)
+				{
+					arguments.push_back(L"-D");
+					arguments.push_back(L"IRR_BINDLESS=1");
+				}
 				if (options && options->InvertY)
 					arguments.push_back(L"-fvk-invert-y");
 				if (options && options->DrawParameters && stage == EST_VERTEX_SHADER)
@@ -447,8 +454,9 @@ namespace irr
 				arguments.push_back(rewriter.usesLegacySamplers() ? L"-O1" : L"-Od");
 				arguments.push_back(L"-Zi");
 #else
-				const bool preferFlowControl = graphics ? (options && options->PreferFlowControl) :
-					containsText(source, length, "PREFER_FLOW_CONTROL");
+				// Not every descriptor of the bindless arrays is there: no read without its condition.
+				const bool preferFlowControl = bindless || (graphics ? (options && options->PreferFlowControl) :
+					containsText(source, length, "PREFER_FLOW_CONTROL"));
 				arguments.push_back(L"-O3");
 #endif
 				// IEEE_STRICT, as on D3D11/D3D12: no contraction, so a CPU twin can match the shader bit for bit.

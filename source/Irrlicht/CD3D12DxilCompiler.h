@@ -45,10 +45,11 @@ namespace irr
 			//! Compiles one stage.
 			/** \param fxcFlags The D3DCOMPILE_ flags FXC would get: optimisation, debug
 			information, flow control and IEEE strictness are passed on.
+			\param bindless Defines IRR_BINDLESS for IrrBindless.hlsl.
 			\param outError Diagnostics of the compiler when it returns false. */
 			static bool compile(const SD3D12DxilSupport& support, const c8* source, const c8* entryPoint,
 				E_SHADER_TYPE stage, UINT fxcFlags, io::IFileSystem* fileSystem,
-				Microsoft::WRL::ComPtr<ID3DBlob>& outCode, core::stringc& outError);
+				Microsoft::WRL::ComPtr<ID3DBlob>& outCode, core::stringc& outError, bool bindless = false);
 
 			//! D3DReflect() for either kind of bytecode: d3dcompiler_47.dll does not read DXIL.
 			static HRESULT reflect(ID3DBlob* code, REFIID interfaceId, void** outReflector);

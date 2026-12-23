@@ -108,6 +108,16 @@ static const char* kMeshChoose =
 	"{ uint at; if (id.x < amount && id.x % 3 != 1) { args.InterlockedAdd(12, 1, at); visible.Store(4 * at, id.x); count.InterlockedMax(4, 1, at); }\n"
 	"  if (!id.x) args.Store2(16, uint2(1, 1)); }\n";
 
+// The same buffer and texture in every stage, by index.
+static const char* kMeshBindless = "#include \"IrrBindless.hlsl\"\n" MESH_QUAD MESH_PAYLOAD
+	"uint number(uint at) { return IrrBuffers[BUFFER].Load(4 * at) + round(IrrTextures2D[TEXTURE].Load(int3(1, 1, 0)).g * 255); }\n"
+	"groupshared Payload p;\n"
+	"[numthreads(1, 1, 1)] void asMain() { p.column[0] = 1; p.column[1] = 2; p.grey = number(0); DispatchMesh(2, 1, 1, p); }\n"
+	"[outputtopology(\"triangle\")] [numthreads(4, 1, 1)]\n"
+	"void msMain(uint3 g : SV_GroupID, uint at : SV_GroupIndex, in payload Payload p, out vertices VSOut v[4], out indices uint3 t[2])\n"
+	"{ SetMeshOutputCounts(4, 2); v[at] = corner(at, p.column[g.x], 1, 2, 0.5, p.grey + number(1)); if (at < 2) t[at] = two[at]; }\n"
+	"float4 psMain(VSOut i) : SV_Target { return ((i.grey + number(2)) / 255.0).xxxx; }\n";
+
 struct SMeshPoint { core::vector3df Pos, Normal; core::vector2df Uv; };
 struct SMeshlet { u32 FirstPoint, Points, FirstTriangle, Triangles; };
 
@@ -833,6 +843,34 @@ static void meshCacheRun(video::E_DRIVER_TYPE type, const std::string& directory
 			"every pipeline came from the file", log.number("pipelines", "compiled"));
 }
 
+static void meshBindless(SMeshTest& t)
+{
+	using namespace video;
+	if (!t.D->queryFeature(EVDF_BINDLESS))
+	{
+		printf("SKIP: mesh shaders that read by index, no EVDF_BINDLESS\n");
+		return;
+	}
+	static s32 type;
+	if (!t.Control)
+	{
+		char source[4096];
+		sprintf_s(source, "#define BUFFER %u\n#define TEXTURE %u\n%s", t.D->getBindlessIndex(t.Extra), t.D->getBindlessIndex(t.Image), kMeshBindless);
+		SMeshShaderDesc desc;
+		desc.Amplification = { source, "asMain" };
+		desc.Mesh = { source, "msMain" };
+		desc.Pixel = { source, "psMain" };
+		type = t.D->getGPUProgrammingServices()->addMeshShaderMaterial(desc);
+	}
+	t.expectTrue(type >= 0, "a material that reads by index");
+	if (type < 0)
+		return;
+	bool drawn = false;
+	t.frame(20, [&] { drawn = t.mesh(flat(type), 1); });
+	t.expectTrue(drawn, "and dispatchMesh() with it");
+	t.columns({ 20, 36, 36, 20 }, "a buffer and a texture by index in three stages");
+}
+
 static void meshChecks(video::E_DRIVER_TYPE type)
 {
 	SCacheLog log;
@@ -902,6 +940,7 @@ static void meshChecks(video::E_DRIVER_TYPE type)
 				meshStages(t);
 				meshState(t);
 				meshSurface(t);
+				meshBindless(t);
 			};
 			// The counters of an AMD GPU read too little, mostly 0, once an amplification shader has run on the
 			// device, on Direct3D 12 and on Vulkan and also in frames without mesh shaders.

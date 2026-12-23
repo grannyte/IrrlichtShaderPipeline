@@ -64,6 +64,13 @@ namespace irr
 			//! Nothing is refcounted and nothing waits here: the device has to be idle, as in ~CVulkanDriver().
 			void clear();
 
+			//! A recording that used some of them is thrown away: what their layout is now is not known.
+			void forgetLayouts()
+			{
+				for (SVulkanRTTDepthBuffer* depth : Buffers)
+					depth->CurrentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+			}
+
 			VkFormat getDepthFormat() const { return DepthFormat; }
 			u32 getBufferCount() const { return (u32)Buffers.size(); }
 
@@ -174,7 +181,7 @@ namespace irr
 			SSamplePositions* getDepthSamplePositions() const;
 
 			//! Whether `texture` shows some of an attachment, colour or explicit depth, that draws may write.
-			bool uses(const CVulkanTexture* texture) const;
+			bool uses(const CVulkanTexture* texture, const SSubresourceRange& range = SSubresourceRange()) const;
 
 			//! What a texture that is not in use is sampled in: the layout of the read-only depth for all of
 			//! that texture, so that every view of it agrees.

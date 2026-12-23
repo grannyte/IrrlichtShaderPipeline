@@ -103,6 +103,12 @@ namespace irr
 				// A recording that was never executed: close the buffer so the pool reset is legal.
 				discardRecording();
 			}
+			if (Context.Device)
+			{
+				std::lock_guard<std::mutex> lock(ResourceOwner->BindlessMutex);
+				for (u32 i = 0; i < FrameCount; ++i)
+					ResourceOwner->BindlessRecorders.erase(Frames[i].CommandBuffer);
+			}
 			if (NextTarget)
 				ImmediateDriver->removeTexture(NextTarget);
 			for (size_t i = 0; i < OldTargets.size(); ++i)
@@ -144,6 +150,8 @@ namespace irr
 			endPredicatedDraws();
 			endRendering();
 			unbindRenderTarget();
+			// As every texture: what is recorded next, wherever, finds it in the sampled layout.
+			readyBindless(Frames[CurrentFrameIndex].CommandBuffer, false);
 			endDebugEvents();
 		}
 
@@ -152,6 +160,8 @@ namespace irr
 			finishPass();
 			vk::EndCommandBuffer(Frames[CurrentFrameIndex].CommandBuffer);
 			SceneOpen = false;
+			if (DepthPool)
+				DepthPool->forgetLayouts();
 			// Its queries never reach the GPU: nothing may wait for them.
 			if (Occlusion)
 				Occlusion->cancelPending(RecordSerial);
@@ -244,6 +254,11 @@ namespace irr
 			if (vulkanFailed("CVulkanDeferredContext: vkBeginCommandBuffer",
 				vk::BeginCommandBuffer(frame.CommandBuffer, &begin)))
 				return;
+			{
+				std::lock_guard<std::mutex> lock(ResourceOwner->BindlessMutex);
+				ResourceOwner->BindlessRecorders.insert(frame.CommandBuffer);
+			}
+			BindlessRead = false;
 
 			SceneOpen = true;
 			Recording = std::make_shared<std::atomic<u64>>(0);
@@ -287,6 +302,12 @@ namespace irr
 			// sampled layout, and may start a transient target on the memory of one that is bound there.
 			ImmediateDriver->followScene();
 			ImmediateDriver->restRenderTarget();
+			if (BindlessRead)
+				if (const VkCommandBuffer before = ImmediateDriver->beginOrdered())
+				{
+					ImmediateDriver->readyBindless(before, false);
+					ImmediateDriver->endOrdered(before);
+				}
 			ImmediateDriver->submitOpenFrame(VK_NULL_HANDLE);
 			// What the recording uses is not known here, so it waits for all of the compute queue.
 			ImmediateDriver->submitCompute();

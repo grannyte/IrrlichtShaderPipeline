@@ -4,6 +4,7 @@
 
 #include "CVulkanUserMaterial.h"
 #ifdef _IRR_COMPILE_WITH_VULKAN_
+#include "BindlessShaderInclude.h"
 #include "CVulkanCompute.h" // the register-to-binding convention
 #include "CVulkanShaderCompiler.h"
 #include "CVulkanSpirvXfb.h"
@@ -739,6 +740,12 @@ namespace irr
 				const u32 set = (self.Set == SpirvNoValue) ? 0 : self.Set;
 				const u32 binding = self.Binding;
 
+				if (type.Op == SpvOpTypeRuntimeArray && (set == BindlessTextureSet || set == BindlessBufferSet))
+				{
+					UsesBindless = true;
+					continue;
+				}
+
 				if (variable.StorageClass == SpvStorageClassUniform ||
 					variable.StorageClass == SpvStorageClassStorageBuffer ||
 					variable.StorageClass == SpvStorageClassPushConstant)
@@ -990,6 +997,7 @@ namespace irr
 			options.FormatlessStorage = context.HasFormatlessStorage;
 			options.DirectXLayout = context.HasScalarBlockLayout;
 			options.DrawParameters = context.HasDrawParameters;
+			options.Bindless = context.HasBindless;
 			options.Target = context.HlslTarget;
 			if (Mesh)
 				options.Target.Model = 5; // the first one with mesh shaders

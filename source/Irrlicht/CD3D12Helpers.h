@@ -34,6 +34,8 @@ namespace irr
 			//! The same on the compute queue, as values of its fence; 0 once the GPU is past them.
 			UINT64 AsyncUsed = 0;
 			UINT64 AsyncWritten = 0;
+			//! It has a bindless index, or a view of it: shaders may read it unknown to the driver.
+			bool Indexed = false;
 		};
 
 		struct CD3DX12_DEFAULT {};

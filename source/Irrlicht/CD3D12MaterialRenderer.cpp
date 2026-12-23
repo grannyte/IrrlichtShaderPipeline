@@ -14,6 +14,7 @@
 #include "IFileSystem.h"
 #include "IReadFile.h"
 #include "CNullDriver.h"
+#include "BindlessShaderInclude.h"
 
 namespace irr
 {
@@ -31,12 +32,22 @@ namespace irr
 
 			STDMETHOD(Close(LPCVOID pData))
 			{
-				delete[] static_cast<const c8*>(pData);
+				if (pData != BindlessInclude)
+					delete[] static_cast<const c8*>(pData);
 				return S_OK;
 			}
 
 			STDMETHOD(Open(D3D_INCLUDE_TYPE IncludeType, LPCSTR pFileName, LPCVOID pParentData, LPCVOID* ppData, UINT* pBytes))
 			{
+				if (!strcmp(pFileName, BindlessIncludeName))
+				{
+					*ppData = BindlessInclude;
+					*pBytes = sizeof(BindlessInclude) - 1;
+					return S_OK;
+				}
+				if (!FileSystem)
+					return E_FAIL;
+
 				core::stringc path = "media//shaders//";
 				path.append(pFileName);
 				io::IReadFile* file = FileSystem->createAndOpenFile(path);
@@ -94,6 +105,7 @@ namespace irr
 			ComPtr<ID3DBlob>* Code;
 			std::vector<SD3D12UserShaderCBuffer>* Buffers;
 			std::vector<SD3D12UserShaderVariable>* Variables;
+			bool Bindless = false;	//!< filled in by compileStages()
 		};
 
 		namespace
@@ -104,16 +116,29 @@ namespace irr
 			}
 
 			//! Every stage of a material by the same compiler: a pipeline does not take DXIL and DXBC together.
-			bool compileStages(const SD3D12StageSource* stages, u32 count, io::IFileSystem* fileSystem,
-				const SD3D12DxilSupport& dxil, ComPtr<ID3DBlob>* outCode)
+			//! With `bindless` they may include IrrBindless.hlsl.
+			bool compileStages(SD3D12StageSource* stages, u32 count, io::IFileSystem* fileSystem,
+				const SD3D12DxilSupport& dxil, bool bindless, ComPtr<ID3DBlob>* outCode)
 			{
 				const bool dxcOnly = !stages[0].Profile;
+				static const c8* const bindlessProfiles[EST_COUNT] = { "vs_5_1", "gs_5_1", "ps_5_1", "hs_5_1", "ds_5_1", "cs_5_1" };
+				for (u32 i = 0; i < count; ++i)
+				{
+					stages[i].Bindless = bindless && namesBindless(stages[i].Source);
+					if (!stages[i].Bindless)
+						continue;
+					// Unbounded arrays need 5.1. Not every descriptor is there: no read without its condition.
+					stages[i].Profile = bindlessProfiles[stages[i].Stage];
+					stages[i].Flags &= ~(D3DCOMPILE_AVOID_FLOW_CONTROL | D3DCOMPILE_ALL_RESOURCES_BOUND | D3DCOMPILE_ENABLE_BACKWARDS_COMPATIBILITY);
+					stages[i].Flags |= D3DCOMPILE_ENABLE_UNBOUNDED_DESCRIPTOR_TABLES;
+				}
+
 				bool done = dxil.isEnabled();
 				for (u32 i = 0; i < count && done; ++i)
 				{
 					core::stringc error;
 					done = CD3D12DxilCompiler::compile(dxil, stages[i].Source, stages[i].EntryPoint, stages[i].Stage,
-						stages[i].Flags, fileSystem, outCode[i], error);
+						stages[i].Flags, fileSystem, outCode[i], error, stages[i].Bindless);
 					if (!done)
 					{
 						core::stringc message = "CD3D12MaterialRenderer: ";
@@ -125,13 +150,14 @@ namespace irr
 				if (done || dxcOnly)
 					return done;
 
-				// Without a file system a shader just has no #include.
+				// Without a file system a shader has IrrBindless.hlsl only.
 				CD3D12ShaderInclude includeHandler(fileSystem);
+				static const D3D_SHADER_MACRO bindlessMacros[] = { { "IRR_BINDLESS", "1" }, { nullptr, nullptr } };
 				for (u32 i = 0; i < count; ++i)
 				{
 					ComPtr<ID3DBlob> errors;
-					if (FAILED(D3DCompile(stages[i].Source, strlen(stages[i].Source), stages[i].Label, nullptr,
-						fileSystem ? &includeHandler : nullptr, stages[i].EntryPoint, stages[i].Profile, stages[i].Flags, 0,
+					if (FAILED(D3DCompile(stages[i].Source, strlen(stages[i].Source), stages[i].Label,
+						stages[i].Bindless ? bindlessMacros : nullptr, &includeHandler, stages[i].EntryPoint, stages[i].Profile, stages[i].Flags, 0,
 						outCode[i].ReleaseAndGetAddressOf(), &errors)))
 					{
 						core::stringc message = "CD3D12MaterialRenderer: ";
@@ -411,6 +437,7 @@ namespace irr
 				default:
 					break;
 				}
+				UsesBindless = UsesBindless || (bindDesc.Space >= BindlessFirstSpace && bindDesc.Space <= BindlessFirstSpace + BindlessTextureKinds);
 				const bool untyped = bindDesc.Type == D3D_SIT_STRUCTURED || bindDesc.Type == D3D_SIT_BYTEADDRESS;
 				if ((bindDesc.Type != D3D_SIT_TEXTURE && bindDesc.Type != D3D_SIT_UAV_RWTYPED && !untyped) || bindDesc.Space != 0)
 					continue;
@@ -447,7 +474,7 @@ namespace irr
 			const c8* geometryShaderProgram, const c8* geometryShaderEntryPointName, E_GEOMETRY_SHADER_TYPE gsCompileTarget,
 			const c8* hullShaderProgram, const c8* hullShaderEntryPointName, E_HULL_SHADER_TYPE hsCompileTarget,
 			const c8* domainShaderProgram, const c8* domainShaderEntryPointName, E_DOMAIN_SHADER_TYPE dsCompileTarget,
-			io::IFileSystem* fileSystem, const SD3D12DxilSupport& dxil)
+			io::IFileSystem* fileSystem, const SD3D12DxilSupport& dxil, bool bindless)
 		{
 			if (!vertexShaderProgram || !vertexShaderProgram[0])
 			{
@@ -520,7 +547,7 @@ namespace irr
 			}
 
 			// Without a pixel shader of its own the material is drawn with the built-in one, which is FXC's.
-			if (!compileAndReflect(stages, count, fileSystem, hasPixel ? dxil : SD3D12DxilSupport()))
+			if (!compileAndReflect(stages, count, fileSystem, hasPixel ? dxil : SD3D12DxilSupport(), bindless))
 				return false;
 
 #ifdef _DEBUG
@@ -555,11 +582,11 @@ namespace irr
 			return true;
 		}
 
-		bool CD3D12MaterialRenderer::compileAndReflect(const SD3D12StageSource* stages, u32 count,
-			io::IFileSystem* fileSystem, const SD3D12DxilSupport& dxil)
+		bool CD3D12MaterialRenderer::compileAndReflect(SD3D12StageSource* stages, u32 count,
+			io::IFileSystem* fileSystem, const SD3D12DxilSupport& dxil, bool bindless)
 		{
 			ComPtr<ID3DBlob> code[5];
-			if (!compileStages(stages, count, fileSystem, dxil, code))
+			if (!compileStages(stages, count, fileSystem, dxil, bindless, code))
 				return false;
 			TextureDimensions = {};
 			for (u32 i = 0; i < count; ++i)
@@ -578,7 +605,7 @@ namespace irr
 		}
 
 		bool CD3D12MaterialRenderer::compileMeshFromHLSL(const SMeshShaderDesc& desc, io::IFileSystem* fileSystem,
-			const SD3D12DxilSupport& dxil)
+			const SD3D12DxilSupport& dxil, bool bindless)
 		{
 			const UINT flags = getOptimizationFlags(desc.Pixel.Source, desc.Pixel.EntryPoint, nullptr, false);
 			SD3D12StageSource stages[3] = {
@@ -589,12 +616,12 @@ namespace irr
 				{ EST_AMPLIFICATION_SHADER, "amplification shader", desc.Amplification.Source,
 					entryOrMain(desc.Amplification.EntryPoint), nullptr, flags, &HS, &HSBuffers, &HSVariables } };
 			Mesh = true;
-			return compileAndReflect(stages, desc.Amplification.isUsed() ? 3 : 2, fileSystem, dxil);
+			return compileAndReflect(stages, desc.Amplification.isUsed() ? 3 : 2, fileSystem, dxil, bindless);
 		}
 
 		bool CD3D12MaterialRenderer::compileComputeFromHLSL(const c8* computeShaderProgram,
 			const c8* computeShaderEntryPointName, E_COMPUTE_SHADER_TYPE csCompileTarget,
-			io::IFileSystem* fileSystem, const SD3D12DxilSupport& dxil)
+			io::IFileSystem* fileSystem, const SD3D12DxilSupport& dxil, bool bindless)
 		{
 			if (!computeShaderProgram || !computeShaderProgram[0])
 			{
@@ -610,9 +637,9 @@ namespace irr
 			compileFlags |= getOptimizationFlags(nullptr, nullptr, computeShaderProgram, false);
 
 			ComPtr<ID3DBlob> cs;
-			const SD3D12StageSource stage = { EST_COMPUTE_SHADER, "user compute shader", computeShaderProgram,
+			SD3D12StageSource stage = { EST_COMPUTE_SHADER, "user compute shader", computeShaderProgram,
 				entryOrMain(computeShaderEntryPointName), COMPUTE_SHADER_TYPE_NAMES[csCompileTarget], compileFlags, nullptr, nullptr, nullptr };
-			if (!compileStages(&stage, 1, fileSystem, dxil, &cs))
+			if (!compileStages(&stage, 1, fileSystem, dxil, bindless, &cs))
 				return false;
 
 			TextureDimensions = {};

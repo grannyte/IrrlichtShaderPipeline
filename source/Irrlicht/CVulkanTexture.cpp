@@ -698,6 +698,8 @@ namespace irr
 			if (Context.Device == VK_NULL_HANDLE)
 				return;
 
+			if (ComputeUse.Indexed || BindlessIndex != ~0u)
+				Upload.forgetBindless(this, nullptr, BindlessIndex);
 			MappedData = nullptr;
 			if (Staging.Buffer != VK_NULL_HANDLE)
 				StagingBuffers.push_back(Staging);
@@ -1361,7 +1363,7 @@ namespace irr
 			Upload.noteUse(commandBuffer, getComputeUse(), true);
 			// A multisampled depth image needs the positions it was drawn with.
 			const bool located = IsDepthStencil && getSampleLocationFlag(Context, ImageSamples);
-			changeLayout(newLayout, range, [&](VkImageLayout before, const SSubresourceRange& part)
+			changeLayout(commandBuffer, newLayout, range, [&](VkImageLayout before, const SSubresourceRange& part)
 			{
 				if (located)
 				{
@@ -1413,7 +1415,7 @@ namespace irr
 		bool CVulkanTexture::isForComputeQueue() const
 		{
 			const CVulkanTexture& owner = *getOwner();
-			bool usable = !owner.IsRenderTarget && !owner.IsDepthStencil;
+			bool usable = !isOutput();
 			// The layouts that queue may change from.
 			owner.Layouts.forEach(getOwnerRange(), [&](VkImageLayout layout, const SSubresourceRange&)
 				{ usable = usable && (layout == VK_IMAGE_LAYOUT_GENERAL || layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL); });

@@ -244,6 +244,31 @@ u64 CNullDriverCommon::endQueue()
 	return 0;
 }
 
+u32 CNullDriverCommon::getBindlessIndex(ITexture*)
+{
+	refuse("getBindlessIndex", "it needs EVDF_BINDLESS");
+	return ~0u;
+}
+
+u32 CNullDriverCommon::getBindlessIndex(scene::IComputeBuffer*)
+{
+	refuse("getBindlessIndex", "it needs EVDF_BINDLESS");
+	return ~0u;
+}
+
+bool CNullDriverCommon::canBeBindless(const ITexture* texture) const
+{
+	if (!texture)
+		return refuse("getBindlessIndex", "no texture");
+	if (texture->getNumMultiSamples())
+		return refuse("getBindlessIndex", "there is no array for textures whose samples are read one by one");
+	if (texture->getTextureType() == ETT_CUBE_ARRAY)
+		return refuse("getBindlessIndex", "there is no array for cube arrays");
+	if (IImage::isIntegerFormat(texture->getColorFormat()))
+		return refuse("getBindlessIndex", "there is no array for integer formats");
+	return true;
+}
+
 bool CNullDriverCommon::openQueue(bool open)
 {
 	if (QueueOpen == open)

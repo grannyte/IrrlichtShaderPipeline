@@ -2395,6 +2395,54 @@ namespace irr
 			/** The limits of dispatchMesh() apply to every record, and are not checked.
 			\return false when nothing was drawn. */
 			virtual bool dispatchMeshIndirect(const SIndirectDraw& draw) { return false; }
+
+			//! Number of a texture in the arrays that shaders index freely, beside the 16 slots of a material.
+			/** EVDF_BINDLESS: D3D12, Vulkan. A shader names the arrays with #include "IrrBindless.hlsl", in the source
+			itself and not only in a file it includes. That needs no file; it declares, for every stage:
+			\code
+			Texture2D       IrrTextures2D[];       // also depth textures and render targets
+			Texture2DArray  IrrTextures2DArray[];
+			TextureCube     IrrTexturesCube[];
+			Texture3D       IrrTextures3D[];
+			ByteAddressBuffer IrrBuffers[];
+			\endcode
+			How the shader learns the index is up to the application: a constant, a vertex attribute, a buffer.
+			An index that can differ between the pixels, vertices or threads of one draw or dispatch has to be
+			marked, IrrTextures2D[NonUniformResourceIndex(i)]; without, some GPUs read the wrong texture. An
+			index is only good for the array of its kind of texture. Reading anything that has no index, ~0u
+			included, is undefined. The sampler is one of the shader, s#, with the settings of that material layer.
+
+			A thread that loads while others draw may ask for an index as well. It fills the texture or buffer first:
+			from the call on, each draw that reads the arrays counts as one that uses it.
+
+			The index stays the same, for further calls too, until the texture is destroyed. It is given to
+			another one only when the GPU is done with it, on both queues. It holds no reference: do not
+			read by index what was removed.
+
+			What has an index is brought into a readable state by the driver before each draw and dispatch whose
+			shader reads the arrays, whatever was done with it before: drawn to, written by a dispatch,
+			copied to. A target whose samples are averaged is averaged then. The exception is what is bound for output:
+			a draw must not read its render targets, stream output and pixel shader UAVs by index, nor its depth texture,
+			for which a pass that has it read only takes a slot of the material; nor a dispatch its UAVs. The driver
+			does not know which of the others a shader reads, so all of them count as read: on the compute queue
+			such a dispatch orders itself with everything that has an index. On Vulkan it runs on the graphics
+			queue instead while a render target or depth texture has an index.
+
+			Materials whose shaders do not name the arrays cost what they did. Deferred contexts have the same
+			indices, and what they record sees the resources as they are when it is executed.
+			A view, see createTextureView(), has an index of its own, that shows what the view does. So a pass may draw to
+			one mip while its shader reads another one through the index of a view.
+			\return ~0u for a cube array, a texture whose samples are read one by one (getNumMultiSamples()), an
+			integer format, a target of addTransientTargets() that shares its memory, a texture of another driver or
+			when none is left (16384 textures, 16384 buffers), and on a driver without EVDF_BINDLESS. */
+			virtual u32 getBindlessIndex(ITexture* texture) { return ~0u; }
+
+			//! Number of a compute buffer in IrrBuffers[] of "IrrBindless.hlsl". EVDF_BINDLESS.
+			/** As for a texture. Any compute buffer, whatever its flags, is read as a ByteAddressBuffer there.
+			The call also brings the buffer on the GPU up to date, as binding it does. So call it again after
+			setDirty() or a change of the size, outside of shader callbacks; the index stays the same.
+			\return ~0u for an empty buffer as well. */
+			virtual u32 getBindlessIndex(scene::IComputeBuffer* buffer) { return ~0u; }
 		};
 
 	} // end namespace video

@@ -1,6 +1,6 @@
 // Command ordering check: every result has to be what an immediate context would give, i.e. each
 // upload, dispatch, copy and readback takes effect exactly where it was issued.
-//   driverChecks.exe [vulkan|d3d11|d3d12] [devices|materials|capabilities|state|formats|draws|buffers|transfers|presentation|sharing|transient|mesh|views|window], see README.md
+//   driverChecks.exe [vulkan|d3d11|d3d12] [devices|materials|capabilities|state|formats|draws|buffers|bindless|transfers|presentation|sharing|transient|mesh|views|window], see README.md
 #include <irrlicht.h>
 #include <IDeferredContext.h>
 #include <ComputeBuffer.h>
@@ -173,12 +173,12 @@ static void fill(Mesh* mb, u32 grey)
 	mb->setDirty();
 }
 
-static long texel(video::ITexture* t)
+static long texel(video::ITexture* t, u32 x = 5)
 {
 	const u8* p = static_cast<const u8*>(t->lock(video::ETLM_READ_ONLY));
 	if (!p)
 		return -1;
-	const long g = p[t->getPitch() * 5 + 5 * 4 + 1]; // green: the same byte in RGBA and BGRA
+	const long g = p[t->getPitch() * 5 + x * 4 + 1]; // green: the same byte in RGBA and BGRA
 	t->unlock();
 	return g;
 }
@@ -221,6 +221,7 @@ static bool close(long a, long b) { return a >= b - 1 && a <= b + 1; }
 #include "transient.inl"
 #include "mesh.inl"
 #include "views.inl"
+#include "bindless.inl"
 #include "threads.inl"
 
 int main(int argc, char** argv)
@@ -281,6 +282,15 @@ int main(int argc, char** argv)
 		bufferChecks(params.DriverType, false);
 		bufferChecks(params.DriverType, true);
 		printf("%s BUFFER CHECK %s (%d failures)\n", name, failures ? "FAILED" : "PASSED", failures);
+		return failures ? 1 : 0;
+	}
+	if (argc > 2 && !strcmp(argv[2], "bindless"))
+	{
+		bindlessRefusals();
+		bindlessChecks(params.DriverType, false);
+		if (params.DriverType != video::EDT_DIRECT3D11)
+			bindlessChecks(params.DriverType, true);
+		printf("%s BINDLESS CHECK %s (%d failures)\n", name, failures ? "FAILED" : "PASSED", failures);
 		return failures ? 1 : 0;
 	}
 	if (argc > 2 && !strcmp(argv[2], "queues"))

@@ -353,6 +353,8 @@ namespace irr
 		{
 			DriverType = EDT_NULL;
 			Driver->forgetRecordedStates(this);
+			if (SceneUse.Indexed || BindlessIndex != ~0u)
+				Driver->forgetBindless(this, nullptr, BindlessIndex);
 			for (const STargetView& view : TargetViews)
 				Driver->retireDescriptor(IsDepth ? Driver->getDSVHeap() : Driver->getRTVHeap(), view.HeapIndex);
 			if (HasSRV)
@@ -746,7 +748,8 @@ namespace irr
 			desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
 			desc.Flags = D3D12_RESOURCE_FLAG_NONE; // never an RTV/UAV, only a resolve target + SRV
 
-			ResolvedState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+			// The one between two lists as well, in whatever order they are recorded.
+			ResolvedState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 			HRESULT hr = device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc,
 				ResolvedState, nullptr, IID_PPV_ARGS(&ResolvedResource));
 			if (FAILED(hr))
@@ -940,6 +943,7 @@ namespace irr
 					profile::add(profile::Counters.Barriers, 1);
 			};
 
+			bool ready = true;
 			if (CD3D12Driver::SRecordedStates* recorded = Driver->findRecordedStates(cmdList))
 			{
 				std::lock_guard<std::mutex> lock(recorded->Mutex);
@@ -949,17 +953,53 @@ namespace irr
 				fresh.Last = fresh.First;
 				fresh.SamplePositions = SamplePositions;
 				CD3D12Driver::SRecordedStates::STexture& own = recorded->Textures.emplace(this, fresh).first->second;
+				if (SceneUse.Indexed && recorded->BindlessSerial.load())
+				{
+					// The recording may have read it by index: it starts in the state for that, not in its next one.
+					const CSubresourceStates<D3D12_RESOURCE_STATES> last = own.Last;
+					last.forEach(getSampledRange(), [&](D3D12_RESOURCE_STATES state, const SSubresourceRange& part)
+					{
+						if (state != CD3D12Driver::SRecordedStates::Untouched)
+							return;
+						own.First.set(part, getBindlessState());
+						own.Last.set(part, getBindlessState());
+					});
+				}
+				bool changed = false;
 				own.Last.set(range, newState, [&](D3D12_RESOURCE_STATES before, const SSubresourceRange& part)
 				{
+					changed = true;
 					if (before == CD3D12Driver::SRecordedStates::Untouched)
 						own.First.set(part, newState);
 					else
 						barrier(before, part);
 				});
-				return;
+				if (!SceneUse.Indexed || !changed)
+					return;
+				ready = isBindlessReady(own.Last);
 			}
-			if (changes)
+			else
+			{
+				if (!changes)
+					return;
 				States.set(range, newState, barrier);
+				if (!SceneUse.Indexed)
+					return;
+				ready = isBindlessReady(States);
+			}
+			Driver->noteBindlessState(cmdList, this, ready);
+		}
+
+		bool CD3D12Texture::isBindlessReady(const CSubresourceStates<D3D12_RESOURCE_STATES>& states) const
+		{
+			bool ready = true;
+			states.forEach(getSampledRange(), [&](D3D12_RESOURCE_STATES state, const SSubresourceRange&)
+			{
+				ready = ready && (state == CD3D12Driver::SRecordedStates::Untouched || (ResolvedResource ?
+					state == D3D12_RESOURCE_STATE_RESOLVE_SOURCE : !CD3D12Driver::needsTransition(state,
+						D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)));
+			});
+			return ready;
 		}
 
 		bool CD3D12Texture::needsTransition(D3D12_RESOURCE_STATES state, const SSubresourceRange& range) const
