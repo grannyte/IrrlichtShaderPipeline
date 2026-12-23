@@ -2363,6 +2363,8 @@ namespace irr
 			// for the default target. Both end with the same viewport/scissor setup.
 			if (RenderTargetActive)
 			{
+				if (CVulkanTexture* const rates = RenderTarget->getPass().RateImage) // may be in its layout since an earlier submission
+					noteUse(frame.CommandBuffer, rates->getComputeUse(), false);
 				const VkRenderingInfo& targetInfo = RenderTarget->getRenderingInfo(!resume && !clearsApart);
 				vk::CmdBeginRendering(frame.CommandBuffer, &targetInfo);
 				RenderingActive = true;

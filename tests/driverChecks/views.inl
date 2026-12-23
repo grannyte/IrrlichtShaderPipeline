@@ -835,6 +835,26 @@ static void rateDrawing(SStateTest& t, const SRateMaterials& mat)
 			t.rect(position, 0);
 		});
 		expectTiles(ESR_1X1, true, "behind a submission in the middle");
+
+		// The same on another thread than that of beginScene(), which then changes the image.
+		rateFill(t.D, image, ESR_1X1);
+		t.frame(0, [&]
+		{
+			std::thread([&]
+			{
+				SRenderPassDesc desc = ratePass(color, image);
+				bind(desc);
+				t.rect(position, 0, -1, 0);
+				texel(other);
+				t.rect(position, 0);
+				pattern(false);
+				desc.Color[0].FirstSlice = 1;
+				bind(desc);
+				t.rect(position, 0);
+			}).join();
+		});
+		expectTiles(ESR_1X1, false, "another thread, the draws before it changes the image");
+		expectTiles(ESR_1X1, true, "another thread, the draw behind that", 1);
 	}
 	else
 	{
