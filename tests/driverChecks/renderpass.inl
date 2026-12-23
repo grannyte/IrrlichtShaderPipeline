@@ -1257,6 +1257,91 @@ static void passSamples(SStateTest& t, const SPassMaterials& mat)
 	}
 }
 
+// A region of one mip and slice moved while another one of the same texture is being drawn to.
+static void passTransfers(SStateTest& t, const SPassMaterials& mat)
+{
+	using namespace video;
+	const SMaterial plain = flat(mat.Flat);
+	const core::dimension2d<u32> size(16, 16);
+	static ITexture *array, *volume;
+	if (!t.Control)
+	{
+		array = t.D->addRenderTargetTexture(size, "moveArray", ECF_A8R8G8B8, 1, 0, 4, ETT_2D_ARRAY, 4);
+		volume = t.D->addRenderTargetTexture(size, "moveVolume", ECF_A8R8G8B8, 1, 0, 8, ETT_3D, 2);
+	}
+	check(array && volume && t.D->queryFeature(EVDF_TEXTURE_REGIONS), "regions: textures");
+	if (!array || !volume)
+		return;
+	auto region = [](u32 mip, u32 slice, u32 at, u32 side) { return STextureRegion(at, at, side, side, mip, slice); };
+	//! The green byte of a texel of a readback of `side` texels a row.
+	auto read = [&](ITexture* texture, u32 slot, u32 side, u32 x, u32 y, u32 z = 0, u32 depth = 1) -> long
+	{
+		std::vector<u8> texels(side * side * depth * 4);
+		return t.D->tryReadTexture(texture, slot, texels.data(), (u32)texels.size(), true) ? texels[((z * side + y) * side + x) * 4 + 1] : -1;
+	};
+	const std::vector<u32> fives(16, 0xFF050505);
+
+	bool done = true;
+	t.frame(0, [&]
+	{
+		for (u32 slice = 0; slice < 4; ++slice)
+			for (u32 mip = 0; mip < 4; ++mip)
+				done &= t.On->setRenderPass(passOf(passTarget(array, mip, slice, 20 + slice * 40 + mip * 10)));
+		done &= t.On->setRenderPass(passOf(passTarget(array, 1, 2)));
+		t.rect(plain, 200, -1, 0);
+		// The target itself, then parts beside it.
+		done &= t.On->copyTextureRegion(array, region(1, 0, 0, 0), array, region(1, 2, 0, 0));
+		done &= t.On->copyTextureRegion(array, region(0, 3, 4, 0), array, region(2, 1, 0, 0));
+		done &= t.On->updateTextureRegion(array, region(0, 1, 2, 4), fives.data());
+		done &= t.On->beginTextureReadback(array, region(1, 2, 0, 0), 0);
+		done &= t.On->beginTextureReadback(array, region(0, 1, 0, 0), 1);
+		t.rect(plain, 90, .5f, 1); // the pass goes on
+		done &= t.On->beginTextureReadback(array, region(1, 2, 0, 0), 2);
+		t.On->setRenderTarget(t.Target, false, false, SColor(0));
+		SMaterial show = flat(mat.ShowArray);
+		show.setTexture(0, array);
+		t.rect(show, 0 * 16 + 1, -1, 0);
+		t.rect(show, 3 * 16 + 0, 0, 1);
+	});
+	check(done, "regions: every call");
+	t.expect(read(array, 0, 8, 3, 3), 200, "regions: the target read back between two draws");
+	t.expect(read(array, 0, 8, 7, 3), 110, "regions: without what is drawn later");
+	t.expect(read(array, 2, 8, 7, 3), 90, "regions: which the next readback has");
+	t.expect(read(array, 1, 16, 5, 5), 5, "regions: a box updated beside the target");
+	t.expect(read(array, 1, 16, 6, 6), 60, "regions: and not around it");
+	t.expect(t.P.at(3, 3), 200, "regions: copied from the target to another slice, sampled in the same scene");
+	t.expect(t.P.at(7, 3), 110, "regions: the rest of it too");
+	t.expect(passTexel(array, 4, 0, 3, 4, 4), 80, "regions: a small mip into a large one");
+	t.expect(passTexel(array, 4, 0, 3, 7, 7), 80, "regions: all of it");
+	t.expect(passTexel(array, 4, 0, 3, 8, 8), 140, "regions: and no more");
+	t.expect(passTexel(array, 4, 1, 2, 7, 3), 90, "regions: the target afterwards");
+	t.expect(passTexel(array, 4, 2, 2, 1, 1), 120, "regions: a mip that nobody touched");
+	t.expect(passTexel(array, 4, 2, 1, 1, 1), 80, "regions: the source of a copy");
+
+	// The mips of a volume are apart, its slices are not.
+	done = true;
+	t.frame(0, [&]
+	{
+		done &= t.On->setRenderPass(passOf(passTarget(volume, 0, 3, 40)));
+		for (u32 slice = 0; slice < 4; ++slice)
+			done &= t.On->setRenderPass(passOf(passTarget(volume, 1, slice, 100 + slice * 10)));
+		done &= t.On->setRenderPass(passOf(passTarget(volume, 1, 2)));
+		t.rect(plain, 250);
+		STextureRegion to(0, 0, 0, 0, 1), from(4, 4, 8, 8, 0), all(0, 0, 0, 0, 1);
+		to.Z = 1;
+		from.Z = 3;
+		all.Depth = 0;
+		done &= t.On->copyTextureRegion(volume, to, volume, from);
+		t.rect(plain, 60, 0, 1);
+		done &= t.On->beginTextureReadback(volume, all, 0);
+	});
+	check(done, "regions: every call for a volume");
+	const u32 want[4] = { 100, 40, 250, 130 };
+	for (u32 z = 0; z < 4; ++z)
+		t.expect(read(volume, 0, 8, 1, 1, z, 4), want[z], "regions: a slice of a volume");
+	t.expect(read(volume, 0, 8, 6, 6, 2, 4), 60, "regions: drawn to after the copy");
+}
+
 static void sampleRefusals(SStateTest& t, const SPassMaterials& mat)
 {
 	using namespace video;
@@ -1277,6 +1362,8 @@ static void sampleRefusals(SStateTest& t, const SPassMaterials& mat)
 	check(!color->lock(ETLM_READ_ONLY) && !depth->lock(ETLM_READ_ONLY), "samples: not to be locked");
 	check(!d->createTextureView(color, viewOf(ETT_2D)), "samples: no views");
 	check(!d->copyTexture(none, color) && !d->copyTexture(color, none), "samples: copyTexture() with a texture without");
+	const STextureRegion texel(0, 0, 1, 1);
+	check(!d->beginTextureReadback(color, texel, 0) && !d->copyTextureRegion(none, texel, color, texel), "samples: no regions");
 	// Two targets of a pass have the same number, and the depth as well.
 	d->beginScene(true, true, SColor(0));
 	SRenderPassDesc desc = passOf(passTarget(color));
@@ -1314,6 +1401,12 @@ static void viewRefusals(SStateTest& t)
 	check(!t.D->copyTexture(view, same) && !t.D->copyTexture(same, view), "view: copyTexture() refused");
 	view->regenerateMipMapLevels();
 	view->regenerateMipMapLevels(0, 1);
+	const u32 texel = 0;
+	const STextureRegion one(0, 0, 1, 1);
+	check(!t.D->updateTextureRegion(view, one, &texel) && !t.D->beginTextureReadback(view, one, 0), "view: no regions");
+	check(!t.D->copyTextureRegion(view, one, same, one) && !t.D->copyTextureRegion(same, one, view, one), "view: nor copies of one");
+	ITexture* srgb = t.D->addRenderTargetTexture(size, "noViewEncoded", ECF_A8R8G8B8_SRGB);
+	check(srgb && !t.D->copyTextureRegion(srgb, one, same, one), "a region of a linear texture is not copied to a sRGB one");
 	check(!view->lock(ETLM_READ_ONLY, 1), "view: no mip past its last");
 	// Both show slice 0 of mip 0.
 	t.D->beginScene(true, true, SColor(0));
@@ -1439,6 +1532,7 @@ static void renderPassChecks(video::E_DRIVER_TYPE type, bool multithreaded)
 		passLayered(test, mat);
 		passNoTarget(test, mat);
 		passViews(test, mat);
+		passTransfers(test, mat);
 		if (samples)
 			passSamples(test, mat);
 		else

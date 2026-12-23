@@ -3501,7 +3501,7 @@ namespace irr
 					problem = "a target without a texture of this driver";
 					break;
 				}
-				const STextureShape shape = getTextureShape(target.Texture);
+				const STextureInfo shape = getTextureInfo(target.Texture);
 				const u32 all = target.Texture->getTextureType() == ETT_3D ?
 					core::max_(shape.Slices >> core::min_(target.MipLevel, 31u), 1u) : shape.Slices;
 				if (!shape.IsTarget || target.Texture->isDeptStencil() != depth)
@@ -3519,7 +3519,7 @@ namespace irr
 				for (u32 j = 0; j < i && !depth; ++j)
 				{
 					const SRenderPassTarget& other = desc.Color[j];
-					const STextureShape otherShape = getTextureShape(other.Texture);
+					const STextureInfo otherShape = getTextureInfo(other.Texture);
 					const u32 first = shape.FirstSlice + target.FirstSlice, otherFirst = otherShape.FirstSlice + other.FirstSlice;
 					if (shape.Owner == otherShape.Owner && shape.FirstMip + target.MipLevel == otherShape.FirstMip + other.MipLevel &&
 						first < otherFirst + other.SliceCount && otherFirst < first + target.SliceCount)
@@ -3570,7 +3570,7 @@ namespace irr
 			else
 			{
 				const E_TEXTURE_TYPE type = texture->getTextureType();
-				const STextureShape shape = getTextureShape(texture);
+				const STextureInfo shape = getTextureInfo(texture);
 				const bool volume = type == ETT_3D || type == ETT_3D_ARRAY;
 				const bool cube = desc.Type == ETT_CUBE || desc.Type == ETT_CUBE_ARRAY;
 

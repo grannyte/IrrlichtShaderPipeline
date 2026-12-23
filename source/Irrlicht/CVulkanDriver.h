@@ -25,6 +25,7 @@
 
 #include "CNullDriver.h"
 #include "CVulkanHelpers.h"
+#include "CTextureRegionHelpers.h"
 #include "CVulkanPipelineCache.h"
 #include "CPipelineCacheFile.h"
 #include "CVulkanMaterialRenderer.h"
@@ -113,6 +114,9 @@ namespace irr
 			u64 Serial = 0;
 			VkDeviceSize StagingBytes = 0;
 			std::vector<SVulkanRetired> Retired;
+			//! Timeline semaphore of a shared texture the submission waits for and signals, 0 for no wait.
+			VkSemaphore Timeline = VK_NULL_HANDLE;
+			u64 WaitFor = 0, SignalAs = 0;
 		};
 
 		class CVulkanDriver : public CNullDriver, public IVulkanUploadContext,
@@ -313,6 +317,14 @@ namespace irr
 				ITilePool* pool, const u32* poolTileIndices) _IRR_OVERRIDE_;
 			virtual bool updateTiles(ITexture* texture, const STileRegion& region, const void* data) _IRR_OVERRIDE_;
 
+			// Regions of textures
+			virtual bool updateTextureRegion(ITexture* texture, const STextureRegion& region, const void* data,
+				u32 rowPitch = 0, u32 slicePitch = 0) _IRR_OVERRIDE_;
+			virtual bool copyTextureRegion(ITexture* dst, const STextureRegion& dstRegion,
+				ITexture* src, const STextureRegion& srcRegion) _IRR_OVERRIDE_;
+			virtual bool beginTextureReadback(ITexture* texture, const STextureRegion& region, u32 slot) _IRR_OVERRIDE_;
+			virtual bool tryReadTexture(ITexture* texture, u32 slot, void* dst, u32 bytes, bool wait = false) _IRR_OVERRIDE_;
+
 			//! Cube maps, 2D arrays and volumes: every slice is copied on the GPU into one layer of a new
 			//! image, so the slices only have to be Vulkan textures of one size and format.
 			virtual ITexture* createDeviceDependentTexture(const core::array<ITexture*>& surfaces,
@@ -438,6 +450,21 @@ namespace irr
 			virtual bool getDisplayColorInfo(SDisplayColorInfo& out) const _IRR_OVERRIDE_;
 			virtual bool setVsync(bool enabled) _IRR_OVERRIDE_;
 			virtual bool getVsync() const _IRR_OVERRIDE_ { return Params.Vsync; }
+			virtual bool setMaxFrameLatency(u32 frames) _IRR_OVERRIDE_;
+			virtual void waitForNextFrame() _IRR_OVERRIDE_;
+			virtual bool setHDRMetadata(const SHDRMetadata& metadata) _IRR_OVERRIDE_;
+			virtual bool getVideoMemoryInfo(SVideoMemoryInfo& out) const _IRR_OVERRIDE_;
+#ifdef VK_USE_PLATFORM_WIN32_KHR
+			virtual ITexture* addSharedTexture(const core::dimension2d<u32>& size, const io::path& name,
+				ECOLOR_FORMAT format, SSharedTexture& out) _IRR_OVERRIDE_;
+			virtual ITexture* openSharedTexture(const SSharedTexture& shared, const io::path& name) _IRR_OVERRIDE_;
+			virtual u64 sendSharedTexture(ITexture* texture, u64 after = 0) _IRR_OVERRIDE_ { return copySharedTexture(texture, after, true); }
+			virtual u64 receiveSharedTexture(ITexture* texture, u64 after) _IRR_OVERRIDE_ { return copySharedTexture(texture, after, false); }
+			//! Between the texture and the memory other devices see; the ticket, 0 on failure.
+			u64 copySharedTexture(ITexture* texture, u64 after, bool send);
+			//! The image other devices see and the semaphore of its tickets: made here, or opened from `source`.
+			bool createSharedMemory(CVulkanTexture& texture, const SSharedTexture* source);
+#endif
 
 			//! The last finished frame, also while the next scene is already open. An HDR one is converted
 			//! to SDR, except scRGB asked for as ECF_A16B16G16R16F.
@@ -697,6 +724,11 @@ namespace irr
 			void closeRecording(const void* key);
 			//! Moves out what the submission about to be made by `key` is the last possible user of.
 			void drainRetired(const void* key, std::vector<SVulkanRetired>& out);
+
+			//! A texture of this driver, or null (logged).
+			static CVulkanTexture* checkRegionTexture(ITexture* texture, const c8* caller);
+			//! Set in a deferred context, to be filled with an upload serial once the recording is submitted.
+			SRecordingToken Recording;
 
 			// --- the frame's position on the GPU timeline, per driver object ---
 			u64 RecordSerial = 1;			//!< Of the commands being recorded now.
@@ -987,7 +1019,7 @@ namespace irr
 			//! The swapchain image and its depth buffer.
 			bool bindBackBuffer(bool clearColor, bool clearDepth, SColor color);
 
-			virtual STextureShape getTextureShape(const ITexture* texture) const _IRR_OVERRIDE_;
+			virtual STextureInfo getTextureInfo(const ITexture* texture) const _IRR_OVERRIDE_;
 
 			core::stringw Name;
 			//! getVendorInfo(); filled from VkPhysicalDeviceProperties once the device is up.
@@ -1263,6 +1295,10 @@ namespace irr
 			bool ColorSpacePending = false;
 			E_SWAPCHAIN_COLOR_SPACE PendingColorSpace = ESCS_SRGB_NONLINEAR;
 			bool PresentModePending = false;
+			u32 MaxFrameLatency = 0;
+			//! Of the last setHDRMetadata(), for swapchains made after it.
+			std::unique_ptr<SHDRMetadata> HDRMetadata;
+			void applyHDRMetadata();
 			bool WarnedDrawOutsideScene = false;
 			bool WarnedPatchWithoutTess = false;
 			bool WarnedSampledWhileBound = false;

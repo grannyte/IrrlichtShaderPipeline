@@ -29,7 +29,7 @@ namespace irr
 				Device(0), Context(0), Driver(driver),
 				SRView(0), UAView(0),
 				TextureDimension(D3D11_RESOURCE_DIMENSION_TEXTURE3D),
-				MipLevelLocked(0), NumberOfMipLevels(mipLevels ? mipLevels : 1), ArraySliceLocked(0), NumberOfArraySlices(1),
+				NumberOfMipLevels(mipLevels ? mipLevels : 1), NumberOfArraySlices(1),
 				SampleCount(1), SampleQuality(0),
 				LastMapDirection((D3D11_MAP)0), dsView(0),
 				HardwareMipMaps(false)
@@ -106,7 +106,7 @@ namespace irr
 			Owner(const_cast<CD3D11Texture*>(texture->getOwner())),
 			FirstMip(texture->FirstMip + desc.FirstMip), FirstSlice(texture->FirstSlice + desc.FirstSlice),
 			SRView(0), UAView(0), TextureDimension(texture->TextureDimension),
-			MipLevelLocked(0), NumberOfMipLevels(desc.MipCount), ArraySliceLocked(0), NumberOfArraySlices(desc.SliceCount),
+			NumberOfMipLevels(desc.MipCount), NumberOfArraySlices(desc.SliceCount),
 			SampleCount(1), SampleQuality(0),
 			LastMapDirection((D3D11_MAP)0), dsView(0),
 			HardwareMipMaps(false)
@@ -178,7 +178,7 @@ namespace irr
 			Device(0), Context(0), Driver(driver),
 			SRView(0), UAView(0),
 			TextureDimension(D3D11_RESOURCE_DIMENSION_TEXTURE2D),
-			MipLevelLocked(0), NumberOfMipLevels(0), ArraySliceLocked(0), NumberOfArraySlices(arraySlices),
+			NumberOfMipLevels(0), NumberOfArraySlices(arraySlices),
 			SampleCount(sampleCount), SampleQuality(sampleQuality),
 			LastMapDirection((D3D11_MAP)0), dsView(0),
 			HardwareMipMaps(false)
@@ -226,7 +226,7 @@ namespace irr
 			Device(0), Context(0), Driver(driver),
 			SRView(0), UAView(0),
 			TextureDimension(D3D11_RESOURCE_DIMENSION_TEXTURE2D),
-			MipLevelLocked(0), NumberOfMipLevels(mipLevels), ArraySliceLocked(0),
+			NumberOfMipLevels(mipLevels),
 			NumberOfArraySlices(arraySlices ? arraySlices : 1),
 			SampleCount(1), SampleQuality(0),
 			LastMapDirection((D3D11_MAP)0), dsView(0),
@@ -293,8 +293,8 @@ namespace irr
 			Device(0), Context(0), Driver(driver),
 			SRView(0), UAView(0),
 			TextureDimension(D3D11_RESOURCE_DIMENSION_TEXTURE2D),
-			LastMapDirection((D3D11_MAP)0), dsView(0), MipLevelLocked(0), NumberOfMipLevels(0),
-			ArraySliceLocked(0), NumberOfArraySlices(arraySlices), SampleCount(1), SampleQuality(0),
+			LastMapDirection((D3D11_MAP)0), dsView(0), NumberOfMipLevels(0),
+			NumberOfArraySlices(arraySlices), SampleCount(1), SampleQuality(0),
 			HardwareMipMaps(false)
 		{
 #ifdef _DEBUG
@@ -359,8 +359,8 @@ namespace irr
 			Device(0), Context(0), Driver(driver),
 			SRView(0), UAView(0),
 			TextureDimension(D3D11_RESOURCE_DIMENSION_TEXTURE2D),
-			LastMapDirection((D3D11_MAP)0), dsView(0), MipLevelLocked(0), NumberOfMipLevels(0),
-			ArraySliceLocked(0), NumberOfArraySlices(arraySlices), SampleCount(1), SampleQuality(0), HardwareMipMaps(false)
+			LastMapDirection((D3D11_MAP)0), dsView(0), NumberOfMipLevels(0),
+			NumberOfArraySlices(arraySlices), SampleCount(1), SampleQuality(0), HardwareMipMaps(false)
 		{
 			DriverType = EDT_DIRECT3D11;
 			OriginalSize = surfaces->operator[](0)->getOriginalSize();
@@ -440,8 +440,8 @@ namespace irr
 			Device(0), Context(0), Driver(driver),
 			SRView(0), UAView(0),
 			TextureDimension(D3D11_RESOURCE_DIMENSION_TEXTURE2D),
-			LastMapDirection((D3D11_MAP)0), dsView(0), MipLevelLocked(0), NumberOfMipLevels(0),
-			ArraySliceLocked(0), NumberOfArraySlices(images.size()), SampleCount(1), SampleQuality(0), HardwareMipMaps(false)
+			LastMapDirection((D3D11_MAP)0), dsView(0), NumberOfMipLevels(0),
+			NumberOfArraySlices(images.size()), SampleCount(1), SampleQuality(0), HardwareMipMaps(false)
 		{
 #ifdef _DEBUG
 			setDebugName("CD3D11Texture");
@@ -560,6 +560,10 @@ namespace irr
 			if (TextureBuffer)
 				TextureBuffer->Release();
 
+			for (SReadbackSlot& slot : Readbacks)
+				if (slot.Staging)
+					slot.Staging->Release();
+
 			if (Context)
 				Context->Release();
 
@@ -665,25 +669,19 @@ namespace irr
 		}
 
 		//! lock function
-		void* CD3D11Texture::lock(E_TEXTURE_LOCK_MODE mode, u32 mipmapLevel)
-		{
-			bool ronly;
-			if (mode == ETLM_READ_ONLY)
-				ronly = true;
-			else
-				ronly = false;
-			return lock(ronly, mipmapLevel, 0);
-		}
-
-		void* CD3D11Texture::lock(bool readOnly, u32 mipmapLevel, u32 arraySlice)
+		void* CD3D11Texture::lock(E_TEXTURE_LOCK_MODE mode, u32 mipmapLevel, u32 layer, E_TEXTURE_LOCK_FLAGS lockFlags)
 		{
 			if (Owner)
 			{
-				const u32 slice = arraySlice + mipmapLevel / NumberOfMipLevels;
-				const u32 level = mipmapLevel % NumberOfMipLevels;
-				if (slice >= NumberOfArraySlices)
+				const bool volume = TextureType == ETT_3D;
+				if (!volume)
+				{
+					layer += mipmapLevel / NumberOfMipLevels;
+					mipmapLevel %= NumberOfMipLevels;
+				}
+				if (mipmapLevel >= NumberOfMipLevels || (!volume && layer >= NumberOfArraySlices))
 					return 0;
-				void* const data = Owner->lock(readOnly, FirstMip + level, FirstSlice + slice);
+				void* const data = Owner->lock(mode, FirstMip + mipmapLevel, FirstSlice + layer);
 				Pitch = Owner->Pitch;
 				return data;
 			}
@@ -692,82 +690,49 @@ namespace irr
 				os::Printer::log("CD3D11Texture::lock: a multisampled texture cannot be read", getName().getPath(), ELL_WARNING);
 				return 0;
 			}
-			if (!Texture || !createTextureBuffer())
+			if (!Texture)
 				return 0;
 
-			HRESULT hr = S_OK;
-
-			// Record mip level locked to use in unlock
-			MipLevelLocked = mipmapLevel;
-			ArraySliceLocked = arraySlice;
-
-			// set map direction
-			if (readOnly)
-				LastMapDirection = D3D11_MAP_READ;
-			else
-				LastMapDirection = (D3D11_MAP)(D3D11_MAP_READ | D3D11_MAP_WRITE);
-
-			// if read, and this is a render target texture (i.ex.: GPU will write data to texture)
-			// shall sync data from main texture to texture buffer
-			if ((IsRenderTarget == true) && (LastMapDirection & D3D11_MAP_READ))
+			// A level past the last one goes on in the next slice, as on the other drivers.
+			const STextureShape shape = getShape();
+			const u32 levels = shape.MipLevels;
+			if (!shape.IsVolume)
 			{
-				Context->CopyResource(TextureBuffer, Texture);
+				layer += mipmapLevel / levels;
+				mipmapLevel %= levels;
 			}
+			if (mipmapLevel >= levels || layer >= (shape.IsVolume ? core::max_(shape.Depth >> mipmapLevel, 1u) : shape.Slices))
+			{
+				os::Printer::log("CD3D11Texture::lock: no such level or slice", getName().getPath(), ELL_WARNING);
+				return 0;
+			}
+			if (!createTextureBuffer())
+				return 0;
+
+			LevelsLocked = levels;
+			SubresourceLocked = D3D11CalcSubresource(mipmapLevel, shape.IsVolume ? 0 : layer, levels);
+			LastMapDirection = mode == ETLM_READ_ONLY ? D3D11_MAP_READ : D3D11_MAP_READ_WRITE;
+			Context->CopySubresourceRegion(TextureBuffer, SubresourceLocked, 0, 0, 0, Texture, SubresourceLocked, NULL);
+
 			const u64 mapStart = profile::on() ? profile::nowNs() : 0;
-			if (TextureType == ETT_3D)
-			{
-				D3D11_MAPPED_SUBRESOURCE mappedData;
-				ZeroMemory(&mappedData, sizeof(D3D11_MAPPED_SUBRESOURCE));
-
-				hr = Context->Map(TextureBuffer,
-					D3D11CalcSubresource(0,		// mip level to lock
-						0,		// array slice (only 1 slice for now)
-						NumberOfMipLevels),
-					LastMapDirection, 							// direction to map
-					0,
-					&mappedData);								// mapped result
-				if (mapStart)
-					profile::syncWait(EDSS_TEXTURE_READBACK, profile::nowNs() - mapStart);
-
-				Pitch = mappedData.RowPitch;
-				return ((char*)mappedData.pData) + mappedData.DepthPitch * arraySlice;
-			}
-			// Map texture buffer
-			D3D11_MAPPED_SUBRESOURCE mappedData;
-			MapArraySlice(hr, mipmapLevel, arraySlice, mappedData, LastMapDirection, TextureBuffer);							// mapped result
+			D3D11_MAPPED_SUBRESOURCE mappedData = {};
+			const HRESULT hr = Context->Map(TextureBuffer, SubresourceLocked, LastMapDirection, 0, &mappedData);
 			if (mapStart)
 				profile::syncWait(EDSS_TEXTURE_READBACK, profile::nowNs() - mapStart);
 
 			if (FAILED(hr))
 			{
-				// print every single variable to find out what is wrong
-
 				logFormatError(hr, "Could not map texture buffer");
-
 				if (hr == DXGI_ERROR_DEVICE_REMOVED)
-				{
-
-					HRESULT hremove = S_OK;
-					hremove = Device->GetDeviceRemovedReason();
-					logFormatError(hremove, "Device removed reason");
-				}
+					logFormatError(Device->GetDeviceRemovedReason(), "Device removed reason");
+				TextureBuffer->Release();
+				TextureBuffer = NULL;
 				return NULL;
 			}
 
 			Pitch = mappedData.RowPitch;
 			DPitch = mappedData.DepthPitch;
-			return mappedData.pData;
-		}
-
-		void CD3D11Texture::MapArraySlice(HRESULT& hr, const irr::u32& mipmapLevel, const irr::u32& arraySlice, D3D11_MAPPED_SUBRESOURCE& mappedData, D3D11_MAP MapDirection, ID3D11Resource* LocalTextureBuffer)
-		{
-				hr = Context->Map(LocalTextureBuffer,
-				D3D11CalcSubresource(mipmapLevel,		// mip level to lock
-					arraySlice,		// array slice (only 1 slice for now)
-					NumberOfMipLevels), 	// number of mip levels
-				MapDirection, 							// direction to map
-				0,
-				&mappedData);
+			return static_cast<u8*>(mappedData.pData) + (shape.IsVolume ? static_cast<size_t>(mappedData.DepthPitch) * layer : 0);
 		}
 
 		//! unlock function
@@ -775,23 +740,14 @@ namespace irr
 		{
 			if (Owner)
 				Owner->unlock();
-			if (!Texture || Owner)
+			if (!Texture || !TextureBuffer)
 				return;
 
-			// unlock texture buffer
-			if (TextureType == ETT_3D)
+			Context->Unmap(TextureBuffer, SubresourceLocked);
+			if (LastMapDirection == D3D11_MAP_READ_WRITE)
 			{
-				Context->Unmap(TextureBuffer, 0);
-			}
-			else if (TextureBuffer != NULL)
-			{
-				Context->Unmap(TextureBuffer, D3D11CalcSubresource(MipLevelLocked, ArraySliceLocked, NumberOfMipLevels));
-			}
-			// copy texture buffer to main texture ONLY if buffer was write
-			if (LastMapDirection & D3D11_MAP_WRITE)
-			{
-				Context->CopyResource(Texture, TextureBuffer);
-				if (MipLevelLocked == 0)
+				Context->CopySubresourceRegion(Texture, SubresourceLocked, 0, 0, 0, TextureBuffer, SubresourceLocked, NULL);
+				if (SubresourceLocked % LevelsLocked == 0)
 					LevelZeroWritten = true;
 			}
 			TextureBuffer->Release();
@@ -1433,7 +1389,7 @@ namespace irr
 		//! copies the texture to the texture layer
 		bool CD3D11Texture::copyTexture(ITexture* image, int layer)
 		{
-			void* ptr = lock(0, 0, layer);
+			void* ptr = lock(ETLM_READ_WRITE, 0, layer);
 			const u32 bpp = irr::video::IImage::getBitsPerPixelFromFormat(ColorFormat) / 8;
 			if (ptr)
 			{
@@ -1481,6 +1437,48 @@ namespace irr
 			}
 		}
 
+		STextureShape CD3D11Texture::getShape() const
+		{
+			STextureShape shape;
+			DXGI_FORMAT format;
+			if (TextureType == ETT_3D || TextureType == ETT_3D_ARRAY)
+			{
+				D3D11_TEXTURE3D_DESC desc;
+				static_cast<ID3D11Texture3D*>(Texture)->GetDesc(&desc);
+				shape.Width = desc.Width;
+				shape.Height = desc.Height;
+				shape.Depth = desc.Depth;
+				shape.MipLevels = desc.MipLevels;
+				shape.IsVolume = true;
+				format = desc.Format;
+			}
+			else
+			{
+				D3D11_TEXTURE2D_DESC desc;
+				static_cast<ID3D11Texture2D*>(Texture)->GetDesc(&desc);
+				shape.Width = desc.Width;
+				shape.Height = desc.Height;
+				shape.MipLevels = desc.MipLevels;
+				shape.Slices = desc.ArraySize;
+				shape.Samples = desc.SampleDesc.Count;
+				shape.IsDepth = (desc.BindFlags & D3D11_BIND_DEPTH_STENCIL) != 0;
+				format = desc.Format;
+			}
+			if (SRView) // the resource may be typeless
+			{
+				D3D11_SHADER_RESOURCE_VIEW_DESC view;
+				SRView->GetDesc(&view);
+				format = view.Format;
+			}
+			shape.NativeFormat = format;
+			shape.BlockBytes = getBlockBytes(format);
+			if (shape.BlockBytes)
+				shape.BlockSize = 4;
+			else
+				shape.BlockBytes = Driver->getBitsPerPixel(format) / 8;
+			return shape;
+		}
+
 		void CD3D11Texture::setPitch(DXGI_FORMAT d3dformat)
 		{
 			// getBitsPerPixel returns BITS; a pitch is bytes per row. Block-compressed
@@ -1518,9 +1516,6 @@ namespace irr
 					return false;
 				}
 				d3dAllocTrace("staging", getName().getPath().c_str(), desc);
-
-				// sync main texture contents with texture buffer
-				Context->CopyResource(TextureBuffer, Texture);
 			}
 			else if (TextureBuffer == NULL && (TextureType == ETT_3D || TextureType == ETT_3D_ARRAY))
 			{
@@ -1540,9 +1535,6 @@ namespace irr
 					return false;
 				}
 				d3dAllocTrace("staging3d", getName().getPath().c_str(), desc);
-
-				// sync main texture contents with texture buffer
-				Context->CopyResource(TextureBuffer, Texture);
 			}
 
 			return true;

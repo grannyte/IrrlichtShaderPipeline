@@ -47,6 +47,19 @@ namespace irr
 			virtual bool getDisplayColorInfo(SDisplayColorInfo& out) const _IRR_OVERRIDE_ { return ImmediateDriver->getDisplayColorInfo(out); }
 			virtual bool setVsync(bool) _IRR_OVERRIDE_ { return false; }
 			virtual bool getVsync() const _IRR_OVERRIDE_ { return ImmediateDriver->getVsync(); }
+			virtual bool setMaxFrameLatency(u32 frames) _IRR_OVERRIDE_ { return false; }
+			virtual void waitForNextFrame() _IRR_OVERRIDE_ {}
+			virtual bool setHDRMetadata(const SHDRMetadata& metadata) _IRR_OVERRIDE_ { return false; }
+			virtual bool getVideoMemoryInfo(SVideoMemoryInfo& out) const _IRR_OVERRIDE_ { return ImmediateDriver->getVideoMemoryInfo(out); }
+			// The copies are submitted on their own, between two scenes of the immediate driver.
+			virtual ITexture* addSharedTexture(const core::dimension2d<u32>& size, const io::path& name,
+				ECOLOR_FORMAT format, SSharedTexture& out) _IRR_OVERRIDE_ { return 0; }
+			virtual ITexture* openSharedTexture(const SSharedTexture& shared, const io::path& name) _IRR_OVERRIDE_ { return 0; }
+			virtual u64 sendSharedTexture(ITexture* texture, u64 after = 0) _IRR_OVERRIDE_ { return 0; }
+			virtual u64 receiveSharedTexture(ITexture* texture, u64 after) _IRR_OVERRIDE_ { return 0; }
+
+			//! Refused: readbacks are fetched on the immediate driver, the recording has to be executed first.
+			virtual bool tryReadTexture(ITexture* texture, u32 slot, void* dst, u32 bytes, bool wait = false) _IRR_OVERRIDE_;
 
 			//! A null texture (ERT_FRAME_BUFFER) means this context's own target, not the owner's
 			//! swapchain; any other texture binds as on the immediate driver.
@@ -161,6 +174,7 @@ namespace irr
 			ITexture* NextTarget = nullptr; //!< From OnResize(), taken by the next beginRecording().
 			//! Replaced targets, removed from the owner's cache by the next execute().
 			std::vector<ITexture*> OldTargets;
+			bool WarnedReadInRecording = false;
 			bool Ready = false;
 			//! Whether execute() submitted the slot and nobody has waited for it since.
 			bool Submitted[FrameCount] = {};

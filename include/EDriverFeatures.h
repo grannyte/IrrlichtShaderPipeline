@@ -252,6 +252,21 @@ namespace video
 		//! IComputeBuffer::setElementFormat(), for Buffer<T> and RWBuffer<T>.
 		EVDF_TYPED_BUFFERS,
 
+		//! updateTextureRegion(), copyTextureRegion(), beginTextureReadback() and tryReadTexture().
+		EVDF_TEXTURE_REGIONS,
+
+		//! setMaxFrameLatency() and waitForNextFrame().
+		EVDF_FRAME_LATENCY,
+
+		//! setHDRMetadata(), on a HDR swapchain.
+		EVDF_HDR_METADATA,
+
+		//! getVideoMemoryInfo().
+		EVDF_VIDEO_MEMORY_INFO,
+
+		//! addSharedTexture(), openSharedTexture(), sendSharedTexture() and receiveSharedTexture().
+		EVDF_SHARED_TEXTURES,
+
 		//! setRenderPass().
 		EVDF_RENDER_PASS,
 

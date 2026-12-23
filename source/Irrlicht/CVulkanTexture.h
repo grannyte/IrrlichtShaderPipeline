@@ -14,6 +14,8 @@
 #include "irrArray.h"
 #include "CVulkanHelpers.h"
 #include "CTiledResourceHelpers.h"
+#include "CTextureRegionHelpers.h"
+#include "CSharedTextureHelpers.h"
 #include "CSubresourceStates.h"
 #include <memory>
 #include <mutex>
@@ -96,10 +98,11 @@ namespace irr
 			STiledTextureRecord* getTiledRecord() const { return Tiled.get(); }
 
 			//! Maps a staging buffer holding one mip level of one layer; the image itself is never
-			//! mapped (optimal tiling has no CPU layout). `mipmapLevel` is a subresource index, mip +
-			//! layer * getMipLevelCount(). ETLM_WRITE_ONLY never waits for the GPU, reading does. A
-			//! volume level is its slices back to back, a D24S8 texel has its stencil in the top byte.
-			virtual void* lock(E_TEXTURE_LOCK_MODE mode = ETLM_READ_WRITE, u32 mipmapLevel = 0) _IRR_OVERRIDE_;
+			//! mapped (optimal tiling has no CPU layout). A level past the last one goes on in the next
+			//! layer: callers from before `layer` pass mip + layer * getMipLevelCount(). ETLM_WRITE_ONLY
+			//! never waits for the GPU, reading does. A volume level is its slices back to back, a D24S8 texel has its stencil in the top byte.
+			virtual void* lock(E_TEXTURE_LOCK_MODE mode = ETLM_READ_WRITE, u32 mipmapLevel = 0, u32 layer = 0,
+				E_TEXTURE_LOCK_FLAGS lockFlags = ETLF_FLIP_Y_UP_RTT) _IRR_OVERRIDE_;
 			virtual void unlock() _IRR_OVERRIDE_;
 
 			//! Re-blits the chain from the current mip 0 of every layer; `mipmapData` is ignored.
@@ -114,6 +117,37 @@ namespace irr
 			static VkFormat getCreatedFormat(const SVulkanContext& context, ECOLOR_FORMAT format, bool written);
 
 			static bool isDepthFormat(VkFormat format);
+
+			//! The real sizes of the image, for the region calls.
+			STextureShape getShape() const;
+
+			//! CVulkanDriver::beginTextureReadback()
+			struct SReadbackSlot
+			{
+				VkBuffer Buffer = VK_NULL_HANDLE;	//!< kept for the next copy that fits
+				VkDeviceMemory Memory = VK_NULL_HANDLE;
+				VkDeviceSize Capacity = 0;
+				const u8* Mapped = nullptr;
+				STextureRegionLayout Layout;
+				bool Started = false;
+				SVulkanTicket Ticket;
+				SRecordingToken Recording;		//!< from a deferred context: holds the upload serial instead
+			};
+			SReadbackSlot Readbacks[4];
+#ifdef VK_USE_PLATFORM_WIN32_KHR
+			//! CVulkanDriver::addSharedTexture()
+			struct SSharedMemory
+			{
+				VkImage Image = VK_NULL_HANDLE;
+				VkDeviceMemory Memory = VK_NULL_HANDLE;
+				VkSemaphore Semaphore = VK_NULL_HANDLE;	//!< a timeline, or the fence of a D3D device
+				SSharedHandles Handles;
+				u64 Last = 0;
+			};
+			std::unique_ptr<SSharedMemory> Shared;
+#endif
+			//! Hands the buffer of a slot to the retire list.
+			void releaseReadback(SReadbackSlot& readback);
 
 			VkImage getImage() const { return Image; }
 			//! The view over every mip and layer: 2D, 2D_ARRAY, CUBE, CUBE_ARRAY or 3D per getTextureType().

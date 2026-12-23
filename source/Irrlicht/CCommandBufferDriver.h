@@ -127,6 +127,12 @@ namespace irr
 			virtual bool bindGraphicsBuffer(u32 slot, scene::IComputeBuffer* buffer) override;
 			virtual void unbindGraphicsBuffers() override;
 			virtual bool queryTextureFormat(ECOLOR_FORMAT format, u32 usage = EFU_SAMPLE) const override;
+			virtual bool updateTextureRegion(ITexture* texture, const STextureRegion& region, const void* data,
+				u32 rowPitch = 0, u32 slicePitch = 0) override;
+			virtual bool copyTextureRegion(ITexture* dst, const STextureRegion& dstRegion,
+				ITexture* src, const STextureRegion& srcRegion) override;
+			virtual bool beginTextureReadback(ITexture* texture, const STextureRegion& region, u32 slot) override;
+			virtual bool tryReadTexture(ITexture* texture, u32 slot, void* dst, u32 bytes, bool wait = false) override;
 			virtual void draw2DVertexPrimitiveList(const void* vertices, u32 vertexCount, const void* indexList, u32 primCount, E_VERTEX_TYPE vType = EVT_STANDARD, scene::E_PRIMITIVE_TYPE pType = scene::EPT_TRIANGLES, E_INDEX_TYPE iType = EIT_16BIT) override;
 			virtual void draw3DLine(const core::vector3df& start, const core::vector3df& end, SColor color = SColor(255, 255, 255, 255)) override;
 			virtual void draw3DTriangle(const core::triangle3df& triangle, SColor color = SColor(255, 255, 255, 255)) override;

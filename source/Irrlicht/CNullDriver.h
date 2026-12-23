@@ -858,7 +858,7 @@ namespace irr
 			void countPrimitives(const scene::IMeshBuffer* mb, const SDrawRange& range);
 
 			//! What checkRenderPass() and checkTextureView() ask the driver about a texture.
-			struct STextureShape
+			struct STextureInfo
 			{
 				bool IsTarget = false;	//!< a pass can draw to it
 				u32 MipLevels = 0;	//!< 0: creating it failed
@@ -869,7 +869,7 @@ namespace irr
 				u32 FirstMip = 0;
 				u32 FirstSlice = 0;
 			};
-			virtual STextureShape getTextureShape(const ITexture* texture) const { return STextureShape(); }
+			virtual STextureInfo getTextureInfo(const ITexture* texture) const { return STextureInfo(); }
 
 			//! Whether setRenderPass() can bind this, logged when not.
 			/** Replaces a SliceCount of 0, and gives the size, samples and slices all targets share. */
@@ -1011,7 +1011,8 @@ namespace irr
 			{
 				SDummyTexture(const io::path& name) : ITexture(name) {};
 
-				virtual void* lock(E_TEXTURE_LOCK_MODE mode = ETLM_READ_WRITE, u32 mipmapLevel = 0) _IRR_OVERRIDE_ { return 0; }
+				virtual void* lock(E_TEXTURE_LOCK_MODE mode = ETLM_READ_WRITE, u32 mipmapLevel = 0, u32 layer = 0,
+					E_TEXTURE_LOCK_FLAGS lockFlags = ETLF_FLIP_Y_UP_RTT) _IRR_OVERRIDE_ { return 0; }
 				virtual void unlock()_IRR_OVERRIDE_ {}
 				virtual void regenerateMipMapLevels(void* mipmapData = 0) _IRR_OVERRIDE_ {}
 			};

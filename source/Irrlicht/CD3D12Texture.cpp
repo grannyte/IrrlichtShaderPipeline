@@ -216,9 +216,9 @@ namespace irr
 			ColorFormat = (requestedFormat == ECF_R8G8B8 && DxgiFormat == DXGI_FORMAT_R8G8B8A8_UNORM)
 				? ECF_A8R8G8B8 : requestedFormat;
 			IsRenderTarget = renderTarget;
-			// Only a non-render-target texture reorders its channels; an RTT keeps
-			// R8G8B8A8_UNORM, like the back buffer.
-			if (!renderTarget)
+			// Only a plain texture reorders its channels; a render target or UAV texture keeps
+			// R8G8B8A8_UNORM, like the back buffer and like the other drivers.
+			if (!renderTarget && !IsUnorderedAccess)
 				DxgiFormat = getSampledDXGIFormat(DxgiFormat);
 			Pitch = size.Width * (video::IImage::getBitsPerPixelFromFormat(ColorFormat) / 8);
 
@@ -365,7 +365,12 @@ namespace irr
 			// may also be referenced by a copy still in flight.
 			Driver->retireResource(std::move(Resource));
 			Driver->retireResource(std::move(ResolvedResource));
+			for (SReadbackSlot& readback : Readbacks)
+				readback = SReadbackSlot();
 			Driver->retireResource(std::move(StagingResource));
+			if (Shared)
+				Driver->retireResource(std::move(Shared->Memory));
+			Shared.reset();
 			Driver = nullptr;
 		}
 
@@ -921,6 +926,25 @@ namespace irr
 			States.set(range, newState, barrier);
 		}
 
+		STextureShape CD3D12Texture::getShape() const
+		{
+			const D3D12_RESOURCE_DESC desc = Resource->GetDesc();
+			STextureShape shape;
+			shape.Width = static_cast<u32>(desc.Width);
+			shape.Height = desc.Height;
+			shape.MipLevels = desc.MipLevels;
+			shape.IsVolume = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+			(shape.IsVolume ? shape.Depth : shape.Slices) = desc.DepthOrArraySize;
+			shape.Samples = desc.SampleDesc.Count;
+			shape.BlockSize = IImage::isCompressedFormat(ColorFormat) ? 4 : 1;
+			shape.NativeFormat = desc.Format;
+			shape.IsDepth = IsDepth;
+			UINT64 rowBytes = 0;
+			Driver->getDevice()->GetCopyableFootprints(&desc, 0, 1, 0, nullptr, nullptr, &rowBytes, nullptr);
+			shape.BlockBytes = static_cast<u32>(rowBytes / (shape.alignToBlocks(shape.Width) / shape.BlockSize));
+			return shape;
+		}
+
 		void CD3D12Texture::orderAfterScene(D3D12_RESOURCE_STATES newState, const SSubresourceRange& range)
 		{
 			if (Owner)
@@ -932,14 +956,10 @@ namespace irr
 				(newState & (D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_COPY_DEST)) != 0);
 		}
 
-		void* CD3D12Texture::lock(E_TEXTURE_LOCK_MODE mode, u32 mipmapLevel)
+		void* CD3D12Texture::lock(E_TEXTURE_LOCK_MODE mode, u32 mipmapLevel, u32 layer, E_TEXTURE_LOCK_FLAGS lockFlags)
 		{
-			// mipmapLevel is the flat subresource index, mip + slice * MipLevelCount: a
-			// plain mip level for ETT_2D, and for ETT_2D_ARRAY/CUBE/CUBE_ARRAY a slice/face
-			// (times MipLevelCount when the array has mips, e.g. a mipped render target). ETT_3D
-			// stays bounded by MipLevelCount alone: a D3D12 volume has one subresource
-			// per mip (all Z slices combined), so reading an individual slice means
-			// indexing into the blob from lock(0) (RowPitch*Height per slice).
+			// A level past the last one goes on in the next slice: callers from before `layer` pass
+			// mip + slice * MipLevelCount. A volume has one subresource per mip, `layer` moves the pointer.
 			//
 			// A null Resource should never reach here, but is checked as a safety net:
 			// dereferencing it would be an access violation.
@@ -955,21 +975,25 @@ namespace irr
 				return nullptr;
 			}
 
-			const UINT subresourceIndex = mipmapLevel;
-			const UINT maxSubresource = (TextureType == ETT_3D || TextureType == ETT_3D_ARRAY) ?
-				MipLevelCount : (MipLevelCount * NumberOfArraySlices);
-			if (subresourceIndex >= maxSubresource)
+			const bool volume = TextureType == ETT_3D || TextureType == ETT_3D_ARRAY;
+			if (!volume)
 			{
-				os::Printer::log("CD3D12Texture::lock: mipmapLevel hors bornes", ELL_WARNING);
+				layer += mipmapLevel / MipLevelCount;
+				mipmapLevel %= MipLevelCount;
+			}
+			if (mipmapLevel >= MipLevelCount ||
+				layer >= (volume ? core::max_(NumberOfArraySlices >> mipmapLevel, 1u) : NumberOfArraySlices))
+			{
+				os::Printer::log("CD3D12Texture::lock: no such level or slice", getName().getPath(), ELL_WARNING);
 				return nullptr;
 			}
 			if (Owner)
 			{
-				const SSubresourceRange at = getOwnerRange(subresource(subresourceIndex));
-				void* const data = Owner->lock(mode, at.FirstMip + at.FirstSlice * Owner->MipLevelCount);
+				void* const data = Owner->lock(mode, Part.FirstMip + mipmapLevel, Part.FirstSlice + layer);
 				Pitch = Owner->Pitch;
 				return data;
 			}
+			const UINT subresourceIndex = mipmapLevel + (volume ? 0 : layer * MipLevelCount);
 
 			ID3D12Device2* device = Driver->getDevice();
 			D3D12_RESOURCE_DESC destDesc = Resource->GetDesc();
@@ -982,6 +1006,7 @@ namespace irr
 			// Pitch must reflect the mip actually locked - a non-zero mip has a
 			// smaller (still 256-byte-aligned) footprint than mip 0.
 			Pitch = StagingRowPitch;
+			const size_t volumeOffset = volume ? static_cast<size_t>(StagingRowPitch) * numRows * layer : 0;
 
 			D3D12_HEAP_PROPERTIES stagingHeapProps = {};
 			D3D12_RESOURCE_DESC stagingDesc = {};
@@ -995,7 +1020,7 @@ namespace irr
 			stagingDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
 
 			LastLockMode = mode;
-			LastLockMipLevel = mipmapLevel;
+			LastLockSubresource = subresourceIndex;
 
 			if (LastLockMode == ETLM_READ_ONLY || LastLockMode == ETLM_READ_WRITE)
 			{
@@ -1028,7 +1053,7 @@ namespace irr
 				D3D12_TEXTURE_COPY_LOCATION srcLoc = {};
 				srcLoc.pResource = Resource.Get();
 				srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-				srcLoc.SubresourceIndex = mipmapLevel;
+				srcLoc.SubresourceIndex = subresourceIndex;
 				D3D12_TEXTURE_COPY_LOCATION dstLoc = {};
 				dstLoc.pResource = readback.Get();
 				dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
@@ -1048,7 +1073,7 @@ namespace irr
 					// unlock() just does an Unmap().
 					StagingResource = readback;
 					MappedStagingData = readMapped;
-					return MappedStagingData;
+					return static_cast<u8*>(MappedStagingData) + volumeOffset;
 				}
 
 				// READ_WRITE: copies the content into an UPLOAD resource (CPU-writable, and
@@ -1083,7 +1108,7 @@ namespace irr
 				StagingResource->Map(0, &noRead, &MappedStagingData);
 			}
 
-			return MappedStagingData;
+			return static_cast<u8*>(MappedStagingData) + volumeOffset;
 		}
 
 		void CD3D12Texture::unlock()
@@ -1108,7 +1133,7 @@ namespace irr
 				UINT numRows = 0;
 				UINT64 rowSizeBytes = 0;
 				UINT64 totalBytes = 0;
-				device->GetCopyableFootprints(&destDesc, LastLockMipLevel, 1, 0, &footprint, &numRows, &rowSizeBytes, &totalBytes);
+				device->GetCopyableFootprints(&destDesc, LastLockSubresource, 1, 0, &footprint, &numRows, &rowSizeBytes, &totalBytes);
 
 				orderAfterScene(D3D12_RESOURCE_STATE_COPY_DEST);
 				CD3D12Driver::PendingComputeScope pending(Driver);
@@ -1117,14 +1142,14 @@ namespace irr
 				{
 					// An upload that fills a new texture mip by mip leaves all of it readable, written or not.
 					const bool fresh = States.is(D3D12_RESOURCE_STATE_COPY_DEST);
-					const SSubresourceRange written = fresh ? SSubresourceRange() : subresource(LastLockMipLevel);
+					const SSubresourceRange written = fresh ? SSubresourceRange() : subresource(LastLockSubresource);
 					const D3D12_RESOURCE_STATES stateBeforeCopy = getCurrentState(written);
 					transitionTo(cmdList, D3D12_RESOURCE_STATE_COPY_DEST, written);
 
 					D3D12_TEXTURE_COPY_LOCATION dstLoc = {};
 					dstLoc.pResource = Resource.Get();
 					dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-					dstLoc.SubresourceIndex = LastLockMipLevel;
+					dstLoc.SubresourceIndex = LastLockSubresource;
 					D3D12_TEXTURE_COPY_LOCATION srcLoc = {};
 					srcLoc.pResource = StagingResource.Get();
 					srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
