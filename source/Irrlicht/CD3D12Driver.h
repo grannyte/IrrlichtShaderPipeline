@@ -1410,6 +1410,8 @@ namespace irr
 			//! CD3D11Driver::prepareComputeBuffer(). Must be called OUTSIDE an UploadScope: creating
 			//! or updating a buffer opens one of its own and UploadMutex is not recursive.
 			CD3D12HardwareBuffer* prepareComputeBuffer(scene::IComputeBuffer* buffer);
+			//! The same without followScene(): any thread that may create resources can call it.
+			CD3D12HardwareBuffer* updateComputeBuffer(scene::IComputeBuffer* buffer);
 			//! Brings the graphics buffers up to date that `material` reads. Before a draw takes anything of
 			//! the scene's command list: an upload can submit it and start another one.
 			void prepareGraphicsBuffers(const SMaterial& material);

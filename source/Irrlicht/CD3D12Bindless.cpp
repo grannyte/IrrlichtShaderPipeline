@@ -76,7 +76,7 @@ namespace irr
 				return ResourceOwner->getBindlessIndex(buffer);
 			if (!queryFeature(EVDF_BINDLESS))
 				return CNullDriver::getBindlessIndex(buffer);
-			CD3D12HardwareBuffer* const native = prepareComputeBuffer(buffer);
+			CD3D12HardwareBuffer* const native = updateComputeBuffer(buffer);
 			if (!native || native->size() < 4)
 			{
 				refuse("getBindlessIndex", "no buffer, or an empty one");
@@ -115,10 +115,11 @@ namespace irr
 
 			use.Indexed = true;
 			// What was done with it so far concerns all that read by index from now on.
-			BindlessWrites.Used = core::max_(BindlessWrites.Used, use.Used);
-			BindlessWrites.Written = core::max_(BindlessWrites.Written, use.Used);
-			BindlessWrites.AsyncUsed = core::max_(BindlessWrites.AsyncUsed, use.AsyncUsed);
-			BindlessWrites.AsyncWritten = core::max_(BindlessWrites.AsyncWritten, use.AsyncUsed);
+			// Nothing for what a loader thread has just made, beside the one that draws.
+			if (use.Used > BindlessWrites.Written)
+				BindlessWrites.Used = BindlessWrites.Written = use.Used;
+			if (use.AsyncUsed > BindlessWrites.AsyncWritten)
+				BindlessWrites.AsyncUsed = BindlessWrites.AsyncWritten = use.AsyncUsed;
 			CD3D12Texture* const states = texture ? const_cast<CD3D12Texture*>(texture->getOwner()) : nullptr;
 			if (buffer && needsTransition(buffer->getCurrentState(), Sampled))
 				RecordedStates[0].UnreadyBuffers.insert(buffer);

@@ -2330,6 +2330,9 @@ namespace irr
 			index is only good for the array of its kind of texture. Reading anything that has no index, ~0u
 			included, is undefined. The sampler is one of the shader, s#, with the settings of that material layer.
 
+			A thread that loads while others draw may ask for an index as well. It fills the texture or buffer first:
+			from the call on, each draw that reads the arrays counts as one that uses it.
+
 			The index stays the same, for further calls too, until the texture is destroyed. It is given to
 			another one only when the GPU is done with it, on both queues. It holds no reference: do not
 			read by index what was removed.

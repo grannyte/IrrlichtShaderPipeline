@@ -7460,6 +7460,11 @@ namespace irr
 		CVulkanHardwareBuffer* CVulkanDriver::prepareComputeBuffer(scene::IComputeBuffer* buffer)
 		{
 			followScene();
+			return updateComputeBuffer(buffer);
+		}
+
+		CVulkanHardwareBuffer* CVulkanDriver::updateComputeBuffer(scene::IComputeBuffer* buffer)
+		{
 			if (!buffer || buffer->getStructureCount() == 0)
 				return nullptr;
 

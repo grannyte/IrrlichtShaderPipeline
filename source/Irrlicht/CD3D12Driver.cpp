@@ -8040,6 +8040,11 @@ namespace irr
 		CD3D12HardwareBuffer* CD3D12Driver::prepareComputeBuffer(scene::IComputeBuffer* buffer)
 		{
 			followScene();
+			return updateComputeBuffer(buffer);
+		}
+
+		CD3D12HardwareBuffer* CD3D12Driver::updateComputeBuffer(scene::IComputeBuffer* buffer)
+		{
 			if (!buffer || buffer->getStructureCount() == 0)
 				return nullptr;
 

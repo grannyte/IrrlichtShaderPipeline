@@ -882,8 +882,10 @@ namespace irr
 					return false;
 				if (!filled || !OwnsDevice || RecordThread.load() == SceneThread.load())
 					return true;
-				const u64 used = filled->Frame;
-				return used == RecordSerial || used == SVulkanComputeUse::AnyFrame;
+				// Any draw that reads the bindless arrays may have read what has an index.
+				const u64 used = filled->Frame, read = filled->Indexed ? BindlessUse.Frame.load() : 0;
+				return used == RecordSerial || used == SVulkanComputeUse::AnyFrame ||
+					read == RecordSerial || read == SVulkanComputeUse::AnyFrame;
 			}
 			//! Submits what the open frame has recorded and carries on in a new command buffer.
 			//! `fence` may be null. The rendering instance is left suspended.
@@ -983,6 +985,8 @@ namespace irr
 			//! Brings `buffer`'s hardware copy up to date (creating it on first use) and returns it.
 			//! 0 (logged) when the buffer is empty or the allocation failed.
 			CVulkanHardwareBuffer* prepareComputeBuffer(scene::IComputeBuffer* buffer);
+			//! The same without followScene(): any thread that may create resources can call it.
+			CVulkanHardwareBuffer* updateComputeBuffer(scene::IComputeBuffer* buffer);
 
 			//! Runs the active compute material's OnSetConstants() with ActiveMaterialRendererIndex
 			//! set, so the compute constant setters above write into that material's scratch.

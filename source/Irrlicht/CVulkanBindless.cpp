@@ -195,7 +195,7 @@ namespace irr
 		{
 			if (!queryFeature(EVDF_BINDLESS))
 				return CNullDriver::getBindlessIndex(buffer);
-			CVulkanHardwareBuffer* const native = prepareComputeBuffer(buffer);
+			CVulkanHardwareBuffer* const native = updateComputeBuffer(buffer);
 			if (!native || native->size() < 4)
 			{
 				refuse("getBindlessIndex", "no buffer, or an empty one");
@@ -234,7 +234,8 @@ namespace irr
 			describeBindless(kind, index);
 
 			// Of what was done with it so far only the writes concern those that read by index.
-			BindlessUse.Written = core::max_(BindlessUse.Written.load(), use.Written.load());
+			if (use.Written > BindlessUse.Written)
+				BindlessUse.Written = use.Written.load();
 			if (texture)
 			{
 				CVulkanTexture* const owner = const_cast<CVulkanTexture*>(texture->getOwner());

@@ -598,6 +598,143 @@ static void bindlessQueue(SStateTest& t, const SBindlessScene& s, bool drawnTo)
 	in->drop();
 }
 
+//! Threads that take turns in a scene, and one that loads what another one draws.
+static void bindlessThreads(SStateTest& t, const SBindlessScene& s)
+{
+	using namespace video;
+	IVideoDriver* const d = t.D;
+	const core::dimension2d<u32> size(32, 32);
+	auto job = [](const std::function<void()>& work) { std::thread(work).join(); };
+	auto drawTexture = [&](u32 index, f32 x) { which(0, index); t.rect(flat(s.Kinds), 0, x, x + .5f); };
+	auto drawBuffer = [&](u32 index, f32 x) { which(index, 12); t.rect(flat(s.Value), 0, x, x + .5f); };
+	ITexture* const texture = d->addTexture(size, "bindlessTurns", ECF_A8R8G8B8);
+	BufU32* const buffer = bufMake({ 0, 0, 0, 35 });
+	setTexture(texture, 25);
+	const u32 textureIndex = d->getBindlessIndex(texture), bufferIndex = d->getBindlessIndex(buffer);
+
+	// Nothing but the arrays tells that these draws use them.
+	t.frame(0, [&]
+	{
+		job([&]
+		{
+			drawTexture(textureIndex, -1);
+			drawBuffer(bufferIndex, 0);
+			setTexture(texture, 125);
+			buffer->SetElement(3, 135);
+			buffer->setDirty();
+			d->getBindlessIndex(buffer);
+			drawTexture(textureIndex, -.5f);
+			drawBuffer(bufferIndex, .5f);
+		});
+	});
+	t.expect(t.P.at(4, 5), 25, "another thread's turn: a texture before it is changed");
+	t.expect(t.P.at(12, 5), 125, "and after");
+	t.expect(t.P.at(20, 5), 35, "a buffer before it is changed");
+	t.expect(t.P.at(28, 5), 135, "and after");
+
+	// Asking for an index is no turn: the thread that draws keeps its place.
+	ITexture* loaded = 0;
+	BufU32* numbers = 0;
+	u32 loadedIndex = ~0u, numbersIndex = ~0u;
+	setTexture(texture, 25);
+	t.frame(0, [&]
+	{
+		drawTexture(textureIndex, -1);
+		job([&]
+		{
+			loaded = d->addTexture(size, "bindlessLoaded", ECF_A8R8G8B8);
+			setTexture(loaded, 145);
+			loadedIndex = d->getBindlessIndex(loaded);
+			numbers = bufMake({ 0, 0, 0, 155 });
+			numbersIndex = d->getBindlessIndex(numbers);
+		});
+		setTexture(texture, 125);
+		drawTexture(textureIndex, -.5f);
+		drawTexture(loadedIndex, 0);
+		drawBuffer(numbersIndex, .5f);
+	});
+	t.expect(t.P.at(4, 5), 25, "a texture is changed after a loader has asked for an index: before");
+	t.expect(t.P.at(12, 5), 125, "and after");
+	t.expect(t.P.at(20, 5), 145, "the texture of the loader");
+	t.expect(t.P.at(28, 5), 155, "and its buffer");
+
+	// A thread that drew goes on loading beside those that draw.
+	const u32 count = 60;
+	std::vector<ITexture*> textures(count, (ITexture*)0);
+	std::vector<BufU32*> buffers(count, (BufU32*)0);
+	std::vector<u32> indices(count * 2, ~0u);
+	std::atomic<u32> made(0);
+	std::atomic<bool> begin(false), drew(false), hold(true);
+	std::thread loader([&]
+	{
+		while (!begin)
+			std::this_thread::yield();
+		drawTexture(textureIndex, -1);
+		drew = true;
+		while (hold)
+			std::this_thread::yield();
+		for (u32 i = 0; i < count; ++i)
+		{
+			textures[i] = d->addTexture(size, "bindlessBeside", ECF_A8R8G8B8);
+			setTexture(textures[i], 100 + i);
+			indices[i * 2] = d->getBindlessIndex(textures[i]);
+			buffers[i] = bufMake({ 0, 0, 0, 180 - i });
+			indices[i * 2 + 1] = d->getBindlessIndex(buffers[i]);
+			made = i + 1;
+		}
+	});
+	u32 wrong = 0, frames = 0;
+	while (made < count && frames < 5000)
+	{
+		++frames;
+		u32 last = 0;
+		t.frame(0, [&]
+		{
+			if (!begin)
+			{
+				begin = true;
+				while (!drew)
+					std::this_thread::yield();
+				d->setRenderTarget(t.Target, false, false, SColor(0));
+				hold = false;
+			}
+			for (u32 i = 0; i < 8; ++i)
+			{
+				last = made;
+				drawTexture(last ? indices[last * 2 - 2] : textureIndex, -.5f);
+				if (last)
+					drawBuffer(indices[last * 2 - 1], 0);
+			}
+		});
+		if (last)
+			wrong += !close(t.P.at(12, 5), 99 + last) || !close(t.P.at(20, 5), 181 - last);
+	}
+	loader.join();
+	check(wrong == 0, "what a loader makes is read by index at once", wrong);
+	t.frame(0, [&]
+	{
+		for (u32 i = 0; i < 32; ++i)
+		{
+			const u32 n = i + count - 32;
+			which(i & 1 ? indices[n * 2 + 1] : 0, i & 1 ? 12 : indices[n * 2]);
+			t.rect(flat(i & 1 ? s.Value : s.Kinds), 0, i / 16.f - 1, (i + 1) / 16.f - 1);
+		}
+	});
+	for (u32 i = 0; i < 32; ++i)
+		wrong += !close(t.P.at(i, 5), i & 1 ? 180 - (i + count - 32) : 100 + i + count - 32);
+	check(wrong == 0, "and in the frames after that", wrong);
+
+	for (u32 i = 0; i < count; ++i)
+	{
+		d->removeTexture(textures[i]);
+		buffers[i]->drop();
+	}
+	d->removeTexture(texture);
+	d->removeTexture(loaded);
+	buffer->drop();
+	numbers->drop();
+}
+
 static void bindlessChecks(video::E_DRIVER_TYPE type, bool shaderModel6)
 {
 	SIrrlichtCreationParameters params;
@@ -747,6 +884,7 @@ static void bindlessChecks(video::E_DRIVER_TYPE type, bool shaderModel6)
 	test.Target = d->addRenderTargetTexture(size, "bindless", video::ECF_A8R8G8B8);
 	bindlessDrawing(test, s);
 	bindlessReuse(test, s);
+	bindlessThreads(test, s);
 	bindlessQueue(test, s, true);
 	bindlessQueue(test, s, false);
 	if (video::IVideoDriver* ctx = d->createDeferredContext())
