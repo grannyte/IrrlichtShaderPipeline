@@ -79,8 +79,6 @@ namespace irr
 			VkFence Fence = VK_NULL_HANDLE;
 			//! Signalled by AcquireNextImageKHR, waited on by the submission.
 			VkSemaphore ImageAvailable = VK_NULL_HANDLE;
-			//! Signalled by the submission, waited on by the present.
-			VkSemaphore RenderFinished = VK_NULL_HANDLE;
 			//! All reset together each frame; descriptor sets are allocated per draw from
 			//! DescriptorPools[CurrentDescriptorPool], and a further pool is appended whenever a
 			//! frame outruns the one before it. A fixed budget silently dropped every draw past it.
@@ -1209,6 +1207,9 @@ namespace irr
 			VkExtent2D SwapchainExtent = { 0, 0 };
 			std::vector<VkImage> SwapchainImages;
 			std::vector<VkImageView> SwapchainImageViews;
+			//! Signalled by a frame's submission, waited on by its present. One per image, since no fence
+			//! tells when a present is done with it; acquiring the same image again does.
+			std::vector<VkSemaphore> RenderFinished;
 			//! Index returned by the last AcquireNextImageKHR; the image being rendered to.
 			u32 CurrentImageIndex = 0;
 			//! A presented image belongs to the presentation engine and can not be read any more, so

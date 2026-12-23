@@ -67,13 +67,9 @@ namespace irr
 			//! unpaired begin drops its sample.
 			void endTimer(VkCommandBuffer commandBuffer, const core::stringc& name, u32 frameIndex);
 
-			//! Call once per beginScene() for the frame index about to be reused, after its fence wait
-			//! -- WAIT_BIT here is free. Must run before that range is reset, or a sample is dropped.
+			//! Reads the timers of a frame whose fence has signalled. Not earlier: until the reset in
+			//! beginTimer() has executed, the queries still hold what the range's last use left in them.
 			void harvestFrame(u32 frameIndex);
-
-			//! Never waits on currentFrameIndex's own range -- still being recorded, not submitted.
-			void updateResult(const core::stringc& name, bool block, u32 currentFrameIndex);
-			void updateAllResults(bool block, u32 currentFrameIndex);
 
 			f32 getResult(const core::stringc& name) const;
 
@@ -88,9 +84,6 @@ namespace irr
 
 			//! Linear search by name, as CNullDriver::GpuTimers does; ~64 entries, never hot.
 			SVulkanGpuTimer* find(const core::stringc& name);
-			//! vkGetQueryPoolResults for timer's pair in frameIndex's range; on success writes Result
-			//! and clears Begin/EndIssued[frameIndex], on VK_NOT_READY leaves both untouched.
-			void readFrame(SVulkanGpuTimer& timer, u32 frameIndex, bool block);
 		};
 
 	} // end namespace video
