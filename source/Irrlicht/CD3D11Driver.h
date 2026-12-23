@@ -737,10 +737,10 @@ namespace irr
 			bool createBackBufferView(D3D11_TEXTURE2D_DESC* outDesc = NULL);
 			//! A texture of this driver, or null (logged).
 			static CD3D11Texture* checkRegionTexture(ITexture* texture, const c8* caller);
-			//! A texture of the size of `region`, without mip levels, to read back from or to copy from and to.
+			//! A texture of the size of `region`, without mip levels, to read back from or to copy through.
 			//! Null on failure (logged).
 			ID3D11Resource* createRegionTexture(const STextureShape& shape, const STextureRegion& region,
-				bool staging, const D3D11_SUBRESOURCE_DATA* data);
+				bool staging);
 			//! Set in a deferred context: whether what is being recorded has been executed.
 			SRecordingToken Recording;
 			//! beginScene()..endScene(); a resize or colour space change arriving inside waits for endScene().

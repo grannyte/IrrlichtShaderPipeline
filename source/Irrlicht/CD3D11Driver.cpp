@@ -4424,7 +4424,7 @@ namespace irr
 		}
 
 		ID3D11Resource* CD3D11Driver::createRegionTexture(const STextureShape& shape, const STextureRegion& region,
-			bool staging, const D3D11_SUBRESOURCE_DATA* data)
+			bool staging)
 		{
 			ID3D11Resource* texture = NULL;
 			HRESULT hr;
@@ -4433,14 +4433,14 @@ namespace irr
 				CD3D11_TEXTURE3D_DESC desc((DXGI_FORMAT)shape.NativeFormat, shape.alignToBlocks(region.Width),
 					shape.alignToBlocks(region.Height), region.Depth, 1, staging ? 0 : D3D11_BIND_SHADER_RESOURCE,
 					staging ? D3D11_USAGE_STAGING : D3D11_USAGE_DEFAULT, staging ? D3D11_CPU_ACCESS_READ : 0);
-				hr = Device->CreateTexture3D(&desc, data, reinterpret_cast<ID3D11Texture3D**>(&texture));
+				hr = Device->CreateTexture3D(&desc, NULL, reinterpret_cast<ID3D11Texture3D**>(&texture));
 			}
 			else
 			{
 				CD3D11_TEXTURE2D_DESC desc((DXGI_FORMAT)shape.NativeFormat, shape.alignToBlocks(region.Width),
 					shape.alignToBlocks(region.Height), 1, 1, staging ? 0 : D3D11_BIND_SHADER_RESOURCE,
 					staging ? D3D11_USAGE_STAGING : D3D11_USAGE_DEFAULT, staging ? D3D11_CPU_ACCESS_READ : 0);
-				hr = Device->CreateTexture2D(&desc, data, reinterpret_cast<ID3D11Texture2D**>(&texture));
+				hr = Device->CreateTexture2D(&desc, NULL, reinterpret_cast<ID3D11Texture2D**>(&texture));
 			}
 			if (FAILED(hr))
 			{
@@ -4469,29 +4469,27 @@ namespace irr
 			if (!shape.resolve(region, caller))
 				return false;
 			const STextureRegionLayout layout = shape.getLayout(region);
-			D3D11_SUBRESOURCE_DATA source;
-			source.pSysMem = data;
-			source.SysMemPitch = rowPitch ? rowPitch : layout.RowBytes;
-			source.SysMemSlicePitch = slicePitch ? slicePitch : source.SysMemPitch * layout.Rows;
+			if (!rowPitch)
+				rowPitch = layout.RowBytes;
+			if (!slicePitch)
+				slicePitch = rowPitch * layout.Rows;
 
-			const UINT subresource = D3D11CalcSubresource(region.MipLevel, region.ArraySlice, shape.MipLevels);
-			if (Context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE)
+			const u8* source = static_cast<const u8*>(data);
+			if (Context->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED)
 			{
-				const D3D11_BOX box = getRegionBox(shape, region);
-				Context->UpdateSubresource(target->getTextureResource(), subresource, &box, source.pSysMem,
-					source.SysMemPitch, source.SysMemSlicePitch);
+				// Where the driver leaves command lists to the runtime, that adds the position of the box to
+				// the address of the data. Taking it off first is the workaround in the documentation of
+				// UpdateSubresource().
+				D3D11_FEATURE_DATA_THREADING threading = {};
+				if (SUCCEEDED(Device->CheckFeatureSupport(D3D11_FEATURE_THREADING, &threading, sizeof(threading))) &&
+					!threading.DriverCommandLists)
+					source -= static_cast<size_t>(region.Z) * slicePitch +
+						static_cast<size_t>(region.Y / shape.BlockSize) * rowPitch +
+						static_cast<size_t>(region.X / shape.BlockSize) * shape.BlockBytes;
 			}
-			else
-			{
-				// UpdateSubresource() with a box reads from the wrong address in a deferred context, on
-				// drivers that leave command lists to the runtime.
-				ID3D11Resource* const upload = createRegionTexture(shape, region, false, &source);
-				if (!upload)
-					return false;
-				Context->CopySubresourceRegion(target->getTextureResource(), subresource, region.X, region.Y, region.Z,
-					upload, 0, NULL);
-				upload->Release();
-			}
+			const D3D11_BOX box = getRegionBox(shape, region);
+			Context->UpdateSubresource(target->getTextureResource(),
+				D3D11CalcSubresource(region.MipLevel, region.ArraySlice, shape.MipLevels), &box, source, rowPitch, slicePitch);
 			if (!region.MipLevel)
 				target->LevelZeroWritten = true;
 			return true;
@@ -4519,7 +4517,7 @@ namespace irr
 			{
 				// Not allowed within one subresource, and between two of them AMD's driver loses the order
 				// against the copies before and after.
-				between = createRegionTexture(srcShape, srcRegion, false, NULL);
+				between = createRegionTexture(srcShape, srcRegion, false);
 				if (!between)
 					return false;
 				Context->CopySubresourceRegion(between, 0, 0, 0, 0, from, srcSubresource, &box);
@@ -4656,7 +4654,7 @@ namespace irr
 				readback.Staging = NULL;
 			}
 			if (!readback.Staging)
-				readback.Staging = createRegionTexture(shape, region, true, NULL);
+				readback.Staging = createRegionTexture(shape, region, true);
 			if (!readback.Staging)
 				return false;
 			readback.Width = region.Width;

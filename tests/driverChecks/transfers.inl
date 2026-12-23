@@ -473,8 +473,10 @@ static void transferAtlas(STransferTest& t)
 	const u32 tiles = 256, tile = 64, across = 16;
 	ITexture* const atlas = t.D->addTexture(core::dimension2d<u32>(tile * across, tile * across), "transferAtlas", ECF_A8R8G8B8);
 	std::vector<u32> texels(tile * tile);
-	f64 ms = 0;
-	for (u32 round = 0; round < 3; ++round)
+	// The first frames write to upload memory that is new, which is far slower than writing to it again.
+	const u32 rounds = 12;
+	f64 first = 0, later = 0;
+	for (u32 round = 0; round < rounds; ++round)
 		t.frame([&]
 		{
 			for (u32 i = 0; i < tiles; ++i)
@@ -482,14 +484,14 @@ static void transferAtlas(STransferTest& t)
 				std::fill(texels.begin(), texels.end(), 0xFF000000 | ((i + round) % 200) * 0x10101);
 				const auto start = std::chrono::steady_clock::now();
 				t.On->updateTextureRegion(atlas, STextureRegion(i % across * tile, i / across * tile, tile, tile), texels.data());
-				ms += std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - start).count();
+				(round < rounds / 2 ? first : later) += std::chrono::duration<f64, std::micro>(std::chrono::steady_clock::now() - start).count();
 			}
 		});
 	u32 wrong = 0;
 	for (u32 i = 0; i < tiles; i += 7)
-		wrong += !close(t.at(atlas, i % across * tile + i % tile, i / across * tile + 5), (i + 2) % 200);
+		wrong += !close(t.at(atlas, i % across * tile + i % tile, i / across * tile + 5), (i + rounds - 1) % 200);
 	t.expect(!wrong, "tiles of an atlas", wrong, 0);
-	printf("INFO: %s%.1f us for a tile of 64x64\n", t.Prefix, ms * 1000 / (3 * tiles));
+	printf("INFO: %s%.1f us for a tile of 64x64 in the first frames, %.1f us later\n", t.Prefix, first / (rounds / 2 * tiles), later / (rounds / 2 * tiles));
 	t.D->removeTexture(atlas);
 }
 
