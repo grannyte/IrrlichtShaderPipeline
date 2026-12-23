@@ -26,6 +26,7 @@
 #include "CDriverProfile.h"
 #include "CDXGIFormats.h"
 #include "CDXGISwapchainColorSpace.h"
+#include "CDXGIVideoMemory.h"
 #include "HDROutput.h"
 
 namespace irr
@@ -245,11 +246,10 @@ namespace irr
 				return false;
 
 			chooseBackBufferSamples();
-			if (!createSwapChain(hwnd, WindowSize.Width, WindowSize.Height))
+			if (!createSwapChain(hwnd, WindowSize, Params.ColorSpace))
 				return false;
 
 			ExposedData.D3D12.D3DDev12 = Device.Get();
-			ExposedData.D3D12.SwapChain = SwapChain.Get();
 			ExposedData.D3D12.HWnd = hwnd;
 
 			updateRenderTargetViews();
@@ -621,11 +621,11 @@ namespace irr
 			return true;
 		}
 
-		bool CD3D12Driver::createSwapChain(HWND hwnd, uint32_t width, uint32_t height)
+		bool CD3D12Driver::createSwapChain(HWND hwnd, const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space)
 		{
 			DXGI_SWAP_CHAIN_DESC1 desc = {};
-			desc.Width = width;
-			desc.Height = height;
+			desc.Width = size.Width;
+			desc.Height = size.Height;
 			desc.Format = getSwapchainBufferFormat(ESCS_SRGB_NONLINEAR); // resizeBackBuffers() below changes it
 			desc.Stereo = FALSE;
 			desc.SampleDesc = { 1, 0 };
@@ -634,7 +634,7 @@ namespace irr
 			desc.Scaling = DXGI_SCALING_STRETCH;
 			desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
 			desc.AlphaMode = DXGI_ALPHA_MODE_UNSPECIFIED;
-			desc.Flags = TearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+			desc.Flags = getSwapChainFlags();
 
 			ComPtr<IDXGISwapChain1> swapChain1;
 			HRESULT hr = DXGIFactory->CreateSwapChainForHwnd(
@@ -650,7 +650,9 @@ namespace irr
 			if (FAILED(hr))
 				return false;
 
-			resizeBackBuffers(core::dimension2d<u32>(width, height), Params.ColorSpace);
+			ExposedData.D3D12.SwapChain = SwapChain.Get();
+			FrameLatency.open(SwapChain.Get());
+			resizeBackBuffers(size, space);
 			CurrentRTVFormats[0] = getSwapchainViewFormat(SwapchainColorSpace);
 			CurrentFrameIndex = SwapChain->GetCurrentBackBufferIndex();
 			return true;
@@ -659,7 +661,7 @@ namespace irr
 		void CD3D12Driver::resizeBackBuffers(const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space)
 		{
 			const HRESULT resized = resizeSwapchainBuffers(SwapChain.Get(), NativeFrameCount, size,
-				TearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0, space, SwapchainColorSpace);
+				getSwapChainFlags(), space, SwapchainColorSpace);
 			if (FAILED(resized))
 			{
 				core::stringc message = "CD3D12Driver::resizeBackBuffers: ResizeBuffers failed, hr=0x";
@@ -668,6 +670,8 @@ namespace irr
 				message += hex;
 				os::Printer::log(message.c_str(), ELL_ERROR);
 			}
+			if (HDRMetadata && isHDRColorSpace(SwapchainColorSpace))
+				setSwapchainHDRMetadata(SwapChain.Get(), *HDRMetadata);
 			DriverAttributes->setAttribute("SwapchainColorSpace", (s32)SwapchainColorSpace);
 		}
 
@@ -684,6 +688,38 @@ namespace irr
 			if (space != SwapchainColorSpace)
 				applyResize(WindowSize, space);
 			return SwapchainColorSpace == space;
+		}
+
+		bool CD3D12Driver::setMaxFrameLatency(u32 frames)
+		{
+			if (!SwapChain || frames > CDXGIFrameLatency::MaxFrames)
+				return false;
+			PendingFrameLatency = -1;
+			if (frames == FrameLatency.getFrames())
+				return true;
+			if (SceneOpen)
+			{
+				PendingFrameLatency = frames;
+				return true;
+			}
+			applyResize(WindowSize, SwapchainColorSpace, frames);
+			return FrameLatency.getFrames() == frames;
+		}
+
+		bool CD3D12Driver::setHDRMetadata(const SHDRMetadata& metadata)
+		{
+			if (!SwapChain || !isHDRColorSpace(SwapchainColorSpace) || !metadata.isValid())
+			{
+				os::Printer::log("setHDRMetadata: needs a HDR swapchain and values in range", ELL_ERROR);
+				return false;
+			}
+			HDRMetadata = std::make_unique<SHDRMetadata>(metadata);
+			return setSwapchainHDRMetadata(SwapChain.Get(), metadata);
+		}
+
+		bool CD3D12Driver::getVideoMemoryInfo(SVideoMemoryInfo& out) const
+		{
+			return getDXGIVideoMemoryInfo(Adapter.Get(), out);
 		}
 
 		bool CD3D12Driver::getDisplayColorInfo(SDisplayColorInfo& out) const
@@ -2823,7 +2859,7 @@ namespace irr
 				return false;
 			}
 
-			retireResource(std::move(frame.ConstantRing));
+			frame.Keep.push_back(std::move(frame.ConstantRing));
 			frame.ConstantRing = std::move(newRing);
 			frame.ConstantRingMapped = newMapped;
 			frame.ConstantRingCapacity = newCapacity;
@@ -2875,7 +2911,7 @@ namespace irr
 				return false;
 			}
 
-			retireResource(std::move(frame.VertexRing));
+			frame.Keep.push_back(std::move(frame.VertexRing));
 			frame.VertexRing = std::move(newRing);
 			frame.VertexRingMapped = newMapped;
 			frame.VertexRingCapacity = newCapacity;
@@ -2904,7 +2940,7 @@ namespace irr
 				return false;
 			}
 
-			retireResource(std::move(frame.ShaderVisibleSRVHeap));
+			frame.Keep.push_back(std::move(frame.ShaderVisibleSRVHeap));
 			frame.ShaderVisibleSRVHeap = std::move(newHeap);
 			frame.ShaderVisibleSRVHeapStartCPU = frame.ShaderVisibleSRVHeap->GetCPUDescriptorHandleForHeapStart();
 			frame.ShaderVisibleSRVHeapStartGPU = frame.ShaderVisibleSRVHeap->GetGPUDescriptorHandleForHeapStart();
@@ -4412,6 +4448,26 @@ namespace irr
 			return levels.NumQualityLevels;
 		}
 
+		namespace
+		{
+			HRESULT createBuffer(ID3D12Device* device, D3D12_HEAP_TYPE heap, UINT64 bytes, D3D12_RESOURCE_STATES state,
+				ComPtr<ID3D12Resource>& out)
+			{
+				D3D12_HEAP_PROPERTIES heapProps = {};
+				heapProps.Type = heap;
+				D3D12_RESOURCE_DESC desc = {};
+				desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+				desc.Width = bytes;
+				desc.Height = 1;
+				desc.DepthOrArraySize = 1;
+				desc.MipLevels = 1;
+				desc.SampleDesc = { 1, 0 };
+				desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+				return device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
+					IID_PPV_ARGS(out.ReleaseAndGetAddressOf()));
+			}
+		}
+
 		bool CD3D12Driver::copyTexture(ITexture* dest, ITexture* source, u32 destSlice)
 		{
 			if (!dest || !source || dest == source)
@@ -4462,6 +4518,355 @@ namespace irr
 				srcLoc.SubresourceIndex = 0;
 				cmd->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
 			}
+			return true;
+		}
+
+		CD3D12Texture* CD3D12Driver::checkRegionTexture(ITexture* texture, const c8* caller)
+		{
+			if (texture && texture->getDriverType() == EDT_DIRECT3D12 && static_cast<CD3D12Texture*>(texture)->getResource())
+				return static_cast<CD3D12Texture*>(texture);
+			os::Printer::log(caller, "not a texture of this driver", ELL_ERROR);
+			return nullptr;
+		}
+
+		namespace
+		{
+			D3D12_TEXTURE_COPY_LOCATION subresourceLocation(ID3D12Resource* resource, const STextureShape& shape, const STextureRegion& region)
+			{
+				D3D12_TEXTURE_COPY_LOCATION location = {};
+				location.pResource = resource;
+				location.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+				location.SubresourceIndex = region.MipLevel + region.ArraySlice * shape.MipLevels;
+				return location;
+			}
+
+			//! The texels of a region in a buffer, rows on the alignment a copy needs.
+			D3D12_TEXTURE_COPY_LOCATION bufferLocation(ID3D12Resource* buffer, UINT64 offset, const STextureShape& shape, const STextureRegion& region)
+			{
+				D3D12_TEXTURE_COPY_LOCATION location = {};
+				location.pResource = buffer;
+				location.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+				location.PlacedFootprint.Offset = offset;
+				D3D12_SUBRESOURCE_FOOTPRINT& footprint = location.PlacedFootprint.Footprint;
+				footprint.Format = static_cast<DXGI_FORMAT>(shape.NativeFormat);
+				footprint.Width = shape.alignToBlocks(region.Width);
+				footprint.Height = shape.alignToBlocks(region.Height);
+				footprint.Depth = region.Depth;
+				const UINT alignment = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+				footprint.RowPitch = (shape.getLayout(region).RowBytes + alignment - 1) & ~(alignment - 1);
+				return location;
+			}
+
+			UINT64 bufferBytes(const D3D12_TEXTURE_COPY_LOCATION& location, const STextureRegionLayout& layout)
+			{
+				return static_cast<UINT64>(location.PlacedFootprint.Footprint.RowPitch) * layout.Rows * layout.Slices;
+			}
+
+			D3D12_BOX regionBox(const STextureShape& shape, const STextureRegion& region)
+			{
+				const D3D12_BOX box = { region.X, region.Y, region.Z, region.X + shape.alignToBlocks(region.Width),
+					region.Y + shape.alignToBlocks(region.Height), region.Z + region.Depth };
+				return box;
+			}
+		}
+
+		bool CD3D12Driver::updateTextureRegion(ITexture* texture, const STextureRegion& where, const void* data,
+			u32 rowPitch, u32 slicePitch)
+		{
+			const c8* const caller = "CD3D12Driver::updateTextureRegion";
+			CD3D12Texture* const target = checkRegionTexture(texture, caller);
+			if (!target || !data)
+				return false;
+			const STextureShape shape = target->getShape();
+			STextureRegion region = where;
+			if (!shape.resolve(region, caller))
+				return false;
+			const STextureRegionLayout layout = shape.getLayout(region);
+			if (!rowPitch)
+				rowPitch = layout.RowBytes;
+			if (!slicePitch)
+				slicePitch = rowPitch * layout.Rows;
+
+			StateRecorder recorder(this);
+			ID3D12GraphicsCommandList* const cmd = recorder.commandList();
+			D3D12_TEXTURE_COPY_LOCATION from = bufferLocation(nullptr, 0, shape, region);
+			u8* mapped = nullptr;
+			if (!cmd || !recorder.allocateUpload(bufferBytes(from, layout), from.pResource, from.PlacedFootprint.Offset, mapped))
+				return false;
+			const UINT pitch = from.PlacedFootprint.Footprint.RowPitch;
+			layout.copy(mapped, pitch, static_cast<size_t>(pitch) * layout.Rows, data, rowPitch, slicePitch);
+
+			target->transitionTo(cmd, D3D12_RESOURCE_STATE_COPY_DEST);
+			const D3D12_TEXTURE_COPY_LOCATION to = subresourceLocation(target->getResource(), shape, region);
+			cmd->CopyTextureRegion(&to, region.X, region.Y, region.Z, &from, nullptr);
+			return true;
+		}
+
+		bool CD3D12Driver::copyTextureRegion(ITexture* dst, const STextureRegion& dstWhere, ITexture* src,
+			const STextureRegion& srcWhere)
+		{
+			const c8* const caller = "CD3D12Driver::copyTextureRegion";
+			CD3D12Texture* const target = checkRegionTexture(dst, caller);
+			CD3D12Texture* const source = checkRegionTexture(src, caller);
+			if (!target || !source)
+				return false;
+			const STextureShape dstShape = target->getShape(), srcShape = source->getShape();
+			STextureRegion dstRegion = dstWhere, srcRegion = srcWhere;
+			if (!resolveTextureCopy(dstShape, dstRegion, srcShape, srcRegion, caller))
+				return false;
+
+			const D3D12_TEXTURE_COPY_LOCATION to = subresourceLocation(target->getResource(), dstShape, dstRegion);
+			D3D12_TEXTURE_COPY_LOCATION from = subresourceLocation(source->getResource(), srcShape, srcRegion);
+			D3D12_BOX box = regionBox(srcShape, srcRegion);
+			ComPtr<ID3D12Resource> between;
+			if (target == source)
+			{
+				// The whole texture is in one state, so it can't be read and written at once.
+				from = bufferLocation(nullptr, 0, srcShape, srcRegion);
+				const HRESULT hr = createBuffer(Device.Get(), D3D12_HEAP_TYPE_DEFAULT, bufferBytes(from, srcShape.getLayout(srcRegion)),
+					D3D12_RESOURCE_STATE_COMMON, between);
+				if (FAILED(hr))
+				{
+					logD3D12Failure(caller, hr, Device.Get());
+					return false;
+				}
+				from.pResource = between.Get();
+			}
+
+			StateRecorder recorder(this);
+			ID3D12GraphicsCommandList* const cmd = recorder.commandList();
+			if (!cmd)
+				return false;
+			source->transitionTo(cmd, D3D12_RESOURCE_STATE_COPY_SOURCE);
+			if (between)
+			{
+				const D3D12_TEXTURE_COPY_LOCATION first = subresourceLocation(source->getResource(), srcShape, srcRegion);
+				cmd->CopyTextureRegion(&from, 0, 0, 0, &first, &box);
+				// It got here from COMMON by itself, as buffers do.
+				const CD3DX12_RESOURCE_BARRIER written = CD3DX12_RESOURCE_BARRIER::Transition(between.Get(),
+					D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+				cmd->ResourceBarrier(1, &written);
+				recorder.keep(std::move(between));
+			}
+			target->transitionTo(cmd, D3D12_RESOURCE_STATE_COPY_DEST);
+			cmd->CopyTextureRegion(&to, dstRegion.X, dstRegion.Y, dstRegion.Z, &from,
+				from.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ? &box : nullptr);
+			return true;
+		}
+
+		//! The fence lives as long as the memory: a signal or wait may still be queued when the texture goes.
+		static void attachSharedFence(CD3D12Texture::SSharedMemory& shared)
+		{
+			static const GUID fenceId = { 0x5d1c2f6e, 0x91b7, 0x4c0a, { 0x9e, 0x33, 0x27, 0x6a, 0x48, 0x15, 0xd0, 0x8b } };
+			shared.Memory->SetPrivateDataInterface(fenceId, shared.Fence.Get());
+		}
+
+		ITexture* CD3D12Driver::addSharedTexture(const core::dimension2d<u32>& size, const io::path& name,
+			ECOLOR_FORMAT format, SSharedTexture& out)
+		{
+			const c8* const caller = "CD3D12Driver::addSharedTexture";
+			if (!isSharableFormat(format, caller))
+				return nullptr;
+			CD3D12Texture* const texture = static_cast<CD3D12Texture*>(addRenderTargetTexture(size, name, format));
+			if (!texture)
+				return nullptr;
+
+			auto shared = std::make_unique<CD3D12Texture::SSharedMemory>();
+			D3D12_RESOURCE_DESC desc = texture->getResource()->GetDesc();
+			desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+			D3D12_HEAP_PROPERTIES heap = {};
+			heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+			HRESULT hr = Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_SHARED, &desc, D3D12_RESOURCE_STATE_COMMON,
+				nullptr, IID_PPV_ARGS(&shared->Memory));
+			if (SUCCEEDED(hr))
+				hr = Device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&shared->Fence));
+			if (SUCCEEDED(hr))
+				hr = Device->CreateSharedHandle(shared->Memory.Get(), nullptr, GENERIC_ALL, nullptr, &shared->Handles.Memory);
+			if (SUCCEEDED(hr))
+				hr = Device->CreateSharedHandle(shared->Fence.Get(), nullptr, GENERIC_ALL, nullptr, &shared->Handles.Fence);
+			if (FAILED(hr))
+			{
+				logD3D12Failure(caller, hr, Device.Get());
+				removeTexture(texture);
+				return nullptr;
+			}
+			attachSharedFence(*shared);
+			describeSharedTexture(EDT_DIRECT3D12, texture, shared->Handles, out);
+			texture->Shared = std::move(shared);
+			return texture;
+		}
+
+		ITexture* CD3D12Driver::openSharedTexture(const SSharedTexture& source, const io::path& name)
+		{
+			const c8* const caller = "CD3D12Driver::openSharedTexture";
+			if ((source.Driver != EDT_DIRECT3D11 && source.Driver != EDT_DIRECT3D12) || !source.Memory || !source.Fence)
+			{
+				os::Printer::log(caller, "not a texture shared by a Direct3D driver", ELL_ERROR);
+				return nullptr;
+			}
+			auto shared = std::make_unique<CD3D12Texture::SSharedMemory>();
+			HRESULT hr = Device->OpenSharedHandle(source.Memory, IID_PPV_ARGS(&shared->Memory));
+			if (SUCCEEDED(hr))
+				hr = Device->OpenSharedHandle(source.Fence, IID_PPV_ARGS(&shared->Fence));
+			if (FAILED(hr))
+			{
+				logD3D12Failure(caller, hr, Device.Get());
+				return nullptr;
+			}
+			CD3D12Texture* const texture = static_cast<CD3D12Texture*>(addRenderTargetTexture(source.Size, name, source.Format));
+			if (!texture)
+				return nullptr;
+			const D3D12_RESOURCE_DESC theirs = shared->Memory->GetDesc(), ours = texture->getResource()->GetDesc();
+			if (theirs.Width != ours.Width || theirs.Height != ours.Height || theirs.Format != ours.Format ||
+				!(theirs.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS))
+			{
+				os::Printer::log(caller, "the memory does not fit the size and format", ELL_ERROR);
+				removeTexture(texture);
+				return nullptr;
+			}
+			attachSharedFence(*shared);
+			texture->Shared = std::move(shared);
+			return texture;
+		}
+
+		u64 CD3D12Driver::copySharedTexture(ITexture* texture, u64 after, bool send)
+		{
+			const c8* const caller = send ? "CD3D12Driver::sendSharedTexture" : "CD3D12Driver::receiveSharedTexture";
+			CD3D12Texture* const own = checkRegionTexture(texture, caller);
+			if (!own || !own->Shared || SceneOpen)
+			{
+				os::Printer::log(caller, "needs a shared texture, between two scenes", ELL_ERROR);
+				return 0;
+			}
+			CD3D12Texture::SSharedMemory& shared = *own->Shared;
+			// Only the copy waits for the other device, not what was drawn before.
+			flushPendingCompute();
+			if (after)
+				DirectQueue->Wait(shared.Fence.Get(), after);
+			{
+				PendingComputeScope pending(this);
+				ID3D12GraphicsCommandList* const cmd = pending.commandList();
+				if (!cmd)
+					return 0;
+				const D3D12_RESOURCE_STATES before = own->getCurrentState();
+				own->transitionTo(cmd, send ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_COPY_DEST);
+				if (send)
+					cmd->CopyResource(shared.Memory.Get(), own->getResource());
+				else
+					cmd->CopyResource(own->getResource(), shared.Memory.Get());
+				own->transitionTo(cmd, before);
+			}
+			flushPendingCompute();
+			const u64 ticket = nextSharedTicket(shared.Last, after);
+			const HRESULT hr = DirectQueue->Signal(shared.Fence.Get(), ticket);
+			if (FAILED(hr))
+			{
+				logD3D12Failure(caller, hr, Device.Get());
+				return 0;
+			}
+			return ticket;
+		}
+
+		bool CD3D12Driver::beginTextureReadback(ITexture* texture, const STextureRegion& where, u32 slot)
+		{
+			const c8* const caller = "CD3D12Driver::beginTextureReadback";
+			CD3D12Texture* const source = checkRegionTexture(texture, caller);
+			if (!source)
+				return false;
+			const STextureShape shape = source->getShape();
+			STextureRegion region = where;
+			if (slot >= EMCS_MAX_READBACK_SLOTS || !shape.resolve(region, caller))
+				return false;
+
+			CD3D12Texture::SReadbackSlot& readback = source->Readbacks[slot];
+			readback.Started = false;
+			readback.Layout = shape.getLayout(region);
+			D3D12_TEXTURE_COPY_LOCATION to = bufferLocation(nullptr, 0, shape, region);
+			readback.RowPitch = to.PlacedFootprint.Footprint.RowPitch;
+			const UINT64 bytes = bufferBytes(to, readback.Layout);
+			if (readback.Capacity < bytes)
+			{
+				// Copies on their way to the old buffer keep it alive themselves.
+				readback.Capacity = 0;
+				const HRESULT hr = createBuffer(Device.Get(), D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_STATE_COPY_DEST, readback.Buffer);
+				if (FAILED(hr))
+				{
+					logD3D12Failure(caller, hr, Device.Get());
+					return false;
+				}
+				readback.Capacity = bytes;
+			}
+			to.pResource = readback.Buffer.Get();
+
+			StateRecorder recorder(this);
+			ID3D12GraphicsCommandList* const cmd = recorder.commandList();
+			if (!cmd)
+				return false;
+			source->transitionTo(cmd, D3D12_RESOURCE_STATE_COPY_SOURCE);
+			const D3D12_TEXTURE_COPY_LOCATION from = subresourceLocation(source->getResource(), shape, region);
+			const D3D12_BOX box = regionBox(shape, region);
+			cmd->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
+			recorder.keep(readback.Buffer);
+			recorder.stamp(readback);
+			if (profile::on())
+				profile::add(profile::Counters.AsyncReadbacks, 1);
+			return true;
+		}
+
+		bool CD3D12Driver::tryReadTexture(ITexture* texture, u32 slot, void* dst, u32 bytes, bool wait)
+		{
+			const c8* const caller = "CD3D12Driver::tryReadTexture";
+			CD3D12Texture* const source = checkRegionTexture(texture, caller);
+			if (!source || slot >= EMCS_MAX_READBACK_SLOTS || !dst)
+				return false;
+			CD3D12Texture::SReadbackSlot& readback = source->Readbacks[slot];
+			if (!readback.Started)
+				return false;
+			const STextureRegionLayout& layout = readback.Layout;
+			if (bytes < layout.getTotalBytes())
+			{
+				os::Printer::log(caller, "the destination is smaller than the region", ELL_ERROR);
+				return false;
+			}
+
+			if (readback.OnUploadFence)
+			{
+				if (!reachUploadFence(readback.Value, wait))
+					return false;
+			}
+			else
+			{
+				const UINT64 value = readback.Recording ? readback.Recording->load() : readback.Value;
+				if (!value)
+					return false; // its recording has not been executed
+				if (readback.Fence->GetCompletedValue() < value)
+				{
+					if (!wait)
+						return false;
+					if (!readback.Recording && value > FenceValue)
+					{
+						// Still in the open scene.
+						if (!canSplitScene())
+							return false;
+						flushCommandList(false);
+					}
+					const u64 start = profile::on() ? profile::nowNs() : 0;
+					// A null event blocks in the call.
+					if (FAILED(readback.Fence->SetEventOnCompletion(value, nullptr)))
+						return false;
+					if (start)
+						profile::syncWait(EDSS_ASYNC_WAIT, profile::nowNs() - start);
+				}
+			}
+
+			const D3D12_RANGE read = { 0, static_cast<SIZE_T>(readback.RowPitch) * layout.Rows * layout.Slices };
+			void* mapped = nullptr;
+			if (FAILED(readback.Buffer->Map(0, &read, &mapped)) || !mapped)
+				return false;
+			layout.copy(dst, layout.RowBytes, static_cast<size_t>(layout.RowBytes) * layout.Rows,
+				mapped, readback.RowPitch, static_cast<size_t>(readback.RowPitch) * layout.Rows);
+			const D3D12_RANGE noWrite = { 0, 0 };
+			readback.Buffer->Unmap(0, &noWrite);
 			return true;
 		}
 
@@ -5691,26 +6096,6 @@ namespace irr
 			return index != -1 ? GpuTimers[index].Result : 0.f;
 		}
 
-		namespace
-		{
-			HRESULT createBuffer(ID3D12Device* device, D3D12_HEAP_TYPE heap, UINT64 bytes, D3D12_RESOURCE_STATES state,
-				ComPtr<ID3D12Resource>& out)
-			{
-				D3D12_HEAP_PROPERTIES heapProps = {};
-				heapProps.Type = heap;
-				D3D12_RESOURCE_DESC desc = {};
-				desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-				desc.Width = bytes;
-				desc.Height = 1;
-				desc.DepthOrArraySize = 1;
-				desc.MipLevels = 1;
-				desc.SampleDesc = { 1, 0 };
-				desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-				return device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
-					IID_PPV_ARGS(out.ReleaseAndGetAddressOf()));
-			}
-		}
-
 		// ================== Timers by id, pipeline statistics, predication ==================
 
 		void CD3D12Driver::beginTimer(u32 id)
@@ -6821,6 +7206,7 @@ namespace irr
 		bool CD3D12Driver::beginScene(bool backBuffer, bool zBuffer, SColor color,
 			const SExposedVideoData& videoData, core::rect<s32>* sourceRect)
 		{
+			waitForNextFrame();
 			// CNullDriver::beginScene() se contente d'incrementer FPSCounter/PrimitivesDrawn ; on
 			// garde le compteur a jour maintenant qu'il existe reellement (getFPS()/
 			// getPrimitiveCountDrawn() sont herites).
@@ -6856,6 +7242,7 @@ namespace irr
 
 			SD3D12FrameContext& frame = Frames[CurrentFrameIndex];
 			frame.CommandAllocator->Reset();
+			frame.Keep.clear();
 			CommandList->Reset(frame.CommandAllocator.Get(), nullptr);
 
 			// Stamped ahead of the clears, as CD3D11Driver does. The ring is longer than the frames in
@@ -7025,7 +7412,8 @@ namespace irr
 			DirectQueue->ExecuteCommandLists(1, lists);
 
 			UINT presentFlags = (TearingSupported && !Params.Vsync) ? DXGI_PRESENT_ALLOW_TEARING : 0;
-			const HRESULT presented = presentProfiled(Params.Vsync ? 1 : 0, presentFlags);
+			const HRESULT presented = SwapChain ? presentProfiled(Params.Vsync ? 1 : 0, presentFlags) : E_FAIL;
+			FrameLatency.presented();
 
 			frame.FenceValue = signalFence();
 			// This frame's ResolveQueryData calls are readable once that value is reached.
@@ -7063,6 +7451,8 @@ namespace irr
 				ColorSpacePending = false;
 				setSwapchainColorSpace(PendingColorSpace);
 			}
+			if (PendingFrameLatency >= 0)
+				setMaxFrameLatency(PendingFrameLatency);
 
 			// La frame a ete presentee avec succes, c'est ce que ce retour signifie par convention
 			// IVideoDriver::endScene().
@@ -7093,9 +7483,13 @@ namespace irr
 			case EVDF_SCISSOR:
 			case EVDF_GRAPHICS_BUFFERS:
 			case EVDF_TYPED_BUFFERS:
+			case EVDF_TEXTURE_REGIONS:
+			case EVDF_VIDEO_MEMORY_INFO:
 			case EVDF_FENCES:
 			case EVDF_ASYNC_COMPUTE: // every device has the queue
 				return true;
+			case EVDF_SHARED_TEXTURES:
+				return ResourceOwner == this;
 			// Always there on a feature level 11 device: setRenderTarget(array) with per-target
 			// IRenderTarget blend/mask (IndependentBlendEnable), AlphaToCoverageEnable, multisampled
 			// render target textures with an explicit resolve, geometry shaders.
@@ -7157,6 +7551,9 @@ namespace irr
 				return FeatureOptions.PSSpecifiedStencilRefSupported != 0;
 			case EVDF_RASTERIZER_ORDERED_VIEWS:
 				return FeatureOptions.ROVsSupported != 0 && queryFeature(EVDF_PIXEL_SHADER_UAV);
+			case EVDF_FRAME_LATENCY:
+			case EVDF_HDR_METADATA:
+				return SwapChain != nullptr;
 			case EVDF_TIMER_QUERY:
 				return ResourceOwner == this && GpuTimerQueryHeap != nullptr; // a deferred context has no scene to time
 			case EVDF_TILED_RESOURCES:
@@ -7345,9 +7742,9 @@ namespace irr
 			applyResize(size, SwapchainColorSpace);
 		}
 
-		void CD3D12Driver::applyResize(const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space)
+		void CD3D12Driver::applyResize(const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space, s32 newFrameLatency)
 		{
-			if (!SwapChain || (size == WindowSize && space == SwapchainColorSpace))
+			if (!SwapChain || (size == WindowSize && space == SwapchainColorSpace && newFrameLatency < 0))
 				return;
 
 			UINT64 finalValue = signalFence();
@@ -7361,7 +7758,16 @@ namespace irr
 			// The presented back buffer createScreenShot() reads is gone with the old buffers.
 			HasPresentedFrame = false;
 
-			resizeBackBuffers(size, space);
+			// The back buffers held it as well.
+			if (newFrameLatency >= 0 && CDXGIFrameLatency::canReplace(SwapChain.Get()))
+			{
+				FrameLatency.setFrames(newFrameLatency);
+				SwapChain.Reset();
+				if (!createSwapChain(static_cast<HWND>(ExposedData.D3D12.HWnd), size, space))
+					return;
+			}
+			else
+				resizeBackBuffers(size, space);
 			if (!CurrentRenderTarget)
 				CurrentRTVFormats[0] = getSwapchainViewFormat(SwapchainColorSpace);
 			DXGI_SWAP_CHAIN_DESC1 actual = {};
@@ -8285,7 +8691,7 @@ namespace irr
 		}
 
 		CD3D12Driver::StateRecorder::StateRecorder(CD3D12Driver* driver)
-			: List(nullptr)
+			: Driver(driver), List(nullptr)
 		{
 			if (driver->SceneOpen)
 			{
@@ -8294,6 +8700,62 @@ namespace irr
 			}
 			Scope = std::make_unique<PendingComputeScope>(driver);
 			List = Scope->commandList();
+		}
+
+		void CD3D12Driver::StateRecorder::keep(ComPtr<ID3D12Resource> resource)
+		{
+			if (Scope)
+				Scope->keep(std::move(resource));
+			else
+				Driver->Frames[Driver->CurrentFrameIndex].Keep.push_back(resource);
+		}
+
+		bool CD3D12Driver::StateRecorder::allocateUpload(UINT64 bytes, ID3D12Resource*& resource, UINT64& offset, u8*& mapped)
+		{
+			const UINT64 alignment = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+			if (bytes > (1 << 20))
+			{
+				ComPtr<ID3D12Resource> buffer;
+				void* map = nullptr;
+				const D3D12_RANGE noRead = { 0, 0 };
+				HRESULT hr = createBuffer(Driver->Device.Get(), D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_STATE_GENERIC_READ, buffer);
+				if (SUCCEEDED(hr))
+					hr = buffer->Map(0, &noRead, &map);
+				if (FAILED(hr))
+				{
+					logD3D12Failure("CD3D12Driver: upload buffer", hr, Driver->Device.Get());
+					return false;
+				}
+				resource = buffer.Get();
+				offset = 0;
+				mapped = static_cast<u8*>(map);
+				keep(std::move(buffer));
+				return true;
+			}
+			if (Scope)
+				return Driver->allocatePendingUploadLocked(bytes, resource, offset, mapped);
+
+			SD3D12FrameContext& frame = Driver->Frames[Driver->CurrentFrameIndex];
+			offset = (frame.VertexRingOffset + alignment - 1) & ~(alignment - 1);
+			if (offset + bytes > frame.VertexRingCapacity)
+			{
+				if (!Driver->growVertexRing(frame, bytes))
+					return false;
+				offset = 0;
+			}
+			resource = frame.VertexRing.Get();
+			mapped = static_cast<u8*>(frame.VertexRingMapped) + offset;
+			frame.VertexRingOffset = offset + bytes;
+			return true;
+		}
+
+		void CD3D12Driver::StateRecorder::stamp(CD3D12Texture::SReadbackSlot& readback) const
+		{
+			readback.OnUploadFence = Scope != nullptr;
+			readback.Fence = Scope ? Driver->UploadFence : Driver->Fence;
+			readback.Value = Scope ? Driver->ResourceOwner->pendingComputeFenceLocked() : Driver->getRecordingFenceValue();
+			readback.Recording = Scope ? nullptr : Driver->Recording;
+			readback.Started = true;
 		}
 
 		ID3D12GraphicsCommandList* CD3D12Driver::beginUpload()
@@ -8753,7 +9215,8 @@ namespace irr
 			if (!s.Open || !Device || size == 0)
 				return false;
 			SPendingComputeUpload& ring = s.Uploads[s.Current];
-			UINT64 start = (ring.Used + 255) & ~255ull;
+			const UINT64 alignment = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+			UINT64 start = (ring.Used + alignment - 1) & ~(alignment - 1);
 			if (!ring.Buffer || start + size > ring.Size)
 			{
 				// The old buffer may still back copies on the open list: retired, not released.

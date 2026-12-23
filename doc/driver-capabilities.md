@@ -88,6 +88,11 @@ marked "probed", fails when the answer differs from what the driver does.
 | `INDIRECT_COUNT` | no | yes | device | by the `draws` run |
 | `GRAPHICS_BUFFERS` | level 11.0 | yes | yes | yes, and by the `buffers` run |
 | `TYPED_BUFFERS` | level 11.0 | yes | device | yes, and by the `buffers` run |
+| `TEXTURE_REGIONS` | yes | yes | yes | yes, and by the `transfers` run |
+| `VIDEO_MEMORY_INFO` | yes | yes | device | by the `sharing` run |
+| `SHARED_TEXTURES` | immediate driver, Windows 10 | immediate driver | immediate driver, device | by the `sharing` run |
+| `HDR_METADATA` | immediate driver | immediate driver | immediate driver, device | by the `presentation` run |
+| `FRAME_LATENCY` | immediate driver | immediate driver | immediate driver | by the `presentation` run |
 | `SHADER_16BIT_TYPES` | no | with `SHADER_MODEL_6`, device | with `SHADER_MODEL_6`, device | by the `devices` run |
 | `FENCES` | yes | yes | yes | by the `queues` run |
 | `ASYNC_COMPUTE` | no | yes | device | by the `queues` run |
@@ -137,6 +142,21 @@ marked "probed", fails when the answer differs from what the driver does.
   `setStreamOutputBuffer()` works without it.
 - `MULTI_DRAW_INDIRECT`: `drawMeshBufferIndirect()`. On D3D11 a loop over the draws on the CPU.
 - `INDIRECT_COUNT`: `SIndirectDraw::Count`.
+- `TEXTURE_REGIONS`: `updateTextureRegion()`, `copyTextureRegion()`, `beginTextureReadback()` and `tryReadTexture()`.
+  Not for depth and multisampled textures. A copy needs the same format on both sides, and an `ECF_A8R8G8B8`
+  render target or UAV texture holds its bytes as RGBA where a plain texture has BGRA, so there is no copy between them.
+  Deferred contexts do all but `tryReadTexture()`.
+- `VIDEO_MEMORY_INFO`: `getVideoMemoryInfo()`, the memory of the card. An application can use it to pick texture sizes; the
+  drivers don't act on it.
+- `SHARED_TEXTURES`: `addSharedTexture()` and its three companions. The devices have to be on one graphics card. Direct3D 11 and
+  12 open each other's textures; Vulkan opens those of all three, but nothing else opens a Vulkan one. Vulkan needs
+  `VK_KHR_external_memory_win32`, `VK_KHR_external_semaphore_win32` and timeline semaphores, which llvmpipe does not have.
+- `HDR_METADATA`: `setHDRMetadata()`, while the swapchain is a HDR one. Tested on D3D, where the calls
+  succeed. The Vulkan call needs a HDR surface, which neither driver at hand offers, and what a HDR screen makes of the values
+  was never looked at.
+- `FRAME_LATENCY`: `setMaxFrameLatency()` and `waitForNextFrame()`. The D3D drivers replace the swapchain with a waitable
+  one, which counts a frame until it is shown. Vulkan waits for the GPU to finish the frame; frames that wait for the display
+  after that are not counted, as neither driver at hand has `VK_KHR_present_wait`. It never has more than two frames under way.
 - `SHADER_MODEL_6`: wave intrinsics in compute and pixel shaders. Without `PreferShaderModel6` HLSL compiles as before:
   FXC on D3D12, DXC for `vulkan1.0` on Vulkan. With it Vulkan compiles for 1.2, or 1.1 on such a device.
   The driver attribute `ShaderModel` is the model used: 66 is 6.6. D3D12 takes the newest one that the device, the

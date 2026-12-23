@@ -209,6 +209,7 @@ namespace irr
 			// (its "draw outside beginScene()" guard), and this context's beginScene() is a no-op,
 			// so the recording itself is the open scene here.
 			SceneOpen = true;
+			Recording = std::make_shared<std::atomic<u64>>(0);
 			PredicationActive = false;
 			PixelUAVWritten = false;
 			StreamOutputCounterState = D3D12_RESOURCE_STATE_COMMON;
@@ -349,6 +350,7 @@ namespace irr
 					}
 			}
 			frame.CommandAllocator->Reset();
+			frame.Keep.clear();
 			CommandList->Reset(frame.CommandAllocator.Get(), nullptr);
 			prepareRecordingState();
 		}
@@ -410,6 +412,7 @@ namespace irr
 				// Stamp the slot this submission used, so beginRecording() knows when it may be
 				// reset. Without this the ring rotates but never actually waits for anything.
 				Frames[CurrentFrameIndex].FenceValue = FenceValue;
+				*Recording = FenceValue;
 			}
 
 			for (size_t i = 0; i < OldTargets.size(); ++i)
@@ -427,6 +430,14 @@ namespace irr
 				Fence->SetEventOnCompletion(FenceValue, FenceEvent);
 				::WaitForSingleObject(FenceEvent, INFINITE);
 			}
+		}
+
+		bool CD3D12DeferredContext::tryReadTexture(ITexture*, u32, void*, u32, bool)
+		{
+			if (!WarnedReadInRecording)
+				os::Printer::log("CD3D12DeferredContext::tryReadTexture: a readback is fetched on the immediate driver", ELL_WARNING);
+			WarnedReadInRecording = true;
+			return false;
 		}
 
 		IVideoDriver* CD3D12DeferredContext::createDeferredContext()

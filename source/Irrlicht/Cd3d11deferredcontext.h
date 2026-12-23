@@ -87,6 +87,19 @@ namespace irr
 			virtual bool getDisplayColorInfo(SDisplayColorInfo& out) const override { return ImmediateDriver->getDisplayColorInfo(out); }
 			virtual bool setVsync(bool enabled) override { return false; }
 			virtual bool getVsync() const override { return ImmediateDriver->getVsync(); }
+			virtual bool setMaxFrameLatency(u32 frames) override { return false; }
+			virtual void waitForNextFrame() override {}
+			virtual bool setHDRMetadata(const SHDRMetadata& metadata) override { return false; }
+			virtual bool getVideoMemoryInfo(SVideoMemoryInfo& out) const override { return ImmediateDriver->getVideoMemoryInfo(out); }
+			// The copies are submitted on their own, between two scenes of the immediate driver.
+			virtual ITexture* addSharedTexture(const core::dimension2d<u32>& size, const io::path& name,
+				ECOLOR_FORMAT format, SSharedTexture& out) override { return 0; }
+			virtual ITexture* openSharedTexture(const SSharedTexture& shared, const io::path& name) override { return 0; }
+			virtual u64 sendSharedTexture(ITexture* texture, u64 after = 0) override { return 0; }
+			virtual u64 receiveSharedTexture(ITexture* texture, u64 after) override { return 0; }
+
+			//! Refused: readbacks are fetched on the immediate driver, the recording has to be executed first.
+			virtual bool tryReadTexture(ITexture* texture, u32 slot, void* dst, u32 bytes, bool wait = false) override;
 
 			//! Refused: the commands recorded here have no place on the GPU yet.
 			virtual u64 insertFence() override { return CNullDriver::insertFence(); }
@@ -135,6 +148,7 @@ namespace irr
 		private:
 			CD3D11Driver* ImmediateDriver;
 			ID3D11Query* CompletionQuery;
+			bool WarnedReadInRecording = false;
 			void createCompletionQuery();
 		};
 	}

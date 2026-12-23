@@ -15,6 +15,9 @@ driverChecks.exe <driver> formats             integer, packed, 16 bit and sRGB t
 driverChecks.exe <driver> draws               draw ranges, step rates, indirect draws, patches, adjacency, stream output
 driverChecks.exe <driver> buffers             buffers read by graphics shaders, typed buffers
 driverChecks.exe <driver> queues              tickets for the progress of the GPU, compute work beside the frames
+driverChecks.exe <driver> transfers           parts of textures updated, copied and read back, slices through lock()
+driverChecks.exe <driver> presentation        frame latency and HDR metadata
+driverChecks.exe <driver> sharing             video memory in use, textures shared between two devices
 driverChecks.exe <driver> window              window modes; takes the whole screen, run one at a time
 ```
 
@@ -37,7 +40,14 @@ All but the last may run side by side, and so may the three drivers.
 - `buffers.inl`: `bindGraphicsBuffer()` in every stage, between dispatches, beside textures, on the driver and in a
   deferred context; `IComputeBuffer::setElementFormat()`; prints what a draw costs with and without a buffer
 - `queues.inl`: `insertFence()` and what goes with it, while the GPU is busy; `beginQueue()` and what the two queues
-  share; textures that another thread loads. The Direct3D 12 debug layer runs one queue at a time, so a debug build skips the checks for the overlap there
+  share; textures that another thread loads. The Direct3D 12 debug layer runs one queue at a time, so a debug build
+  skips the checks for the overlap there
+- `transfers.inl`: random boxes in every kind of texture against a copy in system memory, their order against draws,
+  refusals, and textures that go away with a readback on its way
+- `presentation.inl`: how many frames may wait for the GPU, over changes of vsync, size and colour space, and what
+  `setHDRMetadata()` takes
+- `sharing.inl`: the video memory reported, before and after a large texture; textures that the driver of the run and
+  each of the three drivers pass to each other, and what happens when the one that made them goes away
 - `windowmode.inl`: `IrrlichtDevice::setWindowMode()` and the size of everything after it
 - `crash.cpp`: prints a stack on a crash, or after 60 seconds without a finished check
 

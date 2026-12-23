@@ -22,6 +22,7 @@
 #include "CDriverProfile.h"
 #include "CDXGIFormats.h"
 #include "CDXGISwapchainColorSpace.h"
+#include "CDXGIVideoMemory.h"
 #include "HDROutput.h"
 #include <iostream>
 #include <vector>
@@ -562,8 +563,6 @@ namespace irr
 			BOOL allowTearing = FALSE;
 			TearingSupported = DXGIFactory && SUCCEEDED(DXGIFactory->CheckFeatureSupport(
 				DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allowTearing, sizeof(allowTearing))) && allowTearing;
-			if (TearingSupported)
-				present.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
 
 			// The largest supported count not above the one asked for, colour and depth alike.
 			EvaluateBestDepthFormat();
@@ -575,23 +574,9 @@ namespace irr
 					BackBufferSamples = samples;
 			}
 
-			// Create swap chain
-			hr = DXGIFactory->CreateSwapChain(DXGIDevice, &present, &SwapChain);
-			if (FAILED(hr))
-			{
-				// Try a second time, may fail the first time due to back buffer count
-				hr = DXGIFactory->CreateSwapChain(DXGIDevice, &present, &SwapChain);
-				if (FAILED(hr))
-				{
-					logFormatError(hr, "Could not create swap chain");
-
-					return false;
-				}
-			}
 			DXGIDevice->Release();
-			SwapChainFlags = present.Flags;
-			// The device owns window modes; DXGI's own Alt+Enter would fight it (same as D3D12).
-			DXGIFactory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+			if (!createSwapChain())
+				return false;
 
 			resizeBackBuffers(core::dimension2d<u32>(present.BufferDesc.Width, present.BufferDesc.Height), Params.ColorSpace);
 
@@ -601,7 +586,6 @@ namespace irr
 
 			// set exposed data
 			ExposedData.D3D11.D3DDev11 = Device;
-			ExposedData.D3D11.SwapChain = SwapChain;
 			ExposedData.D3D11.HWnd = hwnd;
 
 			// creating depth buffer
@@ -1195,6 +1179,7 @@ namespace irr
 		bool CD3D11Driver::beginScene(bool backBuffer, bool zBuffer, SColor color,
 			const SExposedVideoData& videoData, core::rect<s32>* sourceRect)
 		{
+			waitForNextFrame();
 			CNullDriver::beginScene(backBuffer, zBuffer, color, videoData, sourceRect);
 
 			ensureGpuDisjointQueries();
@@ -1338,6 +1323,8 @@ namespace irr
 			// polls updateAllOcclusionQueries(false)/updateAllGpuTimers(false)
 			CNullDriver::endScene();
 
+			if (!SwapChain)
+				return false;
 			HRESULT hr = S_OK;
 
 			if (MultisampledBackBuffer)
@@ -1353,6 +1340,7 @@ namespace irr
 			const u64 presentStart = profile::on() ? profile::nowNs() : 0;
 			hr = SwapChain->Present(Params.Vsync ? 1 : 0,
 				(TearingSupported && !Params.Vsync) ? DXGI_PRESENT_ALLOW_TEARING : 0);
+			FrameLatency.presented();
 			SceneOpen = false;
 			if (presentStart)
 			{
@@ -1387,6 +1375,8 @@ namespace irr
 				ColorSpacePending = false;
 				setSwapchainColorSpace(PendingColorSpace);
 			}
+			if (PendingFrameLatency >= 0)
+				setMaxFrameLatency(PendingFrameLatency);
 			return true;
 		}
 
@@ -1424,6 +1414,8 @@ namespace irr
 			case EVDF_BLEND_OPERATIONS:
 			case EVDF_BLEND_SEPARATE:
 			case EVDF_SCISSOR:
+			case EVDF_TEXTURE_REGIONS:
+			case EVDF_VIDEO_MEMORY_INFO:
 			case EVDF_FENCES:
 			// Vertex and pixel targets below 4.0 are compiled as 5.0.
 			case EVDF_VERTEX_SHADER_1_1:
@@ -1496,7 +1488,14 @@ namespace irr
 			case EVDF_PREDICATION:
 				return true;
 			case EVDF_TIMER_QUERY:
+			case EVDF_FRAME_LATENCY:
+			case EVDF_HDR_METADATA:
 				return SwapChain != NULL; // a deferred context has no scene to time
+			case EVDF_SHARED_TEXTURES:
+			{
+				Microsoft::WRL::ComPtr<ID3D11Device5> device; // fences
+				return SwapChain != NULL && getDriverType() == EDT_DIRECT3D11 && SUCCEEDED(Device->QueryInterface(IID_PPV_ARGS(&device)));
+			}
 			case EVDF_TILED_RESOURCES:
 				return Device2 != NULL && FeatureOptions2.TiledResourcesTier != D3D11_TILED_RESOURCES_NOT_SUPPORTED;
 			case EVDF_NATIVE_DEFERRED_CONTEXT:
@@ -4468,6 +4467,294 @@ namespace irr
 			return true;
 		}
 
+		CD3D11Texture* CD3D11Driver::checkRegionTexture(ITexture* texture, const c8* caller)
+		{
+			if (texture && texture->getDriverType() == EDT_DIRECT3D11 && static_cast<CD3D11Texture*>(texture)->getTextureResource())
+				return static_cast<CD3D11Texture*>(texture);
+			os::Printer::log(caller, "not a texture of this driver", ELL_ERROR);
+			return NULL;
+		}
+
+		ID3D11Resource* CD3D11Driver::createRegionTexture(const STextureShape& shape, const STextureRegion& region,
+			bool staging, const D3D11_SUBRESOURCE_DATA* data)
+		{
+			ID3D11Resource* texture = NULL;
+			HRESULT hr;
+			if (shape.IsVolume)
+			{
+				CD3D11_TEXTURE3D_DESC desc((DXGI_FORMAT)shape.NativeFormat, shape.alignToBlocks(region.Width),
+					shape.alignToBlocks(region.Height), region.Depth, 1, staging ? 0 : D3D11_BIND_SHADER_RESOURCE,
+					staging ? D3D11_USAGE_STAGING : D3D11_USAGE_DEFAULT, staging ? D3D11_CPU_ACCESS_READ : 0);
+				hr = Device->CreateTexture3D(&desc, data, reinterpret_cast<ID3D11Texture3D**>(&texture));
+			}
+			else
+			{
+				CD3D11_TEXTURE2D_DESC desc((DXGI_FORMAT)shape.NativeFormat, shape.alignToBlocks(region.Width),
+					shape.alignToBlocks(region.Height), 1, 1, staging ? 0 : D3D11_BIND_SHADER_RESOURCE,
+					staging ? D3D11_USAGE_STAGING : D3D11_USAGE_DEFAULT, staging ? D3D11_CPU_ACCESS_READ : 0);
+				hr = Device->CreateTexture2D(&desc, data, reinterpret_cast<ID3D11Texture2D**>(&texture));
+			}
+			if (FAILED(hr))
+			{
+				logFormatError(hr, "Could not create a texture for a region");
+				return NULL;
+			}
+			return texture;
+		}
+
+		//! The box of a region that resolve() accepted.
+		static D3D11_BOX getRegionBox(const STextureShape& shape, const STextureRegion& region)
+		{
+			return CD3D11_BOX(region.X, region.Y, region.Z, region.X + shape.alignToBlocks(region.Width),
+				region.Y + shape.alignToBlocks(region.Height), region.Z + region.Depth);
+		}
+
+		bool CD3D11Driver::updateTextureRegion(ITexture* texture, const STextureRegion& where, const void* data,
+			u32 rowPitch, u32 slicePitch)
+		{
+			const c8* const caller = "CD3D11Driver::updateTextureRegion";
+			CD3D11Texture* const target = checkRegionTexture(texture, caller);
+			if (!target || !data)
+				return false;
+			const STextureShape shape = target->getShape();
+			STextureRegion region = where;
+			if (!shape.resolve(region, caller))
+				return false;
+			const STextureRegionLayout layout = shape.getLayout(region);
+			D3D11_SUBRESOURCE_DATA source;
+			source.pSysMem = data;
+			source.SysMemPitch = rowPitch ? rowPitch : layout.RowBytes;
+			source.SysMemSlicePitch = slicePitch ? slicePitch : source.SysMemPitch * layout.Rows;
+
+			const UINT subresource = D3D11CalcSubresource(region.MipLevel, region.ArraySlice, shape.MipLevels);
+			if (Context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE)
+			{
+				const D3D11_BOX box = getRegionBox(shape, region);
+				Context->UpdateSubresource(target->getTextureResource(), subresource, &box, source.pSysMem,
+					source.SysMemPitch, source.SysMemSlicePitch);
+			}
+			else
+			{
+				// UpdateSubresource() with a box reads from the wrong address in a deferred context, on
+				// drivers that leave command lists to the runtime.
+				ID3D11Resource* const upload = createRegionTexture(shape, region, false, &source);
+				if (!upload)
+					return false;
+				Context->CopySubresourceRegion(target->getTextureResource(), subresource, region.X, region.Y, region.Z,
+					upload, 0, NULL);
+				upload->Release();
+			}
+			if (!region.MipLevel)
+				target->LevelZeroWritten = true;
+			return true;
+		}
+
+		bool CD3D11Driver::copyTextureRegion(ITexture* dst, const STextureRegion& dstWhere, ITexture* src,
+			const STextureRegion& srcWhere)
+		{
+			const c8* const caller = "CD3D11Driver::copyTextureRegion";
+			CD3D11Texture* const target = checkRegionTexture(dst, caller);
+			CD3D11Texture* const source = checkRegionTexture(src, caller);
+			if (!target || !source)
+				return false;
+			const STextureShape dstShape = target->getShape(), srcShape = source->getShape();
+			STextureRegion dstRegion = dstWhere, srcRegion = srcWhere;
+			if (!resolveTextureCopy(dstShape, dstRegion, srcShape, srcRegion, caller))
+				return false;
+
+			const UINT dstSubresource = D3D11CalcSubresource(dstRegion.MipLevel, dstRegion.ArraySlice, dstShape.MipLevels);
+			UINT srcSubresource = D3D11CalcSubresource(srcRegion.MipLevel, srcRegion.ArraySlice, srcShape.MipLevels);
+			ID3D11Resource* from = source->getTextureResource();
+			D3D11_BOX box = getRegionBox(srcShape, srcRegion);
+			ID3D11Resource* between = NULL;
+			if (target == source)
+			{
+				// Not allowed within one subresource, and between two of them AMD's driver loses the order
+				// against the copies before and after.
+				between = createRegionTexture(srcShape, srcRegion, false, NULL);
+				if (!between)
+					return false;
+				Context->CopySubresourceRegion(between, 0, 0, 0, 0, from, srcSubresource, &box);
+				from = between;
+				srcSubresource = 0;
+				box = CD3D11_BOX(0, 0, 0, box.right - box.left, box.bottom - box.top, box.back - box.front);
+			}
+			Context->CopySubresourceRegion(target->getTextureResource(), dstSubresource, dstRegion.X, dstRegion.Y, dstRegion.Z,
+				from, srcSubresource, &box);
+			if (between)
+				between->Release();
+			if (!dstRegion.MipLevel)
+				target->LevelZeroWritten = true;
+			return true;
+		}
+
+		ITexture* CD3D11Driver::addSharedTexture(const core::dimension2d<u32>& size, const io::path& name,
+			ECOLOR_FORMAT format, SSharedTexture& out)
+		{
+			const c8* const caller = "CD3D11Driver::addSharedTexture";
+			Microsoft::WRL::ComPtr<ID3D11Device5> device;
+			if (!queryFeature(EVDF_SHARED_TEXTURES) || !isSharableFormat(format, caller) ||
+				FAILED(Device->QueryInterface(IID_PPV_ARGS(&device))))
+				return 0;
+			CD3D11Texture* const texture = static_cast<CD3D11Texture*>(addRenderTargetTexture(size, name, format, 1, 0, 1));
+			if (!texture || !texture->Texture)
+				return 0;
+
+			auto shared = std::make_unique<CD3D11Texture::SSharedMemory>();
+			D3D11_TEXTURE2D_DESC desc;
+			static_cast<ID3D11Texture2D*>(texture->Texture)->GetDesc(&desc);
+			desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+			HRESULT hr = Device->CreateTexture2D(&desc, NULL, &shared->Memory);
+			if (SUCCEEDED(hr))
+				hr = device->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&shared->Fence));
+			Microsoft::WRL::ComPtr<IDXGIResource1> resource;
+			if (SUCCEEDED(hr))
+				hr = shared->Memory.As(&resource);
+			if (SUCCEEDED(hr))
+				hr = resource->CreateSharedHandle(NULL, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, NULL, &shared->Handles.Memory);
+			if (SUCCEEDED(hr))
+				hr = shared->Fence->CreateSharedHandle(NULL, GENERIC_ALL, NULL, &shared->Handles.Fence);
+			if (FAILED(hr))
+			{
+				logFormatError(hr, caller);
+				removeTexture(texture);
+				return 0;
+			}
+			describeSharedTexture(EDT_DIRECT3D11, texture, shared->Handles, out);
+			texture->Shared = std::move(shared);
+			return texture;
+		}
+
+		ITexture* CD3D11Driver::openSharedTexture(const SSharedTexture& source, const io::path& name)
+		{
+			const c8* const caller = "CD3D11Driver::openSharedTexture";
+			Microsoft::WRL::ComPtr<ID3D11Device5> device;
+			if ((source.Driver != EDT_DIRECT3D11 && source.Driver != EDT_DIRECT3D12) || !source.Memory || !source.Fence ||
+				!queryFeature(EVDF_SHARED_TEXTURES) || FAILED(Device->QueryInterface(IID_PPV_ARGS(&device))))
+			{
+				os::Printer::log(caller, "not a texture shared by a Direct3D driver", ELL_ERROR);
+				return 0;
+			}
+			auto shared = std::make_unique<CD3D11Texture::SSharedMemory>();
+			HRESULT hr = device->OpenSharedResource1(source.Memory, IID_PPV_ARGS(&shared->Memory));
+			if (SUCCEEDED(hr))
+				hr = device->OpenSharedFence(source.Fence, IID_PPV_ARGS(&shared->Fence));
+			if (FAILED(hr))
+			{
+				logFormatError(hr, caller);
+				return 0;
+			}
+			CD3D11Texture* const texture = static_cast<CD3D11Texture*>(addRenderTargetTexture(source.Size, name, source.Format, 1, 0, 1));
+			if (!texture || !texture->Texture)
+				return 0;
+			D3D11_TEXTURE2D_DESC theirs, ours;
+			shared->Memory->GetDesc(&theirs);
+			static_cast<ID3D11Texture2D*>(texture->Texture)->GetDesc(&ours);
+			if (theirs.Width != ours.Width || theirs.Height != ours.Height || theirs.Format != ours.Format)
+			{
+				os::Printer::log(caller, "the memory does not fit the size and format", ELL_ERROR);
+				removeTexture(texture);
+				return 0;
+			}
+			texture->Shared = std::move(shared);
+			return texture;
+		}
+
+		u64 CD3D11Driver::copySharedTexture(ITexture* texture, u64 after, bool send)
+		{
+			const c8* const caller = send ? "CD3D11Driver::sendSharedTexture" : "CD3D11Driver::receiveSharedTexture";
+			CD3D11Texture* const own = checkRegionTexture(texture, caller);
+			Microsoft::WRL::ComPtr<ID3D11DeviceContext4> context;
+			if (!own || !own->Shared || SceneOpen || FAILED(Context->QueryInterface(IID_PPV_ARGS(&context))))
+			{
+				os::Printer::log(caller, "needs a shared texture, between two scenes", ELL_ERROR);
+				return 0;
+			}
+			CD3D11Texture::SSharedMemory& shared = *own->Shared;
+			if (after)
+				context->Wait(shared.Fence.Get(), after);
+			if (send)
+				Context->CopyResource(shared.Memory.Get(), own->Texture);
+			else
+				Context->CopyResource(own->Texture, shared.Memory.Get());
+			const u64 ticket = nextSharedTicket(shared.Last, after);
+			const HRESULT hr = context->Signal(shared.Fence.Get(), ticket);
+			// The other device waits for it, so it has to leave now.
+			Context->Flush();
+			if (FAILED(hr))
+			{
+				logFormatError(hr, caller);
+				return 0;
+			}
+			return ticket;
+		}
+
+		bool CD3D11Driver::beginTextureReadback(ITexture* texture, const STextureRegion& where, u32 slot)
+		{
+			const c8* const caller = "CD3D11Driver::beginTextureReadback";
+			CD3D11Texture* const source = checkRegionTexture(texture, caller);
+			if (!source)
+				return false;
+			const STextureShape shape = source->getShape();
+			STextureRegion region = where;
+			if (slot >= EMCS_MAX_READBACK_SLOTS || !shape.resolve(region, caller))
+				return false;
+
+			CD3D11Texture::SReadbackSlot& readback = source->Readbacks[slot];
+			readback.Started = false;
+			if (readback.Staging && (readback.Width != region.Width || readback.Height != region.Height || readback.Depth != region.Depth))
+			{
+				readback.Staging->Release();
+				readback.Staging = NULL;
+			}
+			if (!readback.Staging)
+				readback.Staging = createRegionTexture(shape, region, true, NULL);
+			if (!readback.Staging)
+				return false;
+			readback.Width = region.Width;
+			readback.Height = region.Height;
+			readback.Depth = region.Depth;
+			readback.Layout = shape.getLayout(region);
+
+			const D3D11_BOX box = getRegionBox(shape, region);
+			Context->CopySubresourceRegion(readback.Staging, 0, 0, 0, 0, source->getTextureResource(),
+				D3D11CalcSubresource(region.MipLevel, region.ArraySlice, shape.MipLevels), &box);
+			readback.Recording = Recording;
+			readback.Started = true;
+			if (profile::on())
+				profile::add(profile::Counters.AsyncReadbacks, 1);
+			return true;
+		}
+
+		bool CD3D11Driver::tryReadTexture(ITexture* texture, u32 slot, void* dst, u32 bytes, bool wait)
+		{
+			const c8* const caller = "CD3D11Driver::tryReadTexture";
+			CD3D11Texture* const source = checkRegionTexture(texture, caller);
+			if (!source || slot >= EMCS_MAX_READBACK_SLOTS || !dst)
+				return false;
+			CD3D11Texture::SReadbackSlot& readback = source->Readbacks[slot];
+			if (!readback.Started || (readback.Recording && !readback.Recording->load()))
+				return false;
+			if (bytes < readback.Layout.getTotalBytes())
+			{
+				os::Printer::log(caller, "the destination is smaller than the region", ELL_ERROR);
+				return false;
+			}
+
+			D3D11_MAPPED_SUBRESOURCE mapped;
+			const u64 start = (wait && profile::on()) ? profile::nowNs() : 0;
+			const HRESULT hr = Context->Map(readback.Staging, 0, D3D11_MAP_READ, wait ? 0 : D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+			if (start)
+				profile::syncWait(EDSS_ASYNC_WAIT, profile::nowNs() - start);
+			if (FAILED(hr))
+				return false;
+			const STextureRegionLayout& layout = readback.Layout;
+			layout.copy(dst, layout.RowBytes, static_cast<size_t>(layout.RowBytes) * layout.Rows,
+				mapped.pData, mapped.RowPitch, mapped.DepthPitch);
+			Context->Unmap(readback.Staging, 0);
+			return true;
+		}
+
 		void CD3D11Driver::clearZBuffer()
 		{
 			if (CurrentDepthBuffer)
@@ -5201,13 +5488,53 @@ namespace irr
 			return DeptStencil;
 		}
 
+		bool CD3D11Driver::createSwapChain()
+		{
+			present.Flags = (TearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0) | FrameLatency.getSwapchainFlags();
+			HRESULT hr = DXGIFactory->CreateSwapChain(Device, &present, &SwapChain);
+			// Try a second time, may fail the first time due to back buffer count
+			if (FAILED(hr))
+				hr = DXGIFactory->CreateSwapChain(Device, &present, &SwapChain);
+			if (FAILED(hr))
+			{
+				logFormatError(hr, "Could not create swap chain");
+				return false;
+			}
+			// The device owns window modes; DXGI's own Alt+Enter would fight it (same as D3D12).
+			DXGIFactory->MakeWindowAssociation(present.OutputWindow, DXGI_MWA_NO_ALT_ENTER);
+			ExposedData.D3D11.SwapChain = SwapChain;
+			FrameLatency.open(SwapChain);
+			return true;
+		}
+
+		bool CD3D11Driver::setMaxFrameLatency(u32 frames)
+		{
+			if (!Device || !SwapChain || frames > CDXGIFrameLatency::MaxFrames)
+				return false;
+			PendingFrameLatency = -1;
+			if (frames == FrameLatency.getFrames())
+				return true;
+			if (SceneOpen)
+			{
+				PendingFrameLatency = frames;
+				return true;
+			}
+			if (!CDXGIFrameLatency::canReplace(SwapChain))
+				return false;
+			FrameLatency.setFrames(frames);
+			reset(SwapchainColorSpace, true);
+			return true;
+		}
+
 		void CD3D11Driver::resizeBackBuffers(const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space)
 		{
 			HasPresentedFrame = false;
-			const HRESULT hr = resizeSwapchainBuffers(SwapChain, present.BufferCount, size, SwapChainFlags, space, SwapchainColorSpace);
+			const HRESULT hr = resizeSwapchainBuffers(SwapChain, present.BufferCount, size, present.Flags, space, SwapchainColorSpace);
 			if (FAILED(hr))
 				logFormatError(hr, "Could not resize back buffer");
 			present.BufferDesc.Format = getSwapchainBufferFormat(SwapchainColorSpace);
+			if (HDRMetadata && isHDRColorSpace(SwapchainColorSpace))
+				setSwapchainHDRMetadata(SwapChain, *HDRMetadata);
 			DriverAttributes->setAttribute("SwapchainColorSpace", (s32)SwapchainColorSpace);
 		}
 
@@ -5224,6 +5551,22 @@ namespace irr
 			if (space != SwapchainColorSpace)
 				reset(space);
 			return SwapchainColorSpace == space;
+		}
+
+		bool CD3D11Driver::setHDRMetadata(const SHDRMetadata& metadata)
+		{
+			if (!SwapChain || !isHDRColorSpace(SwapchainColorSpace) || !metadata.isValid())
+			{
+				os::Printer::log("setHDRMetadata: needs a HDR swapchain and values in range", ELL_ERROR);
+				return false;
+			}
+			HDRMetadata = std::make_unique<SHDRMetadata>(metadata);
+			return setSwapchainHDRMetadata(SwapChain, metadata);
+		}
+
+		bool CD3D11Driver::getVideoMemoryInfo(SVideoMemoryInfo& out) const
+		{
+			return getDXGIVideoMemoryInfo(Adapter, out);
 		}
 
 		bool CD3D11Driver::getDisplayColorInfo(SDisplayColorInfo& out) const
@@ -5285,7 +5628,7 @@ namespace irr
 			return true;
 		}
 
-		void CD3D11Driver::reset(E_SWAPCHAIN_COLOR_SPACE space)
+		void CD3D11Driver::reset(E_SWAPCHAIN_COLOR_SPACE space, bool newSwapChain)
 		{
 			u32 i;
 			u32 size;
@@ -5319,6 +5662,14 @@ namespace irr
 			// Deferred destruction may still hold the old back buffer; ResizeBuffers needs it gone.
 			Context->Flush();
 
+			if (newSwapChain)
+			{
+				SwapChain->Release();
+				SwapChain = NULL;
+				Context->Flush();
+				if (!createSwapChain())
+					return;
+			}
 			resizeBackBuffers(ScreenSize, space);
 
 			// Get default render target

@@ -2007,6 +2007,119 @@ namespace irr
 			//! Clears every slot of bindGraphicsBuffer().
 			virtual void unbindGraphicsBuffers() {}
 
+			//! Uploads texels into a box of one mip level and slice. EVDF_TEXTURE_REGIONS.
+			/** Takes its place among the draws around it and waits for nothing; `data` is copied before the call
+			returns. Any texture and render target will do, except depth and multisampled ones. The other mip
+			levels stay as they are, see ITexture::regenerateMipMapLevels(). In a deferred context the upload is
+			recorded.
+			\param data Texels as ITexture::lock() hands them out; rows of 4x4 blocks for a block-compressed format.
+			\param rowPitch Bytes from one row to the next, 0 when nothing is between them.
+			\param slicePitch Bytes from one depth slice of a volume to the next, 0 when nothing is between them.
+			\return false (logged) when nothing was changed, as for a box outside the texture. */
+			virtual bool updateTextureRegion(ITexture* texture, const STextureRegion& region, const void* data,
+				u32 rowPitch = 0, u32 slicePitch = 0) { return false; }
+
+			//! Copies a box of one texture into another, or to another place in the same one. EVDF_TEXTURE_REGIONS.
+			/** On the GPU, in order with the draws around it. The size is that of `srcRegion`, the one in
+			`dstRegion` is not used. Nothing is converted: both textures need the same format in memory, and
+			ECF_A8R8G8B8 is another one in a render target or UAV texture than in a loaded texture. No depth or
+			multisampled textures. The boxes may overlap in one texture.
+			\return false (logged) when nothing was changed. */
+			virtual bool copyTextureRegion(ITexture* dst, const STextureRegion& dstRegion,
+				ITexture* src, const STextureRegion& srcRegion) { return false; }
+
+			//! Queues a copy of a box into readback `slot` (below EMCS_MAX_READBACK_SLOTS) of the texture and
+			//! returns without waiting. EVDF_TEXTURE_REGIONS.
+			/** The texels are those after the draws issued so far. Fetch them with tryReadTexture(), usually a frame
+			or two later. A slot holds one copy: starting another drops the previous one. In a deferred context the
+			copy belongs to the recording and arrives once that has been executed.
+			\return false (logged) when nothing was queued. */
+			virtual bool beginTextureReadback(ITexture* texture, const STextureRegion& region, u32 slot) { return false; }
+
+			//! Copies a finished readback into `dst`, not from a deferred context.
+			/** The rows of the box follow each other without a gap, in the layout of updateTextureRegion().
+			\param bytes Size of `dst`, at least that of the box.
+			\param wait Wait for the GPU instead of returning false while the copy is in flight.
+			\return True when `dst` was filled. Otherwise it is untouched. */
+			virtual bool tryReadTexture(ITexture* texture, u32 slot, void* dst, u32 bytes, bool wait = false) { return false; }
+
+			//! Limits the frames that wait for the GPU and the display while the next one is made. EVDF_FRAME_LATENCY.
+			/** Fewer frames shorten the time from input to picture, more of them even out the frame rate. Vsync and
+			tearing work as before. On Vulkan it counts the frames the GPU has not finished, not those that wait for
+			the display, and there are never more than two.
+			On D3D this makes a new swapchain, between two scenes or in endScene(): nobody else may hold a reference to
+			the one of getExposedVideoData().
+			\param frames 1 to 16, or 0 to leave it to the driver as in the beginning.
+			\return false when refused. Inside a scene, true only means that the change is queued. */
+			virtual bool setMaxFrameLatency(u32 frames) { return false; }
+
+			//! Waits until the next frame may begin under the limit of setMaxFrameLatency().
+			/** Call it before reading the input of the frame. beginScene() does it when it was not called; further
+			calls for the same frame return at once, as they do without a limit. */
+			virtual void waitForNextFrame() {}
+
+			//! Tells the display how bright the content of a HDR swapchain gets. EVDF_HDR_METADATA.
+			/** For ESCS_HDR10_ST2084 and ESCS_SCRGB_LINEAR, from the next presented frame on. Kept over a resize and
+			set again when the swapchain returns to one of these colour spaces.
+			\return false when nothing was changed: the swapchain is not a HDR one or SHDRMetadata::isValid() fails. */
+			virtual bool setHDRMetadata(const SHDRMetadata& metadata) { return false; }
+
+			//! Memory of the graphics card, in bytes.
+			struct SVideoMemoryInfo
+			{
+				u64 Budget = 0;	//!< what the operating system lets this process use now; other programs change it
+				u64 Usage = 0;	//!< what this process uses now
+			};
+
+			//! Asks the operating system for the video memory in use. EVDF_VIDEO_MEMORY_INFO.
+			/** Above the budget textures get moved to system memory and rendering slows down. A texture counts until the
+			GPU is done with it, a few frames after it was removed. Cheap enough for every frame.
+			\return false when unknown, out is then left as it was. */
+			virtual bool getVideoMemoryInfo(SVideoMemoryInfo& out) const { return false; }
+
+			//! What another device needs to open a shared texture.
+			struct SSharedTexture
+			{
+				//! NT handles of the memory and of the fence behind the tickets. They belong to the texture that
+				//! made them and are closed with it. Another process needs its own, made by DuplicateHandle().
+				void* Memory = 0;
+				void* Fence = 0;
+				E_DRIVER_TYPE Driver = EDT_NULL;	//!< of the device that made the texture
+				core::dimension2d<u32> Size;
+				ECOLOR_FORMAT Format = ECF_UNKNOWN;
+			};
+
+			//! Adds a render target whose content can be passed to another device or process. EVDF_SHARED_TEXTURES.
+			/** Each device has a texture of its own to draw into and to sample as any other. sendSharedTexture() copies
+			it to the memory they share and receiveSharedTexture() copies that memory to the texture. The devices have
+			to be on the same graphics card. Direct3D 11 and 12 open each other's textures, Vulkan opens those of all
+			three, but its own can only be opened by Vulkan. ECF_A8R8G8B8, ECF_A16B16G16R16F and ECF_R32F work between
+			all of them; other formats may be refused by either side, depth, block-compressed and 16 bit ones always are.
+			One mip level, one sample. Not on deferred contexts.
+			\param out Filled on success. */
+			virtual ITexture* addSharedTexture(const core::dimension2d<u32>& size, const io::path& name,
+				ECOLOR_FORMAT format, SSharedTexture& out) { return 0; }
+
+			//! Adds a texture for the memory made by addSharedTexture() on another device. EVDF_SHARED_TEXTURES.
+			/** The memory stays valid when the first device removes its texture. The new texture is black until the
+			first receiveSharedTexture(). */
+			virtual ITexture* openSharedTexture(const SSharedTexture& shared, const io::path& name) { return 0; }
+
+			//! Copies a shared texture to the shared memory.
+			/** Outside of beginScene() and endScene(). The CPU does not wait, the GPU does.
+			\param after Ticket of the last send or receive on the other device: the copy waits until that one is
+			done, so nothing is overwritten that is still being read. 0 when there was none. A number that is not
+			such a ticket may stop the GPU for good.
+			\return Ticket for the other device, 0 on failure. It counts for this texture only and has nothing to do
+			with the tickets of insertFence() and endQueue(). To know when the copy is done, call insertFence()
+			behind it. */
+			virtual u64 sendSharedTexture(ITexture* texture, u64 after = 0) { return 0; }
+
+			//! Copies the shared memory to a shared texture.
+			/** As sendSharedTexture(), with the ticket returned by the send as `after`.
+			\return Ticket for the next send of the other device, 0 on failure. */
+			virtual u64 receiveSharedTexture(ITexture* texture, u64 after) { return 0; }
+
 			//! A ticket for the end of everything issued so far on the graphics queue: draws, dispatches, copies. EVDF_FENCES.
 			/** Neither submits nor waits. Inside a scene the ticket may only be reached with the scene's end.
 			It is a number, with nothing to release. The tickets of one queue are reached in the order they were
@@ -2016,7 +2129,7 @@ namespace irr
 			\return 0 when refused. */
 			virtual u64 insertFence() { return 0; }
 
-			//! Whether the GPU is past a ticket. Never waits.
+			//! Whether the GPU is past a ticket of insertFence() or endQueue(). Never waits.
 			/** Submits what is still only recorded, so that polling comes to an end, inside a scene as well.
 			\return true for the ticket 0 and after the loss of the device; false for a ticket this driver
 			never gave out. */

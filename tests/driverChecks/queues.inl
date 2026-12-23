@@ -450,6 +450,48 @@ static void computeQueueChecks(SQueueTest& test)
 			check(close(samples->getElement(i), want[i]), name, samples->getElement(i), want[i]);
 	}
 
+	// ---- parts of a texture updated, copied and read back between two jobs
+	if (d->queryFeature(video::EVDF_TEXTURE_REGIONS))
+	{
+		video::ITexture* other = d->addUAVTexture(size, "queueImage2", video::ECF_A32B32G32R32F);
+		video::STextureRegion whole, corner;
+		corner.Width = corner.Height = 16;
+		for (u32 round = 0; round < 6; ++round)
+		{
+			const bool inScene = round % 2 != 0;
+			const f32 value = (100 + round) / 255.f;
+			std::vector<f32> texels(16 * 16 * 4, value), got(32 * 32 * 4);
+			if (inScene)
+				d->beginScene(true, true, grey(0));
+			d->beginQueue(video::EGQ_COMPUTE);
+			test.slowStart();
+			test.fillTexture(image, 50 + round);
+			d->endQueue();
+			const bool updated = d->updateTextureRegion(image, corner, texels.data());
+			const bool copied = d->copyTextureRegion(other, whole, image, whole);
+			d->beginQueue(video::EGQ_COMPUTE);
+			test.dispatch(test.Sample, round, samples, 0, image);
+			test.slowStart();
+			test.fillTexture(other, 150);
+			test.dispatch(test.Sample, round + 6, samples, 0, other);
+			d->endQueue();
+			const bool begun = d->beginTextureReadback(image, whole, 0);
+			d->beginQueue(video::EGQ_COMPUTE);
+			test.fillTexture(image, 200);
+			d->endQueue();
+			if (inScene)
+				d->endScene();
+			check(updated && copied && begun && d->tryReadTexture(image, 0, got.data(), (u32)(got.size() * 4), true), "region calls between two jobs");
+			const long in = core::round32(got[(5 * 32 + 5) * 4] * 255), out = core::round32(got[(20 * 32 + 20) * 4] * 255);
+			check(in == 100 + (long)round && out == 50 + (long)round, "the readback has the update and the job's texels around it", in, 100 + round);
+		}
+		samples->downloadFromGPU();
+		bool right = true;
+		for (u32 round = 0; round < 6; ++round)
+			right = right && samples->getElement(round) == 100 + round && samples->getElement(round + 6) == 150;
+		check(right, "the jobs behind an update and behind a copy", samples->getElement(5), 105);
+	}
+
 	// ---- a buffer that draws read and the job writes, in turn
 	if (d->queryFeature(video::EVDF_GRAPHICS_BUFFERS))
 	{
@@ -683,6 +725,8 @@ static void computeQueueChecks(SQueueTest& test)
 			return texel(out);
 		};
 		long compressed[count] = {};
+		const bool parts = d->queryFeature(video::EVDF_TEXTURE_REGIONS);
+		u32 touched = 0;
 		for (u32 next = 0; next < count;)
 		{
 			if (next == there)
@@ -690,6 +734,21 @@ static void computeQueueChecks(SQueueTest& test)
 			else
 			{
 				compressed[next] = drawn(made[next]);
+				if (parts && !(next % 2) && made[next])
+				{
+					// Read back what the loader sent, then change a part, which is read back too.
+					video::STextureRegion box;
+					box.X = 592;
+					box.Y = 8;
+					box.Width = 16;
+					box.Height = 8;
+					const std::vector<u32> texels(16 * 8, 0xffc8c8c8);
+					std::vector<u32> before(16 * 8), after(16 * 8);
+					const bool asked = d->beginTextureReadback(made[next], box, 0) && d->updateTextureRegion(made[next], box, texels.data()) &&
+						d->beginTextureReadback(made[next], box, 1);
+					touched += asked && d->tryReadTexture(made[next], 0, before.data(), 512, true) && d->tryReadTexture(made[next], 1, after.data(), 512, true) &&
+						(before[0] & 0xff) == ((75 + next) & 0x7f) && (before[15] & 0xff) == ((76 + next) & 0x7f) && after == texels;
+				}
 				++next;
 			}
 		}
@@ -713,6 +772,7 @@ static void computeQueueChecks(SQueueTest& test)
 			mips += texelAt(made[i], 1, 1, 1) == (long)i && texelAt(made[i], 597, 1, 1) == (long)((149 + i) & 0x7f);
 		}
 		check(whole == count / 2, "large textures of a loader thread", whole, count / 2);
+		check(!parts || touched == count / 2, "read back and changed as soon as they are there", touched, count / 2);
 		check(mips == count / 2, "and their mips", mips, count / 2);
 		check(blocks == count / 2, "large .dds files of a loader thread", blocks, count / 2);
 		check(levels == count / 2, "and their mips, drawn at once", levels, count / 2);

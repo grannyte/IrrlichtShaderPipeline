@@ -238,7 +238,7 @@ struct STextureRegion
 	u32 Width = 0, Height = 0, Depth = 1;	// 0: to the edge of the mip
 };
 virtual bool updateTextureRegion(ITexture* dst, const STextureRegion& region,
-	const void* data, u32 rowPitch, u32 slicePitch = 0) { return false; }
+	const void* data, u32 rowPitch = 0, u32 slicePitch = 0) { return false; }	// 0: no gaps
 virtual bool copyTextureRegion(ITexture* dst, const STextureRegion& dstRegion,
 	ITexture* src, const STextureRegion& srcRegion) { return false; }
 
@@ -246,15 +246,18 @@ virtual bool copyTextureRegion(ITexture* dst, const STextureRegion& dstRegion,
 virtual void* lock(E_TEXTURE_LOCK_MODE mode = ETLM_READ_WRITE, u32 mipmapLevel = 0, u32 layer = 0,
 	E_TEXTURE_LOCK_FLAGS lockFlags = ETLF_FLIP_Y_UP_RTT) = 0;
 
-//! Same scheme as beginComputeReadback() / tryReadComputeBuffer().
+//! Same scheme as beginComputeReadback() / tryReadComputeBuffer(): four slots per texture, rows without gaps.
 virtual bool beginTextureReadback(ITexture* src, const STextureRegion& region, u32 slot) { return false; }
-virtual bool tryReadTexture(ITexture* src, u32 slot, void* dst, u32 bytes, bool wait) { return false; }
+virtual bool tryReadTexture(ITexture* src, u32 slot, void* dst, u32 bytes, bool wait = false) { return false; }
 
 enum E_FORMAT_USAGE { EFU_SAMPLE = 1, EFU_FILTER = 2, EFU_RENDER_TARGET = 4, EFU_BLEND = 8,
 	EFU_UNORDERED_ACCESS = 16 };
 virtual bool queryTextureFormat(ECOLOR_FORMAT format, u32 usage = EFU_SAMPLE) const { return false; }
 ```
 
+- The region calls, the readbacks and `lock()` with a layer are done. A region is refused, not clipped, when it leaves
+  the mip level or cuts through 4x4 blocks. A copy takes its size from the source region, and the format of both textures
+  has to be the same one on the GPU. Depth and multisampled textures have no regions.
 - One format query (done) replaces a capability flag per format. It is about textures: vertex attributes have their
   own types, which every device supports.
 - **Multisampled textures read sample by sample** are a second kind of render target, with the API upstream
@@ -298,6 +301,13 @@ virtual bool setHDRMetadata(const SHDRMetadata& metadata) { return false; }
 
 struct SVideoMemoryInfo { u64 Budget = 0, Usage = 0; };
 virtual bool getVideoMemoryInfo(SVideoMemoryInfo& out) const { return false; }
+
+struct SSharedTexture { void* Memory; void* Fence; E_DRIVER_TYPE Driver; core::dimension2d<u32> Size; ECOLOR_FORMAT Format; };
+virtual ITexture* addSharedTexture(const core::dimension2d<u32>& size, const io::path& name, ECOLOR_FORMAT format,
+	SSharedTexture& out) { return 0; }
+virtual ITexture* openSharedTexture(const SSharedTexture& shared, const io::path& name) { return 0; }
+virtual u64 sendSharedTexture(ITexture* texture, u64 after = 0) { return 0; }
+virtual u64 receiveSharedTexture(ITexture* texture, u64 after) { return 0; }
 ```
 
 - **Tickets** (done, `EVDF_FENCES`). A ticket is a number rather than an object, so there is nothing to release.
@@ -314,8 +324,36 @@ virtual bool getVideoMemoryInfo(SVideoMemoryInfo& out) const { return false; }
   textures (64 MB each) loaded beside frames of 5 to 9 ms on a Radeon Pro V620: the median of the longest frame around
   an upload was 18.0 ms against 11.2 ms without one, and with the copy queue 9.5 ms against 8.3 ms. On D3D12 the direct
   queue showed no longer frames (10.7 ms against 14.4 ms), so it has no copy queue. The machine was not quiet, the
-  numbers are of one run each. Uploads through CPU-visible video memory are not there yet.
-- Transient targets and shared textures are designed in their phase, when there is a first user.
+  numbers are of one run each.
+- `setMaxFrameLatency()` and `waitForNextFrame()` are done (`EVDF_FRAME_LATENCY`). The wait is part of `beginScene()`, so an
+  application calls `waitForNextFrame()` only to read its input later. A waitable swapchain has to be created as one, which
+  is why the D3D drivers replace theirs on the first limit instead of always having one: without a limit nothing changes.
+- `setHDRMetadata()` is done (`EVDF_HDR_METADATA`). It is refused on a SDR swapchain and with values out of range.
+- `getVideoMemoryInfo()` is done (`EVDF_VIDEO_MEMORY_INFO`), for the memory of the card only.
+- Uploads through CPU-visible video memory were measured and left out. On a Radeon Pro V620 with the whole memory
+  visible, medians of a Release build, dynamic vertex buffers and the rings for constants and immediate draws moved there:
+
+  | | D3D12, system memory | D3D12, video memory | Vulkan, system memory | Vulkan, video memory |
+  |---|---|---|---|---|
+  | 500 meshes of 24 vertices written per frame, CPU | 5.0 ms | 4.9 ms | 4.3 ms | - |
+  | 1 mesh of 60000 vertices written per frame, CPU | 0.42 ms | 0.38 ms | 0.33 ms | 69 ms |
+  | 20 meshes of 60000 vertices written per frame, CPU | 4.8 ms | 5.3 ms | 5.8 ms | - |
+  | 20 meshes of 60000 vertices only drawn, GPU | 0.04 ms | 0.03 ms | 1.6 ms | 0.11 ms |
+  | 3000 draws of a small mesh, CPU | 23 ms | 29 ms | 24 ms | 31 ms |
+
+  (-: not finished in the time given.) D3D12 already copies large dynamic buffers to video memory once per version, so the
+  GPU gains nothing. On Vulkan it does read them faster, but the driver allocates new memory every few updates of a dynamic
+  buffer, and the first write to new memory is slow: 30 ms for 2 MB in a test outside of the engine, 0.2 ms from the second
+  on. That fits the 69 ms above. The driver has to reuse its memory first, as D3D12 does, which should help without video
+  memory too: the 20 written meshes take 30 to 37 ms per frame, most of it outside of the draw calls. Reading back what was written is
+  slower as well, 14 MB/s instead of 200.
+- Shared textures are done (`EVDF_SHARED_TEXTURES`). Each device draws into a render target of its own, and sending and
+  receiving copy between that and the shared memory. The copy is what keeps the rest of the drivers out of it: a
+  Direct3D 12 texture that Direct3D 11 can open falls back to the common state after every submission, which the state
+  tracking of ordinary textures does not know. It also lets both sides keep their picture. The tickets are values of one
+  fence that both devices wait for and signal on the GPU. They belong to that texture: `isTicketDone()` and
+  `waitForTicket()` know those of `insertFence()` and `endQueue()` only, and neither kind can stand in for the other.
+- Transient targets are designed in their phase, when there is a first user.
 
 ## 7. Features of D3D12 and Vulkan
 
@@ -371,6 +409,7 @@ Appended before `EVDF_COUNT`:
 | 1 | `EVDF_STENCIL_STATE`, `EVDF_DEPTH_CLAMP`, `EVDF_SCISSOR` |
 | 2 | `EVDF_GRAPHICS_BUFFERS`, `EVDF_TYPED_BUFFERS`, `EVDF_DRAW_RANGE`, `EVDF_INSTANCE_STEP_RATE`, `EVDF_TEXTURE_REGIONS` |
 | 3 | `EVDF_RENDER_PASS`, `EVDF_READ_ONLY_DEPTH`, `EVDF_TEXTURE_VIEWS`, `EVDF_MULTISAMPLE_TEXTURES`, `EVDF_LAYERED_RENDERING`, `EVDF_LAYER_FROM_VERTEX_SHADER` |
+| any | `EVDF_FRAME_LATENCY`, `EVDF_HDR_METADATA`, `EVDF_VIDEO_MEMORY_INFO`, `EVDF_SHARED_TEXTURES` |
 | 4 | `EVDF_MULTI_DRAW_INDIRECT`, `EVDF_INDIRECT_COUNT`, `EVDF_FENCES`, `EVDF_ASYNC_COMPUTE`, `EVDF_BINDLESS` |
 | any | `EVDF_TESSELLATION`, `EVDF_STREAM_OUTPUT_BUFFERS` |
 | 5 | `EVDF_MESH_SHADER`, `EVDF_RAY_QUERY`, `EVDF_VARIABLE_RATE_SHADING`, `EVDF_MULTIVIEW`, `EVDF_DEPTH_BOUNDS`, `EVDF_SAMPLE_POSITIONS` |
