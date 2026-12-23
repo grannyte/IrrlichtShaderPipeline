@@ -292,6 +292,9 @@ namespace irr
 			//! Binds one slice of a render-target array as the current colour target.
 			virtual bool setRenderPass(const SRenderPassDesc& desc) _IRR_OVERRIDE_;
 			virtual ITexture* createTextureView(ITexture* texture, const STextureViewDesc& desc) _IRR_OVERRIDE_;
+			virtual bool addTransientTargets(const core::array<STransientTarget>& wanted, core::array<ITexture*>& targets,
+				STransientMemory* memory = 0) _IRR_OVERRIDE_;
+			virtual bool startTransientTarget(ITexture* target) _IRR_OVERRIDE_;
 			virtual u32 getBindlessIndex(ITexture* texture) _IRR_OVERRIDE_;
 			virtual u32 getBindlessIndex(scene::IComputeBuffer* buffer) _IRR_OVERRIDE_;
 
@@ -1016,6 +1019,8 @@ namespace irr
 			//! dispatch can be recorded on the frame's command buffer. The next draw reopens it
 			//! through ensureRendering(), so a run of such commands costs a single split.
 			void suspendRendering();
+			//! suspendRendering(), and the bound targets go to the layout they are sampled in. The next draw takes them back.
+			void restRenderTarget();
 			//! Reopens a suspended instance on the same attachments without clearing. False when there
 			//! is nothing to draw into: no scene, or no target.
 			bool ensureRendering();

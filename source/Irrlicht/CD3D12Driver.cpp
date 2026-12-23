@@ -3273,6 +3273,9 @@ namespace irr
 					continue;
 				}
 
+				if (ResourceOwner == this)
+					checkTransientUse(textures[i]->getTransientBlock(), textures[i]->getOwner());
+
 				// An MSAA render-target-texture carries its SRV on ResolvedResource (see
 				// CD3D12Texture::createResolveResource()), never up to date until resolveIfNeeded()
 				// has copied the multisampled content into it since the last time it was used
@@ -5152,7 +5155,11 @@ namespace irr
 				addOutput(pass.Depth.Texture, plane, ReadOnlyStencil ? D3D12_RESOURCE_STATE_DEPTH_READ : D3D12_RESOURCE_STATE_DEPTH_WRITE);
 			}
 			for (u32 i = 0; i < OutputCount; ++i)
+			{
+				if (ResourceOwner == this)
+					checkTransientUse(Outputs[i].Texture->getTransientBlock(), Outputs[i].Texture->getOwner());
 				Outputs[i].Texture->transitionTo(cmd, Outputs[i].State, Outputs[i].Range);
+			}
 
 			// The back buffer rests in PRESENT outside a scene, so only a texture target can be cleared there.
 			for (u32 i = 0; i < pass.ColorCount; ++i)
@@ -5282,6 +5289,82 @@ namespace irr
 				return view;
 			view->drop();
 			return nullptr;
+		}
+
+		bool CD3D12Driver::addTransientTargets(const core::array<STransientTarget>& wanted, core::array<ITexture*>& targets,
+			STransientMemory* memory)
+		{
+			if (!queryFeature(EVDF_TRANSIENT_TARGETS)) // switched off
+				return CNullDriver::addTransientTargets(wanted, targets, memory);
+			targets.clear();
+			if (memory)
+				*memory = STransientMemory();
+			core::array<STransientTarget> checked = wanted;
+			if (!checkTransientTargets(checked))
+				return false;
+
+			const std::shared_ptr<SD3D12TransientBlock> block = std::make_shared<SD3D12TransientBlock>();
+			std::vector<CD3D12Texture*> textures;
+			bool made = true;
+			for (u32 i = 0; i < checked.size() && made; ++i)
+			{
+				STransientTarget& w = checked[i];
+				made = w.SampleCount > 1 ? checkMultisampleTexture(w.Format, queryMultisampleLevels(w.Format, w.SampleCount), w.Name) :
+					checkRenderTargetFormat(w.Format, w.SampleCount, w.MipLevels, w.Name);
+				if (made)
+					textures.push_back(new CD3D12Texture(ResourceOwner, w.Size, w.Name, w.Format, true, w.SampleCount, 0,
+						w.ArraySlices, false, ETT_2D, w.MipLevels, w.SampleCount > 1, block));
+			}
+			if (made)
+			{
+				D3D12_HEAP_DESC heap = {};
+				heap.SizeInBytes = block->Size.Bytes;
+				heap.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+				heap.Alignment = block->Alignment;	// 4 MB with a multisampled target
+				heap.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES;	// a tier 1 heap has these apart from other textures
+				const HRESULT hr = Device->CreateHeap(&heap, IID_PPV_ARGS(&block->Heap));
+				made = SUCCEEDED(hr);
+				if (!made)
+					logD3D12Failure("addTransientTargets", hr, Device.Get());
+			}
+			for (size_t i = 0; i < textures.size() && made; ++i)
+				made = textures[i]->placeInBlock();
+			for (CD3D12Texture* texture : textures)
+			{
+				if (made)
+				{
+					CNullDriver::addTexture(texture);
+					targets.push_back(texture);
+				}
+				texture->drop();
+			}
+			if (made && memory)
+				*memory = block->Size;
+			return made;
+		}
+
+		bool CD3D12Driver::startTransientTarget(ITexture* target)
+		{
+			if (!CNullDriver::startTransientTarget(target))
+				return false;
+			CD3D12Texture* const texture = const_cast<CD3D12Texture*>(static_cast<CD3D12Texture*>(target)->getOwner());
+			SD3D12TransientBlock* const block = texture->getTransientBlock();
+			if (!block)
+				return true;
+			// A bound target that loses its memory: prepareOutputs() must not touch it any more.
+			for (u32 i = OutputCount; i-- > 0;)
+				if (Outputs[i].Texture->getOwner() != texture && Outputs[i].Texture->getTransientBlock() == block)
+				{
+					Outputs[i].Texture->drop();
+					Outputs[i] = Outputs[--OutputCount];
+				}
+			StateRecorder recorder(this);
+			ID3D12GraphicsCommandList* const cmd = recorder.commandList();
+			if (!cmd)
+				return false;
+			texture->startTransient(cmd);
+			block->start(texture, ResourceOwner != this);
+			return true;
 		}
 
 		bool CD3D12Driver::setRenderPass(const SRenderPassDesc& wanted)
@@ -7638,6 +7721,7 @@ namespace irr
 			case EVDF_READ_ONLY_DEPTH:
 			case EVDF_TEXTURE_VIEWS:
 			case EVDF_MULTISAMPLE_TEXTURES:
+			case EVDF_TRANSIENT_TARGETS:
 			case EVDF_LAYERED_RENDERING:
 				return true;
 			case EVDF_LAYER_FROM_VERTEX_SHADER:

@@ -105,6 +105,7 @@ marked "probed", fails when the answer differs from what the driver does.
 | `READ_ONLY_DEPTH` | level 11.0 | yes | yes | by the `renderpass` run |
 | `TEXTURE_VIEWS` | yes | yes | yes | by the `renderpass` run |
 | `MULTISAMPLE_TEXTURES` | level 10.1 | yes | yes | by the `renderpass` run |
+| `TRANSIENT_TARGETS` | no | yes | yes | yes |
 | `BINDLESS` | no | device | device | yes, and by the `bindless` run |
 
 ## Why a flag is "no"
@@ -206,6 +207,9 @@ marked "probed", fails when the answer differs from what the driver does.
   feature for that one, which every current driver has.
 - `TEXTURE_MULTISAMPLING` is the averaged kind, `MULTISAMPLE_TEXTURES` the one that a shader reads as `Texture2DMS`:
   `addRenderTargetTexture()` with `sampleCount` or with `multiSamples`. A depth texture is always the second kind.
+- `TRANSIENT_TARGETS`: `addTransientTargets()` and `startTransientTarget()`. Without the flag the same calls work with
+  ordinary targets. `disableFeature()` turns the sharing off, to compare. On D3D12 a multisampled target takes a
+  multiple of 4 MB, a small one as well, and so does the memory of its set.
 - `BINDLESS`: `getBindlessIndex()` and `#include "IrrBindless.hlsl"`. D3D12 needs resource binding tier 2. Vulkan needs
   descriptor indexing: arrays without a size, with holes, indexed differently from pixel to pixel and updated while they are
   bound. HLSL only, on both. A draw with such a shader costs more than one without, as the driver checks that nothing in the

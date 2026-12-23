@@ -359,6 +359,23 @@ ITexture* CCommandBufferDriver::createTextureView(ITexture* texture, const SText
 	return Driver->createTextureView(texture, desc);
 }
 
+bool CCommandBufferDriver::addTransientTargets(const core::array<STransientTarget>& wanted, core::array<ITexture*>& targets,
+	STransientMemory* memory)
+{
+	return Driver->addTransientTargets(wanted, targets, memory);
+}
+
+bool CCommandBufferDriver::startTransientTarget(ITexture* target)
+{
+	if (!target)
+		return Driver->startTransientTarget(target); // logs once
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([target = hold(target)](IVideoDriver* driver) {
+		driver->startTransientTarget(target.get());
+		});
+	return true;
+}
+
 bool CCommandBufferDriver::setRenderPass(const SRenderPassDesc& desc)
 {
 	if (!Driver->queryFeature(EVDF_RENDER_PASS))

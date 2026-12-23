@@ -251,7 +251,8 @@ namespace irr
 				current[i] = CurrentTextures[i];
 				if (current[i] && (wrong & (1u << i)))
 				{
-					Driver->warnMultisampleMismatch(current[i]->getName().getPath());
+					if (shader->texturesUsed & (1u << i))
+						Driver->warnMultisampleMismatch(current[i]->getName().getPath());
 					current[i] = NULL;
 				}
 			}

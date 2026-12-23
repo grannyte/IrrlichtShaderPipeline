@@ -306,6 +306,9 @@ namespace video
 		/** EVDF_TEXTURE_MULTISAMPLING is about targets that are averaged when a shader reads them. */
 		EVDF_MULTISAMPLE_TEXTURES,
 
+		//! The targets of one IVideoDriver::addTransientTargets() share their memory.
+		EVDF_TRANSIENT_TARGETS,
+
 		//! IVideoDriver::getBindlessIndex() and the shader include "IrrBindless.hlsl".
 		EVDF_BINDLESS,
 

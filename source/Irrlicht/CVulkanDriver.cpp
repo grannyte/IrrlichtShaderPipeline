@@ -3588,6 +3588,7 @@ namespace irr
 			case EVDF_READ_ONLY_DEPTH:
 			case EVDF_TEXTURE_VIEWS:
 			case EVDF_MULTISAMPLE_TEXTURES:
+			case EVDF_TRANSIENT_TARGETS:
 			// alphaToCoverageEnable is core pipeline state; multisampled render targets resolve
 			// into their sampled image at the end of the pass (see CVulkanTexture).
 			case EVDF_ALPHA_TO_COVERAGE:
@@ -4438,6 +4439,8 @@ namespace irr
 					WarnedSampledWhileBound = true;
 					continue;
 				}
+				if (OwnsDevice)
+					checkTransientUse(texture->getTransientBlock(), texture->getOwner());
 				noteUse(frame.CommandBuffer, texture->getComputeUse(), false);
 				const VkImageLayout layout = getSampledLayout(texture);
 				if (texture->isInLayout(layout))
@@ -5833,6 +5836,9 @@ namespace irr
 			if (pass.ColorMask != 0xffffffff && !Context.HasIndependentBlend)
 				warnNoIndependentBlend();
 
+			for (u32 i = 0; i <= pass.ColorCount && OwnsDevice; ++i)
+				if (const CVulkanTexture* texture = i < pass.ColorCount ? pass.Color[i].Texture : pass.Depth.Texture)
+					checkTransientUse(texture->getTransientBlock(), texture->getOwner());
 			RenderTarget->set(pass);
 			RenderTargetActive = true;
 			ReadOnlyDepth = pass.ReadOnlyDepth;
@@ -5882,6 +5888,83 @@ namespace irr
 				return view;
 			view->drop();
 			return nullptr;
+		}
+
+		bool CVulkanDriver::addTransientTargets(const core::array<STransientTarget>& wanted, core::array<ITexture*>& targets,
+			STransientMemory* memory)
+		{
+			if (!queryFeature(EVDF_TRANSIENT_TARGETS)) // switched off
+				return CNullDriver::addTransientTargets(wanted, targets, memory);
+			targets.clear();
+			if (memory)
+				*memory = STransientMemory();
+			core::array<STransientTarget> checked = wanted;
+			if (!checkTransientTargets(checked))
+				return false;
+
+			const std::shared_ptr<SVulkanTransientBlock> block = std::make_shared<SVulkanTransientBlock>(Context.Device);
+			std::vector<CVulkanTexture*> textures;
+			bool made = true;
+			for (u32 i = 0; i < checked.size() && made; ++i)
+			{
+				STransientTarget& w = checked[i];
+				made = w.SampleCount > 1 ? checkMultisampleTexture(w.Format, queryMultisampleLevels(w.Format, w.SampleCount), w.Name) :
+					checkRenderTargetFormat(w.Format, w.SampleCount, w.MipLevels, w.Name);
+				if (!made)
+					break;
+				textures.push_back(new CVulkanTexture(Context, *this, w.Size, w.Format, true, w.Name, w.ArraySlices, false,
+					w.SampleCount, ETT_2D, w.MipLevels, w.SampleCount > 1, block));
+				made = textures.back()->hasDeviceResource();
+			}
+			bool separate = false;
+			if (made)
+			{
+				VkMemoryAllocateInfo info = {};
+				info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+				info.allocationSize = block->Size.Bytes;
+				info.memoryTypeIndex = findMemoryTypeIndex(Context.MemoryProperties, block->MemoryTypes, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+				separate = info.memoryTypeIndex == 0xffffffffu;
+				made = !separate && !vulkanFailed("vkAllocateMemory", vk::AllocateMemory(Context.Device, &info, nullptr, &block->Memory));
+			}
+			for (size_t i = 0; i < textures.size() && made; ++i)
+				made = textures[i]->placeInBlock();
+			for (CVulkanTexture* texture : textures)
+			{
+				if (made)
+				{
+					CNullDriver::addTexture(texture);
+					targets.push_back(texture);
+				}
+				texture->drop();
+			}
+			if (separate)
+			{
+				os::Printer::log("addTransientTargets: no memory is good for all of the targets, each gets its own", ELL_WARNING);
+				return CNullDriver::addTransientTargets(checked, targets, memory);
+			}
+			if (made && memory)
+				*memory = block->Size;
+			return made;
+		}
+
+		bool CVulkanDriver::startTransientTarget(ITexture* target)
+		{
+			if (!CNullDriver::startTransientTarget(target))
+				return false;
+			CVulkanTexture* const texture = const_cast<CVulkanTexture*>(static_cast<CVulkanTexture*>(target)->getOwner());
+			SVulkanTransientBlock* const block = texture->getTransientBlock();
+			if (!block)
+				return true;
+			followScene();
+			const VkCommandBuffer commandBuffer = beginOrdered();
+			if (commandBuffer == VK_NULL_HANDLE)
+				return false;
+			// A bound target may be the one that loses its memory: the end of its pass must not touch it any more.
+			restRenderTarget();
+			texture->startTransient(commandBuffer);
+			endOrdered(commandBuffer);
+			block->start(texture, !OwnsDevice);
+			return true;
 		}
 
 		bool CVulkanDriver::setRenderPass(const SRenderPassDesc& wanted)
@@ -6810,6 +6893,14 @@ namespace irr
 				return;
 			endRendering();
 			RenderingSuspended = true;
+		}
+
+		void CVulkanDriver::restRenderTarget()
+		{
+			if (!canRecordIntoFrame() || !RenderTargetActive)
+				return;
+			suspendRendering();
+			RenderTarget->unbind(Frames[CurrentFrameIndex].CommandBuffer);
 		}
 
 		bool CVulkanDriver::ensureRendering()

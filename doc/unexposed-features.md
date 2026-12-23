@@ -95,7 +95,7 @@ Partly exposed, or different from one driver to the next:
 | Sample positions that differ within 2x2 pixels | opt | opt | `setSamplePositions()` has one pattern for all pixels |
 | Rendering several views in one draw (view instancing, multiview) | opt | opt | Shadow cascades, cube maps, VR |
 | Residency priority | yes | opt | The memory budget is reported by `getVideoMemoryInfo()` |
-| Resource aliasing (transient targets sharing memory) | yes | yes | |
+| Resource aliasing for anything but render targets, or at an offset | yes | yes | `addTransientTargets()` has sets of targets with one in use at a time |
 | CPU-visible video memory for uploads | opt | opt | Measured and left out, see section 6 of `modern-features-api-plan.md` |
 | Cooperative vectors / matrices | opt | opt | |
 

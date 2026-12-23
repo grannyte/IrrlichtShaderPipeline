@@ -1463,6 +1463,9 @@
     <ClInclude Include="CSharedTextureHelpers.h">
       <Filter>Irrlicht\video</Filter>
     </ClInclude>
+    <ClInclude Include="CTransientTargetHelpers.h">
+      <Filter>Irrlicht\video</Filter>
+    </ClInclude>
     <ClInclude Include="CVulkanTexture.h">
       <Filter>Irrlicht\video\Vulkan</Filter>
     </ClInclude>

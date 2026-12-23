@@ -471,6 +471,24 @@ namespace irr
 			u32 SliceCount = 0;	//!< 0: one for ETT_2D, 6 for ETT_CUBE, otherwise all the rest
 		};
 
+		//! One of the render targets of IVideoDriver::addTransientTargets()
+		struct STransientTarget
+		{
+			core::dimension2d<u32> Size;
+			ECOLOR_FORMAT Format = ECF_A8R8G8B8;	//!< a color or depth format
+			io::path Name;
+			u32 SampleCount = 1;	//!< above 1 as with multiSamples of addRenderTargetTexture(): no mips and one slice
+			u32 ArraySlices = 1;
+			u32 MipLevels = 1;		//!< 0: the full chain
+		};
+
+		//! What the targets of one IVideoDriver::addTransientTargets() take, in bytes.
+		struct STransientMemory
+		{
+			u64 Bytes = 0;			//!< of the memory they share, 0 when each has its own
+			u64 SeparateBytes = 0;	//!< that they would take if each had its own
+		};
+
 		//! Forward declaration of the deferred context interface
 		class IDeferredContext;
 
@@ -2314,6 +2332,33 @@ namespace irr
 				return multiSamples > 1 ? 0 : addRenderTargetTexture(size, name, format);
 			}
 
+			//! Adds render targets that share one piece of memory, as large as the largest of them. Only one is in use at a time.
+			/** For the steps of a frame that need a target for a short while. Two targets that are in use at the same time,
+			as one that is read and one that is drawn to, belong in two such sets. They are ordinary targets but for this:
+			call startTransientTarget() each time before one is used.
+
+			Any size and format goes with any other, color with depth too. removeTexture() removes one; the memory goes
+			with the last of them, once the GPU is done with it.
+
+			Without EVDF_TRANSIENT_TARGETS, as on D3D11 which has nothing for it, each gets memory of its own and
+			everything else works the same. disableFeature() has the same effect: a picture that changes with it tells
+			of a target used at the wrong time.
+			\param targets Receives the textures in the order of `wanted`, not to be dropped.
+			\param memory Receives what this saves, may be 0.
+			\return false when one of them can not be made: then none is. The reason is in the log. */
+			virtual bool addTransientTargets(const core::array<STransientTarget>& wanted, core::array<ITexture*>& targets,
+				STransientMemory* memory = 0) { return false; }
+
+			//! The use of a target of addTransientTargets() starts here, and that of the one started before in its set ends.
+			/** What the other had is lost and what this one has is undefined: clear it or draw all of it, each mip and slice
+			that is used. Its use goes on over any number of passes and frames, until another of the set starts.
+
+			Drawing with or to a target that did not start or has ended gives an undefined picture. The immediate driver
+			logs that once for a material texture or a bound target, unless a deferred context starts targets of the set,
+			whose order it does not know. Not inside beginQueue(). Does nothing for a target with memory of its own.
+			\return false when refused, the reason is in the log. */
+			virtual bool startTransientTarget(ITexture* target) { return false; }
+
 			//! Number of a texture in the arrays that shaders index freely, beside the 16 slots of a material.
 			/** EVDF_BINDLESS: D3D12, Vulkan. A shader names the arrays with #include "IrrBindless.hlsl", in the source
 			itself and not only in a file it includes. That needs no file; it declares, for every stage:
@@ -2351,8 +2396,8 @@ namespace irr
 			A view, see createTextureView(), has an index of its own, that shows what the view does. So a pass may draw to
 			one mip while its shader reads another one through the index of a view.
 			\return ~0u for a cube array, a texture whose samples are read one by one (getNumMultiSamples()), an
-			integer format, a texture of another driver or when none is left (16384 textures, 16384 buffers),
-			and on a driver without EVDF_BINDLESS. */
+			integer format, a target of addTransientTargets() that shares its memory, a texture of another driver or
+			when none is left (16384 textures, 16384 buffers), and on a driver without EVDF_BINDLESS. */
 			virtual u32 getBindlessIndex(ITexture* texture) { return ~0u; }
 
 			//! Number of a compute buffer in IrrBuffers[] of "IrrBindless.hlsl". EVDF_BINDLESS.

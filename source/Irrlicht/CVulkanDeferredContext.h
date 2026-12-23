@@ -148,6 +148,8 @@ namespace irr
 			{
 				return ImmediateDriver->addTiledTexture(size, name, format, mipLevels, arraySlices, isRenderTarget);
 			}
+			virtual bool addTransientTargets(const core::array<STransientTarget>& wanted, core::array<ITexture*>& targets,
+				STransientMemory* memory = 0) _IRR_OVERRIDE_ { return ImmediateDriver->addTransientTargets(wanted, targets, memory); }
 			virtual void removeTexture(ITexture* texture) _IRR_OVERRIDE_ { ImmediateDriver->removeTexture(texture); }
 			virtual void removeAllTextures() _IRR_OVERRIDE_ { ImmediateDriver->removeAllTextures(); }
 

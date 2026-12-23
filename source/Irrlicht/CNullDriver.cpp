@@ -3570,6 +3570,69 @@ namespace irr
 			return true;
 		}
 
+		bool CNullDriver::checkTransientTargets(core::array<STransientTarget>& wanted) const
+		{
+			const c8* const call = "addTransientTargets";
+			if (wanted.empty())
+				return refuse(call, "no targets");
+			for (u32 i = 0; i < wanted.size(); ++i)
+			{
+				STransientTarget& target = wanted[i];
+				target.SampleCount = core::max_(target.SampleCount, 1u);
+				target.ArraySlices = core::max_(target.ArraySlices, 1u);
+				if (target.Format == ECF_UNKNOWN)
+					target.Format = ECF_A8R8G8B8;
+				if (!target.Size.Width || !target.Size.Height)
+					return refuse(call, "a target without a size");
+				if (target.SampleCount > 1 && (target.ArraySlices > 1 || target.MipLevels != 1))
+					return refuse(call, "a target with samples has one mip and one slice");
+			}
+			return true;
+		}
+
+		bool CNullDriver::addTransientTargets(const core::array<STransientTarget>& wanted, core::array<ITexture*>& targets,
+			STransientMemory* memory)
+		{
+			targets.clear();
+			if (memory)
+				*memory = STransientMemory();
+			core::array<STransientTarget> checked = wanted;
+			if (!checkTransientTargets(checked))
+				return false;
+			IVideoDriver* const driver = this; // which has the overloads
+			for (u32 i = 0; i < checked.size(); ++i)
+			{
+				const STransientTarget& w = checked[i];
+				ITexture* const target = w.SampleCount > 1 ? driver->addRenderTargetTexture(w.Size, w.Name, w.Format, w.SampleCount, false) :
+					w.ArraySlices > 1 || w.MipLevels != 1 ? driver->addRenderTargetTexture(w.Size, w.Name, w.Format, 1, 0, w.ArraySlices, ETT_2D, w.MipLevels) :
+					driver->addRenderTargetTexture(w.Size, w.Name, w.Format);
+				if (!target)
+				{
+					for (u32 j = 0; j < targets.size(); ++j)
+						removeTexture(targets[j]);
+					targets.clear();
+					return false;
+				}
+				targets.push_back(target);
+			}
+			return true;
+		}
+
+		bool CNullDriver::startTransientTarget(ITexture* target)
+		{
+			const c8* const call = "startTransientTarget";
+			if (!target || target->getDriverType() != getDriverType() || (!target->isRenderTarget() && !target->isDeptStencil()))
+				return refuse(call, "no render target of this driver");
+			return !QueueOpen || refuse(call, "not inside beginQueue()");
+		}
+
+		void CNullDriver::checkTransientUse(const STransientBlock* block, const ITexture* target) const
+		{
+			if (block && block->Started != target && !block->StartedDeferred)
+				refuse(core::stringc(target->getName()).c_str(), "this transient target is used but did not start, or another one "
+					"of its set started since: the picture is undefined");
+		}
+
 		bool CNullDriver::checkTextureView(const ITexture* texture, STextureViewDesc& desc) const
 		{
 			const c8* problem = 0;

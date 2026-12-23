@@ -1,6 +1,6 @@
 // Command ordering check: every result has to be what an immediate context would give, i.e. each
 // upload, dispatch, copy and readback takes effect exactly where it was issued.
-//   driverChecks.exe [vulkan|d3d11|d3d12] [devices|materials|capabilities|state|formats|draws|buffers|bindless|transfers|presentation|sharing|window], see README.md
+//   driverChecks.exe [vulkan|d3d11|d3d12] [devices|materials|capabilities|state|formats|draws|buffers|bindless|transfers|presentation|sharing|transient|window], see README.md
 #include <irrlicht.h>
 #include <IDeferredContext.h>
 #include <ComputeBuffer.h>
@@ -218,6 +218,7 @@ static bool close(long a, long b) { return a >= b - 1 && a <= b + 1; }
 #include "sharing.inl"
 #include "raster.inl"
 #include "renderpass.inl"
+#include "transient.inl"
 #include "bindless.inl"
 #include "threads.inl"
 
@@ -326,6 +327,13 @@ int main(int argc, char** argv)
 		renderPassChecks(params.DriverType, false);
 		renderPassChecks(params.DriverType, true);
 		printf("%s RENDER PASS CHECK %s (%d failures)\n", name, failures ? "FAILED" : "PASSED", failures);
+		return failures ? 1 : 0;
+	}
+	if (argc > 2 && !strcmp(argv[2], "transient"))
+	{
+		transientChecks(params.DriverType, false);
+		transientChecks(params.DriverType, true);
+		printf("%s TRANSIENT CHECK %s (%d failures)\n", name, failures ? "FAILED" : "PASSED", failures);
 		return failures ? 1 : 0;
 	}
 	if (argc > 2 && !strcmp(argv[2], "threads"))

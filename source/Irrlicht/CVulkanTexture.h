@@ -17,6 +17,7 @@
 #include "CTextureRegionHelpers.h"
 #include "CSharedTextureHelpers.h"
 #include "CSubresourceStates.h"
+#include "CTransientTargetHelpers.h"
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -26,6 +27,23 @@ namespace irr
 	namespace video
 	{
 		struct STextureViewDesc;
+
+		//! Each target holds it, and what is left of one in the retire list.
+		struct SVulkanTransientBlock : STransientBlock
+		{
+			explicit SVulkanTransientBlock(VkDevice device) : Device(device) {}
+			~SVulkanTransientBlock()
+			{
+				if (Memory != VK_NULL_HANDLE)
+					vk::FreeMemory(Device, Memory, nullptr);
+			}
+			SVulkanTransientBlock(const SVulkanTransientBlock&) = delete;
+			SVulkanTransientBlock& operator=(const SVulkanTransientBlock&) = delete;
+
+			const VkDevice Device;
+			VkDeviceMemory Memory = VK_NULL_HANDLE;
+			u32 MemoryTypes = 0xffffffff;	//!< Those that every image can be in.
+		};
 
 		class CVulkanTexture : public ITexture, private IDeviceObject
 		{
@@ -57,7 +75,8 @@ namespace irr
 			CVulkanTexture(const SVulkanContext& context, IVulkanUploadContext& upload,
 				const core::dimension2d<u32>& size, ECOLOR_FORMAT format,
 				bool renderTarget, const io::path& name, u32 arrayLayers, bool storage,
-				u32 sampleCount, E_TEXTURE_TYPE type, u32 mipLevels = 1, bool readSamples = false);
+				u32 sampleCount, E_TEXTURE_TYPE type, u32 mipLevels = 1, bool readSamples = false,
+				const std::shared_ptr<SVulkanTransientBlock>& block = nullptr);
 
 			//! Empty ETT_3D storage texture, zeroed, writable one mip at a time (getStorageView()).
 			CVulkanTexture(const SVulkanContext& context, IVulkanUploadContext& upload,
@@ -93,6 +112,14 @@ namespace irr
 			{
 				return getOwner() == other->getOwner() && getOwnerRange().overlaps(other->getOwnerRange(range));
 			}
+
+			//! CVulkanDriver::addTransientTargets(): the constructor given a block has only made the image and added
+			//! what it needs to the block. This binds it to the memory there.
+			bool placeInBlock();
+			//! What a transient target shares, null for every other texture.
+			SVulkanTransientBlock* getTransientBlock() const { return getOwner()->Block.get(); }
+			//! Takes over the memory of the block, outside a rendering instance. Not for a view.
+			void startTransient(VkCommandBuffer commandBuffer);
 
 			//! Shape and tile mappings of a tiled texture; null for every other one.
 			STiledTextureRecord* getTiledRecord() const { return Tiled.get(); }
@@ -281,6 +308,7 @@ namespace irr
 			CLiveDeviceObjects::CLink Link{ Upload.getLiveObjects(), *this };
 
 			std::unique_ptr<STiledTextureRecord> Tiled;
+			std::shared_ptr<SVulkanTransientBlock> Block;
 
 			VkImage Image = VK_NULL_HANDLE;
 			VkDeviceMemory Memory = VK_NULL_HANDLE;
