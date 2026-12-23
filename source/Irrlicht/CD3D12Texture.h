@@ -133,7 +133,7 @@ namespace irr
 			CD3D12Texture(CD3D12Driver* driver, const core::dimension2d<u32>& size,
 				const io::path& name, ECOLOR_FORMAT format, bool renderTarget,
 				u32 sampleCount = 1, u32 sampleQuality = 0, u32 arraySlices = 1,
-				bool unorderedAccess = false, E_TEXTURE_TYPE type = ETT_2D, u32 mipLevels = 1);
+				bool unorderedAccess = false, E_TEXTURE_TYPE type = ETT_2D, u32 mipLevels = 1, bool readSamples = false);
 
 			//! 2D array / cube / cube array / 3D texture (depth = images.size() for
 			//! ETT_3D), built from N already-loaded 2D images (one per slice/face/Z-layer).
@@ -275,6 +275,8 @@ namespace irr
 			//! checkRTTDepthBuffer() to match the depth buffer.
 			UINT getSampleCount() const { return SampleCount; }
 
+			virtual u32 getNumMultiSamples() const _IRR_OVERRIDE_ { return ReadSamples ? SampleCount : 0; }
+
 			//! If SampleCount > 1, resolves Resource (multisampled, never directly
 			//! sampleable by a PSMain that only reads Texture2D) into ResolvedResource
 			//! (single-sample, carries the SRV returned by getShaderResourceView()) via
@@ -383,6 +385,7 @@ namespace irr
 			//! on it, see createResource()); ResolvedResource (single-sample) carries the
 			//! SRV and is filled by resolveIfNeeded().
 			UINT SampleCount = 1;
+			bool ReadSamples = false;	//!< See getNumMultiSamples(): the SRV is on Resource all the same.
 			UINT SampleQuality = 0;
 			ComPtr<ID3D12Resource> ResolvedResource;
 			D3D12_RESOURCE_STATES ResolvedState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;

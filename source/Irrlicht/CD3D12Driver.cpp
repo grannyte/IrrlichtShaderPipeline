@@ -3041,6 +3041,13 @@ namespace irr
 			}
 		}
 
+		//! Whether a shader declares Texture2DMS for a texture without samples to read, or the reverse.
+		static bool hasMultisampleMismatch(const CD3D12Texture* texture, D3D12_SRV_DIMENSION declared)
+		{
+			return declared > D3D12_SRV_DIMENSION_BUFFER && (texture->getNumMultiSamples() != 0) !=
+				(declared == D3D12_SRV_DIMENSION_TEXTURE2DMS || declared == D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY);
+		}
+
 		D3D12_GPU_DESCRIPTOR_HANDLE CD3D12Driver::allocateSRVTableSlot(const std::array<CD3D12Texture*, MaxUserShaderTextureSlots>& texturesIn,
 			const CD3D12MaterialRenderer* renderer)
 		{
@@ -3067,10 +3074,14 @@ namespace irr
 				}
 				if (tex && tex->hasShaderResourceView())
 				{
-					if (!isBoundForOutput(tex))
+					// The built-in materials declare Texture2D.
+					const D3D12_SRV_DIMENSION declared = renderer ? renderer->TextureDimensions[i] : D3D12_SRV_DIMENSION_TEXTURE2D;
+					const bool mismatch = hasMultisampleMismatch(tex, declared);
+					if (mismatch)
+						warnMultisampleMismatch(tex->getName().getPath());
+					if (!mismatch && !isBoundForOutput(tex))
 						continue;
 					// Bound for output: reads zero, as D3D11 does by unbinding the view.
-					const D3D12_SRV_DIMENSION declared = renderer ? renderer->TextureDimensions[i] : D3D12_SRV_DIMENSION_UNKNOWN;
 					typedNull[i] = (declared == D3D12_SRV_DIMENSION_UNKNOWN || declared == D3D12_SRV_DIMENSION_BUFFER) ?
 						D3D12_SRV_DIMENSION_TEXTURE2D : declared;
 					tex = nullptr;
@@ -4409,9 +4420,9 @@ namespace irr
 				return false;
 
 			if (dest->getSize() != source->getSize() ||
-				dest->getColorFormat() != source->getColorFormat())
+				dest->getColorFormat() != source->getColorFormat() || dest->getNumMultiSamples() != source->getNumMultiSamples())
 			{
-				os::Printer::log("copyTexture needs matching size and format.", ELL_ERROR);
+				os::Printer::log("copyTexture needs matching size, format and samples.", ELL_ERROR);
 				return false;
 			}
 
@@ -6927,6 +6938,7 @@ namespace irr
 			case EVDF_RENDER_PASS:
 			case EVDF_READ_ONLY_DEPTH:
 			case EVDF_TEXTURE_VIEWS:
+			case EVDF_MULTISAMPLE_TEXTURES:
 			case EVDF_LAYERED_RENDERING:
 				return true;
 			case EVDF_LAYER_FROM_VERTEX_SHADER:
@@ -7589,7 +7601,9 @@ namespace irr
 				else if (ComputeSRV[s].Texture)
 				{
 					CD3D12Texture* texture = static_cast<CD3D12Texture*>(ComputeSRV[s].Texture);
-					if (texture->hasShaderResourceView())
+					if (hasMultisampleMismatch(texture, renderer->TextureDimensions[s]))
+						warnMultisampleMismatch(texture->getName().getPath());
+					else if (texture->hasShaderResourceView())
 						srvTextures[s] = texture;
 				}
 			}
@@ -8626,17 +8640,7 @@ namespace irr
 				os::Printer::log("CD3D12Driver::addRenderTargetTexture: a volume has a color format and one sample", name, ELL_ERROR);
 				return nullptr;
 			}
-			// MSAA+tableau reste hors scope (meme choix que CD3D11Texture, qui ne
-			// supporte pas non plus cette combinaison) -- repli sur une seule tranche plutot que
-			// d'echouer entierement (une appli qui ne demande pas vraiment arraySlices > 1 en
-			// meme temps que sampleCount > 1 n'est pas impactee).
-			if (arraySlices > 1 && sampleCount > 1)
-			{
-				os::Printer::log("CD3D12Driver::addRenderTargetTexture: arraySlices > 1 combine a"
-					" sampleCount > 1 non supporte sur ce driver, une seule tranche creee", ELL_WARNING);
-				arraySlices = 1;
-			}
-
+			checkMultisampleArray(sampleCount, arraySlices, name);
 			if (!checkRenderTargetFormat(format, sampleCount, mipLevels, name))
 				return nullptr;
 
@@ -8650,6 +8654,25 @@ namespace irr
 
 			// Meme contrat que CNullDriver::addTexture(size, ...) : le cache prend sa reference
 			// (grab), on rend la notre, l'appelant recoit une texture possedee par le driver.
+			CNullDriver::addTexture(texture);
+			texture->drop();
+			return texture;
+		}
+
+		ITexture* CD3D12Driver::addRenderTargetTexture(const core::dimension2d<u32>& size,
+			const io::path& name, const ECOLOR_FORMAT format, u32 multiSamples, bool mipmap)
+		{
+			if (multiSamples <= 1)
+				return addRenderTargetTexture(size, name, format, 1, 0, 1, ETT_2D, mipmap ? 0 : 1);
+			if (!checkMultisampleTexture(format, queryMultisampleLevels(format, multiSamples), name))
+				return nullptr;
+			CD3D12Texture* texture = new CD3D12Texture(ResourceOwner, size, name, format, true, multiSamples, 0, 1, false, ETT_2D, 1, true);
+			if (!texture->hasDeviceResource() || !texture->hasShaderResourceView())
+			{
+				os::Printer::log("addRenderTargetTexture: could not create the multisampled texture", name, ELL_ERROR);
+				texture->drop();
+				return nullptr;
+			}
 			CNullDriver::addTexture(texture);
 			texture->drop();
 			return texture;

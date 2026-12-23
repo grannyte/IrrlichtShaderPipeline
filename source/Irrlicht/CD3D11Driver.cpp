@@ -1425,7 +1425,6 @@ namespace irr
 			case EVDF_BLEND_SEPARATE:
 			case EVDF_SCISSOR:
 			case EVDF_RENDER_PASS:
-			case EVDF_READ_ONLY_DEPTH:
 			case EVDF_TEXTURE_VIEWS:
 			case EVDF_LAYERED_RENDERING:
 			// Vertex and pixel targets below 4.0 are compiled as 5.0.
@@ -1455,6 +1454,7 @@ namespace irr
 			case EVDF_VERTEX_SHADER_4_1:
 			case EVDF_PIXEL_SHADER_4_1:
 			case EVDF_GEOMETRY_SHADER_4_1:
+			case EVDF_MULTISAMPLE_TEXTURES:
 				return FeatureLevel >= D3D_FEATURE_LEVEL_10_1;
 
 			case EVDF_VERTEX_SHADER_5_0:
@@ -1464,6 +1464,7 @@ namespace irr
 			case EVDF_BOUND_COMPUTE_PIPELINE:
 			case EVDF_GRAPHICS_BUFFERS:
 			case EVDF_TYPED_BUFFERS:
+			case EVDF_READ_ONLY_DEPTH:
 				return FeatureLevel >= D3D_FEATURE_LEVEL_11_0;
 
 			case EVDF_COMPUTING_SHADER_4_0:
@@ -1885,6 +1886,7 @@ namespace irr
 			else
 			{
 				ComputeSRV[slot] = hw ? hw->getShaderResourceView() : NULL;
+				ComputeMultisampled &= ~(1u << slot);
 				if (hw && slot >= ComputeSRVCount)
 					ComputeSRVCount = slot + 1;
 			}
@@ -1915,6 +1917,9 @@ namespace irr
 			else
 			{
 				ComputeSRV[slot] = tex ? tex->getShaderResourceView(Context) : NULL;
+				ComputeMultisampled &= ~(1u << slot);
+				if (tex && tex->getNumMultiSamples())
+					ComputeMultisampled |= 1u << slot;
 				if (tex && slot >= ComputeSRVCount)
 					ComputeSRVCount = slot + 1;
 			}
@@ -1925,16 +1930,29 @@ namespace irr
 				BridgeCalls->invalidateTextureBinding(texture);
 		}
 
+		void CD3D11Driver::bindComputeInputs()
+		{
+			if (!ComputeSRVCount)
+				return;
+			ID3D11ShaderResourceView* views[EMCS_MAX_COMPUTE_SRV_SLOTS];
+			memcpy(views, ComputeSRV, sizeof(views));
+			const u32 wrong = BridgeCalls->getMultisampleMismatch(EST_COMPUTE_SHADER, ComputeMultisampled);
+			for (u32 i = 0; wrong && i < ComputeSRVCount; ++i)
+				if (views[i] && (wrong & (1u << i)))
+				{
+					warnMultisampleMismatch("in a compute shader");
+					views[i] = NULL;
+				}
+			Context->CSSetShaderResources(0, ComputeSRVCount, views);
+			BridgeCalls->forgetComputeTextures(ComputeSRVCount);
+		}
+
 		void CD3D11Driver::dispatchComputeShaderBound(const core::vector3d<u32>& groupCount)
 		{
 			if (!setComputeState())
 				return;
 
-			if (ComputeSRVCount)
-			{
-				Context->CSSetShaderResources(0, ComputeSRVCount, ComputeSRV);
-				BridgeCalls->forgetComputeTextures(ComputeSRVCount);
-			}
+			bindComputeInputs();
 			if (ComputeUAVCount)
 				Context->CSSetUnorderedAccessViews(0, ComputeUAVCount, ComputeUAV, ComputeUAVInitialCounts);
 			ComputeUAVBoundCount = core::max_(ComputeUAVBoundCount, ComputeUAVCount);
@@ -1962,11 +1980,7 @@ namespace irr
 			if (!setComputeState())
 				return;
 
-			if (ComputeSRVCount)
-			{
-				Context->CSSetShaderResources(0, ComputeSRVCount, ComputeSRV);
-				BridgeCalls->forgetComputeTextures(ComputeSRVCount);
-			}
+			bindComputeInputs();
 			if (ComputeUAVCount)
 				Context->CSSetUnorderedAccessViews(0, ComputeUAVCount, ComputeUAV, ComputeUAVInitialCounts);
 			ComputeUAVBoundCount = core::max_(ComputeUAVBoundCount, ComputeUAVCount);
@@ -4331,10 +4345,29 @@ namespace irr
 				os::Printer::log("CD3D11Driver::addRenderTargetTexture: a volume has a color format and one sample", name, ELL_ERROR);
 				return 0;
 			}
+			checkMultisampleArray(sampleCount, arraySlices, name);
 			if (!checkRenderTargetFormat(format, sampleCount, mipLevels, name))
 				return 0;
 			CD3D11Texture* tex = new CD3D11Texture(this, size, name, format, arraySlices, sampleCount,
 				sampleCount > 1 ? sampleQuality : 0, false, type, mipLevels);
+			if (!tex->getTextureResource())
+			{
+				tex->drop();
+				return 0;
+			}
+			addTexture(tex);
+			tex->drop();
+			return tex;
+		}
+
+		ITexture* CD3D11Driver::addRenderTargetTexture(const core::dimension2d<u32>& size,
+			const io::path& name, const ECOLOR_FORMAT format, u32 multiSamples, bool mipmap)
+		{
+			if (multiSamples <= 1)
+				return addRenderTargetTexture(size, name, format, 1, 0, 1, ETT_2D, mipmap ? 0 : 1);
+			if (!checkMultisampleTexture(format, queryMultisampleLevels(format, multiSamples), name))
+				return nullptr;
+			CD3D11Texture* tex = new CD3D11Texture(this, size, name, format, 1, multiSamples, 0, false, ETT_2D, 1, true);
 			if (!tex->getTextureResource())
 			{
 				tex->drop();
@@ -4428,9 +4461,9 @@ namespace irr
 				return false;
 
 			if (dest->getSize() != source->getSize() ||
-				dest->getColorFormat() != source->getColorFormat())
+				dest->getColorFormat() != source->getColorFormat() || dest->getNumMultiSamples() != source->getNumMultiSamples())
 			{
-				os::Printer::log("copyTexture needs matching size and format.", ELL_ERROR);
+				os::Printer::log("copyTexture needs matching size, format and samples.", ELL_ERROR);
 				return false;
 			}
 

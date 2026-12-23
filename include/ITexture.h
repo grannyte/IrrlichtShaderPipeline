@@ -245,6 +245,11 @@ public:
 
 	//! Returns the type of texture
 	virtual E_TEXTURE_TYPE getTextureType() const  { return TextureType; };
+
+	//! Samples per texel that a shader reads one by one, as Texture2DMS. 0 for every texture it reads as another kind.
+	/** Not 0 for the textures of IVideoDriver::addRenderTargetTexture() with multiSamples, and for a depth texture with
+	more than one sample. A color target created with a sampleCount is averaged for the shader and returns 0. */
+	virtual u32 getNumMultiSamples() const { return 0; }
 protected:
 
 	//! Helper function, helps to get the desired texture creation format from the flags.

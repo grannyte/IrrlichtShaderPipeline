@@ -88,6 +88,12 @@ marked "probed", fails when the answer differs from what the driver does.
 | `INDIRECT_COUNT` | no | yes | device | by the `draws` run |
 | `GRAPHICS_BUFFERS` | level 11.0 | yes | yes | yes, and by the `buffers` run |
 | `TYPED_BUFFERS` | level 11.0 | yes | device | yes, and by the `buffers` run |
+| `RENDER_PASS` | yes | yes | yes | by the `renderpass` run |
+| `LAYERED_RENDERING` | level 10.0 | yes | device | by the `renderpass` run |
+| `LAYER_FROM_VERTEX_SHADER` | device | device | device | by the `renderpass` run |
+| `READ_ONLY_DEPTH` | level 11.0 | yes | yes | by the `renderpass` run |
+| `TEXTURE_VIEWS` | yes | yes | yes | by the `renderpass` run |
+| `MULTISAMPLE_TEXTURES` | level 10.1 | yes | yes | by the `renderpass` run |
 
 ## Why a flag is "no"
 
@@ -135,6 +141,15 @@ marked "probed", fails when the answer differs from what the driver does.
   `setStreamOutputBuffer()` works without it.
 - `MULTI_DRAW_INDIRECT`: `drawMeshBufferIndirect()`. On D3D11 a loop over the draws on the CPU.
 - `INDIRECT_COUNT`: `SIndirectDraw::Count`.
+- `RENDER_PASS`: `setRenderPass()`, inside a scene. A sample count without any target is 1, 2, 4 or 8, as far as the
+  device has it.
+- `LAYERED_RENDERING`: `SRenderPassTarget::SliceCount` above 1, and `setRenderTarget()` with an array. A geometry
+  shader says which slice. `LAYER_FROM_VERTEX_SHADER`: a vertex or domain shader may do so as well.
+- `READ_ONLY_DEPTH`: `SRenderPassDesc::ReadOnlyDepth`. A material that would write what is read-only is not drawn.
+- `TEXTURE_VIEWS`: `createTextureView()`. The other format is the same with or without sRGB. D3D12 needs a device
+  feature for that one, which every current driver has.
+- `TEXTURE_MULTISAMPLING` is the averaged kind, `MULTISAMPLE_TEXTURES` the one that a shader reads as `Texture2DMS`:
+  `addRenderTargetTexture()` with `sampleCount` or with `multiSamples`. A depth texture is always the second kind.
 
 ## Formats
 

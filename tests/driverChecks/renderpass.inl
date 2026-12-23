@@ -32,6 +32,21 @@ static const char* kPassTwo = VS_FLAT
 static const char* kPassIntegers = VS_FLAT
 	"struct Out { int4 a : SV_Target0; float4 b : SV_Target1; uint4 c : SV_Target2; };\n"
 	"Out psMain(VSOut i) { Out o; int v = (int)(i.col.r * 255.0 + 0.5); o.a = int4(v, -v, v * 100, 3); o.b = i.col; o.c = (uint4)v * 1000; return o; }\n";
+// Sample v of a texel, all of them averaged for v 15. PASS_TYPED: what the texture holds, and what the count is.
+#define PASS_SAMPLES(type, scale) VS_FLAT \
+	"Texture2DMS<" type "> tex : register(t0);\n" \
+	"float4 psMain(VSOut i) : SV_Target { uint v = (uint)(i.col.r * 255.0 + 0.5), w, h, n; tex.GetDimensions(w, h, n);\n" \
+	"	if (v < 15) return ((float)tex.Load(int2(i.pos.xy), v).x * " scale ").xxxx;\n" \
+	"	float sum = 0; for (uint s = 0; s < n; ++s) sum += (float)tex.Load(int2(i.pos.xy), s).x; return (sum / max(n, 1) * " scale ").xxxx; }\n"
+static const char* kPassSamples = PASS_SAMPLES("float4", "1.0");
+static const char* kPassSamplesUint = PASS_SAMPLES("uint", "(1.0 / 255.0)");
+static const char* kPassPerSample = VS_FLAT
+	"float4 psMain(VSOut i, uint s : SV_SampleIndex) : SV_Target { return i.col * (s + 1); }\n";
+static const char* kPassAverage =
+	"Texture2DMS<float4> from : register(t0);\n"
+	"RWTexture2D<float4> target : register(u0);\n"
+	"[numthreads(16, 16, 1)] void main(uint3 id : SV_DispatchThreadID)\n"
+	"{ target[id.xy] = (from.Load(id.xy, 0) + from.Load(id.xy, 1) + from.Load(id.xy, 2) + from.Load(id.xy, 3)) * 0.25; }\n";
 static const char* kPassNoColor = VS_FLAT
 	"void psMain(VSOut i) { }\n";
 static const char* kPassCount = VS_FLAT
@@ -71,7 +86,7 @@ static const char* kPassHalfVolume =
 struct SPassMaterials
 {
 	s32 Flat, NoColor, Two, Targets, Show2D, ShowArray, ShowVolume, Layers, VertexLayer, Count, Half, HalfDepth, ShowCube, FillVolume, HalfVolume,
-		Soft, SoftArray, Integers;
+		Soft, SoftArray, Integers, Samples, SamplesUint, PerSample, Average;
 };
 
 //! A channel of an A8R8G8B8 target: red, green, blue, alpha.
@@ -1040,6 +1055,239 @@ static void passViews(SStateTest& t, const SPassMaterials& mat)
 	t.expect(t.P.at(3, 3), 70, "view: the texture outlives its views");
 }
 
+static void passSamples(SStateTest& t, const SPassMaterials& mat)
+{
+	using namespace video;
+	const core::dimension2d<u32> size(16, 16);
+	static ITexture *color, *averaged, *depth, *depthToo, *slices, *ints, *plain, *written;
+	if (!t.Control)
+	{
+		color = t.D->addRenderTargetTexture(size, "samplesColor", ECF_A8R8G8B8, 4);
+		averaged = t.D->addRenderTargetTexture(size, "samplesAveraged", ECF_A8R8G8B8, 4, 0, 1);
+		depth = t.D->addRenderTargetTexture(size, "samplesDepth", ECF_D32, 4);
+		depthToo = t.D->addRenderTargetTexture(size, "samplesDepthToo", ECF_D24S8, 4, 0, 1);
+		slices = t.D->addRenderTargetTexture(size, "samplesSlices", ECF_A8R8G8B8, 4, 0, 2);
+		ints = t.D->addRenderTargetTexture(size, "samplesInts", ECF_R32_UINT, 4);
+		plain = t.D->addRenderTargetTexture(size, "samplesPlain", ECF_A8R8G8B8, 0);
+		written = t.D->addUAVTexture(size, "samplesWritten", ECF_A8R8G8B8);
+		check(color && averaged && depth && depthToo && slices && plain && written, "samples: textures");
+		if (!ints)
+			printf("SKIP: a multisampled integer texture, the device has none\n");
+	}
+	if (!color || !averaged || !depth || !depthToo || !slices || !plain || !written)
+		return;
+	check(color->getNumMultiSamples() == 4 && depth->getNumMultiSamples() == 4 && depthToo->getNumMultiSamples() == 4, "samples: their number");
+	check(!averaged->getNumMultiSamples() && !slices->getNumMultiSamples() && !plain->getNumMultiSamples(), "samples: 0 for what is averaged or has none");
+	check(color->isRenderTarget() && !color->hasMipMaps(), "samples: a render target without mips");
+	auto show = [&](s32 type, ITexture* texture, u32 what, f32 x0 = -1, f32 x1 = 1)
+	{
+		SMaterial m = flat(type);
+		m.setTexture(0, texture);
+		t.rect(m, what, x0, x1);
+	};
+	auto back = [&] { t.On->setRenderTarget(t.Target, false, false, SColor(0)); };
+	const f32 halfColumn = 1.f / 16; // half of column 8 is covered, by two of the four samples
+
+	// ---- what each sample got, and the average by hand and by the driver
+	t.frame(0, [&]
+	{
+		for (ITexture* target : { color, averaged })
+		{
+			check(t.On->setRenderPass(passOf(passTarget(target, 0, 0, 20))), "samples: as the target");
+			t.rect(flat(mat.PerSample), 40, -1, -.5f);
+			t.rect(flat(mat.Flat), 200, -.5f, halfColumn);
+		}
+		back();
+		show(mat.Samples, color, 15, -1, 0);
+	});
+	t.expect(t.P.at(1, 3), 100, "samples: the average of four different ones");
+	t.expect(t.P.at(6, 3), 200, "samples: of four equal ones");
+	t.expect(t.P.at(8, 3), 110, "samples: at an edge through the texels");
+	t.expect(t.P.at(12, 3), 20, "samples: of the clear color");
+	const SStatePixels byHand = t.P;
+	t.frame(0, [&] { show(mat.Show2D, averaged, 0, -1, 0); });
+	u32 different = 0;
+	for (u32 x = 0; x < 16; ++x)
+		different += byHand.at(x, 5) > t.P.at(x, 5) + 1 || t.P.at(x, 5) > byHand.at(x, 5) + 1;
+	t.expect(different, 0, "samples: the same as the texture that the driver averages");
+	for (u32 sample = 0; sample < 4; ++sample)
+	{
+		t.frame(0, [&] { show(mat.Samples, color, sample, -1, 0); });
+		t.expect(t.P.at(1, 3), 40 * (sample + 1), "samples: one of them");
+		t.expect(t.P.at(12, 3), 20, "samples: and where nothing was drawn");
+	}
+
+	// ---- depth, tested with it and then read
+	for (ITexture* tested : { depth, depthToo })
+	{
+		t.frame(0, [&]
+		{
+			SRenderPassDesc desc = passOf(passTarget(color, 0, 0, 20));
+			desc.DepthStencil = passTarget(tested);
+			desc.ClearDepth = desc.ClearStencil = true;
+			check(t.On->setRenderPass(desc), "samples, depth: with a color");
+			SMaterial deep = flat(mat.Flat);
+			deep.ZBuffer = ECFN_GREATER;
+			deep.ZWriteEnable = true;
+			t.rect(deep, 180, -1, halfColumn, .4f);
+			t.rect(deep, 90, -1, 1, .2f);
+			back();
+			show(mat.Samples, tested, 15, -1, 0);
+			show(mat.Samples, color, 15, 0, 1);
+		});
+		t.expect(t.P.at(3, 3), 102, "samples, depth: the near part");
+		t.expect(t.P.at(12, 3), 51, "samples, depth: the far part");
+		t.expect(close(t.P.at(8, 3), 77) ? 77 : t.P.at(8, 3), 77, "samples, depth: two samples of each at the edge");
+		t.frame(0, [&] { show(mat.Samples, color, 15); });
+		t.expect(t.P.at(8, 3), 135, "samples, depth: tested for each of them");
+	}
+
+	// ---- setRenderTarget(), with the depth buffer of the driver, and a compute shader that averages
+	t.frame(0, [&]
+	{
+		check(t.On->setRenderTarget(color, true, true, SColor(255, 60, 60, 60)), "samples: setRenderTarget()");
+		SMaterial deep = flat(mat.Flat);
+		deep.ZBuffer = ECFN_GREATER;
+		deep.ZWriteEnable = true;
+		t.rect(deep, 240, -1, halfColumn, .8f);
+		t.rect(deep, 100, -1, -.5f, .5f);
+		back();
+		t.On->setMaterial(flat(mat.Average));
+		t.On->bindComputeTexture(0, color, false);
+		t.On->bindComputeTexture(0, written, true, 0);
+		t.On->dispatchComputeShaderBound(core::vector3d<u32>(1, 1, 1));
+		t.On->unbindComputeResources();
+		show(mat.Show2D, written, 0, -1, 0);
+	});
+	t.expect(t.P.at(2, 3), 240, "samples: in front in its depth buffer");
+	t.expect(t.P.at(8, 3), 150, "samples: averaged by a compute shader");
+	t.expect(t.P.at(12, 3), 60, "samples: cleared by setRenderTarget()");
+
+	// ---- the wrong declaration reads zero, the right one right after it the texture
+	t.frame(0, [&]
+	{
+		t.On->setRenderPass(passOf(passTarget(color, 0, 0, 120)));
+		t.On->setRenderPass(passOf(passTarget(plain, 0, 0, 130)));
+		back();
+		t.On->clearZBuffer();
+		show(mat.Samples, color, 0, -1, -.875f);
+		show(mat.Show2D, color, 0, -.875f, -.75f);
+		show(mat.Samples, color, 1, -.75f, -.625f);
+		show(mat.Samples, plain, 0, -.625f, -.5f);
+		show(mat.Show2D, plain, 0, -.5f, -.375f);
+		show(mat.Samples, depth, 0, -.375f, -.25f);
+		show(mat.Show2D, depth, 0, -.25f, -.125f);
+	});
+	const u32 wanted[7] = { 120, 0, 120, 0, 130, 102, 0 };
+	for (u32 i = 0; i < 7; ++i)
+		if (i != 5)
+			t.expect(t.P.at(i * 2, 3), wanted[i], "samples: declared one way and the other");
+	t.frame(0, [&]
+	{
+		t.On->setMaterial(flat(mat.Average));
+		t.On->bindComputeTexture(0, plain, false);
+		t.On->bindComputeTexture(0, written, true, 0);
+		t.On->dispatchComputeShaderBound(core::vector3d<u32>(1, 1, 1));
+		t.On->unbindComputeResources();
+		show(mat.Show2D, written, 0, -1, 0);
+	});
+	t.expect(t.P.at(2, 3), 0, "samples: declared by a compute shader for a texture without");
+
+	// ---- a texture bound as the target reads zero, as every other
+	t.frame(0, [&]
+	{
+		t.On->setRenderPass(passOf(passTarget(color, 0, 0, 120)));
+		show(mat.Samples, color, 0, -1, 0);
+		back();
+		show(mat.Samples, color, 2, -1, 0);
+	});
+	t.expect(t.P.at(2, 3), 0, "samples: read while drawn to");
+	t.expect(t.P.at(12, 3), 120, "samples: beside it");
+
+	// ---- integers
+	if (ints)
+	{
+		t.frame(0, [&]
+		{
+			SRenderPassDesc desc = passOf(passTarget(ints, 0, 0, 0));
+			desc.Color[0].ClearColor = SColorf(77.f, 0.f, 0.f, 0.f);
+			check(t.On->setRenderPass(desc), "samples: an integer target");
+			back();
+			show(mat.SamplesUint, ints, 3, -1, 0);
+		});
+		t.expect(t.P.at(2, 3), 77, "samples: of an integer format");
+	}
+
+	// ---- an array asked for with samples: single ones, the same on every driver
+	t.frame(0, [&]
+	{
+		t.On->setRenderPass(passOf(passTarget(slices, 0, 0, 30)));
+		t.On->setRenderPass(passOf(passTarget(slices, 0, 1, 70)));
+		t.rect(flat(mat.Flat), 200, -1, halfColumn);
+		back();
+		show(mat.ShowArray, slices, 0, -1, 0);
+		show(mat.ShowArray, slices, 16, 0, 1);
+	});
+	check(slices->getTextureType() == ETT_2D_ARRAY, "samples: the array stays an array");
+	t.expect(t.P.at(3, 3), 30, "samples, array: the first slice");
+	t.expect(passTexel(slices, 1, 0, 1, 7), 200, "samples, array: the second");
+	t.expect(passTexel(slices, 1, 0, 1, 9), 70, "samples, array: beside what was drawn");
+
+	// ---- other numbers
+	for (u32 count = 2; count <= 8; count *= 4)
+	{
+		ITexture* other = t.D->addRenderTargetTexture(size, "samplesOther", ECF_A8R8G8B8, count);
+		if (!other)
+		{
+			printf("SKIP: %u samples, the device does not have them\n", count);
+			continue;
+		}
+		check(other->getNumMultiSamples() == count, "samples: another number of them", count);
+		t.frame(0, [&]
+		{
+			t.On->setRenderPass(passOf(passTarget(other, 0, 0, 20)));
+			t.rect(flat(mat.PerSample), 10, -1, 0);
+			back();
+			show(mat.Samples, other, count - 1, -1, -.75f);
+			show(mat.Samples, other, 15, -.75f, 0);
+			t.D->removeTexture(other); // the draws hold it on
+		});
+		t.expect(t.P.at(1, 3), 10 * count, "samples: the last one");
+		t.expect(t.P.at(4, 3), 5 * (count + 1), "samples: the average");
+	}
+}
+
+static void sampleRefusals(SStateTest& t, const SPassMaterials& mat)
+{
+	using namespace video;
+	const core::dimension2d<u32> size(16, 16);
+	IVideoDriver* d = t.D;
+	printf("The refusals below log an error each.\n");
+	check(!d->addRenderTargetTexture(size, "samples3", ECF_A8R8G8B8, 3), "samples refused: three");
+	check(!d->addRenderTargetTexture(size, "samples128", ECF_A8R8G8B8, 128), "samples refused: 128");
+	check(!d->addRenderTargetTexture(size, "samplesBC", ECF_DXT1, 4), "samples refused: a compressed format");
+	ITexture* one = d->addRenderTargetTexture(size, "samplesOne", ECF_A8R8G8B8, 1, true);
+	ITexture* none = d->addRenderTargetTexture(size, "samplesNone", ECF_A8R8G8B8, 0, false);
+	check(one && !one->getNumMultiSamples() && one->hasMipMaps(), "samples: one is an ordinary target, with the mips asked for");
+	check(none && !none->getNumMultiSamples() && !none->hasMipMaps(), "samples: and so is 0");
+	ITexture* color = d->addRenderTargetTexture(size, "samplesKept", ECF_A8R8G8B8, 4);
+	ITexture* depth = d->addRenderTargetTexture(size, "samplesKeptDepth", ECF_D32, 4);
+	if (!one || !none || !color || !depth)
+		return;
+	check(!color->lock(ETLM_READ_ONLY) && !depth->lock(ETLM_READ_ONLY), "samples: not to be locked");
+	check(!d->createTextureView(color, viewOf(ETT_2D)), "samples: no views");
+	check(!d->copyTexture(none, color) && !d->copyTexture(color, none), "samples: copyTexture() with a texture without");
+	// Two targets of a pass have the same number, and the depth as well.
+	d->beginScene(true, true, SColor(0));
+	SRenderPassDesc desc = passOf(passTarget(color));
+	desc.Color.push_back(passTarget(none));
+	check(!d->setRenderPass(desc), "samples: a pass with different numbers");
+	desc = passOf(passTarget(none));
+	desc.DepthStencil = passTarget(depth);
+	check(!d->setRenderPass(desc), "samples: with a depth of another number");
+	d->endScene();
+}
+
 static void viewRefusals(SStateTest& t)
 {
 	using namespace video;
@@ -1156,6 +1404,11 @@ static void renderPassChecks(video::E_DRIVER_TYPE type, bool multithreaded)
 	mat.Two = material(kPassTwo);
 	mat.Targets = material(kPassTargets);
 	mat.Integers = material(kPassIntegers);
+	const bool samples = d->queryFeature(video::EVDF_MULTISAMPLE_TEXTURES);
+	mat.Samples = samples ? material(kPassSamples) : -1;
+	mat.SamplesUint = samples ? material(kPassSamplesUint) : -1;
+	mat.PerSample = samples ? material(kPassPerSample) : -1;
+	mat.Average = samples ? gpu->addComputeShader(kPassAverage, "main", video::ECST_CS_5_0, 0) : -1;
 	mat.Show2D = material(kPassShow2D);
 	mat.ShowArray = material(kPassShowArray);
 	mat.ShowVolume = material(kPassShowVolume);
@@ -1186,10 +1439,16 @@ static void renderPassChecks(video::E_DRIVER_TYPE type, bool multithreaded)
 		passLayered(test, mat);
 		passNoTarget(test, mat);
 		passViews(test, mat);
+		if (samples)
+			passSamples(test, mat);
+		else
+			printf("SKIP: multisampled textures, no EVDF_MULTISAMPLE_TEXTURES\n");
 	};
 	all();
 	passRefusals(test, mat);
 	viewRefusals(test);
+	if (samples)
+		sampleRefusals(test, mat);
 	if (video::IVideoDriver* ctx = d->createDeferredContext())
 	{
 		test.On = ctx;

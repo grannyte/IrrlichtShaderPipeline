@@ -168,11 +168,11 @@ namespace irr
 			core::stringc CounterOf;
 		};
 
-		//! A texture per kind of view, indexed by VkImageViewType, for descriptors nothing suitable is
+		//! A texture per kind of view, indexed by CVulkanTexture::getViewType(), for descriptors nothing suitable is
 		//! bound to: zeros to sample, a texel to write into. Null where the device has no such view.
 		struct SVulkanNullTextures
 		{
-			static const u32 Count = VK_IMAGE_VIEW_TYPE_CUBE_ARRAY + 1;
+			static const u32 Count = VulkanMultisampledView + 1;
 			CVulkanTexture* Sampled[Count] = {};
 			CVulkanTexture* Storage[Count] = {};
 

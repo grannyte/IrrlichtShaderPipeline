@@ -55,7 +55,7 @@ namespace irr
 			CVulkanTexture(const SVulkanContext& context, IVulkanUploadContext& upload,
 				const core::dimension2d<u32>& size, ECOLOR_FORMAT format,
 				bool renderTarget, const io::path& name, u32 arrayLayers, bool storage,
-				u32 sampleCount, E_TEXTURE_TYPE type, u32 mipLevels = 1);
+				u32 sampleCount, E_TEXTURE_TYPE type, u32 mipLevels = 1, bool readSamples = false);
 
 			//! Empty ETT_3D storage texture, zeroed, writable one mip at a time (getStorageView()).
 			CVulkanTexture(const SVulkanContext& context, IVulkanUploadContext& upload,
@@ -118,7 +118,9 @@ namespace irr
 			VkImage getImage() const { return Image; }
 			//! The view over every mip and layer: 2D, 2D_ARRAY, CUBE, CUBE_ARRAY or 3D per getTextureType().
 			VkImageView getImageView() const { return View; }
+			//! VulkanMultisampledView when the samples are read one by one.
 			VkImageViewType getViewType() const { return ViewType; }
+			virtual u32 getNumMultiSamples() const _IRR_OVERRIDE_ { return ImageSamples > VK_SAMPLE_COUNT_1_BIT ? ImageSamples : 0; }
 			//! One mip of some layers as an attachment, made on first use and kept. The slices of a volume
 			//! count as layers. A 2D view of one layer, a 2D array view of several; null when out of range.
 			VkImageView getTargetView(u32 mip, u32 firstLayer, u32 layerCount);
@@ -244,7 +246,7 @@ namespace irr
 
 			//! Sample count of the attachment a pass renders into (see getSampleCount()).
 			VkSampleCountFlagBits SampleCount = VK_SAMPLE_COUNT_1_BIT;
-			//! Samples of Image itself: SampleCount for a multisampled depth texture, 1 otherwise --
+			//! Samples of Image itself: SampleCount for a depth texture and one whose samples are read, 1 otherwise --
 			//! a multisampled colour target keeps Image single-sample as the resolve destination.
 			VkSampleCountFlagBits ImageSamples = VK_SAMPLE_COUNT_1_BIT;
 			//! The multisampled companion of a colour render target, see the constructor comment.

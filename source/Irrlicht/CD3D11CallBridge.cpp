@@ -62,6 +62,7 @@ namespace irr
 				shaders[i] = NULL;
 
 			ZeroMemory(CurrentTextures, sizeof(CurrentTextures[0]) * MATERIAL_MAX_TEXTURES);
+			CurrentMultisampled = 0;
 			ZeroMemory(SamplerStates, sizeof(SamplerStates[0]) * MATERIAL_MAX_TEXTURES);
 			ZeroMemory(StageTextures, sizeof(StageTextures));
 			ZeroMemory(StageSamplers, sizeof(StageSamplers));
@@ -242,15 +243,27 @@ namespace irr
 				&ID3D11DeviceContext::HSSetSamplers, &ID3D11DeviceContext::DSSetSamplers,
 				&ID3D11DeviceContext::CSSetSamplers };
 
+			// The runtime does not compare the kind of a texture with its declaration, and what is read then is anybody's guess.
+			const u32 wrong = (CurrentMultisampled ^ shader->multisampledUsed) & textures;
+			ITexture* current[MATERIAL_MAX_TEXTURES];
+			for (u32 i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
+			{
+				current[i] = CurrentTextures[i];
+				if (current[i] && (wrong & (1u << i)))
+				{
+					Driver->warnMultisampleMismatch(current[i]->getName().getPath());
+					current[i] = NULL;
+				}
+			}
 			ID3D11ShaderResourceView* views[MATERIAL_MAX_TEXTURES];
 			for (u32 i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
 			{
 				// One call for each run of slots that differ.
 				const u32 first = i;
-				for (; i < MATERIAL_MAX_TEXTURES && (textures & (1u << i)) && StageTextures[stage][i] != CurrentTextures[i]; ++i)
+				for (; i < MATERIAL_MAX_TEXTURES && (textures & (1u << i)) && StageTextures[stage][i] != current[i]; ++i)
 				{
-					views[i] = CurrentTextures[i] ? static_cast<CD3D11Texture*>(CurrentTextures[i])->getShaderResourceView(Context) : NULL;
-					StageTextures[stage][i] = CurrentTextures[i];
+					views[i] = current[i] ? static_cast<CD3D11Texture*>(current[i])->getShaderResourceView(Context) : NULL;
+					StageTextures[stage][i] = current[i];
 				}
 				if (i > first)
 					(Context->*setTextures[stage])(first, i - first, &views[first]);
@@ -621,6 +634,9 @@ namespace irr
 				}
 
 				CurrentTextures[i] = currentTextures[i];
+				CurrentMultisampled &= ~(1u << i);
+				if (CurrentTextures[i] && CurrentTextures[i]->getNumMultiSamples())
+					CurrentMultisampled |= 1u << i;
 			}
 		}
 
@@ -792,6 +808,7 @@ namespace irr
 			memset(&SamplerDesc, 0xFF, sizeof(SamplerDesc));
 
 			ZeroMemory(CurrentTextures, sizeof(CurrentTextures[0]) * MATERIAL_MAX_TEXTURES);
+			CurrentMultisampled = 0;
 			ZeroMemory(SamplerStates, sizeof(SamplerStates[0]) * MATERIAL_MAX_TEXTURES);
 			ZeroMemory(StageTextures, sizeof(StageTextures));
 			ZeroMemory(StageSamplers, sizeof(StageSamplers));

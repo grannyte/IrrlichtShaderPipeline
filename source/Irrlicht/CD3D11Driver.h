@@ -575,9 +575,11 @@ namespace irr
 				const io::path& name, const ECOLOR_FORMAT format);
 
 			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
-				const io::path& name, const ECOLOR_FORMAT format = ECF_UNKNOWN,
-				u32 sampleCount = 1, u32 sampleQuality = 0, u32 arraySlices = 1,
+				const io::path& name, const ECOLOR_FORMAT format,
+				u32 sampleCount, u32 sampleQuality, u32 arraySlices,
 				E_TEXTURE_TYPE type = ETT_2D) _IRR_OVERRIDE_;
+			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
+				const io::path& name, const ECOLOR_FORMAT format, u32 multiSamples, bool mipmap = false) _IRR_OVERRIDE_;
 
 			//! mipLevels != 1 (0 = full chain) gives a single-sample colour target an autogen mip chain where the format allows it.
 			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
@@ -1103,6 +1105,9 @@ namespace irr
 
 			// Multi-slot compute bindings, valid until unbindComputeResources().
 			ID3D11ShaderResourceView* ComputeSRV[EMCS_MAX_COMPUTE_SRV_SLOTS] = {};
+			u32 ComputeMultisampled = 0;	//!< One bit per slot whose texture has getNumMultiSamples().
+			//! ComputeSRV to the context, for the shader that is set.
+			void bindComputeInputs();
 			ID3D11UnorderedAccessView* ComputeUAV[EMCS_MAX_COMPUTE_UAV_SLOTS] = {};
 			scene::IComputeBuffer* ComputeUAVSource[EMCS_MAX_COMPUTE_UAV_SLOTS] = {};
 			// -1 keeps an append buffer's current counter; resetStructureCount() overrides it,

@@ -173,7 +173,7 @@ namespace irr
 			//! rendertarget constructor
 		CD3D11Texture::CD3D11Texture(CD3D11Driver* driver, const core::dimension2d<u32>& size,
 			const io::path& name, const ECOLOR_FORMAT format, u32 arraySlices,
-			u32 sampleCount, u32 sampleQuality, bool unorderedAccess, E_TEXTURE_TYPE type, u32 mipLevels)
+			u32 sampleCount, u32 sampleQuality, bool unorderedAccess, E_TEXTURE_TYPE type, u32 mipLevels, bool readSamples)
 			: ITexture(name), Texture(0), TextureBuffer(0),
 			Device(0), Context(0), Driver(driver),
 			SRView(0), UAView(0),
@@ -205,6 +205,7 @@ namespace irr
 			IsRenderTarget = true;
 			IsUnorderedAccess = unorderedAccess;
 			MipMaps = false;
+			ReadSamples = SampleCount > 1 && (readSamples || IImage::isDepthFormat(format));
 
 			Device = driver->getExposedVideoData().D3D11.D3DDev11;
 			if (Device)
@@ -591,12 +592,7 @@ namespace irr
 				desc.Flags = readOnly;
 				desc.Format = ColorFormat == ECF_DF32S8 ? DXGI_FORMAT_D32_FLOAT_S8X24_UINT : ColorFormat == ECF_D32 ? DXGI_FORMAT_D32_FLOAT :
 					ColorFormat == ECF_D24S8 ? DXGI_FORMAT_D24_UNORM_S8_UINT : DXGI_FORMAT_D16_UNORM;
-				if (array && SampleCount > 1)
-				{
-					desc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DMSARRAY;
-					desc.Texture2DMSArray = { firstSlice, sliceCount };
-				}
-				else if (array)
+				if (array)
 				{
 					desc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DARRAY;
 					desc.Texture2DArray = { mip, firstSlice, sliceCount };
@@ -620,11 +616,6 @@ namespace irr
 				{
 					desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE3D;
 					desc.Texture3D = { mip, firstSlice, sliceCount };
-				}
-				else if (array && SampleCount > 1)
-				{
-					desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY;
-					desc.Texture2DMSArray = { firstSlice, sliceCount };
 				}
 				else if (array)
 				{
@@ -695,6 +686,11 @@ namespace irr
 				void* const data = Owner->lock(readOnly, FirstMip + level, FirstSlice + slice);
 				Pitch = Owner->Pitch;
 				return data;
+			}
+			if (ReadSamples)
+			{
+				os::Printer::log("CD3D11Texture::lock: a multisampled texture cannot be read", getName().getPath(), ELL_WARNING);
+				return 0;
 			}
 			if (!Texture || !createTextureBuffer())
 				return 0;
@@ -1590,7 +1586,7 @@ namespace irr
 				ResolvedTexture->Release();
 				ResolvedTexture = 0;
 			}
-			if (IsRenderTarget && SampleCount > 1 && NumberOfArraySlices == 1 && TextureType == ETT_2D)
+			if (IsRenderTarget && SampleCount > 1 && !ReadSamples)
 			{
 				D3D11_TEXTURE2D_DESC msDesc;
 				((ID3D11Texture2D*)Texture)->GetDesc(&msDesc);
@@ -1634,13 +1630,7 @@ namespace irr
 			srvDesc.Format = format;
 			if (TextureType == ETT_2D || TextureType == ETT_2D_ARRAY || TextureType == ETT_CUBE || TextureType == ETT_CUBE_ARRAY)
 			{
-				// check if texture is array and/or multisampled
-				if (SampleCount > 1 && NumberOfArraySlices > 1)		// multisampled array
-				{
-					srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMSARRAY;
-					srvDesc.Texture2DMSArray.ArraySize = NumberOfArraySlices;
-				}
-				else if (SampleCount > 1)	// only multisampled
+				if (SampleCount > 1)	// an array has one sample
 				{
 					srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
 				}

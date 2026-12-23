@@ -772,7 +772,7 @@ namespace irr
 		VkImageViewType SVulkanSpirvImage::getViewType() const
 		{
 			if (Multisampled)
-				return VK_IMAGE_VIEW_TYPE_MAX_ENUM;
+				return VulkanMultisampledView;
 			switch (Dim)
 			{
 			case 0: return Arrayed ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D;

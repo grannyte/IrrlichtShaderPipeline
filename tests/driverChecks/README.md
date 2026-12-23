@@ -14,7 +14,7 @@ driverChecks.exe <driver> state               stencil, blend equations, depth bi
 driverChecks.exe <driver> formats             integer, packed, 16 bit and sRGB textures and render targets, compact vertices
 driverChecks.exe <driver> draws               draw ranges, step rates, indirect draws, patches, adjacency, stream output
 driverChecks.exe <driver> buffers             buffers read by graphics shaders, typed buffers
-driverChecks.exe <driver> renderpass          setRenderPass(): mips, slices, layers, depth, passes without a target
+driverChecks.exe <driver> renderpass          render passes, texture views, multisampled textures
 driverChecks.exe <driver> window              window modes; takes the whole screen, run one at a time
 ```
 
@@ -35,7 +35,8 @@ All but the last may run side by side, and so may the three drivers.
   on the driver and in a deferred context
 - `buffers.inl`: `bindGraphicsBuffer()` in every stage, between dispatches, beside textures, on the driver and in a
   deferred context; `IComputeBuffer::setElementFormat()`; prints what a draw costs with and without a buffer
-- `renderpass.inl`: `IVideoDriver::setRenderPass()`, on the driver and in a deferred context
+- `renderpass.inl`: `setRenderPass()` with mips, slices, layers, integer targets, read-only depth and no target,
+  `createTextureView()`, and textures read as `Texture2DMS`, on the driver and in a deferred context
 - `windowmode.inl`: `IrrlichtDevice::setWindowMode()` and the size of everything after it
 - `crash.cpp`: prints a stack on a crash, or after 60 seconds without a finished check
 

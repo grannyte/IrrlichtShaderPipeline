@@ -403,6 +403,9 @@ namespace irr
 			std::shared_ptr<CLiveDeviceObjects> LiveObjects = std::make_shared<CLiveDeviceObjects>();
 		};
 
+		//! What Texture2DMS declares and a multisampled texture says it has: Vulkan has no view type of its own for it.
+		const VkImageViewType VulkanMultisampledView = static_cast<VkImageViewType>(VK_IMAGE_VIEW_TYPE_CUBE_ARRAY + 1);
+
 		//! What a SPIR-V OpTypeImage declares: its operands by the numbers of the SPIR-V specification.
 		struct SVulkanSpirvImage
 		{
@@ -424,8 +427,7 @@ namespace irr
 			bool isTexelBuffer() const { return Dim == DimBuffer; }
 			//! Sampled or storage image, uniform or storage texel buffer.
 			VkDescriptorType getDescriptorType() const;
-			//! The view a descriptor of this declaration needs; MAX_ENUM for a multisampled one,
-			//! which has no type of its own.
+			//! The view a descriptor of this declaration needs, or VulkanMultisampledView.
 			VkImageViewType getViewType() const;
 			//! The declared texel format, `fallback` when it names none.
 			VkFormat getFormat(VkFormat fallback) const;

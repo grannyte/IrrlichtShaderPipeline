@@ -393,6 +393,9 @@ namespace irr
 			virtual bool setRenderPass(const SRenderPassDesc& desc) _IRR_OVERRIDE_;
 			virtual ITexture* createTextureView(ITexture* texture, const STextureViewDesc& desc) _IRR_OVERRIDE_;
 
+			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
+				const io::path& name, const ECOLOR_FORMAT format, u32 multiSamples, bool mipmap = false) _IRR_OVERRIDE_;
+
 			// --- IVideoDriver: 2D drawing ---
 			// All of these funnel through drawImmediate2D() (see the private section): same pipeline
 			// as drawMeshBuffer() (default root signature/PSO/shader), but geometry generated on the

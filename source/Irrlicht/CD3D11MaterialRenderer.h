@@ -213,6 +213,7 @@ namespace irr
 			//! t# registers of a StructuredBuffer, ByteAddressBuffer or Buffer<T>; the last kind again apart.
 			u32 buffersUsed;
 			u32 typedBuffersUsed;
+			u32 multisampledUsed = 0;	//!< The textures declared as Texture2DMS.
 			bool StreamOutput = false;	//!< A geometry shader whose primitives are captured and never drawn.
 
 			// all vars in all buffers

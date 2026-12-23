@@ -267,6 +267,10 @@ namespace video
 		//! createTextureView().
 		EVDF_TEXTURE_VIEWS,
 
+		//! Render targets whose samples a shader reads one by one, IVideoDriver::addRenderTargetTexture() with multiSamples.
+		/** EVDF_TEXTURE_MULTISAMPLING is about targets that are averaged when a shader reads them. */
+		EVDF_MULTISAMPLE_TEXTURES,
+
 		//! Only used for counting the elements of this enum
 		EVDF_COUNT
 	};

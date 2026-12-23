@@ -868,6 +868,32 @@ namespace irr
 			return true;
 		}
 
+		void CNullDriver::warnMultisampleMismatch(const io::path& name)
+		{
+			if (!WarnedMultisampleMismatch)
+				os::Printer::log("A shader declares Texture2DMS for a texture without samples, or another kind for one that has them. "
+					"It reads zero", name, ELL_WARNING);
+			WarnedMultisampleMismatch = true;
+		}
+
+		bool CNullDriver::checkMultisampleTexture(ECOLOR_FORMAT format, u32 levels, const io::path& name) const
+		{
+			if (!checkTextureFormat(format, EFU_RENDER_TARGET, name))
+				return false;
+			if (levels && queryFeature(EVDF_MULTISAMPLE_TEXTURES))
+				return true;
+			os::Printer::log("addRenderTargetTexture: the device does not have this number of samples for the format", name, ELL_ERROR);
+			return false;
+		}
+
+		void CNullDriver::checkMultisampleArray(u32& sampleCount, u32 arraySlices, const io::path& name)
+		{
+			if (sampleCount <= 1 || arraySlices <= 1)
+				return;
+			os::Printer::log("addRenderTargetTexture: an array has no samples, it is created with one", name, ELL_WARNING);
+			sampleCount = 1;
+		}
+
 		//! returns a device dependent texture from a software surface (IImage)
 		//! THIS METHOD HAS TO BE OVERRIDDEN BY DERIVED DRIVERS WITH OWN TEXTURES
 		ITexture* CNullDriver::createDeviceDependentTexture(IImage* surface, const io::path& name, void* mipmapData)

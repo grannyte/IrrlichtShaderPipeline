@@ -697,6 +697,7 @@ namespace irr
 
 			//! \param arraySlices Number of array slices; ETT_CUBE requires exactly 6. The depth for ETT_3D.
 			//! \param type ETT_2D/ETT_2D_ARRAY/ETT_CUBE/ETT_CUBE_ARRAY/ETT_3D; selects how the RTT is viewed.
+			//! \param sampleCount Samples per texel, averaged when a shader reads the texture. An array has one.
 			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
 				const io::path& name, const ECOLOR_FORMAT format,
 				u32 sampleCount, u32 sampleQuality, u32 arraySlices, E_TEXTURE_TYPE type = ETT_2D) {
@@ -2095,6 +2096,21 @@ namespace irr
 			\return The view, which keeps the texture alive. The caller drops it, it is in no list of the driver. 0 when
 			it can not be made, the reason is in the log. */
 			virtual ITexture* createTextureView(ITexture* texture, const STextureViewDesc& desc) { return 0; }
+
+			//! Adds a render target whose samples a shader reads one by one, declared as Texture2DMS and read with Load().
+			/** It is never averaged, which is what the overload with a sampleCount does. In a shader that declares another
+			kind of texture it reads zero, and so does any other texture where the shader declares Texture2DMS; the first
+			time is logged. lock() returns 0, and there are no views of it. EVDF_MULTISAMPLE_TEXTURES: D3D11, D3D12, Vulkan.
+			\param format A color or depth format.
+			\param multiSamples 2, 4, 8 and so on. Every device has 4 for the usual formats. 0 and 1 give an ordinary render target.
+			\param mipmap Whether an ordinary render target gets mips. One with samples has none.
+			\return Pointer to the texture, not to be dropped, or 0 when the device does not have this number of samples
+			for the format. */
+			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
+				const io::path& name, const ECOLOR_FORMAT format, u32 multiSamples, bool mipmap = false)
+			{
+				return multiSamples > 1 ? 0 : addRenderTargetTexture(size, name, format);
+			}
 		};
 
 	} // end namespace video

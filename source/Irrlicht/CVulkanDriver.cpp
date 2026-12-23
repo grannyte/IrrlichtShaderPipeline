@@ -682,6 +682,7 @@ namespace irr
 					false, zero, 6, false, 1, ETT_CUBE_ARRAY);
 			sampled[VK_IMAGE_VIEW_TYPE_3D] = new CVulkanTexture(Context, *this, core::vector3d<u32>(1, 1, 1),
 				ECF_A8R8G8B8, zero, 1);
+			sampled[VulkanMultisampledView] = new CVulkanTexture(Context, *this, texel, ECF_A8R8G8B8, true, zero, 1, false, 4, ETT_2D, 1, true);
 			for (u32 i = 0; i < SVulkanNullTextures::Count; ++i)
 				if (sampled[i] && (!sampled[i]->hasDeviceResource() || sampled[i]->getImageView() == VK_NULL_HANDLE))
 				{
@@ -2782,7 +2783,15 @@ namespace irr
 			const VkSampleCountFlags supported =
 				Context.DeviceProperties.limits.framebufferColorSampleCounts &
 				Context.DeviceProperties.limits.framebufferDepthSampleCounts;
-			return (supported & numSamples) ? 1 : 0;
+			if (!(supported & numSamples))
+				return 0;
+			// What an integer format has, for example, is less than the limits say.
+			const VkFormat created = CVulkanTexture::getCreatedFormat(Context, format, true);
+			VkImageFormatProperties properties = {};
+			return created != VK_FORMAT_UNDEFINED && vk::GetPhysicalDeviceImageFormatProperties(Context.PhysicalDevice, created,
+				VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_SAMPLED_BIT |
+				(CVulkanTexture::isDepthFormat(created) ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT),
+				0, &properties) == VK_SUCCESS && (properties.sampleCounts & numSamples);
 		}
 
 		bool CVulkanDriver::setClipPlane(u32 index, const core::plane3df& plane, bool enable)
@@ -2847,6 +2856,7 @@ namespace irr
 			case EVDF_RENDER_PASS:
 			case EVDF_READ_ONLY_DEPTH:
 			case EVDF_TEXTURE_VIEWS:
+			case EVDF_MULTISAMPLE_TEXTURES:
 			// alphaToCoverageEnable is core pipeline state; multisampled render targets resolve
 			// into their sampled image at the end of the pass (see CVulkanTexture).
 			case EVDF_ALPHA_TO_COVERAGE:
@@ -3600,7 +3610,7 @@ namespace irr
 			{
 				if (!WarnedViewType)
 					os::Printer::log("CVulkanDriver: a shader declares another kind of texture (2D, array, cube, "
-						"volume) than its layer holds, it reads zero", texture->getName().getPath(), ELL_WARNING);
+						"volume, multisampled) than its layer holds, it reads zero", texture->getName().getPath(), ELL_WARNING);
 				WarnedViewType = true;
 				return zero;
 			}
@@ -7686,18 +7696,11 @@ namespace irr
 		{
 			const ECOLOR_FORMAT actual = (format == ECF_UNKNOWN) ? ECF_A8R8G8B8 : format;
 
-			// The same two rules as CD3D12Driver::addRenderTargetTexture(): an array is never
-			// multisampled (its slices are written one at a time by full-screen blits), and a count
-			// the device cannot rasterize into colour and depth at once falls back to one sample.
+			// A count the device cannot rasterize into colour and depth at once falls back to one sample.
 			u32 samples = (sampleCount > 1) ? sampleCount : 1;
 			if (!checkRenderTargetFormat(actual, samples, mipLevels, name))
 				return nullptr;
-			if (samples > 1 && arraySlices > 1)
-			{
-				os::Printer::log("CVulkanDriver::addRenderTargetTexture: an array target cannot be "
-					"multisampled, a single-sample array is created", name, ELL_WARNING);
-				samples = 1;
-			}
+			checkMultisampleArray(samples, arraySlices, name);
 			if (samples > 1 && queryMultisampleLevels(actual, samples) == 0)
 			{
 				os::Printer::log("CVulkanDriver::addRenderTargetTexture: the device does not support "
@@ -7714,6 +7717,25 @@ namespace irr
 				return nullptr;
 			}
 
+			CNullDriver::addTexture(texture);
+			texture->drop();
+			return texture;
+		}
+
+		ITexture* CVulkanDriver::addRenderTargetTexture(const core::dimension2d<u32>& size,
+			const io::path& name, const ECOLOR_FORMAT format, u32 multiSamples, bool mipmap)
+		{
+			if (multiSamples <= 1)
+				return addRenderTargetTexture(size, name, format, 1, 0, 1, ETT_2D, mipmap ? 0 : 1);
+			if (!checkMultisampleTexture(format, queryMultisampleLevels(format, multiSamples), name))
+				return nullptr;
+			CVulkanTexture* texture = new CVulkanTexture(Context, *this, size, format, true, name, 1, false, multiSamples, ETT_2D, 1, true);
+			if (!texture->hasDeviceResource() || texture->getImageView() == VK_NULL_HANDLE)
+			{
+				os::Printer::log("addRenderTargetTexture: could not create the multisampled texture", name, ELL_ERROR);
+				texture->drop();
+				return nullptr;
+			}
 			CNullDriver::addTexture(texture);
 			texture->drop();
 			return texture;
@@ -7781,9 +7803,10 @@ namespace irr
 
 			// vkCmdCopyImage moves texels without conversion: the VkFormats have to agree (not just
 			// the ECOLOR_FORMATs, ECF_R8G8B8 being promoted on upload) and so do the sizes.
-			if (d->getSize() != s->getSize() || d->getDepth() != s->getDepth() || d->getVkFormat() != s->getVkFormat())
+			if (d->getSize() != s->getSize() || d->getDepth() != s->getDepth() || d->getVkFormat() != s->getVkFormat() ||
+				d->getNumMultiSamples() != s->getNumMultiSamples())
 			{
-				os::Printer::log("CVulkanDriver::copyTexture: size or format mismatch", ELL_ERROR);
+				os::Printer::log("CVulkanDriver::copyTexture: size, format or sample mismatch", ELL_ERROR);
 				return false;
 			}
 			if (destSlice >= d->getLayerCount())

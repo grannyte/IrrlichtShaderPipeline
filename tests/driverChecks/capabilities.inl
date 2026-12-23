@@ -84,6 +84,7 @@ static const char* const kFeatureNames[] =
 	"LAYER_FROM_VERTEX_SHADER",
 	"READ_ONLY_DEPTH",
 	"TEXTURE_VIEWS",
+	"MULTISAMPLE_TEXTURES",
 };
 static_assert(sizeof(kFeatureNames) / sizeof(kFeatureNames[0]) == video::EVDF_COUNT, "a name for every EVDF_* flag");
 

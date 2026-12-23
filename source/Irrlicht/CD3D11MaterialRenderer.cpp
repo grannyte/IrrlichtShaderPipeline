@@ -1098,7 +1098,11 @@ namespace irr
 						break;
 					}
 					for (u32 j = resourceDesc.BindPoint; j < resourceDesc.BindPoint + resourceDesc.BindCount; ++j)
+					{
 						sh->texturesUsed |= 1 << j;
+						if (resourceDesc.Dimension == D3D_SRV_DIMENSION_TEXTURE2DMS || resourceDesc.Dimension == D3D_SRV_DIMENSION_TEXTURE2DMSARRAY)
+							sh->multisampledUsed |= 1 << j;
+					}
 					//irr::core::stringc BindingTexture = "Texture bind count : ";
 					//BindingTexture += resourceDesc.BindCount;
 					//BindingTexture += " Texture Bind Point : ";

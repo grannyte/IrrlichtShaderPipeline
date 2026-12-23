@@ -183,7 +183,7 @@ namespace irr
 
 		CD3D12Texture::CD3D12Texture(CD3D12Driver* driver, const core::dimension2d<u32>& size,
 			const io::path& name, ECOLOR_FORMAT format, bool renderTarget,
-			u32 sampleCount, u32 sampleQuality, u32 arraySlices, bool unorderedAccess, E_TEXTURE_TYPE type, u32 mipLevels)
+			u32 sampleCount, u32 sampleQuality, u32 arraySlices, bool unorderedAccess, E_TEXTURE_TYPE type, u32 mipLevels, bool readSamples)
 			: ITexture(name), Driver(driver)
 		{
 			if (unorderedAccess && renderTarget)
@@ -226,6 +226,7 @@ namespace irr
 			// (e.g. a compute-shader write target) stays single-sample.
 			SampleCount = (renderTarget && sampleCount > 1) ? sampleCount : 1;
 			SampleQuality = (SampleCount > 1) ? sampleQuality : 0;
+			ReadSamples = SampleCount > 1 && (readSamples || isDepthFormat(DxgiFormat));
 			if (sampleCount > 1 && !renderTarget)
 				os::Printer::log("CD3D12Texture: sampleCount > 1 ignore (texture non render-target)", ELL_WARNING);
 
@@ -474,7 +475,7 @@ namespace irr
 				// A multisampled resource has no SRV usable by PSMain (Texture2D, not
 				// Texture2DMS): createResolveResource() creates a single-sample companion
 				// resource to carry the SRV, filled by resolveIfNeeded().
-				if (SampleCount > 1)
+				if (SampleCount > 1 && !ReadSamples)
 				{
 					if (!createResolveResource())
 						return false;
@@ -554,6 +555,9 @@ namespace irr
 				srvDesc.Texture2D.MostDetailedMip = Part.FirstMip;
 				break;
 			}
+
+			if (SampleCount > 1)
+				srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
 
 			device->CreateShaderResourceView(Resource.Get(), &srvDesc, handle);
 			SRVHandle = handle;
@@ -942,6 +946,12 @@ namespace irr
 			if (!Resource)
 			{
 				os::Printer::log("CD3D12Texture::lock: texture sans ressource GPU", getName().getPath(), ELL_ERROR);
+				return nullptr;
+			}
+
+			if (ReadSamples)
+			{
+				os::Printer::log("CD3D12Texture::lock: a multisampled texture cannot be read", getName().getPath(), ELL_WARNING);
 				return nullptr;
 			}
 

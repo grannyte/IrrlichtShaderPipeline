@@ -2,7 +2,8 @@
 
 Proposal of 2026-12-22. Phases 0 and 1 are implemented, with two fields nobody honors yet: the depth bounds and the
 shading rate. So are the draws of section 4 (`SDrawRange`, `SIndirectDraw`, step rates, primitives and stream output)
-and its buffers (`bindGraphicsBuffer()` and `setElementFormat()`). The rest is not. It says how the public headers
+and its buffers (`bindGraphicsBuffer()` and `setElementFormat()`), section 3 except the view mask and the shading rate
+image, which are refused, and the texture views and multisampled textures of section 5. The rest is not. It says how the public headers
 would grow to cover the gaps listed in `unexposed-features.md`. The conventions of `d3d11-feature-api.md` stay in
 force; the signatures below are drafts to be settled when each phase starts.
 
@@ -114,7 +115,7 @@ struct SRenderPassTarget
 	u32 FirstSlice = 0;		// slice of an array or cube, depth slice of a 3D texture
 	u32 SliceCount = 1;		// more than 1: layered rendering; 0: all from FirstSlice
 	bool Clear = false;
-	SColorf ClearColor;		// integer formats: converted to the nearest integer
+	SColorf ClearColor;		// integer formats: whole numbers, what a shader would write
 	u8 ColorMask = ECP_ALL;
 };
 
@@ -140,6 +141,14 @@ virtual bool setScissorRects(const core::array<core::rect<s32> >& rects) { retur
 
 - The pass ends at the next `setRenderPass()` or `setRenderTarget()`. The existing `setRenderTarget()`
   calls and `setRenderTargetSlice()` keep working, and the drivers route them through the same code.
+- Inside a scene only. No `DepthStencil` means no depth: the drivers add none of their own, as `setRenderTarget()`
+  does. A depth texture needs at least the slices of the colors.
+- Blending belongs to the material (`SMaterial::setTargetBlend()`), also per target. Only the write mask is part of the
+  pass, on top of the one of the material.
+- `ClearColor` is what a shader would write. `setRenderTarget()` still changes red and blue where it always did.
+- A material that would write a read-only depth or stencil is not drawn, with a line in the log. Everything else that a
+  pass can't have is refused, and the targets stay the ones from before.
+- Without a target the sample count is 1, 2, 4 or 8.
 - A scissor lasts until the next viewport or target change, which resets it to the viewport as today.
 - Rendering to one mip while sampling another needs a texture view (section 5) for the sampled part, and
   state tracking per subresource in D3D12 and Vulkan. This is the largest internal change of the first
@@ -256,7 +265,7 @@ virtual bool queryTextureFormat(ECOLOR_FORMAT format, u32 usage = EFU_SAMPLE) co
 
 - One format query (done) replaces a capability flag per format. It is about textures: vertex attributes have their
   own types, which every device supports.
-- **Multisampled textures read sample by sample** are a second kind of render target, with the API upstream
+- **Multisampled textures read sample by sample** (done) are a second kind of render target, with the API upstream
   has for OpenGL:
 
   ```cpp
@@ -269,13 +278,19 @@ virtual bool queryTextureFormat(ECOLOR_FORMAT format, u32 usage = EFU_SAMPLE) co
   sample count returns 0. The existing overloads with `sampleCount` and `sampleQuality` keep giving a target
   that is averaged automatically and read as `Texture2D`. On `IVideoDriver` the new overload takes 4 or 5
   arguments and the existing ones 3 or at least 6, so no existing call changes meaning. `CD3D11Driver`
-  declares default arguments that would make 4 and 5 ambiguous; they go away with this change.
+  declared default arguments that would have made 4 and 5 ambiguous; they are gone. `multiSamples` of 0 and 1 give an
+  ordinary target, the only kind that `mipmap` is about. A depth texture with samples was never averaged, so
+  `getNumMultiSamples()` counts them for both overloads. A shader that declares one kind for a texture of the other
+  reads zero, logged once. An array has one sample on every driver, with a warning.
 - New formats (done) go before `ECF_UNKNOWN`, as the last block-compressed ones did: 8, 16 and 32-bit integers
   with 1, 2 and 4 channels, `R11G11B10F`, `R10G10B10A2`, `R9G9B9E5`, 16-bit normalized RGBA, and
   `ECF_A8R8G8B8_SRGB`. Existing textures don't become sRGB on their own.
 - Existing formats keep their numeric values, because applications may store them in files. A compile-time
   check in the engine pins them. Only `ECF_UNKNOWN` moves.
-- A view is an ordinary `ITexture`, so materials, compute slots and render passes take it unchanged.
+- A view (done) is an ordinary `ITexture`, so materials, compute slots and render passes take it unchanged. Its other
+  format is the same with or without sRGB: `ECF_A8R8G8B8` and the block-compressed ones that come in both. A `SliceCount`
+  of 0 means one slice for `ETT_2D` and six for `ETT_CUBE`. A volume has views of its mips, as `ETT_3D`. Copies, mip
+  generation and compute writes want the texture itself, and a texture with samples has no views.
 
 ## 6. Queues, presentation and memory
 
@@ -369,7 +384,7 @@ Appended before `EVDF_COUNT`:
 | 0 (done) | Correct capability flags, and the test that checks them | nothing |
 | 1 (done) | All new material and layer fields in one header change; stencil, blend, bias, clamp, scissor, W address | 0 |
 | 2 | Integer and packed formats (done), buffers in graphics shaders, draw ranges (done), texture updates and readback | 1 |
-| 3 | Render passes, texture views, multisampled textures, layered rendering on Vulkan, read-only depth | 1 |
+| 3 (done) | Render passes, texture views, multisampled textures, layered rendering on Vulkan, read-only depth | 1 |
 | 4 | Vulkan shader model 6, tickets and async compute, multi-draw indirect (done), bindless | 2 |
 | 5 | Multiview, variable rate shading, mesh shaders, ray queries | 3 and 4 |
 

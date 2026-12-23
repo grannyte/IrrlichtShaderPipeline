@@ -247,6 +247,12 @@ namespace irr
 			//! the debug layer reports as DEVICE_DRAW_VERTEX_SHADER_NOT_SET, a call too late to trace.
 			bool hasVertexShader() const { return shaders[EST_VERTEX_SHADER] != 0; }
 
+			//! The slots of `multisampled`, one bit each, where the shader of a stage declares the other kind of texture.
+			u32 getMultisampleMismatch(E_SHADER_TYPE stage, u32 multisampled) const
+			{
+				return shaders[stage] ? (shaders[stage]->multisampledUsed ^ multisampled) & shaders[stage]->texturesUsed : 0;
+			}
+
 			//! True for a material whose primitives go to stream output buffers and nowhere else.
 			bool hasStreamOutputShader() const
 			{
@@ -315,6 +321,7 @@ namespace irr
 			core::map<SD3D11_BLEND_DESC, ID3D11BlendState*> BlendMap;
 
 			ITexture* CurrentTextures[MATERIAL_MAX_TEXTURES];
+			u32 CurrentMultisampled;	//!< One bit per CurrentTextures with getNumMultiSamples().
 			ID3D11SamplerState* SamplerStates[MATERIAL_MAX_TEXTURES];
 			SD3D11_SAMPLER_DESC SamplerDesc[MATERIAL_MAX_TEXTURES];
 			core::map<SD3D11_SAMPLER_DESC, ID3D11SamplerState*> SamplerMap;

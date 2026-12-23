@@ -167,6 +167,12 @@ ITexture* CCommandBufferDriver::addRenderTargetTexture(const core::dimension2d<u
 	return Driver->addRenderTargetTexture(size, name, format);
 }
 
+ITexture* CCommandBufferDriver::addRenderTargetTexture(const core::dimension2d<u32>& size, const io::path& name, const ECOLOR_FORMAT format,
+	u32 multiSamples, bool mipmap)
+{
+	return Driver->addRenderTargetTexture(size, name, format, multiSamples, mipmap);
+}
+
 // FIX: grab/drop the texture around the deferred call.
 void CCommandBufferDriver::removeTexture(ITexture* texture)
 {

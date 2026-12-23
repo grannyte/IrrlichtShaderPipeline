@@ -882,6 +882,16 @@ namespace irr
 			bool ReadOnlyStencil;
 			bool WarnedReadOnlyDepth;
 
+			//! Logs, once, that a shader reads zero from the texture `name`: only one of them is multisampled.
+			void warnMultisampleMismatch(const io::path& name);
+			bool WarnedMultisampleMismatch = false;
+
+			//! Whether addRenderTargetTexture() can make a texture with samples, logged when not. `levels`: queryMultisampleLevels().
+			bool checkMultisampleTexture(ECOLOR_FORMAT format, u32 levels, const io::path& name) const;
+
+			//! An array has no samples: takes them away, logged.
+			static void checkMultisampleArray(u32& sampleCount, u32 arraySlices, const io::path& name);
+
 			//! Whether createTextureView() can make this, logged when not. Replaces what is left to the defaults.
 			bool checkTextureView(const ITexture* texture, STextureViewDesc& desc) const;
 

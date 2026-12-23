@@ -36,7 +36,7 @@ namespace irr
 			CD3D11Texture(CD3D11Driver* driver, const core::dimension2d<u32>& size, const io::path& name,
 				const ECOLOR_FORMAT format = ECF_UNKNOWN, u32 arraySlices = 1,
 				u32 sampleCount = 1, u32 sampleQuality = 0, bool unorderedAccess = false,
-				E_TEXTURE_TYPE type = ETT_2D, u32 mipLevels = 1);
+				E_TEXTURE_TYPE type = ETT_2D, u32 mipLevels = 1, bool readSamples = false);
 			//! compute-writable 3D texture constructor
 			CD3D11Texture(CD3D11Driver* driver, const core::vector3d<u32>& size, const io::path& name,
 				const ECOLOR_FORMAT format, u32 mipLevels);
@@ -75,6 +75,8 @@ namespace irr
 			virtual void regenerateMipMapLevels(u32 firstSlice, u32 sliceCount);
 
 			virtual u32 getNumberOfArraySlices() const;
+
+			virtual u32 getNumMultiSamples() const _IRR_OVERRIDE_ { return ReadSamples ? SampleCount : 0; }
 
 		public:
 			//! return texture resource
@@ -130,6 +132,7 @@ namespace irr
 			u32 NumberOfMipLevels;
 			u32 NumberOfArraySlices;
 			u32 SampleCount;
+			bool ReadSamples = false;	//!< See getNumMultiSamples().
 			u32 SampleQuality;
 
 			ID3D11Resource* TextureBuffer;		// staging texture used for lock/unlock

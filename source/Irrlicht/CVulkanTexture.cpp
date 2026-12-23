@@ -260,7 +260,7 @@ namespace irr
 		CVulkanTexture::CVulkanTexture(const SVulkanContext& context, IVulkanUploadContext& upload,
 			const core::dimension2d<u32>& size, ECOLOR_FORMAT format, bool renderTarget,
 			const io::path& name, u32 arrayLayers, bool storage, u32 sampleCount, E_TEXTURE_TYPE type,
-			u32 mipLevels)
+			u32 mipLevels, bool readSamples)
 			: ITexture(name), Context(context), Upload(upload)
 		{
 			DriverType = EDT_VULKAN;
@@ -326,7 +326,7 @@ namespace irr
 				SampleCount = static_cast<VkSampleCountFlagBits>(sampleCount);
 				// A depth target is sampled as a multisampled image (no averaging makes sense for
 				// depth), a colour target keeps a single-sample image to resolve into.
-				if (IsDepthStencil)
+				if (IsDepthStencil || readSamples)
 					ImageSamples = SampleCount;
 			}
 
@@ -342,7 +342,7 @@ namespace irr
 			// The slices of a volume are attached as layers.
 			if (!createImage(usage, (TextureType == ETT_3D) ? VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT : 0) || !createImageView())
 				return;
-			if (SampleCount > VK_SAMPLE_COUNT_1_BIT && !IsDepthStencil &&
+			if (SampleCount > ImageSamples &&
 				!createMultisampleImage(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
 				return;
 
@@ -918,7 +918,7 @@ namespace irr
 			// exposes depth only - the shader reads a single channel.
 			const VkImageAspectFlags aspect = (Aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ?
 				VK_IMAGE_ASPECT_DEPTH_BIT : Aspect;
-			ViewType = type;
+			ViewType = ImageSamples > VK_SAMPLE_COUNT_1_BIT ? VulkanMultisampledView : type;
 			return createView(Image, type, aspect, Part.FirstMip, MipLevelCount, Part.FirstSlice, LayerCount, View);
 		}
 
@@ -1400,7 +1400,7 @@ namespace irr
 			}
 			if (ImageSamples > VK_SAMPLE_COUNT_1_BIT)
 			{
-				os::Printer::log("CVulkanTexture::lock: a multisampled depth texture cannot be read",
+				os::Printer::log("CVulkanTexture::lock: a multisampled texture cannot be read",
 					getName().getPath(), ELL_WARNING);
 				return nullptr;
 			}
