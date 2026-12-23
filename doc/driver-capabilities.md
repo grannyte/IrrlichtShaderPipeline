@@ -106,6 +106,7 @@ marked "probed", fails when the answer differs from what the driver does.
 | `TEXTURE_VIEWS` | yes | yes | yes | by the `renderpass` run |
 | `MULTISAMPLE_TEXTURES` | level 10.1 | yes | yes | by the `renderpass` run |
 | `TRANSIENT_TARGETS` | no | yes | yes | yes |
+| `MESH_SHADER` | no | with `SHADER_MODEL_6`, device | with `SHADER_MODEL_6`, device | by the `mesh` run |
 
 ## Why a flag is "no"
 
@@ -114,7 +115,7 @@ marked "probed", fails when the answer differs from what the driver does.
 - `TEXTURE_MATRIX`: none of the built-in shaders applies the texture matrix of a material.
 - `INDIRECT_COUNT` on D3D11: the API has no draw that reads its count from a buffer.
 - `DEPTH_BOUNDS`, `VARIABLE_RATE_SHADING`, `SAMPLE_POSITIONS` on D3D11: only through vendor extensions.
-- `SHADER_MODEL_6` on D3D11: the API stops at 5.0.
+- `SHADER_MODEL_6` and `MESH_SHADER` on D3D11: the API stops at shader model 5.0.
 
 ## What some flags mean
 
@@ -183,7 +184,8 @@ marked "probed", fails when the answer differs from what the driver does.
   FXC on D3D12, DXC for `vulkan1.0` on Vulkan. With it Vulkan compiles for 1.2, or 1.1 on such a device.
   The driver attribute `ShaderModel` is the model used: 66 is 6.6. D3D12 takes the newest one that the device, the
   runtime and `dxcompiler.dll` know. Vulkan stops at 6.4 (6.2 without `shaderIntegerDotProduct`): 6.5 and later
-  want operations that few Vulkan devices have.
+  want operations that few Vulkan devices have. Materials of `addMeshShaderMaterial()` are compiled as 6.5 there, and one
+  that uses `WaveMultiPrefix*` or ray queries is refused with an error.
 - `SHADER_16BIT_TYPES`: a source that names `float16_t`, `int16_t` or `uint16_t` gets the native types, also in
   structured and constant buffers, and a `half` of 16 bits. Passing them from one stage to the next needs
   `storageInputOutput16` on Vulkan; without it such a shader is refused with an error.
@@ -208,6 +210,14 @@ marked "probed", fails when the answer differs from what the driver does.
 - `TRANSIENT_TARGETS`: `addTransientTargets()` and `startTransientTarget()`. Without the flag the same calls work with
   ordinary targets. `disableFeature()` turns the sharing off, to compare. On D3D12 a multisampled target takes a
   multiple of 4 MB, a small one as well, and so does the memory of its set.
+- `MESH_SHADER`: `addMeshShaderMaterial()`, `dispatchMesh()` and `dispatchMeshIndirect()`, with and without an
+  amplification shader. D3D12 needs mesh shader tier 1 and shader model 6.5. Vulkan needs `VK_EXT_mesh_shader` with
+  `meshShader` and `taskShader`, Vulkan 1.2, `shaderIntegerDotProduct` and wave intrinsics in both stages. A dispatch has at
+  most 65535 groups in each direction and 4194304 in all, which is what both APIs promise. Vulkan links the attributes
+  of the pixel shader to the mesh shader by semantic, as D3D12 does, and `getPipelineStatistics()` leaves out these draws.
+  Two faults of the AMD driver at hand: on Vulkan it crashes on a mesh shader that writes `SV_RenderTargetArrayIndex`
+  (`SV_ViewportArrayIndex` works), and on both APIs `getPipelineStatistics()` counts too little, mostly 0, once an
+  amplification shader has run on the device.
 
 ## Formats
 

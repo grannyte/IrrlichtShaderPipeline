@@ -921,6 +921,27 @@ bool CCommandBufferDriver::drawMeshBufferIndirect(const scene::IMeshBuffer* mb, 
 	return true;
 }
 
+bool CCommandBufferDriver::dispatchMesh(const core::vector3d<u32>& groupCount)
+{
+	if (!resolveMeshDispatch(groupCount))
+		return false;
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([groupCount](IVideoDriver* driver) { driver->dispatchMesh(groupCount); });
+	return true;
+}
+
+bool CCommandBufferDriver::dispatchMeshIndirect(const SIndirectDraw& draw)
+{
+	SIndirectDraw resolved = draw;
+	if (!resolveIndirectMeshDispatch(resolved))
+		return false;
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([resolved, arguments = hold(resolved.Arguments), count = hold(resolved.Count)](IVideoDriver* driver) {
+		driver->dispatchMeshIndirect(resolved);
+		});
+	return true;
+}
+
 void CCommandBufferDriver::drawMeshBufferInstancedIndirect(const scene::IMeshBuffer* mb,
 	scene::IComputeBuffer* instanceBuffer, u32 instanceStride, scene::IComputeBuffer* argBuffer, u32 byteOffset)
 {
@@ -1654,6 +1675,11 @@ s32 CCommandBufferDriver::addComputeShader(const c8* computeShaderProgram, const
 {
 	return Driver->getGPUProgrammingServices()->addComputeShader(
 		computeShaderProgram, computeShaderEntryPointName, csCompileTarget, callback, userData);
+}
+
+s32 CCommandBufferDriver::addMeshShaderMaterial(const SMeshShaderDesc& desc)
+{
+	return Driver->getGPUProgrammingServices()->addMeshShaderMaterial(desc);
 }
 
 s32 CCommandBufferDriver::addComputeShaderFromFile(const io::path& computeShaderProgramFileName, const c8* computeShaderEntryPointName,

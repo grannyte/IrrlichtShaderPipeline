@@ -152,6 +152,9 @@ namespace irr
 			PFN_vkCmdDrawIndexedIndirect CmdDrawIndexedIndirect = nullptr;
 			PFN_vkCmdDrawIndirectCountKHR CmdDrawIndirectCountKHR = nullptr;
 			PFN_vkCmdDrawIndexedIndirectCountKHR CmdDrawIndexedIndirectCountKHR = nullptr;
+			PFN_vkCmdDrawMeshTasksEXT CmdDrawMeshTasksEXT = nullptr;
+			PFN_vkCmdDrawMeshTasksIndirectEXT CmdDrawMeshTasksIndirectEXT = nullptr;
+			PFN_vkCmdDrawMeshTasksIndirectCountEXT CmdDrawMeshTasksIndirectCountEXT = nullptr;
 			PFN_vkCmdDispatch CmdDispatch = nullptr;
 			PFN_vkCmdDispatchIndirect CmdDispatchIndirect = nullptr;
 			PFN_vkCmdSetViewport CmdSetViewport = nullptr;
@@ -407,6 +410,9 @@ namespace irr
 			vk::CmdDrawIndexedIndirect = nullptr;
 			vk::CmdDrawIndirectCountKHR = nullptr;
 			vk::CmdDrawIndexedIndirectCountKHR = nullptr;
+			vk::CmdDrawMeshTasksEXT = nullptr;
+			vk::CmdDrawMeshTasksIndirectEXT = nullptr;
+			vk::CmdDrawMeshTasksIndirectCountEXT = nullptr;
 			vk::CmdDispatch = nullptr;
 			vk::CmdDispatchIndirect = nullptr;
 			vk::CmdSetViewport = nullptr;
@@ -698,6 +704,11 @@ namespace irr
 			// VK_KHR_draw_indirect_count: null without the extension.
 			IRR_VK_OPTIONAL_DEVICE_PROC(CmdDrawIndirectCountKHR)
 			IRR_VK_OPTIONAL_DEVICE_PROC(CmdDrawIndexedIndirectCountKHR)
+
+			// VK_EXT_mesh_shader: null without the extension.
+			IRR_VK_OPTIONAL_DEVICE_PROC(CmdDrawMeshTasksEXT)
+			IRR_VK_OPTIONAL_DEVICE_PROC(CmdDrawMeshTasksIndirectEXT)
+			IRR_VK_OPTIONAL_DEVICE_PROC(CmdDrawMeshTasksIndirectCountEXT)
 
 			// VK_KHR_fragment_shading_rate: null without the extension.
 			IRR_VK_OPTIONAL_DEVICE_PROC(CmdSetFragmentShadingRateKHR)

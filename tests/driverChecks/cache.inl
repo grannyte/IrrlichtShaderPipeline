@@ -16,6 +16,14 @@ struct SCacheLog : public IEventReceiver
 		Text += "\n";
 		return true;
 	}
+	long times(const char* text)
+	{
+		std::lock_guard<std::mutex> lock(Lock);
+		long found = 0;
+		for (size_t at = Text.find(text); at != std::string::npos; at = Text.find(text, at + 1))
+			++found;
+		return found;
+	}
 	long number(const char* after, const char* before = 0)
 	{
 		const size_t at = Text.find(after);

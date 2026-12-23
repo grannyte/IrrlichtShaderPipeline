@@ -182,6 +182,9 @@ namespace irr
 			extern PFN_vkCmdDrawIndexedIndirect CmdDrawIndexedIndirect;
 			extern PFN_vkCmdDrawIndirectCountKHR CmdDrawIndirectCountKHR;	// null without VK_KHR_draw_indirect_count
 			extern PFN_vkCmdDrawIndexedIndirectCountKHR CmdDrawIndexedIndirectCountKHR;
+			extern PFN_vkCmdDrawMeshTasksEXT CmdDrawMeshTasksEXT;	// null without VK_EXT_mesh_shader
+			extern PFN_vkCmdDrawMeshTasksIndirectEXT CmdDrawMeshTasksIndirectEXT;
+			extern PFN_vkCmdDrawMeshTasksIndirectCountEXT CmdDrawMeshTasksIndirectCountEXT;	// needs VK_KHR_draw_indirect_count too
 			extern PFN_vkCmdDispatch CmdDispatch;
 			extern PFN_vkCmdDispatchIndirect CmdDispatchIndirect;
 			extern PFN_vkCmdSetViewport CmdSetViewport;
@@ -346,6 +349,7 @@ namespace irr
 			bool HasDualSrcBlend = false;		//!< dualSrcBlend feature: EBF_SRC1_*
 			bool HasConservativeRaster = false;	//!< VK_EXT_conservative_rasterization
 			bool HasFragmentShaderInterlock = false;	//!< VK_EXT_fragment_shader_interlock (ROV capability)
+			bool HasMeshShader = false;			//!< VK_EXT_mesh_shader with meshShader and taskShader
 			bool HasStencilExport = false;		//!< VK_EXT_shader_stencil_export (SV_StencilRef capability)
 			bool HasLayerFromVertexShader = false;	//!< VK_EXT_shader_viewport_index_layer
 			bool HasMultiViewport = false;		//!< multiViewport feature: setViewPorts()

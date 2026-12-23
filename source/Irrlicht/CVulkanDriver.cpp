@@ -1389,6 +1389,8 @@ namespace irr
 			// What orders the graphics and the compute queue, and the devices that share a texture.
 			VkPhysicalDeviceTimelineSemaphoreFeatures timeline = {};
 			timeline.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
+			VkPhysicalDeviceMeshShaderFeaturesEXT meshShader = {};
+			meshShader.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
 			if (apiVersion >= VK_API_VERSION_1_1 && vk::GetPhysicalDeviceFeatures2 && vk::GetPhysicalDeviceProperties2)
 			{
 				// A structure is only known to the device with the extension that brought it.
@@ -1448,6 +1450,26 @@ namespace irr
 						storage16.storageBuffer16BitAccess && storage16.uniformAndStorageBuffer16BitAccess;
 					target.StageIO16 = storage16.storageInputOutput16 == VK_TRUE;
 					os::Printer::log("CVulkanDriver: user shaders compile as shader model 6", core::stringc(target.Model).c_str(), ELL_INFORMATION);
+				}
+				// Mesh shaders are HLSL of model 6.5: that asks for SPIR-V 1.4, the packed dot products and the
+				// wave intrinsics in these stages too.
+				const VkShaderStageFlags meshStages = VK_SHADER_STAGE_MESH_BIT_EXT | VK_SHADER_STAGE_TASK_BIT_EXT;
+				if (target.Environment == 12 && target.Model == 4 && (subgroup.supportedStages & meshStages) == meshStages &&
+					hasExtension(available, VK_EXT_MESH_SHADER_EXTENSION_NAME) &&
+					!strcmp(CVulkanShaderCompiler::getLanguageName(EGSL_DEFAULT), "HLSL"))
+				{
+					VkPhysicalDeviceMeshShaderFeaturesEXT query = {};
+					query.sType = meshShader.sType;
+					features2.pNext = &query;
+					vk::GetPhysicalDeviceFeatures2(Context.PhysicalDevice, &features2);
+					if (query.meshShader && query.taskShader)
+					{
+						meshShader.meshShader = VK_TRUE;
+						meshShader.taskShader = VK_TRUE;
+						extensions.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
+						chain(&meshShader, &meshShader.pNext);
+						Context.HasMeshShader = true;
+					}
 				}
 			}
 			if (Params.PreferShaderModel6 && !Context.HlslTarget.Waves)
@@ -3638,6 +3660,8 @@ namespace irr
 				return Context.HasStencilExport;
 			case EVDF_SHADER_MODEL_6:
 				return Context.HlslTarget.Waves;
+			case EVDF_MESH_SHADER:
+				return Context.HasMeshShader && Context.HlslTarget.Waves && vk::CmdDrawMeshTasksEXT && vk::CmdDrawMeshTasksIndirectEXT;
 			case EVDF_SHADER_16BIT_TYPES:
 				return Context.HlslTarget.Native16Bit;
 			case EVDF_PIXEL_SHADER_UAV:
@@ -3914,6 +3938,7 @@ namespace irr
 			key.DSHash = vulkanHandleHash(program.TessEval);
 			key.PipelineLayoutHash = vulkanHandleHash(program.Layout);
 			key.VertexLayoutHash = vertexInput.hash();
+			key.Mesh = user && user->Mesh;
 
 			// EMT_ONETEXTURE_BLEND encodes its factors per instance in MaterialTypeParam, so they
 			// cannot be baked into the renderer and are decoded on every draw.
@@ -4713,7 +4738,7 @@ namespace irr
 		bool CVulkanDriver::bindDrawState(const SMaterial& material, const core::matrix4& world,
 			const core::matrix4& view, const core::matrix4& proj, IVertexDescriptor* descriptor,
 			const SVulkanVertexInputState& vertexInput, VkPrimitiveTopology topology,
-			const SVulkanStencilOverride* stencil, u32 patchControlPoints)
+			const SVulkanStencilOverride* stencil, u32 patchControlPoints, bool meshDraw)
 		{
 			followScene();
 			// Outside beginScene()/endScene() the command buffer is not recording and swallows
@@ -4729,7 +4754,8 @@ namespace irr
 				}
 				return false;
 			}
-			if (topology == VK_PRIMITIVE_TOPOLOGY_MAX_ENUM)
+			const CVulkanUserMaterial* const chosen = getUserMaterial(material.MaterialType);
+			if (topology == VK_PRIMITIVE_TOPOLOGY_MAX_ENUM || !isRightMaterial(chosen && chosen->Mesh, meshDraw))
 				return false;
 			if (!OwnsDevice)
 				openRecording(this); // beginScene() did it on the immediate driver
@@ -4738,21 +4764,20 @@ namespace irr
 			// semantic as a D3D11 input layout is; a vertex stage reading no attribute is legitimate.
 			const SVulkanVertexInputState* input = &vertexInput;
 			SVulkanVertexInputState semanticInput;
-			const CVulkanUserMaterial* semanticUser = getUserMaterial(material.MaterialType);
-			if (semanticUser && semanticUser->SemanticVertexInputs)
+			if (chosen && chosen->SemanticVertexInputs)
 			{
 				u32 unfed = 0;
-				if (!buildVulkanVertexInputStateBySemantic(descriptor, semanticUser->VertexInputs, semanticInput, &unfed))
+				if (!buildVulkanVertexInputStateBySemantic(descriptor, chosen->VertexInputs, semanticInput, &unfed))
 					return false;
 				if (unfed && !WarnedUnfedVertexInput)
 				{
 					os::Printer::log("CVulkanDriver: a user material's vertex stage reads an input the mesh does not "
-						"provide; it reads the first attribute instead", semanticUser->Name.c_str(), ELL_WARNING);
+						"provide; it reads the first attribute instead", chosen->Name.c_str(), ELL_WARNING);
 					WarnedUnfedVertexInput = true;
 				}
 				input = &semanticInput;
 			}
-			else if (vertexInput.empty())
+			else if (vertexInput.empty() && !meshDraw)
 				return false; // the caller already logged what it could not translate
 			if (!input->Divisors.empty() && !Context.HasInstanceDivisor)
 				return refuse("draw", "an instance step rate above 1 needs EVDF_INSTANCE_STEP_RATE");
@@ -4811,6 +4836,15 @@ namespace irr
 			// The callback may have uploaded or read something back, which suspends the pass or even
 			// moves on to another command buffer: nothing is recorded for this draw before here.
 			prepareDrawResources(material, shader);
+			if (meshDraw ? StatsOpen : StatsPaused)
+			{
+				suspendRendering();
+				if (meshDraw)
+					endStatistics();
+				else
+					beginStatistics();
+				StatsPaused = meshDraw;
+			}
 			if (!ensureRendering())
 				return false;
 			vk::CmdBindPipeline(Frames[CurrentFrameIndex].CommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
@@ -6298,9 +6332,10 @@ namespace irr
 		// layouts that reflection implies and puts it in the registry.
 		s32 CVulkanDriver::registerUserShaderMaterial(const SVulkanUserShaderStageSource* stages,
 			E_GPU_SHADING_LANGUAGE lang, IShaderConstantSetCallBack* callback,
-			E_MATERIAL_TYPE baseMaterial, s32 userData, IVertexDescriptor* streamOutputLayout)
+			E_MATERIAL_TYPE baseMaterial, s32 userData, IVertexDescriptor* streamOutputLayout, bool mesh)
 		{
 			CVulkanUserMaterial* material = new CVulkanUserMaterial();
+			material->Mesh = mesh;
 
 			// vertexTypeOut with a geometry stage: the D3D stream-output declaration, which here
 			// becomes the transform feedback layout patched into that stage's SPIR-V. Without the
@@ -6375,6 +6410,22 @@ namespace irr
 			std::lock_guard<std::shared_mutex> lock(shaderArrayLock);
 			UserLayouts[materialType] = layout;
 			return materialType;
+		}
+
+		s32 CVulkanDriver::addMeshShaderMaterial(const SMeshShaderDesc& desc)
+		{
+			if (!hasMeshShader("addMeshShaderMaterial"))
+				return -1;
+			if (!desc.Mesh.isUsed() || !desc.Pixel.isUsed())
+			{
+				refuse("addMeshShaderMaterial", "the mesh and the pixel shader have to be there");
+				return -1;
+			}
+			SVulkanUserShaderStageSource stages[EVUS_COUNT];
+			fillStage(stages[EVUS_VERTEX], desc.Mesh.Source, desc.Mesh.EntryPoint);
+			fillStage(stages[EVUS_HULL], desc.Amplification.Source, desc.Amplification.EntryPoint);
+			fillStage(stages[EVUS_FRAGMENT], desc.Pixel.Source, desc.Pixel.EntryPoint);
+			return registerUserShaderMaterial(stages, EGSL_DEFAULT, desc.Callback, desc.BaseMaterial, desc.UserData, nullptr, true);
 		}
 
 		s32 CVulkanDriver::addHighLevelShaderMaterial(
@@ -7303,6 +7354,7 @@ namespace irr
 
 		void CVulkanDriver::beginStatistics()
 		{
+			StatsPaused = false;
 			u32& pieces = StatsPieces[CurrentFrameIndex];
 			if (!StatsArmed || !StatsPool || StatsOpen || pieces >= MaxStatisticsPieces)
 				return;
@@ -8033,35 +8085,61 @@ namespace irr
 			return resolveIndirectDraw(mb, resolved) && drawIndirect(mb, resolved);
 		}
 
+		bool CVulkanDriver::bindMeshDispatch()
+		{
+			if (!StreamOutputTargets.empty())
+				return refuse("dispatchMesh", "a mesh shader writes no stream output");
+			return bindDrawState(Material, Matrices[ETS_WORLD], Matrices[ETS_VIEW], Matrices[ETS_PROJECTION],
+				nullptr, SVulkanVertexInputState(), VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, nullptr, 3, true);
+		}
+
+		bool CVulkanDriver::dispatchMesh(const core::vector3d<u32>& groupCount)
+		{
+			if (!resolveMeshDispatch(groupCount) || !bindMeshDispatch())
+				return false;
+			vk::CmdDrawMeshTasksEXT(Frames[CurrentFrameIndex].CommandBuffer, groupCount.X, groupCount.Y, groupCount.Z);
+			return true;
+		}
+
+		bool CVulkanDriver::dispatchMeshIndirect(const SIndirectDraw& draw)
+		{
+			SIndirectDraw resolved = draw;
+			return resolveIndirectMeshDispatch(resolved) && drawIndirect(nullptr, resolved);
+		}
+
 		bool CVulkanDriver::drawIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw)
 		{
+			const c8* const call = mb ? "drawMeshBufferIndirect" : "dispatchMeshIndirect";
 			if (!ensureRendering())
 				return false; // bindDrawState() would only warn; nothing can be recorded
 
 			const u32 limit = Context.DeviceProperties.limits.maxDrawIndirectCount;
 			if (draw.Count && draw.MaxDrawCount > limit)
-				return refuse("drawMeshBufferIndirect", "MaxDrawCount is above the limit of the device");
+				return refuse(call, "MaxDrawCount is above the limit of the device");
 			CVulkanHardwareBuffer* const instances = draw.InstanceBuffer ? prepareComputeBuffer(draw.InstanceBuffer) : nullptr;
 			CVulkanHardwareBuffer* const count = draw.Count ? prepareComputeBuffer(draw.Count) : nullptr;
 			CVulkanHardwareBuffer* const args = prepareComputeBuffer(draw.Arguments);
 			if (!args || (draw.InstanceBuffer && !instances) || (draw.Count && !count))
-				return refuse("drawMeshBufferIndirect", "a compute buffer has no device buffer");
-			if (!bindMeshBuffer(mb, instances))
+				return refuse(call, "a compute buffer has no device buffer");
+			if (!(mb ? bindMeshBuffer(mb, instances) : bindMeshDispatch()))
 				return false;
 
-			// The arguments of D3D are VkDrawIndexedIndirectCommand and VkDrawIndirectCommand, in order.
+			// The arguments of D3D are VkDrawIndexedIndirectCommand, VkDrawIndirectCommand and
+			// VkDrawMeshTasksIndirectCommandEXT, in order.
 			const VkCommandBuffer commandBuffer = Frames[CurrentFrameIndex].CommandBuffer;
 			noteUse(commandBuffer, args->ComputeUse, false);
 			if (count)
 				noteUse(commandBuffer, count->ComputeUse, false);
 			if (count)
-				(isIndexed(mb) ? vk::CmdDrawIndexedIndirectCountKHR : vk::CmdDrawIndirectCountKHR)(commandBuffer, args->getBuffer(),
+				(!mb ? vk::CmdDrawMeshTasksIndirectCountEXT : isIndexed(mb) ? vk::CmdDrawIndexedIndirectCountKHR :
+					vk::CmdDrawIndirectCountKHR)(commandBuffer, args->getBuffer(),
 					draw.ArgumentOffset, count->getBuffer(), draw.CountOffset, draw.MaxDrawCount, draw.ArgumentStride);
 			else
 			{
 				const u32 most = Context.HasMultiDrawIndirect ? limit : 1;
 				for (u32 first = 0; first < draw.MaxDrawCount; first += core::min_(most, draw.MaxDrawCount - first))
-					(isIndexed(mb) ? vk::CmdDrawIndexedIndirect : vk::CmdDrawIndirect)(commandBuffer, args->getBuffer(),
+					(!mb ? vk::CmdDrawMeshTasksIndirectEXT : isIndexed(mb) ? vk::CmdDrawIndexedIndirect :
+						vk::CmdDrawIndirect)(commandBuffer, args->getBuffer(),
 						draw.ArgumentOffset + VkDeviceSize(first) * draw.ArgumentStride, core::min_(most, draw.MaxDrawCount - first), draw.ArgumentStride);
 			}
 			endTransformFeedbackForDraw();

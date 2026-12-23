@@ -309,6 +309,10 @@ namespace video
 		//! The targets of one IVideoDriver::addTransientTargets() share their memory.
 		EVDF_TRANSIENT_TARGETS,
 
+		//! IGPUProgrammingServices::addMeshShaderMaterial(), dispatchMesh() and dispatchMeshIndirect().
+		/** With an amplification shader as well. Needs EVDF_SHADER_MODEL_6. */
+		EVDF_MESH_SHADER,
+
 		//! Only used for counting the elements of this enum
 		EVDF_COUNT
 	};

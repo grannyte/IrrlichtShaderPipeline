@@ -97,6 +97,7 @@ static const char* const kFeatureNames[] =
 	"TEXTURE_VIEWS",
 	"MULTISAMPLE_TEXTURES",
 	"TRANSIENT_TARGETS",
+	"MESH_SHADER",
 };
 static_assert(sizeof(kFeatureNames) / sizeof(kFeatureNames[0]) == video::EVDF_COUNT, "a name for every EVDF_* flag");
 

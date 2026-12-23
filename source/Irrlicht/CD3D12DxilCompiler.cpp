@@ -108,6 +108,8 @@ namespace irr
 			case EST_HULL_SHADER: prefix = L"hs_6_"; break;
 			case EST_DOMAIN_SHADER: prefix = L"ds_6_"; break;
 			case EST_COMPUTE_SHADER: prefix = L"cs_6_"; break;
+			case EST_MESH_SHADER: prefix = L"ms_6_"; break;
+			case EST_AMPLIFICATION_SHADER: prefix = L"as_6_"; break;
 			default: break;
 			}
 			if (!support.isEnabled() || !prefix)
