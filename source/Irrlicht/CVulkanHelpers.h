@@ -569,7 +569,8 @@ namespace irr
 		//! Takes the declared format out of the Buffer<T> types of a module, so that a view of any format
 		//! may be bound: the one of IComputeBuffer::setElementFormat() instead of a guess from T.
 		/** \param storage Also out of RWBuffer<T> (SVulkanContext::HasFormatlessStorage), but for the ones
-		an atomic may use, which must have one.
+		an atomic may use, which must have one. (AMD's driver enables the feature but does not list
+		VK_FORMAT_FEATURE_2_STORAGE_*_WITHOUT_FORMAT_BIT for buffers, which the validation layer reports: it works.)
 		\param outTypes The ids of the image types in `spirv` that take any format.
 		\return The changed module. `spirv` is still the one to reflect. */
 		std::vector<u32> relaxTexelBufferFormats(const std::vector<u32>& spirv, bool storage, std::set<u32>& outTypes);
