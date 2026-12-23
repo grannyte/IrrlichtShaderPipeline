@@ -1,11 +1,12 @@
 # API plan for the features the engine does not expose
 
-Proposal of 2026-12-22. Phases 0 and 1 are implemented. So are section 3, the draws of section 4
-(`SDrawRange`, `SIndirectDraw`, step rates, primitives and stream output) and its buffers (`bindGraphicsBuffer()` and
+Proposal of 2026-12-22. Phases 0 and 1 are implemented. So are section 3, the draws of section 4 (`SDrawRange`,
+`SIndirectDraw`, step rates, primitives and stream output) and its buffers (`bindGraphicsBuffer()` and
 `setElementFormat()`), the texture views and multisampled textures of section 5, shader model 6 on Vulkan, sample
-positions, mesh shaders, bindless textures and buffers, ray queries, and all of section 6. The rest is not. It says how
-the public headers would grow to cover the gaps listed in `unexposed-features.md`. The conventions of
-`d3d11-feature-api.md` stay in force; the signatures below are drafts to be settled when each phase starts.
+positions, mesh shaders, bindless textures and buffers, ray queries, ray tracing pipelines, and all of section 6. The
+rest is not. It says how the public headers would grow to cover the gaps listed in `unexposed-features.md`. The
+conventions of `d3d11-feature-api.md` stay in force; the signatures below are drafts to be settled when each phase
+starts.
 
 Pixel-stage UAVs, predication, timers by id, pipeline statistics and tiled resources were ported to the
 three drivers separately and are not planned here.
@@ -498,7 +499,7 @@ virtual bool bindAccelerationStructure(u32 slot, IAccelerationStructure* scene) 
     left out.
   - On Vulkan every vertex, index and compute buffer gets the usage bits for it: they cannot be added later, and the
     specification names no price. D3D12 needs none.
-- **Ray tracing pipelines** (proposed, `EVDF_RAY_TRACING_PIPELINE`), for scenes whose hits need many different shaders:
+- **Ray tracing pipelines** (done, `EVDF_RAY_TRACING_PIPELINE`), for scenes whose hits need many different shaders:
 
 ```cpp
 // IGPUProgrammingServices.h
@@ -533,15 +534,17 @@ virtual bool dispatchRays(const core::vector3d<u32>& size) { return false; }
   - The driver makes the shader tables, the application never sees one. The hit group is `HitGroup` of the instance +
     `RayContributionToHitGroupIndex` + `MultiplierForGeometryContributionToHitGroupIndex` * the part of the mesh, the last
     two from `TraceRay()`. That is the rule of both APIs. An index past the end is undefined, so `dispatchRays()` can only
-    check what the instances give.
+    check what the instances give. A material without hit groups takes instances with `HitGroup` 0: nothing runs for a hit.
   - No data of its own per hit group. A hit reads what it needs from a buffer by `InstanceID()` and `GeometryIndex()`, and its
     textures by bindless index. Tables with data have different rules on each API.
-  - Several stages may come from one source with different entry points, which is then compiled once.
+  - Several stages may come from one source with different entry points, which is then compiled once. Functions of two
+    sources may have the same name. What two sources declare at one register has to be the same, constant buffers member
+    by member, or the material is refused.
   - Driver attribute `"MaxRayRecursion"`: Vulkan only promises 1, D3D12 has 31. A loop in the ray generation shader is
     the portable way to follow a ray over several bounces.
   - D3D12 has it with the ray queries (tier 1.1), as a state object. Vulkan needs `VK_KHR_ray_tracing_pipeline`. D3D11
     refuses.
-  - Left out at first: intersection shaders, which need acceleration structures of boxes; callable shaders; indirect
+  - Left out: intersection shaders, which need acceleration structures of boxes; callable shaders; indirect
     `dispatchRays()`; adding shaders to a pipeline that exists; reordering of hits.
 
 ## 8. Capabilities
@@ -556,7 +559,7 @@ Appended before `EVDF_COUNT`:
 | any | `EVDF_FRAME_LATENCY`, `EVDF_HDR_METADATA`, `EVDF_VIDEO_MEMORY_INFO`, `EVDF_SHARED_TEXTURES`, `EVDF_TRANSIENT_TARGETS` |
 | 4 | `EVDF_MULTI_DRAW_INDIRECT`, `EVDF_INDIRECT_COUNT`, `EVDF_FENCES`, `EVDF_ASYNC_COMPUTE`, `EVDF_BINDLESS` |
 | any | `EVDF_TESSELLATION`, `EVDF_STREAM_OUTPUT_BUFFERS` |
-| 5 | `EVDF_MESH_SHADER`, `EVDF_RAY_QUERY`, `EVDF_VARIABLE_RATE_SHADING`, `EVDF_SHADING_RATE_IMAGE`, `EVDF_MULTIVIEW`, `EVDF_DEPTH_BOUNDS`, `EVDF_SAMPLE_POSITIONS` |
+| 5 | `EVDF_MESH_SHADER`, `EVDF_RAY_QUERY`, `EVDF_RAY_TRACING_PIPELINE`, `EVDF_VARIABLE_RATE_SHADING`, `EVDF_SHADING_RATE_IMAGE`, `EVDF_MULTIVIEW`, `EVDF_DEPTH_BOUNDS`, `EVDF_SAMPLE_POSITIONS` |
 
 ## 9. Phases
 
@@ -567,7 +570,7 @@ Appended before `EVDF_COUNT`:
 | 2 | Integer and packed formats (done), buffers in graphics shaders, draw ranges (done), texture updates and readback | 1 |
 | 3 (done) | Render passes, texture views, multisampled textures, layered rendering on Vulkan, read-only depth | 1 |
 | 4 (done) | Vulkan shader model 6, tickets and async compute, multi-draw indirect, bindless | 2 |
-| 5 (done) | Multiview, variable rate shading, mesh shaders, ray queries | 3 and 4 |
+| 5 (done) | Multiview, variable rate shading, mesh shaders, ray queries, ray tracing pipelines | 3 and 4 |
 
 Vertex formats, adjacency, larger patches, stream output, frame latency, HDR metadata, the memory budget and transient
 targets are done.

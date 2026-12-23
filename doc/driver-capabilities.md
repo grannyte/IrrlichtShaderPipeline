@@ -111,6 +111,7 @@ marked "probed", fails when the answer differs from what the driver does.
 | `MESH_SHADER` | no | with `SHADER_MODEL_6`, device | with `SHADER_MODEL_6`, device | by the `mesh` run |
 | `BINDLESS` | no | device | device | yes, and by the `bindless` run |
 | `RAY_QUERY` | no | with `SHADER_MODEL_6`, device | with `SHADER_MODEL_6`, device | by the `ray` run |
+| `RAY_TRACING_PIPELINE` | no | with `RAY_QUERY` | with `RAY_QUERY`, device | by the `raypipe` run |
 
 ## Why a flag is "no"
 
@@ -119,7 +120,7 @@ marked "probed", fails when the answer differs from what the driver does.
 - `TEXTURE_MATRIX`: none of the built-in shaders applies the texture matrix of a material.
 - `INDIRECT_COUNT` on D3D11: the API has no draw that reads its count from a buffer.
 - `DEPTH_BOUNDS`, `VARIABLE_RATE_SHADING`, `SAMPLE_POSITIONS` on D3D11: only through vendor extensions.
-- `SHADER_MODEL_6`, `MESH_SHADER` and `RAY_QUERY` on D3D11: the API stops at shader model 5.0.
+- `SHADER_MODEL_6`, `MESH_SHADER`, `RAY_QUERY` and `RAY_TRACING_PIPELINE` on D3D11: the API stops at shader model 5.0.
 - `BINDLESS` on D3D11: a shader has 128 texture registers and the draw says what is in them.
 
 ## What some flags mean
@@ -226,9 +227,11 @@ marked "probed", fails when the answer differs from what the driver does.
 - `RAY_QUERY`: `RayQuery` in every kind of shader, `createMeshAccelerationStructure()`,
   `createSceneAccelerationStructure()`, `updateAccelerationStructure()`, `buildSceneAccelerationStructure()` and
   `bindAccelerationStructure()`. D3D12 needs raytracing tier 1.1 and shader model 6.5. Vulkan needs Vulkan 1.2,
-  `shaderIntegerDotProduct`, `VK_KHR_acceleration_structure` and `VK_KHR_ray_query`. Ray tracing pipelines are not
-  exposed. Each structure has memory of its own, in units of 64 KB on D3D12: many small meshes belong together as the
-  parts of one.
+  `shaderIntegerDotProduct`, `VK_KHR_acceleration_structure` and `VK_KHR_ray_query`. Each structure has memory
+  of its own, in units of 64 KB on D3D12: many small meshes belong together as the parts of one.
+- `RAY_TRACING_PIPELINE`: `addRayTracingMaterial()` and `dispatchRays()`, with the acceleration structures of `RAY_QUERY`.
+  Vulkan needs `VK_KHR_ray_tracing_pipeline`. The attribute `MaxRayRecursion` is 31 on D3D12 and at least 1 on Vulkan.
+  A Vulkan device also limits the rays in each direction, to the compute shader runs it allows there in one dispatch.
 - `MESH_SHADER`: `addMeshShaderMaterial()`, `dispatchMesh()` and `dispatchMeshIndirect()`, with and without an
   amplification shader. D3D12 needs mesh shader tier 1 and shader model 6.5. Vulkan needs `VK_EXT_mesh_shader` with
   `meshShader` and `taskShader`, Vulkan 1.2, `shaderIntegerDotProduct` and wave intrinsics in both stages. A dispatch has at
