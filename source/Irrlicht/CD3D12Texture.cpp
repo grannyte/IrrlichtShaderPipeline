@@ -1030,6 +1030,11 @@ namespace irr
 				os::Printer::log("CD3D12Texture::lock: a multisampled texture cannot be read", getName().getPath(), ELL_WARNING);
 				return nullptr;
 			}
+			if (ResolvedResource && mode != ETLM_READ_ONLY)
+			{
+				os::Printer::log("CD3D12Texture::lock: the average of a multisampled target can only be read", getName().getPath(), ELL_WARNING);
+				return nullptr;
+			}
 
 			const bool volume = TextureType == ETT_3D || TextureType == ETT_3D_ARRAY;
 			if (!volume)
@@ -1052,7 +1057,8 @@ namespace irr
 			const UINT subresourceIndex = mipmapLevel + (volume ? 0 : layer * MipLevelCount);
 
 			ID3D12Device2* device = Driver->getDevice();
-			D3D12_RESOURCE_DESC destDesc = Resource->GetDesc();
+			ID3D12Resource* const source = ResolvedResource ? ResolvedResource.Get() : Resource.Get();
+			D3D12_RESOURCE_DESC destDesc = source->GetDesc();
 			D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = {};
 			UINT numRows = 0;
 			UINT64 rowSizeBytes = 0;
@@ -1104,10 +1110,17 @@ namespace irr
 					return nullptr;
 
 				const D3D12_RESOURCE_STATES stateBeforeCopy = getCurrentState(subresource(subresourceIndex));
-				transitionTo(cmdList, D3D12_RESOURCE_STATE_COPY_SOURCE, subresource(subresourceIndex));
+				if (ResolvedResource)
+				{
+					resolveIfNeeded(cmdList);
+					const CD3DX12_RESOURCE_BARRIER toCopy = CD3DX12_RESOURCE_BARRIER::Transition(source, ResolvedState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+					cmdList->ResourceBarrier(1, &toCopy);
+				}
+				else
+					transitionTo(cmdList, D3D12_RESOURCE_STATE_COPY_SOURCE, subresource(subresourceIndex));
 
 				D3D12_TEXTURE_COPY_LOCATION srcLoc = {};
-				srcLoc.pResource = Resource.Get();
+				srcLoc.pResource = source;
 				srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
 				srcLoc.SubresourceIndex = subresourceIndex;
 				D3D12_TEXTURE_COPY_LOCATION dstLoc = {};
@@ -1116,6 +1129,11 @@ namespace irr
 				dstLoc.PlacedFootprint = footprint;
 				cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
 
+				if (ResolvedResource)
+				{
+					const CD3DX12_RESOURCE_BARRIER fromCopy = CD3DX12_RESOURCE_BARRIER::Transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, ResolvedState);
+					cmdList->ResourceBarrier(1, &fromCopy);
+				}
 				transitionTo(cmdList, stateBeforeCopy, subresource(subresourceIndex)); // restores the original state (e.g. PIXEL_SHADER_RESOURCE)
 				upload.endAndWait();
 

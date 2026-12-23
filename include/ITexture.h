@@ -196,6 +196,8 @@ public:
 	a cube array). Nothing else of the texture is read or written. All of a
 	volume's level is locked, the pointer starts at this depth slice of it. The
 	drivers without texture arrays have layer 0 only and return 0 for others.
+	A render target whose samples are averaged gives the average, to ETLM_READ_ONLY only: D3D11 and D3D12 can't
+	write to it and return 0. One with getNumMultiSamples() above 0 can not be locked.
 	\param lockFlags Combination of E_TEXTURE_LOCK_FLAGS.
 	\return Returns a pointer to the pixel data. The format of the pixel can
 	be determined by using getColorFormat(). 0 is returned, if
