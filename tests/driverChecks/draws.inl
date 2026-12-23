@@ -867,6 +867,93 @@ static void drawStreams(SDrawTest& t)
 	points->drop();
 }
 
+//! Vertices that change with every frame, or several times in one: a draw keeps those of its call, also while the
+//! GPU is behind.
+static void drawUpdates(SDrawTest& t)
+{
+	// Large enough for the memory of the drivers to go round many times.
+	const u32 counts[2] = { 2 * 1024 * 1024 / sizeof(SDrawVertex), 512 };
+	DrawMesh* meshes[2] = { new DrawMesh(t.Plain, video::EIT_16BIT), new DrawMesh(t.Plain, video::EIT_16BIT) };
+	for (DrawMesh* mesh : meshes)
+	{
+		mesh->setHardwareMappingHint(scene::EHM_DYNAMIC, scene::EBT_VERTEX);
+		mesh->getVertexBuffer(0)->set_used(counts[mesh == meshes[1]]);
+		memset(mesh->getVertexBuffer(0)->getVertices(), 0, mesh->getVertexBuffer(0)->getVertexCount() * sizeof(SDrawVertex));
+	}
+	auto column = [&](video::IVideoDriver* on, DrawMesh* mesh, u32 x)
+	{
+		const f32 l = drawX((f32)x), r = drawX(x + 1.f), grey = 40.f + 6 * x;
+		const SDrawVertex quad[6] = { { l, -1, .5f, grey }, { l, 1, .5f, grey }, { r, 1, .5f, grey },
+			{ l, -1, .5f, grey }, { r, 1, .5f, grey }, { r, -1, .5f, grey } };
+		memcpy(mesh->getVertexBuffer(0)->getVertices(), quad, sizeof(quad));
+		mesh->getVertexBuffer(0)->setDirty();
+		on->setMaterial(flat(t.Value));
+		on->drawMeshBuffer(mesh);
+	};
+	auto expectColumns = [&](const char* what)
+	{
+		const u8* p = static_cast<const u8*>(t.Target->lock(video::ETLM_READ_ONLY));
+		for (u32 x = 0; p && x < 32; ++x)
+		{
+			char text[120];
+			sprintf_s(text, "%s, column %u", what, x);
+			t.expect(p[5 * t.Target->getPitch() + 4 * x], 40 + 6 * x, text);
+		}
+		t.Target->unlock();
+	};
+
+	for (u32 perFrame : { 1u, 8u })
+	{
+		DrawMesh* mesh = meshes[perFrame > 1];
+		std::vector<double> times;
+		for (u32 x = 0; x < 32; x += perFrame)
+		{
+			t.Device->run();
+			t.D->beginScene(true, true, video::SColor(255, 0, 0, 0));
+			if (t.Control)
+				t.Control->beginRecording();
+			t.On->setRenderTarget(t.Target, x == 0, true, video::SColor(255, 30, 30, 30));
+			for (u32 i = 0; i < perFrame; ++i)
+			{
+				const auto start = std::chrono::steady_clock::now();
+				column(t.On, mesh, x + i);
+				times.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+			}
+			t.On->setRenderTarget((video::ITexture*)0, false, false, video::SColor(0));
+			if (t.Control)
+				t.D->executeDeferredContext(t.Control);
+			t.D->endScene();
+		}
+		std::sort(times.begin(), times.end());
+		if (perFrame == 1)
+			printf("INFO: %s2 MB of vertices per frame: %.2f ms in the median, %.2f ms in the slowest quarter\n",
+				t.Prefix, times[16], times[24]);
+		expectColumns(perFrame > 1 ? "8 updates a frame" : "an update per frame");
+	}
+
+	if (t.Control)
+	{
+		// The recording stays open over frames that go on updating what it draws.
+		t.Control->beginRecording();
+		t.On->setRenderTarget(t.Target, true, true, video::SColor(255, 30, 30, 30));
+		for (u32 x = 0; x < 32; ++x)
+		{
+			t.D->beginScene(true, true, video::SColor(255, 0, 0, 0));
+			column(t.On, meshes[1], x);
+			column(t.D, meshes[1], 0);
+			if (x == 31)
+			{
+				t.On->setRenderTarget((video::ITexture*)0, false, false, video::SColor(0));
+				t.D->executeDeferredContext(t.Control);
+			}
+			t.D->endScene();
+		}
+		expectColumns("a recording over 32 frames");
+	}
+	for (DrawMesh* mesh : meshes)
+		mesh->drop();
+}
+
 static void drawAll(SDrawTest& t)
 {
 	drawRanges(t);
@@ -874,6 +961,7 @@ static void drawAll(SDrawTest& t)
 	drawPrimitiveTypes(t);
 	drawIndexKinds(t);
 	drawStreams(t);
+	drawUpdates(t);
 }
 
 static void drawChecks(video::E_DRIVER_TYPE type, bool multithreaded)

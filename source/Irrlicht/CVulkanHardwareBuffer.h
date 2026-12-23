@@ -5,6 +5,8 @@
 #ifndef __C_VULKAN_HARDWARE_BUFFER_H_INCLUDED__
 #define __C_VULKAN_HARDWARE_BUFFER_H_INCLUDED__
 
+#include <deque>
+#include <memory>
 #include <mutex>
 #include <vector>
 #include "IrrCompileConfig.h"
@@ -127,12 +129,20 @@ namespace irr
 			void* MappedData = 0;
 			bool DeviceLocal = false;
 
-			//! Dynamic vertex/index buffers rename on update() like D3D11 WRITE_DISCARD: each call takes a
-			//! fresh region of the mapped arena, and a full arena is retired to the frame's list.
+			//! Dynamic vertex/index buffers rename on update() like D3D11 WRITE_DISCARD: each call takes another
+			//! region of the mapped arena, a ring. The region it replaces goes through retire() and is free
+			//! again once the GPU is past it; an arena without room is retired for a larger one.
+			struct SRegion
+			{
+				VkDeviceSize Begin, End;
+				std::weak_ptr<void> InUse;
+			};
 			bool Renames = false;
 			VkDeviceSize ArenaCapacity = 0;
-			VkDeviceSize ArenaNext = 0;
+			std::deque<SRegion> Regions;		//!< Oldest first, the last one is the content.
+			std::shared_ptr<void> RegionHold;	//!< InUse of the last region.
 			VkDeviceSize RegionOffset = 0;
+			void useRegion(VkDeviceSize begin, VkDeviceSize bytes);
 			bool renameOnUpdate(u32 size, const void* data);
 
 			//! Scratch for lock()/unlock() on the device-local path, rebuilt on each lock.
