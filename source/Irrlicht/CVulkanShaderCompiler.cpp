@@ -191,20 +191,29 @@ namespace irr
 #endif // _IRR_COMPILE_WITH_VULKAN_GLSLANG_
 
 #ifdef _IRR_COMPILE_WITH_VULKAN_DXC_
-			//! E_SHADER_TYPE -> DXC target profile. Shader Model 6.0 throughout: the lowest model the
-			//! DXIL-era compiler accepts, and the SPIR-V back end ignores the number anyway.
+			//! E_SHADER_TYPE -> DXC target profile without its minor version; 6.0 is the lowest DXC takes.
 			const wchar_t* dxcTargetProfile(E_SHADER_TYPE stage)
 			{
 				switch (stage)
 				{
-				case EST_VERTEX_SHADER: return L"vs_6_0";
-				case EST_GEOMETRY_SHADER: return L"gs_6_0";
-				case EST_PIXEL_SHADER: return L"ps_6_0";
-				case EST_HULL_SHADER: return L"hs_6_0";
-				case EST_DOMAIN_SHADER: return L"ds_6_0";
-				case EST_COMPUTE_SHADER: return L"cs_6_0";
+				case EST_VERTEX_SHADER: return L"vs_6_";
+				case EST_GEOMETRY_SHADER: return L"gs_6_";
+				case EST_PIXEL_SHADER: return L"ps_6_";
+				case EST_HULL_SHADER: return L"hs_6_";
+				case EST_DOMAIN_SHADER: return L"ds_6_";
+				case EST_COMPUTE_SHADER: return L"cs_6_";
 				default: return 0;
 				}
+			}
+
+			//! The capabilities come first in a module, one instruction of two words each.
+			bool declaresCapability(const std::vector<u32>& spirv, u32 capability)
+			{
+				const u32 instruction = (2u << 16) | 17;
+				for (size_t i = SpirvHeaderSize / 4; i + 1 < spirv.size() && spirv[i] == instruction; i += 2)
+					if (spirv[i + 1] == capability)
+						return true;
+				return false;
 			}
 
 			//! One DXC run: the SPIR-V words, or the compiler's own diagnostics untouched.
@@ -341,7 +350,8 @@ namespace irr
 						}
 						break;
 					default:
-						fixed = (op[0] & 0xffff) >= 227 && (op[0] & 0xffff) <= 242; // atomics
+						fixed = ((op[0] & 0xffff) >= 227 && (op[0] & 0xffff) <= 242) || // atomics
+							((op[0] & 0xffff) >= 333 && (op[0] & 0xffff) <= 366); // wave intrinsics
 						break;
 					}
 					for (size_t s = 0; fixed && s < open.size(); ++s)
@@ -355,12 +365,15 @@ namespace irr
 				io::IFileSystem* includeFileSystem, const c8* includeDirectory, bool reflectSemantics,
 				const SVulkanHlslStageOptions* options = 0)
 			{
-				const wchar_t* const profile = dxcTargetProfile(stage);
-				if (!profile)
+				const wchar_t* const profilePrefix = dxcTargetProfile(stage);
+				if (!profilePrefix)
 				{
 					outError = "No HLSL target profile corresponds to this E_SHADER_TYPE.";
 					return false;
 				}
+				const SVulkanHlslTarget target = options ? options->Target : SVulkanHlslTarget();
+				const std::wstring profile = profilePrefix + std::to_wstring(target.Model);
+				const std::wstring environment = L"-fspv-target-env=vulkan1." + std::to_wstring(target.Environment % 10);
 
 				const DxcCreateInstanceProc DxcCreateInstanceFn = loadDxcLibrary(outError);
 				if (!DxcCreateInstanceFn)
@@ -395,7 +408,7 @@ namespace irr
 				// -HV 2018: FXC's language rules (non-short-circuit vector logic) rather than HLSL 2021's.
 				std::vector<const wchar_t*> arguments =
 				{
-					L"-E", entry.c_str(), L"-T", profile, L"-spirv", L"-fspv-target-env=vulkan1.0", L"-HV", L"2018",
+					L"-E", entry.c_str(), L"-T", profile.c_str(), L"-spirv", environment.c_str(), L"-HV", L"2018",
 					L"-D", L"IRR_VULKAN=1", L"-D", maxTextures.c_str(),
 					L"-fvk-t-shift", L"0", L"all", L"-fvk-u-shift", L"16", L"all",
 					L"-fvk-b-shift", cbvShift.c_str(), L"all", L"-fvk-s-shift", L"48", L"all",
@@ -419,6 +432,9 @@ namespace irr
 					arguments.push_back(L"-fvk-use-dx-layout");
 				if (reflectSemantics)
 					arguments.push_back(L"-fspv-reflect");
+				// As on D3D12: it makes `half` 16 bits wide too, so only for a source that names the types.
+				if (target.Native16Bit && (text.find("float16_t") != std::string::npos || text.find("int16_t") != std::string::npos))
+					arguments.push_back(L"-enable-16bit-types");
 
 				// The FXC flags of CD3D11MaterialRenderer::init(); for -Gfa/-Gfp see hintSelections().
 #ifdef _DEBUG
@@ -458,6 +474,11 @@ namespace irr
 				if (utils)
 					utils->Release();
 				compiler->Release();
+				if (compiled && !target.StageIO16 && declaresCapability(outSpirv, 4436)) // StorageInputOutput16
+				{
+					outError = "this device passes no 16 bit values between two stages, use 32 bit ones there";
+					return false;
+				}
 #ifndef _DEBUG
 				if (compiled)
 					hintSelections(outSpirv, preferFlowControl);

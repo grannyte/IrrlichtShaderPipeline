@@ -881,6 +881,7 @@ namespace irr
 			options.FormatlessStorage = context.HasFormatlessStorage;
 			options.DirectXLayout = context.HasScalarBlockLayout;
 			options.DrawParameters = context.HasDrawParameters;
+			options.Target = context.HlslTarget;
 
 			if (!CVulkanShaderCompiler::compileToSpirv(source.Source, source.SourceLength, entryPoint,
 				info.ShaderType, lang, spirv, compileError, FileSystem, directory.size() ? directory.c_str() : 0,

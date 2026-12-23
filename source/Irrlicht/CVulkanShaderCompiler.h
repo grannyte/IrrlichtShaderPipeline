@@ -3,8 +3,8 @@
 // For conditions of distribution and use, see copyright notice in irrlicht.h
 
 // Source-to-SPIR-V front end for the Vulkan driver's user shader materials, the ones
-// addHighLevelShaderMaterial() and friends create. Pure translation: no VkDevice, no vk::* call and
-// no Vulkan header, so turning the words into a VkShaderModule stays the caller's job.
+// addHighLevelShaderMaterial() and friends create. Pure translation: no VkDevice and no vk::* call,
+// so turning the words into a VkShaderModule stays the caller's job.
 //
 // E_GPU_SHADING_LANGUAGE picks the language, and every language but the pre-compiled one is
 // optional and macro-gated, the way _IRR_COMPILE_WITH_CG_ gates Cg:
@@ -25,6 +25,7 @@
 #include "irrString.h"
 #include "EShaderTypes.h"
 #include "IGPUProgrammingServices.h" // E_GPU_SHADING_LANGUAGE
+#include "CVulkanHelpers.h"
 
 namespace irr
 {
@@ -64,6 +65,8 @@ namespace irr
 			//! -fvk-support-nonzero-base-vertex/-instance: SV_VertexID and SV_InstanceID leave the first
 			//! values of the draw out, as on D3D (SVulkanContext::HasDrawParameters).
 			bool DrawParameters = false;
+			//! SVulkanContext::HlslTarget.
+			SVulkanHlslTarget Target;
 			//! Diagnostics name of an in-memory source; 0 for none.
 			const c8* SourceName = 0;
 		};

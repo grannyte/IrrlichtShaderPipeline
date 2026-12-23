@@ -83,6 +83,7 @@ namespace irr
 			virtual size_t pendingCommandCount() const _IRR_OVERRIDE_ { return 0; }
 			virtual void waitForCompletion() _IRR_OVERRIDE_;
 			virtual IDeferredContext* getDeferredContextControl() _IRR_OVERRIDE_ { return this; }
+			virtual const io::IAttributes& getDriverAttributes() const _IRR_OVERRIDE_ { return ImmediateDriver->getDriverAttributes(); }
 			virtual core::dimension2d<u32> getRecordingSize() const _IRR_OVERRIDE_
 			{
 				return Target ? Target->getSize() : core::dimension2d<u32>(0, 0);
@@ -182,6 +183,13 @@ namespace irr
 
 			//! Refused: readbacks are fetched on the immediate driver, the recording has to be executed first.
 			virtual bool tryReadTexture(ITexture* texture, u32 slot, void* dst, u32 bytes, bool wait = false) _IRR_OVERRIDE_;
+
+			//! Refused: the commands recorded here have no place on the GPU yet.
+			virtual u64 insertFence() _IRR_OVERRIDE_ { return CNullDriver::insertFence(); }
+			virtual bool isTicketDone(u64 ticket) _IRR_OVERRIDE_ { return CNullDriver::isTicketDone(ticket); }
+			virtual bool waitForTicket(u64 ticket) _IRR_OVERRIDE_ { return CNullDriver::waitForTicket(ticket); }
+			virtual bool beginQueue(E_GPU_QUEUE queue) _IRR_OVERRIDE_ { return CNullDriver::beginQueue(queue); }
+			virtual u64 endQueue() _IRR_OVERRIDE_ { return CNullDriver::endQueue(); }
 
 			// --- Material renderer registry: delegated to the immediate driver, same reason ---
 			//! Not a copy: a material registered on the immediate driver AFTER this context was

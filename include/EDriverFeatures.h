@@ -276,6 +276,16 @@ namespace video
 		//! IVideoDriver::setSamplePositions(), for at least one sample count.
 		EVDF_SAMPLE_POSITIONS,
 
+		//! float16_t, int16_t and uint16_t in user shaders, in buffers and constants as well. Needs
+		//! EVDF_SHADER_MODEL_6.
+		EVDF_SHADER_16BIT_TYPES,
+
+		//! insertFence(), isTicketDone() and waitForTicket().
+		EVDF_FENCES,
+
+		//! What beginQueue(EGQ_COMPUTE) encloses runs beside the graphics work, on a queue of its own.
+		EVDF_ASYNC_COMPUTE,
+
 		//! Only used for counting the elements of this enum
 		EVDF_COUNT
 	};

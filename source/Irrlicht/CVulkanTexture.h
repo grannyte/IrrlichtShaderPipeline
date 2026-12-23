@@ -167,6 +167,15 @@ namespace irr
 			//! Barrier over every mip and layer, then updates CurrentLayout. No-op if already there.
 			void transitionTo(VkCommandBuffer commandBuffer, VkImageLayout newLayout);
 
+			//! False for what is rendered to: such an image belongs to the family of the graphics queue, for
+			//! sharing one costs its compression.
+			bool isForComputeQueue() const
+			{
+				return !IsRenderTarget && !IsDepthStencil && (CurrentLayout == VK_IMAGE_LAYOUT_GENERAL ||
+					CurrentLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+			}
+			SVulkanComputeUse ComputeUse;
+
 			//! For a layout change the texture did not record, e.g. a pass' finalLayout.
 			void setImageLayout(VkImageLayout layout) { CurrentLayout = layout; }
 
@@ -194,7 +203,10 @@ namespace irr
 			//! LayerCount layers) and its view.
 			bool createMultisampleImage(VkImageUsageFlags usage);
 
-			//! Staging buffer + copy into mip 0 of layer 0, ending in SHADER_READ_ONLY_OPTIMAL.
+			//! Fills the new image, ending in SHADER_READ_ONLY_OPTIMAL. Takes `staging` over.
+			bool fillNewImage(const SVulkanStaging& staging, const VkBufferImageCopy* regions, u32 count);
+
+			//! Staging buffer + fillNewImage() of mip 0 of layer 0.
 			//! `expandR8G8B8` widens 24 bit source rows to 32 bit with alpha 0xFF.
 			bool uploadImageData(const void* data, u32 sourcePitchBytes, u32 dataSizeBytes,
 				bool expandR8G8B8);

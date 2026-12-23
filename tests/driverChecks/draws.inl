@@ -787,6 +787,7 @@ static void drawChecks(video::E_DRIVER_TYPE type, bool multithreaded)
 	params.Vsync = false;
 	params.DriverMultithreaded = multithreaded;
 	params.LoggingLevel = ELL_WARNING;
+	params.PreferShaderModel6 = getenv("IRR_TEST_SM6") != 0;
 	IrrlichtDevice* device = createDeviceEx(params);
 	check(device != 0, multithreaded ? "device, multithreaded" : "device");
 	if (!device)

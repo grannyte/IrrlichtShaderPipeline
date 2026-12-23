@@ -158,6 +158,7 @@ namespace irr
 				FeatureOptions2 = sharedResources->FeatureOptions2;
 				ShadingRates = sharedResources->ShadingRates;
 				SamplePositionCounts = sharedResources->SamplePositionCounts;
+				Dxil = sharedResources->Dxil;
 			}
 
 			// Initial "back buffer" state (1 target, swap chain format) -- see
@@ -187,6 +188,8 @@ namespace irr
 					::WaitForSingleObject(FenceEvent, INFINITE);
 				}
 			}
+			if (Async.Queue)
+				waitStreamLocked(Async, ComputeFenceValue); // signalFence() submitted it all
 			PipelineLibrary.shutdown(); // does nothing on a deferred context, which never opened its own
 			// Only after the wait: the slot's next holder continues from FenceValue.
 			if (ResourceOwner != this)
@@ -354,6 +357,9 @@ namespace irr
 				os::Printer::log("CD3D12Driver: CreateFence (upload) a echoue", ELL_ERROR);
 				return false;
 			}
+			Direct.Queue = DirectQueue.Get();
+			Direct.Fence = UploadFence.Get();
+			Direct.FenceValue = &UploadFenceValue;
 			UploadFenceEvent = ::CreateEvent(nullptr, FALSE, FALSE, nullptr);
 			if (!UploadFenceEvent)
 			{
@@ -522,6 +528,7 @@ namespace irr
 			DriverAttributes->setAttribute("ShadingRateTileSize", (s32)options6.ShadingRateImageTileSize);
 			// The D3D11.x additions, see doc/d3d11-feature-api.md.
 			DriverAttributes->setAttribute("ShaderFloat64", FeatureOptions.DoublePrecisionFloatShaderOps != 0);
+			DriverAttributes->setAttribute("ShaderModel", 51);
 			if (Params.PreferShaderModel6)
 			{
 				core::stringc reason;
@@ -530,6 +537,7 @@ namespace irr
 				{
 					DriverAttributes->setAttribute("ShaderInt64", Dxil.Int64);
 					DriverAttributes->setAttribute("ShaderInt16", Dxil.Native16Bit);
+					DriverAttributes->setAttribute("ShaderModel", (s32)(60 + Dxil.Model - 1));
 					os::Printer::log("CD3D12Driver: user shaders compile as shader model 6", core::stringc(Dxil.Model - 1).c_str(), ELL_INFORMATION);
 				}
 				else
@@ -6615,6 +6623,8 @@ namespace irr
 				flushCommandList(false);
 			else
 				flushPendingCompute();
+			wantAllAsync();
+			waitForAsync();
 
 			ID3D12Resource* const resource = static_cast<CD3D12Texture*>(texture)->getResource();
 			std::vector<D3D12_TILED_RESOURCE_COORDINATE> tiles;
@@ -6817,6 +6827,7 @@ namespace irr
 			// soumise, donc pas couverte par la valeur courante) : attendre la prochaine borne
 			// couvre a la fois le deja-soumis et l'en-cours.
 			retired.FenceValue = FenceValue + 1;
+			retired.AsyncValue = AsyncRecorded;
 			retired.Resource = std::move(resource);
 			OwnedRetiredResources.push_back(std::move(retired));
 		}
@@ -6835,6 +6846,7 @@ namespace irr
 			std::lock_guard<std::mutex> lock(OwnedRetireMutex);
 			SRetiredResource retired;
 			retired.FenceValue = FenceValue + 1;
+			retired.AsyncValue = AsyncRecorded;
 			retired.DescriptorHeapResource = std::move(heap);
 			OwnedRetiredResources.push_back(std::move(retired));
 		}
@@ -6852,6 +6864,7 @@ namespace irr
 			std::lock_guard<std::mutex> lock(OwnedRetireMutex);
 			SRetiredResource retired;
 			retired.FenceValue = FenceValue + 1;
+			retired.AsyncValue = AsyncRecorded;
 			retired.TileHeap = std::move(heap);
 			OwnedRetiredResources.push_back(std::move(retired));
 		}
@@ -6867,6 +6880,7 @@ namespace irr
 			std::lock_guard<std::mutex> lock(OwnedRetireMutex);
 			SRetiredResource retired;
 			retired.FenceValue = FenceValue + 1;
+			retired.AsyncValue = AsyncRecorded;
 			retired.Heap = &heap;
 			retired.DescriptorIndex = index;
 			OwnedRetiredResources.push_back(std::move(retired));
@@ -6878,12 +6892,13 @@ namespace irr
 				return; // le proprietaire draine pour tout le monde
 
 			const UINT64 completed = (Fence && !force) ? Fence->GetCompletedValue() : 0;
+			const UINT64 asyncCompleted = (ComputeFence && !force) ? ComputeFence->GetCompletedValue() : 0;
 
 			std::lock_guard<std::mutex> lock(OwnedRetireMutex);
 			for (size_t i = 0; i < OwnedRetiredResources.size(); )
 			{
 				SRetiredResource& retired = OwnedRetiredResources[i];
-				if (!force && retired.FenceValue > completed)
+				if (!force && (retired.FenceValue > completed || retired.AsyncValue > asyncCompleted))
 				{
 					++i;
 					continue;
@@ -6912,6 +6927,106 @@ namespace irr
 			flushPendingCompute();
 			DirectQueue->Signal(Fence.Get(), value);
 			return value;
+		}
+
+		bool CD3D12Driver::createComputeQueue()
+		{
+			if (Async.Queue || ComputeQueueFailed)
+				return !ComputeQueueFailed;
+			D3D12_COMMAND_QUEUE_DESC desc = {};
+			desc.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+			HRESULT hr = Device->CreateCommandQueue(&desc, IID_PPV_ARGS(&ComputeQueue));
+			if (SUCCEEDED(hr))
+				hr = Device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&OrderFence));
+			if (SUCCEEDED(hr))
+				hr = Device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&ComputeFence));
+			if (FAILED(hr))
+			{
+				logD3D12Failure("CD3D12Driver: compute queue, its work goes to the graphics queue", hr, Device.Get());
+				ComputeQueueFailed = true;
+				return false;
+			}
+			Async.Type = desc.Type;
+			Async.Fence = ComputeFence.Get();
+			Async.FenceValue = &ComputeFenceValue;
+			Async.Queue = ComputeQueue.Get();
+			return true;
+		}
+
+		bool CD3D12Driver::beginQueue(E_GPU_QUEUE queue)
+		{
+			if (!openQueue(true))
+				return false;
+			if (queue == EGQ_COMPUTE && createComputeQueue())
+				ComputeThread = ::GetCurrentThreadId();
+			return true;
+		}
+
+		u64 CD3D12Driver::endQueue()
+		{
+			if (!openQueue(false))
+				return 0;
+			if (!ComputeThread.exchange(0))
+				return insertFence();
+			// Also without a dispatch, or with one that had to go to the direct queue: the compute queue
+			// runs behind that one, so its ticket stands for both.
+			std::unique_lock<std::mutex> lock(UploadMutex, std::defer_lock);
+			profile::lockTimed(lock);
+			if (!beginPendingComputeLocked(Async))
+				return 0;
+			flushStreamLocked(Async);
+			return ComputeFenceValue << 1 | 1;
+		}
+
+		void CD3D12Driver::wantAsync(UINT64 value)
+		{
+			UINT64 wanted = AsyncWanted.load();
+			while (wanted < value && !AsyncWanted.compare_exchange_weak(wanted, value));
+		}
+
+		void CD3D12Driver::wantAllAsync()
+		{
+			wantAsync(ResourceOwner->AsyncRecorded.load());
+		}
+
+		void CD3D12Driver::waitForAsync()
+		{
+			CD3D12Driver& owner = *ResourceOwner;
+			if (!owner.Async.Queue)
+				return;
+			// What is not submitted yet would never be reached: it waits for the direct queue in turn.
+			std::lock_guard<std::mutex> lock(owner.AsyncWaitMutex);
+			const UINT64 value = core::min_(owner.AsyncWanted.load(), owner.AsyncSubmitted.load());
+			if (value <= owner.AsyncWaited)
+				return;
+			owner.AsyncWaited = value;
+			if (owner.ComputeFence->GetCompletedValue() < value)
+				DirectQueue->Wait(owner.ComputeFence.Get(), value);
+		}
+
+		u64 CD3D12Driver::insertFence()
+		{
+			return (SceneOpen ? FenceValue + 1 : signalFence()) << 1;
+		}
+
+		bool CD3D12Driver::reachTicket(u64 ticket, bool wait)
+		{
+			const bool async = ticket & 1;
+			ticket >>= 1;
+			if (async)
+				return ComputeFence && reachUploadFence(ticket, wait, true);
+			// ~0 once the device is lost.
+			if (Fence->GetCompletedValue() >= ticket)
+				return true;
+			if (ticket > FenceValue && canSplitScene())
+				flushCommandList(false);
+			if (!wait || ticket > FenceValue)
+				return false;
+			const u64 t0 = profile::on() ? profile::nowNs() : 0;
+			const bool reached = SUCCEEDED(Fence->SetEventOnCompletion(ticket, nullptr)); // a null event blocks in the call
+			if (t0)
+				profile::syncWait(EDSS_ASYNC_WAIT, profile::nowNs() - t0);
+			return reached;
 		}
 
 		/**
@@ -6991,11 +7106,17 @@ namespace irr
 				found.first->second.Last = state;
 				return true;
 			}
-			if (current == state)
+			if (!needsTransition(current, state))
 				return false;
 			before = current;
 			current = state;
 			return true;
+		}
+
+		bool CD3D12Driver::needsTransition(D3D12_RESOURCE_STATES current, D3D12_RESOURCE_STATES state)
+		{
+			// Several read states at once hold each of them; a write state never comes with another.
+			return current != state && (state == D3D12_RESOURCE_STATE_COMMON || (current & state) != state);
 		}
 
 		void CD3D12Driver::openRecordedStates(UINT slot, ID3D12GraphicsCommandList* list)
@@ -7065,6 +7186,7 @@ namespace irr
 			flushPendingCompute();
 			CommandList->Close();
 			ID3D12CommandList* lists[] = { CommandList.Get() };
+			waitForAsync();
 			DirectQueue->ExecuteCommandLists(1, lists);
 
 			++SceneSegment;
@@ -7317,6 +7439,7 @@ namespace irr
 				flushPendingCompute();
 			CommandList->Close();
 			ID3D12CommandList* lists[] = { CommandList.Get() };
+			waitForAsync();
 			DirectQueue->ExecuteCommandLists(1, lists);
 
 			UINT presentFlags = (TearingSupported && !Params.Vsync) ? DXGI_PRESENT_ALLOW_TEARING : 0;
@@ -7393,6 +7516,8 @@ namespace irr
 			case EVDF_TYPED_BUFFERS:
 			case EVDF_TEXTURE_REGIONS:
 			case EVDF_VIDEO_MEMORY_INFO:
+			case EVDF_FENCES:
+			case EVDF_ASYNC_COMPUTE: // every device has the queue
 				return true;
 			case EVDF_SHARED_TEXTURES:
 				return ResourceOwner == this;
@@ -7472,6 +7597,8 @@ namespace irr
 				return FeatureOptions.TiledResourcesTier != D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;
 			case EVDF_SHADER_MODEL_6:
 				return Dxil.isEnabled();
+			case EVDF_SHADER_16BIT_TYPES:
+				return Dxil.Native16Bit;
 			case EVDF_PIXEL_SHADER_UAV:
 			case EVDF_PREDICATION:
 			case EVDF_NATIVE_DEFERRED_CONTEXT:
@@ -7852,29 +7979,29 @@ namespace irr
 			return D3D12_RESOURCE_STATE_COMMON;
 		}
 
-		bool CD3D12Driver::ensureComputeDescriptorHeap()
+		bool CD3D12Driver::ensureComputeDescriptorHeap(SD3D12ComputeStream& s)
 		{
-			if (ComputeDescriptorHeap && HasNullBufferViews)
+			if (s.Heap && HasNullBufferViews)
 				return true;
 			if (!Device)
 				return false;
 
-			if (!ComputeDescriptorHeap)
+			if (!s.Heap)
 			{
 				D3D12_DESCRIPTOR_HEAP_DESC desc = {};
 				desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
 				desc.NumDescriptors = ComputeDescriptorsPerDispatch * ComputeDescriptorBlocks;
 				desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-				HRESULT hr = Device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&ComputeDescriptorHeap));
+				HRESULT hr = Device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&s.Heap));
 				if (FAILED(hr))
 				{
 					logD3D12Failure("CD3D12Driver: CreateDescriptorHeap (compute)", hr, Device.Get());
-					ComputeDescriptorHeap.Reset();
+					s.Heap.Reset();
 					return false;
 				}
-				ComputeDescriptorHeapStartCPU = ComputeDescriptorHeap->GetCPUDescriptorHandleForHeapStart();
-				ComputeDescriptorHeapStartGPU = ComputeDescriptorHeap->GetGPUDescriptorHandleForHeapStart();
-				ComputeDescriptorNext = 0;
+				s.HeapCPU = s.Heap->GetCPUDescriptorHandleForHeapStart();
+				s.HeapGPU = s.Heap->GetGPUDescriptorHandleForHeapStart();
+				s.NextDescriptor = 0;
 			}
 
 			if (!HasNullBufferViews)
@@ -8042,7 +8169,7 @@ namespace irr
 			ID3D12PipelineState* pso = getOrCreateComputePSO(renderer->CS.Get());
 			{
 				std::lock_guard<std::mutex> lock(UploadMutex);
-				if (!pso || !ResourceOwner->ensureComputeDescriptorHeap())
+				if (!pso || !ResourceOwner->ensureComputeDescriptorHeap(ResourceOwner->Direct))
 					return;
 			}
 			if (indirectArgs && !ensureCommandSignatures())
@@ -8100,11 +8227,11 @@ namespace irr
 			// The immediate driver records on the pending list, ahead of the scene's, so what the scene
 			// did with these resources, or a timer it stamped, is submitted first.
 			const bool onOwnList = ResourceOwner != this && SceneOpen;
+			const D3D12_RESOURCE_STATES sampled = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 			if (!onOwnList)
 			{
 				if (TimerSegment == SceneSegment && canSplitScene())
 					flushCommandList(false);
-				const D3D12_RESOURCE_STATES sampled = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 				for (CD3D12HardwareBuffer* buffer : srvBuffers)
 					if (buffer)
 						buffer->orderAfterScene(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -8119,6 +8246,33 @@ namespace irr
 						texture->orderAfterScene(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 				if (indirectArgs)
 					indirectArgs->orderAfterScene(D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+			}
+
+			// The compute queue can not resolve, nor name the states that drawing leaves a texture in: the
+			// direct queue does that first, or the whole dispatch.
+			bool async = !onOwnList && onComputeQueue();
+			if (async)
+			{
+				bool prepare = false;
+				for (CD3D12Texture* texture : srvTextures)
+				{
+					async = async && !(texture && texture->getSampleCount() > 1);
+					prepare = prepare || (texture && needsTransition(texture->getCurrentState(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+				}
+				for (CD3D12Texture* texture : uavTextures)
+					prepare = prepare || (texture && needsTransition(texture->getCurrentState(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+				if (async && prepare)
+				{
+					PendingComputeScope direct(this);
+					if (!direct.commandList())
+						return;
+					for (CD3D12Texture* texture : srvTextures)
+						if (texture)
+							texture->transitionTo(direct.commandList(), sampled);
+					for (CD3D12Texture* texture : uavTextures)
+						if (texture)
+							texture->transitionTo(direct.commandList(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+				}
 			}
 
 			std::unique_ptr<PendingComputeScope> pending;
@@ -8139,7 +8293,7 @@ namespace irr
 			}
 			else
 			{
-				pending.reset(new PendingComputeScope(this));
+				pending.reset(new PendingComputeScope(this, async));
 				if (!pending->allocateDescriptors(destCPU, srvTable))
 					return;
 				cmdList = pending->commandList();
@@ -8174,8 +8328,7 @@ namespace irr
 				else if (srvTextures[s])
 				{
 					srvTextures[s]->resolveIfNeeded(cmdList);
-					srvTextures[s]->transitionTo(cmdList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
-						D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+					srvTextures[s]->transitionTo(cmdList, async ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : sampled);
 					source = srvTextures[s]->getShaderResourceView();
 				}
 				else if (s < renderer->TextureDimensions.size() &&
@@ -8308,7 +8461,7 @@ namespace irr
 			if (!barriers.empty())
 				cmdList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
 			for (u32 u = 0; u < EMCS_MAX_COMPUTE_UAV_SLOTS; ++u)
-				if (uavTextures[u])
+				if (uavTextures[u] && !async) // or the next use on the direct queue does it
 					uavTextures[u]->transitionTo(cmdList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
 			if (onOwnList)
@@ -8380,7 +8533,7 @@ namespace irr
 			srcHardware->orderAfterScene(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 			dstHardware->orderAfterScene(D3D12_RESOURCE_STATE_COPY_DEST);
 			// Queue order puts it after every earlier dispatch and before any later reader, no wait.
-			PendingComputeScope pending(this);
+			PendingComputeScope pending(this, true);
 			ID3D12GraphicsCommandList* cmdList = pending.commandList();
 			if (!cmdList)
 				return;
@@ -8416,7 +8569,7 @@ namespace irr
 			}
 
 			hardware->orderAfterScene(D3D12_RESOURCE_STATE_UNORDERED_ACCESS); // draws may count into it too
-			PendingComputeScope pending(this);
+			PendingComputeScope pending(this, true);
 			ID3D12GraphicsCommandList* cmdList = pending.commandList();
 			ID3D12Resource* source = nullptr;
 			UINT64 sourceOffset = 0;
@@ -8665,6 +8818,7 @@ namespace irr
 
 			UploadCommandList->Close();
 			ID3D12CommandList* lists[] = { UploadCommandList.Get() };
+			waitForAsync();
 			DirectQueue->ExecuteCommandLists(1, lists);
 
 			// Synchrone par design (voir commentaire dans le .h) : on attend que ce transfert
@@ -8687,90 +8841,98 @@ namespace irr
 			UploadInProgress = false;
 		}
 
-		CD3D12Driver::PendingComputeScope::PendingComputeScope(CD3D12Driver* driver)
+		CD3D12Driver::PendingComputeScope::PendingComputeScope(CD3D12Driver* driver, bool onOpenQueue)
 			: Owner(driver->ResourceOwner)
 			, Lock(driver->ResourceOwner->UploadMutex, std::defer_lock)
 			, CmdList(nullptr)
 		{
 			profile::lockTimed(Lock);
-			CmdList = Owner->beginPendingComputeLocked();
+			if (onOpenQueue && Owner->onComputeQueue())
+				Owner->ScopeStream = &Owner->Async;
+			else
+			{
+				Owner->flushStreamLocked(Owner->Async); // recorded before what comes here
+				Owner->ScopeStream = &Owner->Direct;
+			}
+			CmdList = Owner->beginPendingComputeLocked(*Owner->ScopeStream);
 		}
 
 		CD3D12Driver::PendingComputeScope::~PendingComputeScope()
 		{
-			if (Owner->PendingKeeps[Owner->PendingComputeAllocatorIndex].Bytes >= PendingKeepFlushBytes)
-				Owner->flushPendingComputeLocked();
+			SD3D12ComputeStream& stream = *Owner->ScopeStream;
+			if (stream.Keeps[stream.Current].Bytes >= PendingKeepFlushBytes)
+				Owner->flushStreamLocked(stream);
 		}
 
 		void CD3D12Driver::PendingComputeScope::keep(ComPtr<ID3D12Resource> resource)
 		{
-			Owner->keepForPendingLocked(std::move(resource));
+			Owner->keepForPendingLocked(*Owner->ScopeStream, std::move(resource));
 		}
 
 		bool CD3D12Driver::PendingComputeScope::allocateDescriptors(D3D12_CPU_DESCRIPTOR_HANDLE& cpu,
 			D3D12_GPU_DESCRIPTOR_HANDLE& gpu)
 		{
-			if (!CmdList || !Owner->allocatePendingDescriptorsLocked(cpu, gpu))
+			if (!CmdList || !Owner->allocatePendingDescriptorsLocked(*Owner->ScopeStream, cpu, gpu))
 				return false;
-			CmdList = Owner->beginPendingComputeLocked();
+			CmdList = Owner->beginPendingComputeLocked(*Owner->ScopeStream);
 			if (!CmdList)
 				return false;
-			ID3D12DescriptorHeap* heaps[] = { Owner->ComputeDescriptorHeap.Get() };
+			ID3D12DescriptorHeap* heaps[] = { Owner->ScopeStream->Heap.Get() };
 			CmdList->SetDescriptorHeaps(1, heaps);
 			return true;
 		}
 
-		bool CD3D12Driver::allocatePendingDescriptorsLocked(D3D12_CPU_DESCRIPTOR_HANDLE& cpu, D3D12_GPU_DESCRIPTOR_HANDLE& gpu)
+		bool CD3D12Driver::allocatePendingDescriptorsLocked(SD3D12ComputeStream& s, D3D12_CPU_DESCRIPTOR_HANDLE& cpu, D3D12_GPU_DESCRIPTOR_HANDLE& gpu)
 		{
-			if (!ensureComputeDescriptorHeap())
+			if (!ensureComputeDescriptorHeap(s))
 				return false;
 			// A block of the dedicated heap, reused only once its last reader has completed.
-			if (ComputeDescriptorNext + ComputeDescriptorsPerDispatch > ComputeDescriptorsPerDispatch * ComputeDescriptorBlocks)
-				ComputeDescriptorNext = 0;
-			const UINT baseSlot = ComputeDescriptorNext;
-			ComputeDescriptorNext += ComputeDescriptorsPerDispatch;
+			if (s.NextDescriptor + ComputeDescriptorsPerDispatch > ComputeDescriptorsPerDispatch * ComputeDescriptorBlocks)
+				s.NextDescriptor = 0;
+			const UINT baseSlot = s.NextDescriptor;
+			s.NextDescriptor += ComputeDescriptorsPerDispatch;
 			const UINT block = baseSlot / ComputeDescriptorsPerDispatch;
-			if (ComputeDescriptorBlockFence[block] == PendingBlockFence)
-				flushPendingComputeLocked();
-			waitUploadFenceLocked(ComputeDescriptorBlockFence[block]);
-			ComputeDescriptorBlockFence[block] = 0;
-			if (!beginPendingComputeLocked())
+			if (s.BlockFence[block] == PendingBlockFence)
+				flushStreamLocked(s);
+			waitStreamLocked(s, s.BlockFence[block]);
+			s.BlockFence[block] = 0;
+			if (!beginPendingComputeLocked(s))
 				return false;
-			ComputeDescriptorBlockFence[block] = PendingBlockFence;
-			PendingComputeBlocks.push_back(block);
-			cpu = ComputeDescriptorHeapStartCPU;
+			s.BlockFence[block] = PendingBlockFence;
+			s.Blocks.push_back(block);
+			cpu = s.HeapCPU;
 			cpu.ptr += static_cast<SIZE_T>(baseSlot) * CBVSRVUAVDescriptorSize;
-			gpu = ComputeDescriptorHeapStartGPU;
+			gpu = s.HeapGPU;
 			gpu.ptr += static_cast<UINT64>(baseSlot) * CBVSRVUAVDescriptorSize;
 			return true;
 		}
 
-		void CD3D12Driver::keepForPendingLocked(ComPtr<ID3D12Resource> resource)
+		void CD3D12Driver::keepForPendingLocked(SD3D12ComputeStream& s, ComPtr<ID3D12Resource> resource)
 		{
 			if (!resource)
 				return;
-			SPendingKeep& keep = PendingKeeps[PendingComputeAllocatorIndex];
+			SPendingKeep& keep = s.Keeps[s.Current];
 			const D3D12_RESOURCE_DESC desc = resource->GetDesc();
 			if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
 				keep.Bytes += desc.Width;
 			keep.Resources.push_back(std::move(resource));
 		}
 
-		void CD3D12Driver::releasePendingKeepsLocked()
+		void CD3D12Driver::releasePendingKeepsLocked(SD3D12ComputeStream& s)
 		{
 			UINT64 inFlight = 0;
 			for (UINT i = 0; i < PendingComputeAllocatorCount; ++i)
-				inFlight += PendingKeeps[i].Bytes;
+				inFlight += s.Keeps[i].Bytes;
 			// Oldest first: the slot after the current one was submitted the longest ago.
 			for (UINT i = 1; i <= PendingComputeAllocatorCount; ++i)
 			{
-				const UINT slot = (PendingComputeAllocatorIndex + i) % PendingComputeAllocatorCount;
-				SPendingKeep& keep = PendingKeeps[slot];
-				if (keep.Resources.empty() || (PendingComputeOpen && slot == PendingComputeAllocatorIndex))
+				const UINT slot = (s.Current + i) % PendingComputeAllocatorCount;
+				SPendingKeep& keep = s.Keeps[slot];
+				if (keep.Resources.empty() || (s.Open && slot == s.Current))
 					continue;
 				if (inFlight > PendingKeepMaxBytes)
-					waitUploadFenceLocked(PendingComputeAllocatorFence[slot]);
-				if (UploadFence->GetCompletedValue() < PendingComputeAllocatorFence[slot])
+					waitStreamLocked(s, s.AllocatorFence[slot]);
+				if (s.Fence->GetCompletedValue() < s.AllocatorFence[slot])
 					continue;
 				inFlight -= keep.Bytes;
 				keep.Resources.clear();
@@ -8778,16 +8940,29 @@ namespace irr
 			}
 		}
 
-		void CD3D12Driver::noteSceneUse(SD3D12SceneUse& use, ID3D12GraphicsCommandList* list, D3D12_RESOURCE_STATES state) const
+		void CD3D12Driver::noteUse(SD3D12SceneUse& use, ID3D12GraphicsCommandList* list, D3D12_RESOURCE_STATES state, bool transition)
 		{
-			if (!SceneOpen || list != CommandList.Get())
-				return;
-			const D3D12_RESOURCE_STATES writes = D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_DEPTH_WRITE |
+			const D3D12_RESOURCE_STATES writeStates = D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_DEPTH_WRITE |
 				D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_STREAM_OUT |
 				D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_RESOLVE_DEST;
-			use.Used = SceneSegment;
-			if (state & writes)
-				use.Written = SceneSegment;
+			const bool writes = transition || (state & writeStates);
+			if (Async.List && list == Async.List.Get())
+			{
+				use.AsyncUsed = ComputeFenceValue + 1;
+				if (writes)
+					use.AsyncWritten = use.AsyncUsed;
+				return;
+			}
+			const bool scene = SceneOpen && list == CommandList.Get();
+			if (scene)
+			{
+				use.Used = SceneSegment;
+				if (writes)
+					use.Written = SceneSegment;
+			}
+			// A deferred context's list waits for all of the compute queue when it is executed.
+			if (use.AsyncUsed && (scene || list == Direct.List.Get() || list == UploadCommandList.Get()))
+				wantAsync(writes ? use.AsyncUsed : use.AsyncWritten);
 		}
 
 		void CD3D12Driver::orderAfterScene(const SD3D12SceneUse& use, bool changesState, bool writes)
@@ -8837,18 +9012,18 @@ namespace irr
 				StreamOutputBuffers[i]->transitionTo(CommandList.Get(), D3D12_RESOURCE_STATE_STREAM_OUT);
 		}
 
-		ID3D12GraphicsCommandList* CD3D12Driver::beginPendingComputeLocked()
+		ID3D12GraphicsCommandList* CD3D12Driver::beginPendingComputeLocked(SD3D12ComputeStream& s)
 		{
-			if (PendingComputeOpen)
-				return PendingComputeList.Get();
-			if (!Device || !DirectQueue || !UploadFence)
+			if (s.Open)
+				return s.List.Get();
+			if (!Device || !s.Queue || !s.Fence)
 				return nullptr;
 
-			const UINT slot = PendingComputeAllocatorIndex;
-			ComPtr<ID3D12CommandAllocator>& allocator = PendingComputeAllocators[slot];
+			const UINT slot = s.Current;
+			ComPtr<ID3D12CommandAllocator>& allocator = s.Allocators[slot];
 			if (!allocator)
 			{
-				HRESULT hr = Device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator));
+				HRESULT hr = Device->CreateCommandAllocator(s.Type, IID_PPV_ARGS(&allocator));
 				if (FAILED(hr))
 				{
 					logD3D12Failure("CD3D12Driver: CreateCommandAllocator (pending compute)", hr, Device.Get());
@@ -8856,26 +9031,31 @@ namespace irr
 					return nullptr;
 				}
 			}
-			waitUploadFenceLocked(PendingComputeAllocatorFence[slot]);
-			releasePendingKeepsLocked();
+			waitStreamLocked(s, s.AllocatorFence[slot]);
+			releasePendingKeepsLocked(s);
 			allocator->Reset();
-			PendingComputeUploads[slot].Used = 0;
+			s.Uploads[slot].Used = 0;
 
-			if (!PendingComputeList)
+			if (!s.List)
 			{
-				HRESULT hr = Device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
-					IID_PPV_ARGS(&PendingComputeList));
+				HRESULT hr = Device->CreateCommandList(0, s.Type, allocator.Get(), nullptr,
+					IID_PPV_ARGS(&s.List));
 				if (FAILED(hr))
 				{
 					logD3D12Failure("CD3D12Driver: CreateCommandList (pending compute)", hr, Device.Get());
-					PendingComputeList.Reset();
+					s.List.Reset();
 					return nullptr;
 				}
 			}
-			else if (FAILED(PendingComputeList->Reset(allocator.Get(), nullptr)))
+			else if (FAILED(s.List->Reset(allocator.Get(), nullptr)))
 				return nullptr;
 
-			PendingComputeOpen = true;
+			s.Open = true;
+			if (&s == &Async)
+			{
+				AsyncRecorded = *s.FenceValue + 1;
+				return s.List.Get();
+			}
 			if (profile::on())
 			{
 				ProfComputeOpenPair = ProfComputeNone;
@@ -8883,7 +9063,7 @@ namespace irr
 				if (ensureProfComputeResources() && ProfComputePairFence[ProfComputeNext] == 0)
 				{
 					ProfComputeOpenPair = ProfComputeNext;
-					PendingComputeList->EndQuery(ProfComputeQueryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, ProfComputeOpenPair * 2);
+					s.List->EndQuery(ProfComputeQueryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, ProfComputeOpenPair * 2);
 				}
 				else
 					profile::add(profile::Counters.ComputeGpuUntimed, 1);
@@ -8891,9 +9071,9 @@ namespace irr
 			if (StatsComputeRing != StatisticsNone && StatsComputePieces[StatsComputeRing] < StatisticsPieces)
 			{
 				StatsComputeOpen = statisticsIndex(StatsComputeRing, StatisticsPieces + StatsComputePieces[StatsComputeRing]++);
-				PendingComputeList->BeginQuery(StatsQueryHeap.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, StatsComputeOpen);
+				s.List->BeginQuery(StatsQueryHeap.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, StatsComputeOpen);
 			}
-			return PendingComputeList.Get();
+			return s.List.Get();
 		}
 
 		bool CD3D12Driver::ensureProfComputeResources()
@@ -8994,16 +9174,18 @@ namespace irr
 			return presented;
 		}
 
-		void CD3D12Driver::flushPendingComputeLocked()
+		void CD3D12Driver::flushStreamLocked(SD3D12ComputeStream& s)
 		{
-			if (!PendingComputeOpen)
+			if (!s.Open)
 				return;
-			PendingComputeOpen = false;
+			s.Open = false;
+			if (&s == &Async)
+				flushStreamLocked(Direct);
 
 			if (StatsComputeOpen != StatisticsNone)
 			{
-				PendingComputeList->EndQuery(StatsQueryHeap.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, StatsComputeOpen);
-				PendingComputeList->ResolveQueryData(StatsQueryHeap.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, StatsComputeOpen, 1,
+				s.List->EndQuery(StatsQueryHeap.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, StatsComputeOpen);
+				s.List->ResolveQueryData(StatsQueryHeap.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, StatsComputeOpen, 1,
 					StatsReadback.Get(), static_cast<UINT64>(StatsComputeOpen) * sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS));
 				StatsComputeOpen = StatisticsNone;
 			}
@@ -9012,36 +9194,53 @@ namespace irr
 			ProfComputeOpenPair = ProfComputeNone;
 			if (profPair != ProfComputeNone)
 			{
-				PendingComputeList->EndQuery(ProfComputeQueryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, profPair * 2 + 1);
-				PendingComputeList->ResolveQueryData(ProfComputeQueryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, profPair * 2, 2,
+				s.List->EndQuery(ProfComputeQueryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, profPair * 2 + 1);
+				s.List->ResolveQueryData(ProfComputeQueryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, profPair * 2, 2,
 					ProfComputeReadback.Get(), static_cast<UINT64>(profPair) * 2 * sizeof(UINT64));
 			}
 
-			if (FAILED(PendingComputeList->Close()))
+			if (FAILED(s.List->Close()))
 			{
 				os::Printer::log("CD3D12Driver: pending compute list failed to close, its work is dropped", ELL_ERROR);
-				for (UINT block : PendingComputeBlocks)
-					ComputeDescriptorBlockFence[block] = 0;
-				PendingComputeBlocks.clear();
+				for (UINT block : s.Blocks)
+					s.BlockFence[block] = 0;
+				s.Blocks.clear();
 				return;
 			}
-			ID3D12CommandList* lists[] = { PendingComputeList.Get() };
-			DirectQueue->ExecuteCommandLists(1, lists);
+			if (&s == &Async)
+			{
+				// Behind everything the direct queue has, which may be what this list reads or overwrites.
+				DirectQueue->Signal(OrderFence.Get(), ++OrderFenceValue);
+				s.Queue->Wait(OrderFence.Get(), OrderFenceValue);
+			}
+			else
+				waitForAsync();
+			ID3D12CommandList* lists[] = { s.List.Get() };
+			s.Queue->ExecuteCommandLists(1, lists);
 			if (profile::on())
 				profile::add(profile::Counters.PendingFlushes, 1);
 
-			const UINT64 value = ++UploadFenceValue;
-			DirectQueue->Signal(UploadFence.Get(), value);
+			const UINT64 value = *s.FenceValue + 1;
+			s.Queue->Signal(s.Fence, value);
+			*s.FenceValue = value;
+			if (&s == &Async)
+				AsyncSubmitted = value;
 			if (profPair != ProfComputeNone)
 			{
 				ProfComputePairFence[profPair] = value;
 				ProfComputeNext = (profPair + 1) % ProfComputePairs;
 			}
-			PendingComputeAllocatorFence[PendingComputeAllocatorIndex] = value;
-			PendingComputeAllocatorIndex = (PendingComputeAllocatorIndex + 1) % PendingComputeAllocatorCount;
-			for (UINT block : PendingComputeBlocks)
-				ComputeDescriptorBlockFence[block] = value;
-			PendingComputeBlocks.clear();
+			s.AllocatorFence[s.Current] = value;
+			s.Current = (s.Current + 1) % PendingComputeAllocatorCount;
+			for (UINT block : s.Blocks)
+				s.BlockFence[block] = value;
+			s.Blocks.clear();
+		}
+
+		void CD3D12Driver::flushPendingComputeLocked()
+		{
+			flushStreamLocked(Async);
+			flushStreamLocked(Direct);
 		}
 
 		bool CD3D12Driver::allocatePendingUploadLocked(UINT64 size, ID3D12Resource*& resource, UINT64& offset,
@@ -9049,9 +9248,10 @@ namespace irr
 		{
 			if (ResourceOwner != this)
 				return ResourceOwner->allocatePendingUploadLocked(size, resource, offset, mapped);
-			if (!PendingComputeOpen || !Device || size == 0)
+			SD3D12ComputeStream& s = *ScopeStream;
+			if (!s.Open || !Device || size == 0)
 				return false;
-			SPendingComputeUpload& ring = PendingComputeUploads[PendingComputeAllocatorIndex];
+			SPendingComputeUpload& ring = s.Uploads[s.Current];
 			const UINT64 alignment = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
 			UINT64 start = (ring.Used + alignment - 1) & ~(alignment - 1);
 			if (!ring.Buffer || start + size > ring.Size)
@@ -9076,7 +9276,7 @@ namespace irr
 					D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&buffer)))
 					|| FAILED(buffer->Map(0, &noRead, &map)) || !map)
 					return false;
-				keepForPendingLocked(std::move(ring.Buffer));
+				keepForPendingLocked(s, std::move(ring.Buffer));
 				ring.Buffer = buffer;
 				ring.Mapped = static_cast<u8*>(map);
 				ring.Size = grown;
@@ -9089,38 +9289,41 @@ namespace irr
 			return true;
 		}
 
-		bool CD3D12Driver::reachUploadFence(UINT64 value, bool wait)
+		bool CD3D12Driver::reachUploadFence(UINT64 value, bool wait, bool async)
 		{
 			if (ResourceOwner != this)
-				return ResourceOwner->reachUploadFence(value, wait);
-			if (!UploadFence)
+				return ResourceOwner->reachUploadFence(value, wait, async);
+			SD3D12ComputeStream& s = async ? Async : Direct;
+			if (!s.Fence)
 				return false;
-			if (UploadFence->GetCompletedValue() >= value)
+			if (s.Fence->GetCompletedValue() >= value)
 				return true;
 			{
 				std::unique_lock<std::mutex> lock(UploadMutex, std::defer_lock);
 				profile::lockTimed(lock);
-				if (value > UploadFenceValue)
+				if (value > *s.FenceValue)
 					flushPendingComputeLocked();
+				if (value > *s.FenceValue)
+					return false;
 			}
-			if (UploadFence->GetCompletedValue() >= value)
+			if (s.Fence->GetCompletedValue() >= value)
 				return true;
 			if (!wait)
 				return false;
 			// A null event blocks in the call: no shared event, so no lock is needed while waiting.
 			const u64 t0 = profile::on() ? profile::nowNs() : 0;
-			const bool reached = SUCCEEDED(UploadFence->SetEventOnCompletion(value, nullptr));
+			const bool reached = SUCCEEDED(s.Fence->SetEventOnCompletion(value, nullptr));
 			if (t0)
 				profile::syncWait(EDSS_ASYNC_WAIT, profile::nowNs() - t0);
 			return reached;
 		}
 
-		void CD3D12Driver::waitUploadFenceLocked(UINT64 value)
+		void CD3D12Driver::waitStreamLocked(SD3D12ComputeStream& s, UINT64 value)
 		{
-			if (value == 0 || !UploadFence || UploadFence->GetCompletedValue() >= value)
+			if (value == 0 || !s.Fence || s.Fence->GetCompletedValue() >= value)
 				return;
 			const u64 t0 = profile::on() ? profile::nowNs() : 0;
-			UploadFence->SetEventOnCompletion(value, UploadFenceEvent);
+			s.Fence->SetEventOnCompletion(value, UploadFenceEvent);
 			::WaitForSingleObject(UploadFenceEvent, INFINITE);
 			if (t0)
 			{
@@ -9140,7 +9343,7 @@ namespace irr
 			}
 			std::unique_lock<std::mutex> lock(UploadMutex, std::defer_lock);
 			profile::lockTimed(lock);
-			const bool recorded = PendingComputeOpen;
+			const bool recorded = Direct.Open;
 			flushPendingComputeLocked();
 			if (wait && recorded)
 				waitUploadFenceLocked(UploadFenceValue);

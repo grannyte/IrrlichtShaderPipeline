@@ -35,15 +35,13 @@ statistics: `drawMeshBufferRange()`, `drawMeshBufferIndirect()`, `setInstanceDat
 And so have the integer, packed, 16 bit normalized and sRGB texture formats, `queryTextureFormat()`, and the vertex
 attributes with half floats, 10:10:10:2, normalized 16 bit and integer 8 bit values.
 
+Shader model 6 on Vulkan, native 16-bit types and models above 6.6 on D3D12 have been added too, behind
+`PreferShaderModel6`: `EVDF_SHADER_MODEL_6`, `EVDF_SHADER_16BIT_TYPES` and the `ShaderModel` driver attribute.
+So have fences the application can poll and wait for: `insertFence()`, `isTicketDone()` and `waitForTicket()`.
+And compute work beside the graphics: `beginQueue()` and `endQueue()`, with `EVDF_ASYNC_COMPUTE`.
 Updates, copies and readbacks of a part of a texture, `ITexture::lock()` of a given slice, `setMaxFrameLatency()`,
-`setHDRMetadata()`, `getVideoMemoryInfo()` and textures shared with another device came last. None of these are listed
-below any more.
-
-One gap remains behind the flags:
-
-| Where | Problem |
-|---|---|
-| Vulkan `EVDF_SHADER_MODEL_6` | False. HLSL is compiled for `vulkan1.0`, and wave intrinsics need 1.1 |
+`setHDRMetadata()`, `getVideoMemoryInfo()` and textures shared with another device came last.
+None of these are listed below any more.
 
 Partly exposed, or different from one driver to the next:
 
@@ -89,7 +87,7 @@ Partly exposed, or different from one driver to the next:
 
 | Feature | D3D12 | Vulkan | Note |
 |---|---|---|---|
-| Async compute queue, copy queue | yes | opt | Both drivers use one graphics queue |
+| Copy queue for the uploads of D3D12 | yes | done | Vulkan uses it for the textures of loader threads. On D3D12 their uploads made no frame longer |
 | Bindless resources | opt | opt | Needs a new root signature / descriptor indexing |
 | Mesh and amplification/task shaders | opt | opt | |
 | Ray tracing: pipelines and inline ray queries | opt | opt | |
@@ -99,9 +97,7 @@ Partly exposed, or different from one driver to the next:
 | Residency priority | yes | opt | The memory budget is reported by `getVideoMemoryInfo()` |
 | Resource aliasing (transient targets sharing memory) | yes | yes | |
 | CPU-visible video memory for uploads | opt | opt | Measured and left out, see section 6 of `modern-features-api-plan.md` |
-| Application-visible fences / timeline semaphores | yes | opt | |
 | Cooperative vectors / matrices | opt | opt | |
-| 16-bit types in user shaders | opt | opt | Works on D3D12 with `PreferShaderModel6`; Vulkan enables `shaderInt16` only |
 
 ## 4. One API only
 
@@ -109,7 +105,6 @@ Partly exposed, or different from one driver to the next:
 - Dynamic shader linkage (class instances). Obsolete, not worth adding.
 
 **D3D12**
-- Shader models above 6.6: the driver's probe starts at 6.6.
 - Sampler feedback.
 - Work graphs.
 - Bundles, render passes, enhanced barriers, DRED crash data: internal matters, no public API needed.
@@ -129,5 +124,5 @@ Video decode/encode and protected content exist in all three families and are no
    ordinary rendering code.
 4. UINT/SINT and packed formats, starting with `R32_UINT`: done.
 5. Mip and slice targets, Vulkan layered rendering.
-6. Async compute. Draw ranges and multi-draw indirect: done.
+6. Async compute, draw ranges and multi-draw indirect: done.
 7. Bindless, mesh shaders and ray tracing: large, and they need a use first.

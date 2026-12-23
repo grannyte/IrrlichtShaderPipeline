@@ -285,6 +285,8 @@ namespace irr
 			// The recording executes here, after everything the immediate driver was told before this
 			// call: what its open frame has so far goes first.
 			ImmediateDriver->submitOpenFrame(VK_NULL_HANDLE);
+			// What the recording uses is not known here, so it waits for all of the compute queue.
+			ImmediateDriver->submitCompute();
 			drainRetired(this, frame.Retired);
 			frame.RecordSerial = RecordSerial++;
 
@@ -293,14 +295,14 @@ namespace irr
 			submit.commandBufferCount = 1;
 			submit.pCommandBuffers = &frame.CommandBuffer;
 
-			// No semaphores: the owner's frame and this submission are ordered by the queue, and
+			// The owner's frame and this submission are ordered by the queue, and
 			// the target is only ever read by a frame recorded after execute() returned. The lock
 			// is the owner's; the queue is shared with its endScene() and every upload.
 			vk::ResetFences(Context.Device, 1, &frame.Fence);
 			{
 				std::lock_guard<std::mutex> queueLock(ResourceOwner->QueueMutex);
 				if (!vulkanFailed("CVulkanDeferredContext: vkQueueSubmit",
-					vk::QueueSubmit(Context.GraphicsQueue, 1, &submit, frame.Fence)))
+					ImmediateDriver->submitGraphics(submit, ImmediateDriver->ComputeSerial, frame.Fence)))
 					Submitted[CurrentFrameIndex] = true;
 			}
 			closeRecording(this);

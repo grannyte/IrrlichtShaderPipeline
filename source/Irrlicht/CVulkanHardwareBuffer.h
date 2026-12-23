@@ -91,6 +91,8 @@ namespace irr
 			video::E_INDEX_TYPE getIndexType() const { return IndexType; } // EHBT_INDEX only
 			bool isDeviceLocal() const { return DeviceLocal; }
 
+			SVulkanComputeUse ComputeUse; //!< Of the content and of the counter.
+
 		private:
 			void releaseDeviceObjects() _IRR_OVERRIDE_;
 			bool createInternalBuffer(const void* initialData);

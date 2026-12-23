@@ -230,6 +230,12 @@ namespace irr
 
 			virtual bool drawMeshBufferIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw) override;
 
+			virtual bool beginQueue(E_GPU_QUEUE) override { return openQueue(true); }
+			virtual u64 endQueue() override { return openQueue(false) ? insertFence() : 0; }
+			virtual u64 insertFence() override;
+			virtual bool isTicketDone(u64 ticket) override { return reachTicket(ticket, false); }
+			virtual bool waitForTicket(u64 ticket) override { return reachTicket(ticket, true); }
+
 			virtual void drawMeshBufferInstancedIndirect(const scene::IMeshBuffer* mb,
 				scene::IComputeBuffer* instanceBuffer, u32 instanceStride,
 				scene::IComputeBuffer* argBuffer, u32 byteOffset) override;
@@ -898,6 +904,12 @@ namespace irr
 			ID3D11Query* CompletionQuery;
 
 			void createCompletionQuery();
+
+			//! An event query per ticket the GPU has not been seen to reach yet, oldest first.
+			std::deque<ID3D11Query*> TicketQueries;
+			std::vector<ID3D11Query*> FreeTicketQueries;
+			u64 LastTicket = 0;
+			bool reachTicket(u64 ticket, bool wait);
 
 			//! Per-timer, per-ring-slot D3D11 query pair. Stored via SGpuTimer::PID (one per name).
 			struct SGpuTimerD3D11

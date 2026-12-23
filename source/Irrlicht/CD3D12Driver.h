@@ -362,6 +362,13 @@ namespace irr
 			virtual bool beginComputeReadback(scene::IComputeBuffer* buffer, u32 slot) _IRR_OVERRIDE_;
 			virtual bool tryReadComputeBuffer(scene::IComputeBuffer* buffer, u32 slot, void* dst,
 				u32 bytes, bool wait) _IRR_OVERRIDE_;
+			//! A ticket is the value of the frame fence that the next submission signals, or of the compute
+			//! queue's fence, times two; the lowest bit tells which.
+			virtual bool beginQueue(E_GPU_QUEUE queue) _IRR_OVERRIDE_;
+			virtual u64 endQueue() _IRR_OVERRIDE_;
+			virtual u64 insertFence() _IRR_OVERRIDE_;
+			virtual bool isTicketDone(u64 ticket) _IRR_OVERRIDE_ { return reachTicket(ticket, false); }
+			virtual bool waitForTicket(u64 ticket) _IRR_OVERRIDE_ { return reachTicket(ticket, true); }
 			//! ExecuteIndirect with a DrawIndexedInstanced command signature on the frame's command
 			//! list; the per-instance stream comes from `instanceBuffer`. Both buffers are put back
 			//! into UNORDERED_ACCESS right after, so the compute dispatches (which run on their own
@@ -838,10 +845,14 @@ namespace irr
 			//! UploadScope, a frame or deferred-context list, a fence signal -- so ordering matches an
 			//! UploadScope's, minus the per-call wait. It also runs ahead of what the open scene recorded:
 			//! see orderAfterScene(), to call before opening the scope.
+			//!
+			//! While the calling thread has the compute queue open (beginQueue()), a scope with `onOpenQueue`
+			//! records on the list of that queue instead. The two lists keep their order: opening one for the
+			//! direct queue submits the other first, which in turn runs behind all the direct queue has.
 			class PendingComputeScope
 			{
 			public:
-				explicit PendingComputeScope(CD3D12Driver* driver);
+				explicit PendingComputeScope(CD3D12Driver* driver, bool onOpenQueue = false);
 				//! Submits the list early once it holds a lot of upload memory.
 				~PendingComputeScope();
 				PendingComputeScope(const PendingComputeScope&) = delete;
@@ -849,6 +860,8 @@ namespace irr
 
 				//! nullptr if the list could not be opened: record nothing.
 				ID3D12GraphicsCommandList* commandList() const { return CmdList; }
+				//! Whether the list is one of the compute queue, with fewer resource states.
+				bool isAsync() const { return Owner->ScopeStream == &Owner->Async; }
 
 				//! Keeps a resource alive until the GPU has run the list (staging of a recorded copy).
 				void keep(ComPtr<ID3D12Resource> resource);
@@ -892,8 +905,25 @@ namespace irr
 
 			//! The list an open scene records on.
 			ID3D12GraphicsCommandList* getSceneCommandList() const { return CommandList.Get(); }
-			//! Notes that `list`, if it is the open scene's, uses a resource in `state`.
-			void noteSceneUse(SD3D12SceneUse& use, ID3D12GraphicsCommandList* list, D3D12_RESOURCE_STATES state) const;
+			//! Whether a resource in `current` needs a barrier to be used in `state`.
+			static bool needsTransition(D3D12_RESOURCE_STATES current, D3D12_RESOURCE_STATES state);
+			//! Notes that `list`, if it is the open scene's or the compute queue's, uses a resource in `state`,
+			//! with a barrier (`transition`). The lists of the direct queue wait on the GPU for the compute
+			//! queue when it wrote the resource, or when it uses it and this use writes or transitions.
+			void noteUse(SD3D12SceneUse& use, ID3D12GraphicsCommandList* list, D3D12_RESOURCE_STATES state, bool transition);
+			//! Lets the direct queue wait for the compute queue, from its next submission on.
+			void wantAsync(UINT64 value);
+			//! Whether the calling thread records on the compute queue, see beginQueue().
+			bool onComputeQueue() const { return ResourceOwner->ComputeThread.load() == ::GetCurrentThreadId(); }
+			//! What a list of the compute queue may name in a barrier, besides COMMON.
+			static const UINT ComputeQueueStates = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER |
+				D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+				D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_COPY_SOURCE;
+			//! `before`, or COMMON when `list` may not name it: what a buffer falls back to between two lists.
+			D3D12_RESOURCE_STATES getBufferState(ID3D12GraphicsCommandList* list, D3D12_RESOURCE_STATES before) const
+			{
+				return (list == ResourceOwner->Async.List.Get() && (before & ~ComputeQueueStates)) ? D3D12_RESOURCE_STATE_COMMON : before;
+			}
 			//! Before recording work on a resource outside the scene's list: submits the scene so far, without
 			//! waiting, when it already used the resource and this work writes it, needs it in another
 			//! state (`changesState`), or reads what the scene wrote.
@@ -910,10 +940,20 @@ namespace irr
 		private:
 			ID3D12GraphicsCommandList* beginUpload();
 			void endUploadAndWait(u32 site = 0);
-			//! UploadMutex held by the caller for the three below.
-			ID3D12GraphicsCommandList* beginPendingComputeLocked();
+			struct SD3D12ComputeStream;
+			//! UploadMutex held by the caller for those below.
+			ID3D12GraphicsCommandList* beginPendingComputeLocked(SD3D12ComputeStream& stream);
+			void flushStreamLocked(SD3D12ComputeStream& stream);
+			//! Both streams.
 			void flushPendingComputeLocked();
-			void waitUploadFenceLocked(UINT64 value);
+			void waitUploadFenceLocked(UINT64 value) { waitStreamLocked(Direct, value); }
+			void waitStreamLocked(SD3D12ComputeStream& stream, UINT64 value);
+			//! The compute queue with its fences, created by the first beginQueue().
+			bool createComputeQueue();
+			//! The same for everything the compute queue was given so far, before work whose resources are not known.
+			void wantAllAsync();
+			//! Before each submission to the direct queue.
+			void waitForAsync();
 		public:
 
 			//! Needed by CD3D12HardwareBuffer/CD3D12Texture to create their ID3D12Resource objects and
@@ -1340,8 +1380,8 @@ namespace irr
 			void dispatchBoundResources(const core::vector3d<u32>& groupCount,
 				CD3D12HardwareBuffer* indirectArgs, u32 indirectOffset);
 
-			//! Creates ComputeDescriptorHeap and the two null buffer descriptors on first use.
-			bool ensureComputeDescriptorHeap();
+			//! Creates the stream's descriptor heap and the two null buffer descriptors on first use.
+			bool ensureComputeDescriptorHeap(SD3D12ComputeStream& stream);
 			//! Creates the two ID3D12CommandSignatures (dispatch, draw-indexed) on first use.
 			bool ensureCommandSignatures();
 
@@ -1384,6 +1424,7 @@ namespace irr
 
 			void waitForFrame(UINT frameIndex);
 			UINT64 signalFence();
+			bool reachTicket(u64 ticket, bool wait);
 
 			//! Creates, for each frame-in-flight, the constant buffer ring (b0/b1) and shader-visible SRV
 			//! heap described on SD3D12FrameContext. Called once at init, after
@@ -1890,6 +1931,7 @@ namespace irr
 			struct SRetiredResource
 			{
 				UINT64 FenceValue = 0;
+				UINT64 AsyncValue = 0; //!< of ComputeFence
 				ComPtr<ID3D12Resource> Resource;
 				ComPtr<ID3D12DescriptorHeap> DescriptorHeapResource;
 				ComPtr<ID3D12Heap> TileHeap;
@@ -2142,40 +2184,19 @@ namespace irr
 
 			//! Shader-visible heap the compute dispatches take their tables from: a ring of
 			//! ComputeDescriptorsPerDispatch-sized blocks; a block is reused only once the submission
-			//! that read it has completed (ComputeDescriptorBlockFence). Separate from the per-frame
+			//! that read it has completed (BlockFence below). Separate from the per-frame
 			//! heaps: growing those mid-scene rebinds heaps behind the frame command list's back.
 			static const UINT ComputeDescriptorsPerDispatch =
 				EMCS_MAX_COMPUTE_SRV_SLOTS + EMCS_MAX_COMPUTE_UAV_SLOTS + MaxUserShaderCBVSlotsPerStage;
 			static const UINT ComputeDescriptorBlocks = 1024;
-			//! UploadFence value each block's last reader was submitted with; PendingBlockFence while
-			//! that reader is still on the unsubmitted pending list.
 			static const UINT64 PendingBlockFence = ~0ull;
-			UINT64 ComputeDescriptorBlockFence[ComputeDescriptorBlocks] = {};
-			std::vector<UINT> PendingComputeBlocks;
-
-			//! The pending compute list (see PendingComputeScope), on the immediate driver only. Its
-			//! allocators rotate, each reused once its last submission's UploadFence value is reached.
 			static const UINT PendingComputeAllocatorCount = 8;
-			ComPtr<ID3D12CommandAllocator> PendingComputeAllocators[PendingComputeAllocatorCount];
-			UINT64 PendingComputeAllocatorFence[PendingComputeAllocatorCount] = {};
 			//! What the copies of each allocator slot's list read from, released once it has run.
 			struct SPendingKeep
 			{
 				std::vector<ComPtr<ID3D12Resource>> Resources;
 				UINT64 Bytes = 0;
 			};
-			SPendingKeep PendingKeeps[PendingComputeAllocatorCount];
-			static const UINT64 PendingKeepFlushBytes = 32ull << 20;	//!< submits the list early
-			static const UINT64 PendingKeepMaxBytes = 256ull << 20;	//!< waits for the oldest list
-			void keepForPendingLocked(ComPtr<ID3D12Resource> resource);
-			//! Releases what finished lists kept; waits for the oldest ones while more than PendingKeepMaxBytes stays.
-			std::shared_ptr<CLiveDeviceObjects> LiveObjects = std::make_shared<CLiveDeviceObjects>();
-			void releasePendingKeepsLocked();
-			//! Owner only, see PendingComputeScope::allocateDescriptors(). The list may be another one afterwards.
-			bool allocatePendingDescriptorsLocked(D3D12_CPU_DESCRIPTOR_HANDLE& cpu, D3D12_GPU_DESCRIPTOR_HANDLE& gpu);
-			UINT PendingComputeAllocatorIndex = 0;
-			ComPtr<ID3D12GraphicsCommandList> PendingComputeList;
-			bool PendingComputeOpen = false;
 			//! Upload-heap staging each allocator slot's copies read from, rewound when the slot is.
 			struct SPendingComputeUpload
 			{
@@ -2184,21 +2205,70 @@ namespace irr
 				UINT64 Size = 0;
 				UINT64 Used = 0;
 			};
-			SPendingComputeUpload PendingComputeUploads[PendingComputeAllocatorCount];
+			//! A pending compute list (see PendingComputeScope) and the queue it goes to, on the immediate
+			//! driver only.
+			struct SD3D12ComputeStream
+			{
+				D3D12_COMMAND_LIST_TYPE Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+				ID3D12CommandQueue* Queue = nullptr;
+				//! Signalled by each submission, with the values of FenceValue.
+				ID3D12Fence* Fence = nullptr;
+				UINT64* FenceValue = nullptr;
+				//! The allocators rotate, each reused once its last submission's fence value is reached.
+				ComPtr<ID3D12CommandAllocator> Allocators[PendingComputeAllocatorCount];
+				UINT64 AllocatorFence[PendingComputeAllocatorCount] = {};
+				SPendingKeep Keeps[PendingComputeAllocatorCount];
+				SPendingComputeUpload Uploads[PendingComputeAllocatorCount];
+				UINT Current = 0;
+				ComPtr<ID3D12GraphicsCommandList> List;
+				bool Open = false;
+				ComPtr<ID3D12DescriptorHeap> Heap;
+				D3D12_CPU_DESCRIPTOR_HANDLE HeapCPU = {};
+				D3D12_GPU_DESCRIPTOR_HANDLE HeapGPU = {};
+				UINT NextDescriptor = 0;
+				//! The value each block's last reader was submitted with; PendingBlockFence while that
+				//! reader is still on the unsubmitted list.
+				UINT64 BlockFence[ComputeDescriptorBlocks] = {};
+				std::vector<UINT> Blocks;
+			};
+			SD3D12ComputeStream Direct;	//!< UploadFence, on the direct queue
+			SD3D12ComputeStream Async;	//!< on the compute queue
+			SD3D12ComputeStream* ScopeStream = &Direct;	//!< the open PendingComputeScope's; UploadMutex held
+
+			ComPtr<ID3D12CommandQueue> ComputeQueue;
+			ComPtr<ID3D12Fence> ComputeFence;
+			UINT64 ComputeFenceValue = 0;
+			std::atomic<UINT64> AsyncSubmitted{ 0 };	//!< ComputeFenceValue, for other threads
+			std::atomic<UINT64> AsyncRecorded{ 0 };	//!< the value past everything recorded for the compute queue
+			//! What the direct queue signals ahead of each submission to the compute queue.
+			ComPtr<ID3D12Fence> OrderFence;
+			UINT64 OrderFenceValue = 0;
+			//! The ComputeFence value the direct queue has to wait for, and the last one it was told to.
+			std::atomic<UINT64> AsyncWanted{ 0 };
+			UINT64 AsyncWaited = 0;
+			std::mutex AsyncWaitMutex;
+			//! The thread between beginQueue(EGQ_COMPUTE) and endQueue(), 0 without.
+			std::atomic<DWORD> ComputeThread{ 0 };
+			bool ComputeQueueFailed = false;
+
+			static const UINT64 PendingKeepFlushBytes = 32ull << 20;	//!< submits the list early
+			static const UINT64 PendingKeepMaxBytes = 256ull << 20;	//!< waits for the oldest list
+			std::shared_ptr<CLiveDeviceObjects> LiveObjects = std::make_shared<CLiveDeviceObjects>();
+			void keepForPendingLocked(SD3D12ComputeStream& stream, ComPtr<ID3D12Resource> resource);
+			//! Releases what finished lists kept; waits for the oldest ones while more than PendingKeepMaxBytes stays.
+			void releasePendingKeepsLocked(SD3D12ComputeStream& stream);
+			//! Owner only, see PendingComputeScope::allocateDescriptors(). The list may be another one afterwards.
+			bool allocatePendingDescriptorsLocked(SD3D12ComputeStream& stream, D3D12_CPU_DESCRIPTOR_HANDLE& cpu, D3D12_GPU_DESCRIPTOR_HANDLE& gpu);
 		public:
-			//! Staging for one copy on the open pending list; UploadMutex held, list open. False on failure.
+			//! Staging for one copy on the open scope's list; UploadMutex held, list open. False on failure.
 			bool allocatePendingUploadLocked(UINT64 size, ID3D12Resource*& resource, UINT64& offset, u8*& mapped);
-			//! Upload-fence value the open pending list signals; UploadMutex held, list open. Every
-			//! other UploadFenceValue increment flushes that list first, so its flush is the next one.
-			UINT64 pendingComputeFenceLocked() const { return UploadFenceValue + 1; }
-			//! True once the upload fence reached value. Submits the pending list if value is still on
-			//! it, so a poll always makes progress; wait blocks without holding UploadMutex.
-			bool reachUploadFence(UINT64 value, bool wait);
+			//! The fence value the open scope's list signals; UploadMutex held, list open. Every
+			//! other increment of that value flushes the list first, so its flush is the next one.
+			UINT64 pendingComputeFenceLocked() const { return *ScopeStream->FenceValue + 1; }
+			//! True once the upload fence, or the compute queue's (`async`), reached value. Submits the pending
+			//! lists if value is still on them, so a poll always makes progress; wait blocks without holding UploadMutex.
+			bool reachUploadFence(UINT64 value, bool wait, bool async = false);
 		private:
-			ComPtr<ID3D12DescriptorHeap> ComputeDescriptorHeap;
-			D3D12_CPU_DESCRIPTOR_HANDLE ComputeDescriptorHeapStartCPU = {};
-			D3D12_GPU_DESCRIPTOR_HANDLE ComputeDescriptorHeapStartGPU = {};
-			UINT ComputeDescriptorNext = 0;
 			//! Null buffer SRV/UAV in the CPU-only heap, copied into every unbound slot: a shader
 			//! reading one gets zeros, writing one writes nowhere -- the D3D11 null-view semantics.
 			bool HasNullBufferViews = false;

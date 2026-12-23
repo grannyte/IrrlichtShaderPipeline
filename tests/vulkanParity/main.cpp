@@ -457,7 +457,7 @@ int main(int argc, char** argv)
 	params.LoggingLevel = ELL_INFORMATION;
 	// The D3D11 deferred context needs a device created without D3D11_CREATE_DEVICE_SINGLETHREADED.
 	params.DriverMultithreaded = true;
-	// PARITY_SM6=1: ask D3D12 to compile the user shaders as Shader Model 6 through DXC
+	// PARITY_SM6=1: ask D3D12 and Vulkan to compile the user shaders as Shader Model 6 through DXC
 	// (dxcompiler.dll + dxil.dll beside the exe), so the whole material matrix runs through DXIL.
 	const bool wantSm6 = getenv("PARITY_SM6") != 0;
 	params.PreferShaderModel6 = wantSm6;

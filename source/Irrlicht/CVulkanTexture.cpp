@@ -770,6 +770,8 @@ namespace irr
 			imageInfo.usage = usage;
 			imageInfo.flags = flags | (IsDepthStencil ? getSampleLocationFlag(Context, ImageSamples) : 0);
 			imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+			if (!IsRenderTarget && !IsDepthStencil)
+				Context.shareBetweenQueues(imageInfo);
 			imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 			// A cube view can only be created over an image that was declared cube compatible.
 			if (cube)
@@ -1040,32 +1042,50 @@ namespace irr
 			}
 			vk::UnmapMemory(Context.Device, staging.Memory);
 
-			VkCommandBuffer commandBuffer = Upload.beginUpload();
-			if (commandBuffer == VK_NULL_HANDLE)
-			{
-				Upload.retireBuffer(staging.Buffer, staging.Memory);
-				return false;
-			}
-
-			// Every level goes to TRANSFER_DST although only level 0 is written here: the
-			// chain must leave this function in one uniform layout, and generateMips()
-			// re-transitions it anyway.
-			transitionImageLayout(commandBuffer, Image, VK_IMAGE_LAYOUT_UNDEFINED,
-				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, Aspect, MipLevelCount, LayerCount);
-
 			VkBufferImageCopy region = {};
 			region.imageSubresource.aspectMask = Aspect;
 			region.imageSubresource.layerCount = 1;
 			region.imageExtent.width = Size.Width;
 			region.imageExtent.height = Size.Height;
 			region.imageExtent.depth = 1;
-			vk::CmdCopyBufferToImage(commandBuffer, staging.Buffer, Image,
-				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+			return fillNewImage(staging, &region, 1);
+		}
 
+		bool CVulkanTexture::fillNewImage(const SVulkanStaging& staging, const VkBufferImageCopy* regions, u32 count)
+		{
+			// The copy queue reads at multiples of 4 bytes only.
+			bool aligned = true;
+			for (u32 i = 0; i < count; ++i)
+				aligned = aligned && regions[i].bufferOffset % 4 == 0;
+			VkCommandBuffer copy = aligned ? Upload.beginCopy(staging.Size) : VK_NULL_HANDLE;
+			const bool aside = copy != VK_NULL_HANDLE;
+			if (!aside)
+				copy = Upload.beginUpload();
+			if (copy == VK_NULL_HANDLE)
+			{
+				Upload.retireBuffer(staging.Buffer, staging.Memory);
+				return false;
+			}
+
+			// Every level goes to TRANSFER_DST although maybe only level 0 is written here: the
+			// chain must leave this function in one uniform layout, and generateMips()
+			// re-transitions it anyway.
+			transitionImageLayout(copy, Image, VK_IMAGE_LAYOUT_UNDEFINED,
+				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, Aspect, MipLevelCount, LayerCount);
+			vk::CmdCopyBufferToImage(copy, staging.Buffer, Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, count, regions);
+
+			// Only the graphics queue knows the stages that read it.
+			VkCommandBuffer commandBuffer = copy;
+			if (aside)
+				commandBuffer = Upload.endCopyAndWait(copy) ? Upload.beginUpload() : VK_NULL_HANDLE;
+			if (commandBuffer == VK_NULL_HANDLE)
+			{
+				Upload.retireBuffer(staging.Buffer, staging.Memory);
+				return false;
+			}
 			transitionImageLayout(commandBuffer, Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, Aspect, MipLevelCount, LayerCount);
 			CurrentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-
 			Upload.endUpload(commandBuffer, &staging);
 			return true;
 		}
@@ -1243,22 +1263,7 @@ namespace irr
 			memcpy(mapped, bytes + dataOffset, static_cast<size_t>(dataBytes));
 			vk::UnmapMemory(Context.Device, staging.Memory);
 
-			VkCommandBuffer commandBuffer = Upload.beginUpload();
-			if (commandBuffer == VK_NULL_HANDLE)
-			{
-				Upload.retireBuffer(staging.Buffer, staging.Memory);
-				return false;
-			}
-
-			transitionImageLayout(commandBuffer, Image, VK_IMAGE_LAYOUT_UNDEFINED,
-				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, Aspect, MipLevelCount, LayerCount);
-			vk::CmdCopyBufferToImage(commandBuffer, staging.Buffer, Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-				static_cast<u32>(regions.size()), regions.data());
-			transitionImageLayout(commandBuffer, Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, Aspect, MipLevelCount, LayerCount);
-			CurrentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-			Upload.endUpload(commandBuffer, &staging);
-			return true;
+			return fillNewImage(staging, regions.data(), static_cast<u32>(regions.size()));
 		}
 
 		void CVulkanTexture::transitionTo(VkCommandBuffer commandBuffer, VkImageLayout newLayout)
@@ -1266,6 +1271,7 @@ namespace irr
 			if (Image == VK_NULL_HANDLE || newLayout == CurrentLayout)
 				return;
 
+			Upload.noteUse(commandBuffer, ComputeUse, true);
 			if (IsDepthStencil && getSampleLocationFlag(Context, ImageSamples))
 			{
 				const SVulkanSampleLocations locations(SamplePositions, ImageSamples);
