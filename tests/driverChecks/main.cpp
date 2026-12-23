@@ -173,12 +173,12 @@ static void fill(Mesh* mb, u32 grey)
 	mb->setDirty();
 }
 
-static long texel(video::ITexture* t)
+static long texel(video::ITexture* t, u32 x = 5)
 {
 	const u8* p = static_cast<const u8*>(t->lock(video::ETLM_READ_ONLY));
 	if (!p)
 		return -1;
-	const long g = p[t->getPitch() * 5 + 5 * 4 + 1]; // green: the same byte in RGBA and BGRA
+	const long g = p[t->getPitch() * 5 + x * 4 + 1]; // green: the same byte in RGBA and BGRA
 	t->unlock();
 	return g;
 }
@@ -212,13 +212,13 @@ static bool close(long a, long b) { return a >= b - 1 && a <= b + 1; }
 #include "formats.inl"
 #include "draws.inl"
 #include "buffers.inl"
-#include "bindless.inl"
 #include "queues.inl"
 #include "transfers.inl"
 #include "presentation.inl"
 #include "sharing.inl"
 #include "raster.inl"
 #include "renderpass.inl"
+#include "bindless.inl"
 
 int main(int argc, char** argv)
 {

@@ -23,6 +23,9 @@ static const char* kBindlessKinds = VS_FLAT BINDLESS_PARAMS
 	"	if (which.x == 1) return IrrTextures2DArray[which.y].Load(int4(1, 1, 1, 0));\n"
 	"	if (which.x == 3) return IrrTextures3D[which.y].Load(int4(1, 1, 1, 0));\n"
 	"	return IrrTextures2D[which.y].Load(int3(1, 1, 0)).rrrr; }\n";
+// The same halved, to go down a chain of mips.
+static const char* kBindlessHalf = VS_FLAT BINDLESS_PARAMS
+	"float4 psMain(VSOut i) : SV_Target { return IrrTextures2D[which.y].Load(int3(1, 1, 0)) * 0.5; }\n";
 static const char* kBindlessCube = VS_FLAT BINDLESS_PARAMS
 	"SamplerState smp : register(s0);\n"
 	"float4 psMain(VSOut i) : SV_Target { return IrrTexturesCube[which.y].SampleLevel(smp, float3(0.0, -1.0, 0.0), 0); }\n";
@@ -76,7 +79,7 @@ struct SWhich : public video::IShaderConstantSetCallBack
 static const u32 BindlessTextures = 1000;
 struct SBindlessScene
 {
-	s32 Many, ManyCompute, Kinds, Cube, Beside, Value, Gather, Slow, Flat, Textured, Fill, Add;
+	s32 Many, ManyCompute, Kinds, Half, Cube, Beside, Value, Gather, Slow, Flat, Textured, Fill, Add;
 	std::vector<video::ITexture*> Textures;
 	BufU32* List; // the index of texture n at n, ~0 behind them
 	video::ITexture *Slices, *Volume, *Faces, *Plain;
@@ -297,7 +300,66 @@ static void bindlessDrawing(SStateTest& t, const SBindlessScene& s)
 		kind(4, depthIndex, -1, 1);
 	});
 	t.expect(t.P.at(L, 5), 128, "a depth texture drawn to, then read");
+	if (d->queryFeature(EVDF_READ_ONLY_DEPTH))
+	{
+		SRenderPassDesc readOnly = passOf(passTarget(t.Target));
+		readOnly.DepthStencil = passTarget(depth);
+		readOnly.ReadOnlyDepth = readOnly.ReadOnlyStencil = true;
+		t.frame(0, [&]
+		{
+			t.On->setRenderPass(readOnly);
+			kind(4, depthIndex, -1, 1);
+			t.On->setRenderTarget(t.Target, false, false, SColor(0));
+		});
+		t.expect(t.P.at(L, 5), 128, "a depth texture the pass has read only");
+	}
 	d->removeTexture(depth);
+
+	// ---- views
+	ITexture* const chain = d->addRenderTargetTexture(core::dimension2d<u32>(32, 32), "bindlessChain", ECF_A8R8G8B8, 0u, true);
+	ITexture* levels[4];
+	u32 levelIndex[5];
+	bool apart = true;
+	for (u32 mip = 0; mip < 4; ++mip)
+	{
+		levels[mip] = d->createTextureView(chain, viewOf(ETT_2D, mip, 1));
+		levelIndex[mip] = index(levels[mip]);
+	}
+	for (u32 round = 0; round < 2; ++round)
+	{
+		const u32 grey = 160 + round * 80;
+		if (round)
+			levelIndex[4] = index(chain); // the second round with an index for all of it too
+		t.frame(0, [&]
+		{
+			t.On->setRenderPass(passOf(passTarget(chain, 0, 0, grey)));
+			for (u32 mip = 1; mip < 4; ++mip)
+			{
+				t.On->setRenderPass(passOf(passTarget(chain, mip, 0, 7)));
+				which(0, levelIndex[mip - 1]);
+				t.rect(flat(s.Half), 0);
+			}
+			t.On->setRenderTarget(t.Target, false, false, SColor(0));
+			for (u32 mip = 0; mip < 4; ++mip)
+				kind(0, levelIndex[mip], mip * .5f - 1, mip * .5f - .5f);
+		});
+		for (u32 mip = 0; mip < 4; ++mip)
+			t.expect(t.P.at(3 + mip * 8, 5), grey >> mip, "a mip drawn from the one above, both by the index of their views");
+	}
+	for (u32 a = 0; a < 5; ++a)
+		for (u32 b = 0; b < a; ++b)
+			apart = apart && levelIndex[a] != ~0u && levelIndex[a] != levelIndex[b];
+	check(apart, "a texture and its views have an index each");
+	t.frame(0, [&] { kind(0, levelIndex[4], -1, 0); which(~0u, levelIndex[1], 7); dispatch(s.Gather, results); });
+	t.expect(t.P.at(L, 5), 240, "the texture itself");
+	for (ITexture* level : levels)
+		level->drop();
+	ITexture* const slice = d->createTextureView(s.Slices, viewOf(ETT_2D, 0, 1, 2));
+	t.frame(0, [&] { kind(0, index(slice), -1, 0); kind(1, index(s.Slices), 0, 1); });
+	t.expect(t.P.at(L, 5), 71, "one slice of an array, as a plain texture");
+	t.expect(t.P.at(R, 5), 70, "beside the array itself");
+	slice->drop();
+	d->removeTexture(chain);
 
 	// ---- buffers
 	const u32 smallIndex = index(small);
@@ -438,11 +500,13 @@ static void bindlessReuse(SStateTest& t, const SBindlessScene& s)
 }
 
 //! Bindless dispatches on the compute queue, beside graphics work with the same textures and buffers.
-static void bindlessQueue(SStateTest& t, const SBindlessScene& s)
+static void bindlessQueue(SStateTest& t, const SBindlessScene& s, bool drawnTo)
 {
 	using namespace video;
 	IVideoDriver* const d = t.D;
-	ITexture* const texture = d->addRenderTargetTexture(core::dimension2d<u32>(32, 32), "bindlessQueue", ECF_A8R8G8B8);
+	const core::dimension2d<u32> size(32, 32);
+	ITexture* const texture = drawnTo ? d->addRenderTargetTexture(size, "bindlessQueue", ECF_A8R8G8B8) :
+		d->addUAVTexture(size, "bindlessQueue", ECF_A32B32G32R32F);
 	BufU32* out = bufMake({ 0, 0, 0, 0, 0, 0, 0, 0 });
 	BufU32* in = bufMake({ 0, 0, 0, 1 });
 	const u32 textureIndex = d->getBindlessIndex(texture), inIndex = d->getBindlessIndex(in), outIndex = d->getBindlessIndex(out);
@@ -460,6 +524,15 @@ static void bindlessQueue(SStateTest& t, const SBindlessScene& s)
 	};
 	auto clear = [&](u32 grey)
 	{
+		if (!drawnTo)
+		{
+			gAmount = grey;
+			d->setMaterial(flat(s.Fill));
+			d->bindComputeTexture(0, texture, true);
+			d->dispatchComputeShaderBound(core::vector3d<u32>(4, 4, 1));
+			d->unbindComputeResources();
+			return;
+		}
 		d->setRenderTarget(texture, true, true, SColor(255, grey, grey, grey));
 		d->setRenderTarget(t.Target, false, false, SColor(0));
 	};
@@ -563,6 +636,7 @@ static void bindlessChecks(video::E_DRIVER_TYPE type, bool shaderModel6)
 	SBindlessScene s;
 	s.Many = material(kBindlessMany);
 	s.Kinds = material(kBindlessKinds);
+	s.Half = material(kBindlessHalf);
 	s.Cube = material(kBindlessCube);
 	s.Beside = material(kBindlessBeside);
 	s.Value = material(kBindlessValue);
@@ -576,7 +650,7 @@ static void bindlessChecks(video::E_DRIVER_TYPE type, bool shaderModel6)
 	s.Add = gpu->addComputeShader(kAdd, "main", video::ECST_CS_5_0, amount);
 	amount->drop();
 	callback->drop();
-	const bool made = s.Many >= 0 && s.Kinds >= 0 && s.Cube >= 0 && s.Beside >= 0 && s.Value >= 0 && s.ManyCompute >= 0 &&
+	const bool made = s.Many >= 0 && s.Kinds >= 0 && s.Half >= 0 && s.Cube >= 0 && s.Beside >= 0 && s.Value >= 0 && s.ManyCompute >= 0 &&
 		s.Gather >= 0 && s.Slow >= 0 && s.Fill >= 0 && s.Add >= 0;
 	check(made, "materials and kernels");
 	if (!made)
@@ -645,6 +719,9 @@ static void bindlessChecks(video::E_DRIVER_TYPE type, bool shaderModel6)
 		check(d->getBindlessIndex(d->addUAVTexture(size, "bindlessInteger", video::ECF_R32_UINT)) == ~0u, "refused: an integer format");
 	if (video::ITexture* const depth = d->addRenderTargetTexture(size, "bindlessDepthSamples", video::ECF_D32, 4, 0, 1))
 		check(d->getBindlessIndex(depth) == ~0u, "refused: a multisampled depth texture");
+	video::ITexture* const samples = d->addRenderTargetTexture(size, "bindlessSamplesApart", video::ECF_A8R8G8B8, 4u);
+	check(samples && samples->getNumMultiSamples() == 4, "a texture with samples");
+	check(samples && d->getBindlessIndex(samples) == ~0u, "refused: a texture whose samples are read one by one");
 
 	SStateTest test;
 	test.Device = device;
@@ -653,7 +730,8 @@ static void bindlessChecks(video::E_DRIVER_TYPE type, bool shaderModel6)
 	test.Target = d->addRenderTargetTexture(size, "bindless", video::ECF_A8R8G8B8);
 	bindlessDrawing(test, s);
 	bindlessReuse(test, s);
-	bindlessQueue(test, s);
+	bindlessQueue(test, s, true);
+	bindlessQueue(test, s, false);
 	if (video::IVideoDriver* ctx = d->createDeferredContext())
 	{
 		check(ctx->queryFeature(video::EVDF_BINDLESS), "deferred: EVDF_BINDLESS");
@@ -683,6 +761,26 @@ static void bindlessChecks(video::E_DRIVER_TYPE type, bool shaderModel6)
 		test.Control->waitForCompletion();
 		check(close(got, 110), "a recording sees what was drawn before it is executed", got, 110);
 		check(close(after, 160), "and draws to it itself afterwards", after, 160);
+
+		// Bound by the driver all along while the recording reads it.
+		test.Control->beginRecording();
+		ctx->setRenderTarget(test.Target, true, true, video::SColor(0));
+		which(0, laterIndex);
+		test.rect(flat(s.Kinds), 0);
+		ctx->setRenderTarget((video::ITexture*)0, false, false, video::SColor(0));
+		device->run();
+		d->beginScene(true, true, video::SColor(255, 0, 0, 0));
+		d->setRenderTarget(later, true, true, video::SColor(255, 60, 60, 60));
+		d->executeDeferredContext(test.Control);
+		test.On = d;
+		test.rect(flat(s.Flat), 200, 0, 1);
+		test.On = ctx;
+		d->setRenderTarget((video::ITexture*)0, false, false, video::SColor(0));
+		const long read = texel(test.Target), left = texel(later), right = texel(later, 26);
+		d->endScene();
+		test.Control->waitForCompletion();
+		check(close(read, 60), "a recording reads what is bound for output outside of it", read, 60);
+		check(close(left, 60) && close(right, 200), "which is drawn to afterwards", right, 200);
 		ctx->drop();
 		test.On = d;
 		test.Control = 0;
