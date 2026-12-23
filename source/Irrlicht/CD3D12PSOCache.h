@@ -136,7 +136,8 @@ namespace irr
 			D3D12_BLEND_OP TargetBlendOp[8] = {};
 			D3D12_BLEND_OP TargetBlendOpAlpha[8] = {};
 			UINT8 TargetWriteMask[8] = {};
-			//! CNullDriver::packColorMasks(): what a render pass lets through of the write masks above.
+			//! CNullDriver::combineColorMasks(): what a render pass and SMaterial::TargetColorMask let through of the
+			//! write masks above.
 			UINT PassColorMask = 0xffffffff;
 
 			bool operator==(const SPSOKey& other) const

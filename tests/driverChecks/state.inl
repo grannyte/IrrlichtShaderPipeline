@@ -660,6 +660,59 @@ static void stateTargets(SStateTest& t, s32 mrtMat, s32 mrtAddMat, s32 flatMat)
 	t.expect(seen[1].alpha(L, 5), 150, "targets: for the alpha too");
 	expect(R, 40, 140, 40, "a second shader output counts as one there");
 
+	// Channels of their own for each target.
+	frame([&]
+	{
+		SMaterial first = plain;
+		first.setTargetColorMask(1, ECP_NONE);
+		first.setTargetColorMask(2, ECP_ALPHA);
+		t.rect(first, 40, -1, 0, .5f, .5f, false, 60);
+		SMaterial second = plain;
+		second.setTargetColorMask(0, ECP_ALPHA);
+		second.setTargetBlend(1, EBO_ADD, add);
+		second.setTargetColorMask(1, ECP_RGB);
+		t.rect(second, 40, 0, 1, .5f, .5f, false, 60);
+	});
+	expect(L, 40, 100, 100, "all, no and one channel");
+	expect(R, 100, 140, 40, "other masks and a blend by another material");
+	t.expect(seen[1].alpha(L, 5), 100, "target masks: no alpha in target 1");
+	t.expect(seen[2].alpha(L, 5), 60, "target masks: but in target 2");
+	t.expect(seen[0].alpha(R, 5), 60, "target masks: alpha alone in target 0");
+	t.expect(seen[1].alpha(R, 5), 100, "target masks: all but alpha in target 1");
+	frame([&]
+	{
+		SMaterial planes = plain;
+		planes.setTargetColorMask(0, ECP_RED);
+		planes.setTargetColorMask(1, ECP_GREEN);
+		planes.setTargetColorMask(2, ECP_BLUE);
+		t.rect(planes, 40, -1, 0);
+		planes.ColorMask = ECP_RED | ECP_GREEN;
+		t.rect(planes, 40, 0, 1);
+	});
+	for (u32 i = 0; i < 3; ++i)
+		for (u32 channel = 0; channel < 3; ++channel) // red first
+		{
+			char text[96];
+			sprintf_s(text, "target masks: target %u, channel %u", i, channel);
+			t.expect(seen[i].Data[5][L][channel], channel == i ? 40 : 100, text);
+			sprintf_s(text, "target masks: on top of ColorMask, target %u, channel %u", i, channel);
+			t.expect(seen[i].Data[5][R][channel], channel == i && i != 2 ? 40 : 100, text);
+		}
+	// A logic op doesn't go with a state per target on D3D. Copying is the one that gives the same without it.
+	auto copy = [&]
+	{
+		SMaterial op = plain;
+		op.LogicOp = ELO_COPY;
+		op.setTargetColorMask(1, ECP_NONE);
+		t.rect(op, 40, -1, 0);
+		op.setTargetColorMask(1, ECP_ALL);
+		op.setTargetColorMask(5, ECP_NONE);
+		t.rect(op, 40, 0, 1);
+	};
+	frame(copy);
+	expect(L, 40, 100, 40, "a logic op and a mask");
+	expect(R, 40, 40, 40, "a logic op and the mask of a target that is not there");
+
 	// The entries of setRenderTarget() are for what the material leaves open, and only on demand.
 	entries[1] = IRenderTarget(targets[1], ECP_ALL, EBF_ONE, EBF_ONE, EBO_ADD);
 	entries[2] = IRenderTarget(targets[2], ECP_ALL, EBF_CONSTANT, EBF_ONE, EBO_ADD);
@@ -682,6 +735,9 @@ static void stateTargets(SStateTest& t, s32 mrtMat, s32 mrtAddMat, s32 flatMat)
 	entries[1] = IRenderTarget(targets[1], ECP_NONE);
 	frame(both);
 	expect(R, 40, 100, 120, "and leaves the color mask of the entry");
+	entries[2] = IRenderTarget(targets[2]);
+	frame(copy);
+	expect(R, 40, 100, 40, "a logic op beside entries");
 	t.On->setPerTargetBlend(false);
 
 	// A single target after all that.
@@ -691,7 +747,10 @@ static void stateTargets(SStateTest& t, s32 mrtMat, s32 mrtAddMat, s32 flatMat)
 		single.setTargetBlend(1, EBO_ADD, add);
 		t.rect(single, 40, -1, 0);
 		single.setTargetBlend(0, EBO_ADD, add);
+		single.setTargetColorMask(1, ECP_NONE);
 		t.rect(single, 40, 0, 1);
+		single.setTargetColorMask(0, ECP_NONE);
+		t.rect(single, 90);
 	});
 	t.expect(t.P.at(L, 5), 40, "targets: a single target ignores the others");
 	t.expect(t.P.at(R, 5), 140, "targets: and blends as the first");
@@ -724,6 +783,15 @@ static void stateValues(video::IVideoDriver* d)
 	other = all;
 	other.setTargetBlend(7, EBO_NONE, all.getTargetBlendFactor(7));
 	check(other != all && !other.hasTargetBlend(7), "and in the operation of one target");
+	all.setTargetColorMask(0, ECP_RED);
+	all.setTargetColorMask(7, ECP_RGB);
+	check(all.getTargetColorMask(0) == ECP_RED && all.getTargetColorMask(1) == ECP_ALL && all.getTargetColorMask(7) == ECP_RGB &&
+		SMaterial().getTargetColorMask(0) == ECP_ALL, "the color mask of each target is kept apart");
+	other = all;
+	other.setTargetColorMask(7, ECP_ALL);
+	check(other != all, "materials that differ in the color mask of one target differ");
+	other.setFlag(EMF_COLOR_MASK, true);
+	check(other.TargetColorMask == SMaterial().TargetColorMask, "setFlag(EMF_COLOR_MASK, true) takes them back");
 	check(IR(pack_textureBlendFunc(EBF_SRC_ALPHA, EBF_ONE_MINUS_SRC_ALPHA)) == 0x00216767, "packed factors keep their old value");
 	bool kept = true;
 	for (u32 a = 0; a <= EBF_ONE_MINUS_CONSTANT; ++a)
@@ -775,6 +843,11 @@ static void stateValues(video::IVideoDriver* d)
 				for (u32 i = 0; i < MATERIAL_MAX_BLEND_TARGETS; ++i)
 					to.setTargetBlend(i, from.getTargetBlendOperation(i), from.getTargetBlendFactor(i));
 			}, "an override of the whole blending changes only that" },
+		{ EMF_COLOR_MASK, [](SMaterial& to, const SMaterial& from)
+			{
+				to.ColorMask = from.ColorMask;
+				to.TargetColorMask = from.TargetColorMask;
+			}, "an override of the color mask changes only that" },
 		{ EMF_DEPTH_CLAMP, [](SMaterial& to, const SMaterial& from) { to.DepthClamp = from.DepthClamp; }, "an override of the depth clamp changes only that" },
 	};
 	for (const auto& o : overrides)

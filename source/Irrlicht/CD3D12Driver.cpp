@@ -1752,8 +1752,10 @@ namespace irr
 			return ok;
 		}
 
-		bool CD3D12Driver::targetsSupportLogicOp() const
+		bool CD3D12Driver::targetsSupportLogicOp(u32 colorMasks) const
 		{
+			if ((MrtBlend.Mask && CurrentRTVCount > 1) || !sameColorMasks(colorMasks))
+				return false;
 			for (UINT i = 0; i < CurrentRTVCount && i < 8; ++i)
 				if (!formatSupportsLogicOp(CurrentRTVFormats[i]))
 					return false;
@@ -2001,6 +2003,7 @@ namespace irr
 			// actually bound (D3D12 requires NumRenderTargets/RTVFormats[] to be identical between the PSO
 			// and the current binding), and therefore for MRT (2+ targets) to work at all.
 			setTargetFormats(key);
+			key.PassColorMask = combineColorMasks(key.PassColorMask, material.TargetColorMask, CurrentRTVCount);
 			// A PSO whose DSVFormat != UNKNOWN requires a DSV actually bound to the draw (see
 			// CurrentSceneHasDepthStencil, updated by beginScene()) -- otherwise D3D12 rejects the
 			// DrawIndexedInstanced/DrawInstanced ("A null depth stencil view may only be bound when
@@ -2051,13 +2054,13 @@ namespace irr
 						os::Printer::log("CD3D12Driver: SMaterial::LogicOp needs EVDF_LOGIC_OP, ignored", ELL_WARNING);
 					WarnedNoLogicOp = true;
 				}
-				else if (!targetsSupportLogicOp())
+				else if (!targetsSupportLogicOp(key.PassColorMask))
 				{
 					// The runtime refuses the PSO otherwise (UNORM targets on most hardware; see
 					// getDriverAttributes() "LogicOpOnUnorm").
 					if (!WarnedLogicOpFormat)
-						os::Printer::log("CD3D12Driver: the format of a bound render target does not support "
-							"logic ops (use an integer format), SMaterial::LogicOp ignored", ELL_WARNING);
+						os::Printer::log("CD3D12Driver: SMaterial::LogicOp ignored, it needs render targets of a format "
+							"with logic ops (use an integer format), all with one color mask", ELL_WARNING);
 					WarnedLogicOpFormat = true;
 				}
 				else

@@ -189,7 +189,7 @@ namespace irr
 					constant(CustomSrcAlphaFactor) || constant(CustomDstAlphaFactor));
 			}
 
-			//! SRenderPassTarget::ColorMask of the bound targets, CNullDriver::packColorMasks().
+			//! Of the render pass and SMaterial::TargetColorMask, CNullDriver::combineColorMasks().
 			u32 PassColorMask = 0xffffffffu;
 
 			bool operator==(const SVulkanPipelineKey& other) const
