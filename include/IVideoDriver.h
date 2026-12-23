@@ -450,7 +450,16 @@ namespace irr
 			geometry or tessellation shader where "MultiviewGeometry" or "MultiviewTessellation" is 0. */
 			u32 ViewMask = 0;
 
-			//! Not implemented: any other value is refused.
+			//! A shading rate for each tile of the targets, null for none. EVDF_SHADING_RATE_IMAGE.
+			/** Texel (x, y) holds the rate of "ShadingRateTileSize" x "ShadingRateTileSize" pixels (a driver attribute),
+			from getShadingRateTexel(). A shader that fills it writes log2(width) * 4 + log2(height). Use only the rates of
+			the attribute "ShadingRates". Between SMaterial::ShadingRate and the image, the larger width and the larger
+			height count: a material with ESR_1X1 gets the rate of the image, an image of 1x1 leaves the material its own.
+			2D draws and stencil shadows of the pass take the rate of the image too.
+
+			A texture of addTexture() or addUAVTexture(), ECF_R8_UINT, with one mip and one slice and at least the size of
+			the targets divided by the tile size, rounded up. All slices of the targets use the same one. Fill it before
+			the pass, by a dispatch, lock() or updateTextureRegion(); the draws of the pass can not read or write it. */
 			ITexture* ShadingRateImage = 0;
 
 			//! Pixels and samples of a pass without any target, whose pixel shaders write to UAVs. Ignored otherwise.
@@ -569,7 +578,7 @@ namespace irr
 			ShaderLanguageVersion (int) Version of the high level shader language. Should be Major*100+Minor.
 			AntiAlias (int) Number of Samples the driver uses for each pixel. 0 and 1 means anti aliasing is off, typical values are 2,4,8,16,32
 			ShadingRates (int) Bit n is set when SMaterial::ShadingRate may be E_SHADING_RATE n. 0 or missing without EVDF_VARIABLE_RATE_SHADING.
-			ShadingRateTileSize (int) Width and height in pixels of what one texel of a shading rate image covers. 0 or missing when the device has no such images.
+			ShadingRateTileSize (int) Width and height in pixels of what one texel of SRenderPassDesc::ShadingRateImage covers. 0 or missing without EVDF_SHADING_RATE_IMAGE.
 			MaxViews (int) SRenderPassDesc::ViewMask may have the bits below this one. 0 or missing without EVDF_MULTIVIEW.
 			MultiviewGeometry (int) 1 if a geometry shader may draw into a pass with a ViewMask, 0 if not.
 			MultiviewTessellation (int) The same for hull and domain shaders.

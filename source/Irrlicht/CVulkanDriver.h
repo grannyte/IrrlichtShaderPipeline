@@ -827,8 +827,8 @@ namespace irr
 			//! falling back to the first suitable device.
 			bool pickPhysicalDevice();
 			bool createLogicalDevice();
-			//! Fills Context.ShadingRates and ShadingRateTileSize.
-			void readShadingRates();
+			//! Fills Context.ShadingRates and, when the device has such attachments, ShadingRateTileSize.
+			void readShadingRates(bool attachments);
 			//! Swapchain, depth buffer and, with Params.AntiAlias, the multisampled colour buffer.
 			//! Tries `space`, then the space in use, then the 8-bit default.
 			bool createSwapchain(const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space);
@@ -1272,7 +1272,6 @@ namespace irr
 			bool HasGeometryShader = false;
 
 			//! Pixels covered by one texel of a shading rate image, 0 without such images.
-			u32 ShadingRateTileSize = 0;
 
 			//! In force in the open rendering instance.
 			SSamplePositions CurrentSamplePositions;

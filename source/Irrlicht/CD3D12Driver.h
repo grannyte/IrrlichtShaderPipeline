@@ -1807,8 +1807,10 @@ namespace irr
 			//! Those DepthStencilBuffer was cleared with.
 			SSamplePositions DepthSamplePositions;
 			void useSamplePositions(const SSamplePositions& positions);
-			//! For the bound pass. CommandList has none after a Reset().
-			void recordViewMask();
+			//! ViewMask and RateImage of the bound pass. CommandList has neither after a Reset().
+			void recordPassState();
+			CD3D12Texture* RateImage = nullptr;	//!< among the Outputs, which hold it
+			bool RateImageRecorded = false;		//!< whether CommandList has one
 			//! After a Reset() of CommandList.
 			void forgetListState();
 			//! Makes a depth buffer the current one, with the sample positions for it and the current sample count.
@@ -2081,7 +2083,7 @@ namespace irr
 				SSubresourceRange Range;
 				D3D12_RESOURCE_STATES State;
 			};
-			std::array<SOutput, 10> Outputs = {};
+			std::array<SOutput, 11> Outputs = {}; // 8 colors, two planes of depth, the shading rate image
 			u32 OutputCount = 0;
 			void addOutput(CD3D12Texture* texture, const SSubresourceRange& range, D3D12_RESOURCE_STATES state);
 			void clearOutputs();
@@ -2490,6 +2492,7 @@ namespace irr
 				u32 SampleCount = 1;
 				u32 ColorMask = 0xffffffff;
 				u32 ViewMask = 0;
+				CD3D12Texture* RateImage = nullptr;
 				bool BackBuffer = false;
 				bool ReadOnlyDepth = false;
 				bool ReadOnlyStencil = false;

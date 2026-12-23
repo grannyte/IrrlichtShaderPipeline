@@ -1327,7 +1327,8 @@ namespace irr
 					shadingRate.pipelineFragmentShadingRate = VK_TRUE;
 					extensions.push_back(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
 					chain(&shadingRate, &shadingRate.pNext);
-					readShadingRates();
+					readShadingRates(shadingRateQuery.attachmentFragmentShadingRate == VK_TRUE);
+					shadingRate.attachmentFragmentShadingRate = Context.HasShadingRateImages ? VK_TRUE : VK_FALSE;
 				}
 				// ROVs: pixel interlock is what RasterizerOrdered* compile to.
 				if (hasExtension(available, VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME) &&
@@ -1527,7 +1528,7 @@ namespace irr
 				vk::CreateDevice(Context.PhysicalDevice, &info, nullptr, &Context.Device));
 		}
 
-		void CVulkanDriver::readShadingRates()
+		void CVulkanDriver::readShadingRates(bool attachments)
 		{
 			u32 count = 0;
 			vk::GetPhysicalDeviceFragmentShadingRatesKHR(Context.PhysicalDevice, &count, nullptr);
@@ -1550,9 +1551,16 @@ namespace irr
 			properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
 			properties2.pNext = &properties;
 			vk::GetPhysicalDeviceProperties2(Context.PhysicalDevice, &properties2);
-			// The smallest square one. A device without such images says 0.
-			ShadingRateTileSize = core::max_(properties.minFragmentShadingRateAttachmentTexelSize.width,
-				properties.minFragmentShadingRateAttachmentTexelSize.height);
+			VkFormatProperties format = {};
+			vk::GetPhysicalDeviceFormatProperties(Context.PhysicalDevice, VK_FORMAT_R8_UINT, &format);
+			// The smallest square tile. Taking the coarser of two rates is not a trivial combiner.
+			const VkExtent2D least = properties.minFragmentShadingRateAttachmentTexelSize, most = properties.maxFragmentShadingRateAttachmentTexelSize;
+			const u32 tile = core::max_(least.width, least.height);
+			Context.HasShadingRateImages = attachments && properties.fragmentShadingRateNonTrivialCombinerOps && tile &&
+				tile <= most.width && tile <= most.height &&
+				(format.optimalTilingFeatures & VK_FORMAT_FEATURE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR);
+			if (Context.HasShadingRateImages)
+				ShadingRateTileSize = tile;
 		}
 
 		bool CVulkanDriver::pickSurfaceFormat(E_SWAPCHAIN_COLOR_SPACE space, VkSurfaceFormatKHR& out) const
@@ -3662,6 +3670,8 @@ namespace irr
 				return Context.HlslTarget.Native16Bit;
 			case EVDF_MULTIVIEW:
 				return ViewSupport.MaxViews != 0;
+			case EVDF_SHADING_RATE_IMAGE:
+				return ShadingRateTileSize != 0;
 			case EVDF_PIXEL_SHADER_UAV:
 				return Context.HasFragmentStores;
 			case EVDF_RASTERIZER_ORDERED_VIEWS:
@@ -4155,7 +4165,8 @@ namespace irr
 			key.DepthBiasClamp = Context.HasDepthBiasClamp ? offset.Clamp : 0.0f;
 			key.DepthClamp = material.DepthClamp && Context.HasDepthClamp;
 			key.DepthBounds = hasDepth && usesDepthBounds(material);
-			key.ShadingRate = getShadingRate(material, Context.ShadingRates) != ESR_1X1;
+			key.RateImage = RenderTargetActive && RenderTarget->getPass().RateImage;
+			key.ShadingRate = key.RateImage || getShadingRate(material, Context.ShadingRates) != ESR_1X1;
 			key.SampleLocations = CurrentSamplePositions.Count != 0;
 
 			// A stencil state against a depth-only attachment is refused by the pipeline, so it is
@@ -4901,9 +4912,10 @@ namespace irr
 			{
 				const core::dimension2d<u32> rate = getShadingRateSize(getShadingRate(material, Context.ShadingRates));
 				const VkExtent2D size = { rate.Width, rate.Height };
-				const VkFragmentShadingRateCombinerOpKHR keep[2] = { VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
-					VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR };
-				vk::CmdSetFragmentShadingRateKHR(Frames[CurrentFrameIndex].CommandBuffer, &size, keep);
+				// With the rate of the primitive, which there is none of, and then with that of the image.
+				const VkFragmentShadingRateCombinerOpKHR combiners[2] = { VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
+					key.RateImage ? VK_FRAGMENT_SHADING_RATE_COMBINER_OP_MAX_KHR : VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR };
+				vk::CmdSetFragmentShadingRateKHR(Frames[CurrentFrameIndex].CommandBuffer, &size, combiners);
 			}
 
 			if (!bindDriverUniforms(material, world, view, proj, program.Layout))
@@ -5908,6 +5920,7 @@ namespace irr
 			shape.MipLevels = native->getMipLevelCount();
 			shape.Slices = native->getLayerCount() * native->getDepth();
 			shape.Samples = native->getSampleCount();
+			shape.IsTiled = native->getTiledRecord() != nullptr;
 			shape.Owner = native->getOwner();
 			shape.FirstMip = native->getOwnerRange().FirstMip;
 			shape.FirstSlice = native->getOwnerRange().FirstSlice;
@@ -5949,6 +5962,8 @@ namespace irr
 			pass.ColorCount = desc.Color.size();
 			pass.ColorMask = packColorMasks(desc.Color);
 			pass.ViewMask = desc.ViewMask;
+			pass.RateImage = static_cast<CVulkanTexture*>(desc.ShadingRateImage);
+			pass.RateTileSize = ShadingRateTileSize;
 			if (desc.ViewMask) // the attachments end with the last view, see clearViewRuns()
 			{
 				pass.Layers = desc.DepthStencil.SliceCount = getViewCount(desc.ViewMask);

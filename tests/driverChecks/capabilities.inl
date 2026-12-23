@@ -97,6 +97,7 @@ static const char* const kFeatureNames[] =
 	"TEXTURE_VIEWS",
 	"MULTISAMPLE_TEXTURES",
 	"MULTIVIEW",
+	"SHADING_RATE_IMAGE",
 };
 static_assert(sizeof(kFeatureNames) / sizeof(kFeatureNames[0]) == video::EVDF_COUNT, "a name for every EVDF_* flag");
 

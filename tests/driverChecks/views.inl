@@ -1,5 +1,6 @@
-// SRenderPassDesc::ViewMask: one draw into several slices, with SV_ViewID in the shaders. On the driver and again in a
-// deferred context, with PreferShaderModel6, which SV_ViewID needs.
+// SRenderPassDesc::ViewMask: one draw into several slices, with SV_ViewID in the shaders, which needs
+// PreferShaderModel6. SRenderPassDesc::ShadingRateImage: a shading rate per tile. On the driver and again in a deferred
+// context.
 // A position through one of four matrices, given as rows; VIEW says which.
 #define VIEWS_CASCADE(argument, VIEW) \
 	"struct VSIn { float3 pos : POSITION; float3 n : NORMAL; float4 col : COLOR; float2 uv : TEXCOORD0; };\n" \
@@ -45,6 +46,17 @@ static const char* kViewsBits =
 	"Texture2DArray<float> tex : register(t0);\n"
 	"RWStructuredBuffer<uint> bits : register(u0);\n"
 	"[numthreads(8, 8, 4)] void main(uint3 id : SV_DispatchThreadID) { bits[(id.z * 64 + id.y) * 64 + id.x] = asuint(tex.Load(int4(id, 0))); }\n";
+
+// 10 times the first texel of a rate image, and 7: 7 alone when it reads zero.
+static const char* kViewsRateRead = VS_FLAT
+	"Texture2D<uint> image : register(t0);\n"
+	"float4 psMain(VSOut i) : SV_Target { return (image.Load(int3(0, 0, 0)) * 10 + 7).xxxx / 255.0; }\n";
+// 2x2 in the left half of the image and 1x1 in the right one.
+static const char* kViewsRateFill =
+	"RWTexture2D<uint> image : register(u0);\n"
+	"[numthreads(1, 1, 1)] void main(uint3 id : SV_DispatchThreadID)\n"
+	"{ uint2 size; image.GetDimensions(size.x, size.y); const uint2 rate = id.x < size.x / 2 ? 2 : 1;\n"
+	"	image[id.xy] = (uint)log2(rate.x) * 4 + (uint)log2(rate.y); }\n";
 
 struct SViewsRows : public video::IShaderConstantSetCallBack
 {
@@ -265,6 +277,26 @@ static void viewsDrawing(SStateTest& t, const SViewsMaterials& mat)
 	});
 	slices(array, L, { 50, 50, 50, 50 }, "a user material without SV_ViewID");
 	slices(array, R, { 60, 60, 60, 60 }, "a built-in material");
+	t.frame(0, [&]
+	{
+		pass(viewsTarget(array, 4, 200), 15, true, true);
+		core::array<core::vector3df> volume;
+		const f32 corners[6][2] = { { -1, -1 }, { -1, 1 }, { 0, 1 }, { -1, -1 }, { 0, 1 }, { 0, -1 } };
+		for (const auto& c : corners)
+			volume.push_back(core::vector3df(c[0], c[1], .3f));
+		SMaterial floor = plain;
+		floor.ZBuffer = ECFN_ALWAYS;
+		floor.ZWriteEnable = true;
+		t.rect(floor, 200);
+		t.On->drawStencilShadowVolume(volume, true);
+		const SColor half(128, 0, 0, 0);
+		t.On->drawStencilShadow(true, half, half, half, half);
+		const SColor white(255, 255, 255, 255);
+		t.On->draw2DRectangle(core::rect<s32>(12, 0, 16, 16), white, white, white, white);
+	});
+	slices(array, L, { 100, 100, 100, 100 }, "a stencil shadow");
+	slices(array, 9, { 200, 200, 200, 200 }, "beside the shadow");
+	slices(array, 14, { 255, 255, 255, 255 }, "a 2D draw");
 	const long left = 10;
 	t.frame(0, [&] { pass(viewsTarget(array, 4, left), 15); t.rect(flat(mat.Geometry), 50); });
 	slices(array, L, { geometry ? 50 : left, geometry ? 80 : left, geometry ? 110 : left, geometry ? 140 : left }, "a geometry shader");
@@ -548,6 +580,360 @@ static void viewsRefusals(IrrlichtDevice* device, SRasterLog& log, bool has)
 	d->removeTexture(array);
 }
 
+struct SRateMaterials
+{
+	s32 Flat, Position, Read, Fill;
+};
+
+static video::SRenderPassDesc ratePass(video::ITexture* color, video::ITexture* image)
+{
+	video::SRenderPassDesc desc = passOf(passTarget(color, 0, 0, 0));
+	desc.ShadingRateImage = image;
+	return desc;
+}
+
+//! The same rate for all of an image.
+static void rateFill(video::IVideoDriver* d, video::ITexture* image, u8 rate)
+{
+	const core::dimension2d<u32> size = image->getSize();
+	std::vector<u8> texels(size.Width * size.Height, video::getShadingRateTexel((video::E_SHADING_RATE)rate));
+	check(d->updateTextureRegion(image, video::STextureRegion(0, 0, size.Width, size.Height), texels.data()), "rate image: updated");
+}
+
+static void rateDrawing(SStateTest& t, const SRateMaterials& mat)
+{
+	using namespace video;
+	const io::IAttributes& attributes = t.D->getDriverAttributes();
+	const u32 tile = attributes.getAttributeAsInt("ShadingRateTileSize"), allowed = attributes.getAttributeAsInt("ShadingRates");
+	const core::dimension2d<u32> size(100, 60); // no multiple of a tile
+	const core::dimension2d<u32> tiles((size.Width + tile - 1) / tile, (size.Height + tile - 1) / tile);
+	static ITexture *color, *image, *second, *depth, *samples, *other;
+	if (!t.Control)
+	{
+		color = t.D->addRenderTargetTexture(size, "rateColor", ECF_A8R8G8B8, 1, 0, 2, ETT_2D_ARRAY, 1);
+		depth = t.D->addRenderTargetTexture(size, "rateDepth", ECF_D24S8);
+		samples = t.D->addRenderTargetTexture(size, "rateSamples", ECF_A8R8G8B8, 4, 0, 1);
+		other = t.D->addRenderTargetTexture(core::dimension2d<u32>(32, 32), "rateOther", ECF_A8R8G8B8);
+		image = t.D->addTexture(tiles, "rateImage", ECF_R8_UINT);
+		second = t.D->addUAVTexture(core::dimension2d<u32>(tiles.Width + 3, tiles.Height + 1), "rateSecond", ECF_R8_UINT);
+	}
+	check(color && image && second && depth && samples && other, "rate image: textures");
+	if (!color || !image || !second || !depth || !samples || !other)
+		return;
+	std::vector<u8> rates;
+	for (u8 rate = ESR_1X1; rate <= ESR_4X4; ++rate)
+		if (allowed & (1u << rate))
+			rates.push_back(rate);
+	auto inTile = [&](u32 x, u32 y) { return rates[(x + 3 * y) % rates.size()]; };
+	// A rate per tile, written through lock() once and from then on by updateTextureRegion().
+	auto pattern = [&](bool lock)
+	{
+		std::vector<u8> texels;
+		for (u32 y = 0; y < tiles.Height; ++y)
+			for (u32 x = 0; x < tiles.Width; ++x)
+				texels.push_back(getShadingRateTexel((E_SHADING_RATE)inTile(x, y)));
+		if (!lock)
+		{
+			t.D->updateTextureRegion(image, STextureRegion(0, 0, tiles.Width, tiles.Height), texels.data());
+			return;
+		}
+		u8* p = static_cast<u8*>(image->lock(ETLM_WRITE_ONLY));
+		check(p != 0, "rate image: lock");
+		for (u32 y = 0; p && y < tiles.Height; ++y)
+			memcpy(p + y * image->getPitch(), &texels[y * tiles.Width], tiles.Width);
+		image->unlock();
+	};
+	SMaterial position = flat(mat.Position);
+	// Green of the first pixel of a tile is 25, 50 or 100 for 1, 2 or 4 columns together, and alpha the same for the rows.
+	auto expectTiles = [&](u8 material, bool withImage, const char* what, u32 slice = 0, u32 fromTile = 0)
+	{
+		long wrong = 0, got = 0, want = 0;
+		for (u32 y = 0; y < tiles.Height; ++y)
+			for (u32 x = fromTile; x < tiles.Width; ++x)
+				for (u32 axis = 0; axis < 2; ++axis)
+				{
+					const u8 ofImage = withImage ? inTile(x, y) : (u8)ESR_1X1;
+					const long expected = 25 * core::max_(kRasterRates[material][axis], kRasterRates[ofImage][axis]);
+					const long value = passTexel(color, 1, 0, slice, x * tile, y * tile, axis ? 3 : 1);
+					if (!close(value, expected) && !wrong++)
+					{
+						got = value;
+						want = expected;
+					}
+				}
+		char text[160];
+		sprintf_s(text, "%srate image: %s, %ld tiles differ", t.Prefix, what, wrong);
+		check(!wrong, text, got, want);
+	};
+	auto bind = [&](const SRenderPassDesc& desc) { check(t.On->setRenderPass(desc), "rate image: bound"); };
+
+	pattern(!t.Control);
+	t.frame(0, [&] { bind(ratePass(color, image)); t.rect(position, 0); });
+	expectTiles(ESR_1X1, true, "a rate per tile");
+	for (u8 rate : rates)
+	{
+		position.ShadingRate = rate;
+		t.frame(0, [&] { bind(ratePass(color, image)); t.rect(position, 0); });
+		char what[64];
+		sprintf_s(what, "with a material of %u x %u", kRasterRates[rate][0], kRasterRates[rate][1]);
+		expectTiles(rate, true, what);
+	}
+	position.ShadingRate = ESR_1X1;
+
+	// ---- over and done with the pass
+	t.frame(0, [&]
+	{
+		bind(ratePass(color, image));
+		t.rect(position, 0);
+		bind(ratePass(color, 0));
+		t.rect(position, 0);
+	});
+	expectTiles(ESR_1X1, false, "a pass without one behind it");
+	t.frame(0, [&]
+	{
+		position.ShadingRate = ESR_2X1;
+		bind(ratePass(color, image));
+		t.rect(position, 0);
+		bind(ratePass(color, 0));
+		t.rect(position, 0);
+		position.ShadingRate = ESR_1X1;
+	});
+	expectTiles(ESR_2X1, false, "the rate of the material without one behind it");
+	t.frame(0, [&]
+	{
+		bind(ratePass(color, image));
+		t.rect(position, 0);
+		t.On->setRenderTarget(t.Target, false, false, SColor(0));
+		t.rect(position, 0);
+	});
+	t.expect(t.P.at(0, 0), 25, "rate image: a target without a pass behind it");
+
+	// ---- a depth buffer that is cleared again, and one that is read only
+	if (t.D->queryFeature(EVDF_READ_ONLY_DEPTH))
+	{
+		t.frame(0, [&]
+		{
+			SRenderPassDesc desc = ratePass(color, image);
+			desc.DepthStencil.Texture = depth;
+			desc.ClearDepth = desc.ClearStencil = true;
+			bind(desc);
+			SMaterial write = flat(mat.Flat);
+			write.ZBuffer = ECFN_ALWAYS;
+			write.ZWriteEnable = true;
+			t.rect(write, 0, -1, 1, .9f);
+			t.On->clearZBuffer();
+			desc.ClearDepth = desc.ClearStencil = false;
+			desc.ReadOnlyStencil = true;
+			bind(desc);
+			t.rect(write, 0, -1, 1, .9f);
+			t.On->clearZBuffer(); // the depth alone
+			desc.ReadOnlyDepth = true;
+			bind(desc);
+			SMaterial tested = position;
+			tested.ZBuffer = ECFN_GREATER;
+			t.rect(tested, 0, -1, 1, .2f);
+		});
+		expectTiles(ESR_1X1, true, "with a depth buffer");
+	}
+
+	// ---- 2D draws belong to the pass
+	t.frame(0, [&]
+	{
+		bind(ratePass(color, image));
+		const SColor left(255, 0, 0, 0), right(255, 255, 255, 255);
+		t.On->draw2DRectangle(core::rect<s32>(0, 0, 100, 60), left, right, left, right);
+	});
+	for (u32 x = 0; x < core::min_(tiles.Width, 4u); ++x)
+	{
+		const bool wide = kRasterRates[inTile(x, 0)][0] > 1;
+		const long difference = passTexel(color, 1, 0, 0, x * tile + 1) - passTexel(color, 1, 0, 0, x * tile);
+		check(wide ? difference == 0 : difference > 0, "rate image: of a 2D draw", difference, wide ? 0 : 2);
+	}
+
+	// ---- filled by a shader right in front of the pass, and larger than it needs to be
+	const core::dimension2d<u32> all = second->getSize();
+	auto fill = [&]
+	{
+		t.On->setMaterial(flat(mat.Fill));
+		t.On->bindComputeTexture(0, second, true);
+		t.On->dispatchComputeShaderBound(core::vector3d<u32>(all.Width, all.Height, 1));
+		t.On->unbindComputeResources();
+	};
+	auto expectHalves = [&](const char* what, u32 slice = 0)
+	{
+		char text[128];
+		sprintf_s(text, "rate image: %s, left", what);
+		t.expect(passTexel(color, 1, 0, slice, 0), 50, text);
+		sprintf_s(text, "rate image: %s, right", what);
+		t.expect(passTexel(color, 1, 0, slice, all.Width / 2 * tile), 25, text);
+	};
+	t.frame(0, [&] { fill(); bind(ratePass(color, second)); t.rect(position, 0); });
+	expectHalves("filled by a dispatch");
+	rateFill(t.D, second, ESR_1X1);
+	t.frame(0, [&]
+	{
+		bind(ratePass(color, second));
+		t.rect(position, 0);
+		fill(); // in the middle of the pass, for the draws that follow
+		t.rect(position, 0);
+	});
+	expectHalves("filled by a dispatch in the middle of the pass");
+
+	// ---- a draw can not read what the pass takes its rates from
+	rateFill(t.D, second, ESR_1X2);
+	SMaterial read = flat(mat.Read);
+	read.setTexture(0, second);
+	t.frame(0, [&]
+	{
+		bind(ratePass(color, second));
+		t.rect(read, 0, -1, 0);
+		bind(ratePass(color, 0));
+	});
+	t.expect(passTexel(color, 1, 0, 0, 5), 0, "rate image: the clear of a pass that follows");
+	t.frame(0, [&]
+	{
+		SRenderPassDesc desc = ratePass(color, second);
+		bind(desc);
+		t.rect(read, 0, -1, 0);
+		desc.ShadingRateImage = 0;
+		desc.Color[0].Clear = false;
+		bind(desc);
+		t.rect(read, 0, 0, 1);
+	});
+	t.expect(passTexel(color, 1, 0, 0, 5), 7, "rate image: reads 0 in its own pass");
+	t.expect(passTexel(color, 1, 0, 0, 95), 17, "rate image: and what it holds in the next");
+
+	// ---- multisampled, and several slices
+	t.frame(0, [&]
+	{
+		bind(ratePass(samples, image));
+		t.rect(position, 0);
+		check(t.On->setRenderPass(ratePass(color, 0)), "rate image: behind a multisampled pass");
+	});
+	if (t.D->queryFeature(EVDF_MULTIVIEW))
+	{
+		t.frame(0, [&]
+		{
+			SRenderPassDesc desc = ratePass(color, image);
+			desc.Color[0].SliceCount = 2;
+			desc.ViewMask = 3;
+			bind(desc);
+			t.rect(position, 0);
+		});
+		expectTiles(ESR_1X1, true, "two views, the first");
+		expectTiles(ESR_1X1, true, "two views, the second", 1);
+	}
+
+	// ---- across a submission in the middle of the pass
+	if (!t.Control)
+	{
+		t.frame(0, [&]
+		{
+			bind(ratePass(color, image));
+			t.rect(position, 0, -1, 0);
+			texel(other);
+			t.rect(position, 0);
+		});
+		expectTiles(ESR_1X1, true, "behind a submission in the middle");
+	}
+	else
+	{
+		// Filled between the recording and its execution: the last of it counts, as with any other texture.
+		rateFill(t.D, image, ESR_1X1);
+		t.frame(0, [&]
+		{
+			bind(ratePass(color, image));
+			t.rect(position, 0);
+			pattern(false);
+		});
+		expectTiles(ESR_1X1, true, "filled behind the recording");
+	}
+}
+
+//! Pixel shader runs in either half of a target, 2x2 on the left and 1x1 on the right.
+static void rateCount(SStateTest& t, const SRateMaterials& mat)
+{
+	using namespace video;
+	const u32 tile = t.D->getDriverAttributes().getAttributeAsInt("ShadingRateTileSize");
+	ITexture* color = t.D->addRenderTargetTexture(core::dimension2d<u32>(256, 256), "rateCount", ECF_A8R8G8B8);
+	ITexture* image = t.D->addUAVTexture(core::dimension2d<u32>(256 / tile, 256 / tile), "rateCountImage", ECF_R8_UINT);
+	check(color && image, "rate image: to count with");
+	if (!color || !image)
+		return;
+	t.D->beginScene(true, true, SColor(0));
+	t.D->setMaterial(flat(mat.Fill));
+	t.D->bindComputeTexture(0, image, true);
+	t.D->dispatchComputeShaderBound(core::vector3d<u32>(256 / tile, 256 / tile, 1));
+	t.D->unbindComputeResources();
+	t.D->endScene();
+	const struct { bool Image, Right; u8 Rate; long Share; } cases[] =
+	{
+		{ false, false, ESR_1X1, 1000 }, { true, false, ESR_1X1, 250 }, { true, true, ESR_1X1, 1000 },
+		{ true, false, ESR_1X2, 250 }, { true, true, ESR_1X2, 500 }, { true, true, ESR_2X2, 250 },
+	};
+	u64 full = 0;
+	for (const auto& c : cases)
+	{
+		IVideoDriver::SPipelineStatistics stats;
+		bool counted = false;
+		for (u32 i = 0; i < 8; ++i) // a result comes one or two frames late
+		{
+			t.frame(0, [&]
+			{
+				t.On->setRenderPass(ratePass(color, c.Image ? image : 0));
+				SMaterial m = flat(mat.Flat);
+				m.ShadingRate = c.Rate;
+				t.rect(m, 200, c.Right ? 0.f : -1.f, c.Right ? 1.f : 0.f);
+			});
+			counted = t.D->getPipelineStatistics(stats);
+		}
+		if (!full)
+			full = stats.PixelShaderInvocations;
+		const long share = full ? (long)(stats.PixelShaderInvocations * 1000 / full) : 0;
+		printf("rate image %d, %s half, material rate %u: %llu pixel shader invocations\n", c.Image, c.Right ? "right" : "left", c.Rate,
+			(unsigned long long)stats.PixelShaderInvocations);
+		check(counted && full >= 128 * 256 && share >= c.Share && share <= c.Share + 30, "rate image: share of the pixel shader invocations, in 1/1000",
+			share, c.Share);
+	}
+	t.expect(passTexel(color, 1, 0, 0, 200, 100), 200, "rate image: the counted picture");
+}
+
+static void rateRefusals(IrrlichtDevice* device, SRasterLog& log, bool has)
+{
+	using namespace video;
+	IVideoDriver* d = device->getVideoDriver();
+	const u32 tile = has ? d->getDriverAttributes().getAttributeAsInt("ShadingRateTileSize") : 16;
+	const core::dimension2d<u32> size(2 * tile + 1, tile), needed(3, 1);
+	ITexture* color = d->addRenderTargetTexture(size, "rateRefused", ECF_A8R8G8B8);
+	ITexture* good = d->addTexture(needed, "rateGood", ECF_R8_UINT);
+	ITexture* small = d->addTexture(core::dimension2d<u32>(2, 1), "rateSmall", ECF_R8_UINT);
+	ITexture* format = d->addTexture(needed, "rateFormat", ECF_A8R8G8B8);
+	ITexture* target = d->addRenderTargetTexture(needed, "rateTarget", ECF_R8_UINT);
+	ITexture* view = good && d->queryFeature(EVDF_TEXTURE_VIEWS) ? d->createTextureView(good, STextureViewDesc()) : 0;
+	check(color && good && small && format && target, "rate image: textures to refuse");
+	d->beginScene(true, true, SColor(0));
+	auto refused = [&](ITexture* image, const char* line, const char* what)
+	{
+		const long before = log.count(line);
+		check(!d->setRenderPass(ratePass(color, image)) && log.count(line) == before + 1, what);
+	};
+	if (!has)
+		refused(good, "EVDF_SHADING_RATE_IMAGE", "rate image: refused without the feature");
+	else
+	{
+		check(d->setRenderPass(ratePass(color, good)), "rate image: one that fits");
+		refused(small, "fewer texels", "rate image: too small by a part of a tile");
+		refused(format, "ECF_R8_UINT", "rate image: another format");
+		refused(target, "ECF_R8_UINT", "rate image: a render target");
+		if (view)
+			refused(view, "ECF_R8_UINT", "rate image: a view");
+	}
+	d->setRenderTarget((ITexture*)0, false, false, SColor(0));
+	d->endScene();
+	if (view)
+		view->drop();
+}
+
 //! Pipelines with views in the file of the pipeline cache: `run` 1 loads what run 0 compiled.
 static void viewsCacheRun(video::E_DRIVER_TYPE type, const std::string& directory, u32 run)
 {
@@ -635,6 +1021,39 @@ static void viewsChecks(video::E_DRIVER_TYPE type, bool model6)
 	test.Target = d->addRenderTargetTexture(core::dimension2d<u32>(32, 32), "views", video::ECF_A8R8G8B8);
 	viewsRefusals(device, log, views);
 	viewsUnfinished(test, mat, log);
+
+	const bool rateImages = d->queryFeature(video::EVDF_SHADING_RATE_IMAGE);
+	const s32 tileSize = attributes.getAttributeAsInt("ShadingRateTileSize");
+	printf("EVDF_SHADING_RATE_IMAGE %d, ShadingRateTileSize %d\n", rateImages, tileSize);
+	check(rateImages == (tileSize != 0), "rate image: a tile size goes with the feature", tileSize);
+	check(!rateImages || (type != video::EDT_DIRECT3D11 && d->queryFeature(video::EVDF_VARIABLE_RATE_SHADING)), "rate image: only with shading rates");
+	rateRefusals(device, log, rateImages);
+	SRateMaterials rateMat = { mat.Flat, -1, -1, -1 };
+	if (!rateImages)
+		printf("SKIP: what needs EVDF_SHADING_RATE_IMAGE, which this device has not\n");
+	else
+	{
+		rateMat.Position = material(kRasterPosition);
+		rateMat.Read = material(kViewsRateRead);
+		rateMat.Fill = gpu->addComputeShader(kViewsRateFill, "main", video::ECST_CS_5_0);
+		check(rateMat.Fill >= 0, "compute shader");
+		rateDrawing(test, rateMat);
+		rateCount(test, rateMat);
+	}
+	video::IVideoDriver* ctx = rateImages || views ? d->createDeferredContext() : 0;
+	auto deferred = [&](bool on)
+	{
+		test.On = on ? ctx : d;
+		test.Control = on ? ctx->getDeferredContextControl() : 0;
+		test.Prefix = on ? "deferred: " : "";
+	};
+	if (ctx && rateImages)
+	{
+		deferred(true);
+		rateDrawing(test, rateMat);
+		deferred(false);
+	}
+
 	if (!views)
 		printf("SKIP: what needs EVDF_MULTIVIEW, which this device has not\n");
 	else
@@ -658,16 +1077,16 @@ static void viewsChecks(video::E_DRIVER_TYPE type, bool model6)
 		viewsDrawing(test, mat);
 		viewsQueries(test, mat, log);
 		check(log.count("not from SV_RenderTargetArrayIndex") == 1 && log.count("has no stream output") == 1, "views: what is left out says so once");
-		if (video::IVideoDriver* ctx = d->createDeferredContext())
+		if (ctx)
 		{
-			test.On = ctx;
-			test.Control = ctx->getDeferredContextControl();
-			test.Prefix = "deferred: ";
+			deferred(true);
 			viewsCascades(test, mat);
 			viewsDrawing(test, mat);
-			ctx->drop();
+			deferred(false);
 		}
 	}
+	if (ctx)
+		ctx->drop();
 	rows->drop();
 	for (Mesh* mesh : test.Meshes)
 		mesh->drop();

@@ -157,6 +157,7 @@ namespace irr
 				FeatureOptions = sharedResources->FeatureOptions; // same device, and draws depend on it
 				FeatureOptions2 = sharedResources->FeatureOptions2;
 				ShadingRates = sharedResources->ShadingRates;
+				ShadingRateTileSize = sharedResources->ShadingRateTileSize;
 				SamplePositionCounts = sharedResources->SamplePositionCounts;
 				Dxil = sharedResources->Dxil;
 				FeatureOptions3 = sharedResources->FeatureOptions3;
@@ -528,8 +529,10 @@ namespace irr
 			if (SUCCEEDED(Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, &options6, sizeof(options6))) &&
 				options6.VariableShadingRateTier != D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED)
 				ShadingRates = options6.AdditionalShadingRatesSupported ? 0x7f : 0x0f;
+			if (options6.VariableShadingRateTier >= D3D12_VARIABLE_SHADING_RATE_TIER_2)
+				ShadingRateTileSize = options6.ShadingRateImageTileSize;
 			DriverAttributes->setAttribute("ShadingRates", (s32)ShadingRates);
-			DriverAttributes->setAttribute("ShadingRateTileSize", (s32)options6.ShadingRateImageTileSize);
+			DriverAttributes->setAttribute("ShadingRateTileSize", (s32)ShadingRateTileSize);
 			if (FAILED(Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &FeatureOptions3, sizeof(FeatureOptions3))))
 				::ZeroMemory(&FeatureOptions3, sizeof(FeatureOptions3));
 			// The D3D11.x additions, see doc/d3d11-feature-api.md.
@@ -3951,14 +3954,24 @@ namespace irr
 				D3D12_SHADING_RATE_2X2, D3D12_SHADING_RATE_2X4, D3D12_SHADING_RATE_4X2, D3D12_SHADING_RATE_4X4 };
 			if (rate == CurrentShadingRate)
 				return;
-			CommandList5->RSSetShadingRate(rates[rate], nullptr);
+			// With the rate of the primitive, which there is none of, and then with that of the image.
+			static const D3D12_SHADING_RATE_COMBINER coarser[] = { D3D12_SHADING_RATE_COMBINER_PASSTHROUGH, D3D12_SHADING_RATE_COMBINER_MAX };
+			CommandList5->RSSetShadingRate(rates[rate], RateImage ? coarser : nullptr);
 			CurrentShadingRate = rate;
 		}
 
-		void CD3D12Driver::recordViewMask()
+		void CD3D12Driver::recordPassState()
 		{
-			if (ViewMask && SceneOpen)
+			if (!SceneOpen)
+				return;
+			if (ViewMask)
 				CommandList5->SetViewInstanceMask(ViewMask);
+			if (RateImage || RateImageRecorded)
+			{
+				CommandList5->RSSetShadingRateImage(RateImage ? RateImage->getResource() : nullptr);
+				RateImageRecorded = RateImage != nullptr;
+				CurrentShadingRate = 0xff; // the combiners change with it
+			}
 		}
 
 		void CD3D12Driver::useSamplePositions(const SSamplePositions& positions)
@@ -3972,6 +3985,7 @@ namespace irr
 		void CD3D12Driver::forgetListState()
 		{
 			CurrentShadingRate = ESR_1X1;
+			RateImageRecorded = false;
 			if (CurrentSamplePositions.Count)
 				recordSamplePositions(CommandList.Get(), SSamplePositions()); // for what is kept outside of the list itself
 			CurrentSamplePositions = SSamplePositions();
@@ -4649,7 +4663,7 @@ namespace irr
 			auto each = [&](const std::function<void(const SOutput&)>& f)
 			{
 				for (u32 i = 0; (ReadOnlyDepth || ReadOnlyStencil) && i < OutputCount; ++i)
-					if (Outputs[i].State != D3D12_RESOURCE_STATE_RENDER_TARGET)
+					if (Outputs[i].Texture->isDeptStencil())
 						f(Outputs[i]);
 			};
 			each([&](const SOutput& plane) { plane.Texture->transitionTo(cmd, D3D12_RESOURCE_STATE_DEPTH_WRITE, plane.Range); });
@@ -5126,6 +5140,9 @@ namespace irr
 				plane.FirstPlane = 1; // nothing when there is no stencil
 				addOutput(pass.Depth.Texture, plane, ReadOnlyStencil ? D3D12_RESOURCE_STATE_DEPTH_READ : D3D12_RESOURCE_STATE_DEPTH_WRITE);
 			}
+			RateImage = pass.RateImage;
+			if (RateImage)
+				addOutput(RateImage, RateImage->getOwnerRange(), D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE);
 			for (u32 i = 0; i < OutputCount; ++i)
 				Outputs[i].Texture->transitionTo(cmd, Outputs[i].State, Outputs[i].Range);
 
@@ -5145,7 +5162,7 @@ namespace irr
 			if (SceneOpen)
 				cmd->OMSetRenderTargets(CurrentRTVCount, CurrentRTVHandles, FALSE,
 					CurrentSceneHasDepthStencil ? &CurrentDSVHandle : nullptr);
-			recordViewMask();
+			recordPassState();
 			// Other targets reset the viewport to all of them, as getViewPort() says from here on.
 			resetViewports(CurrentRenderTargetSize);
 			if (SceneOpen)
@@ -5243,6 +5260,7 @@ namespace irr
 			shape.MipLevels = d3dTex->getMipLevelCount();
 			shape.Slices = d3dTex->getArraySliceCount();
 			shape.Samples = d3dTex->getSampleCount();
+			shape.IsTiled = d3dTex->getTiledRecord() != nullptr;
 			shape.Owner = d3dTex->getOwner();
 			shape.FirstMip = d3dTex->getOwnerRange().FirstMip;
 			shape.FirstSlice = d3dTex->getOwnerRange().FirstSlice;
@@ -5282,6 +5300,7 @@ namespace irr
 			pass.ColorCount = desc.Color.size();
 			pass.ColorMask = packColorMasks(desc.Color);
 			pass.ViewMask = desc.ViewMask;
+			pass.RateImage = static_cast<CD3D12Texture*>(desc.ShadingRateImage);
 			for (u32 i = 0; i < pass.ColorCount; ++i)
 			{
 				const SRenderPassTarget& target = desc.Color[i];
@@ -7298,7 +7317,7 @@ namespace irr
 
 			D3D12_CPU_DESCRIPTOR_HANDLE* dsvPtr = CurrentSceneHasDepthStencil ? &CurrentDSVHandle : nullptr;
 			CommandList->OMSetRenderTargets(CurrentRTVCount, CurrentRTVHandles, FALSE, dsvPtr);
-			recordViewMask();
+			recordPassState();
 
 			// The viewports and scissors in force, not the full frame.
 			recordViewports();
@@ -7344,6 +7363,7 @@ namespace irr
 			PassColorMask = 0xffffffff;
 			ReadOnlyDepth = ReadOnlyStencil = false;
 			ViewMask = 0;
+			RateImage = nullptr;
 			CurrentDepthClearViews.clear();
 			CurrentRenderTargetSize = WindowSize;
 			CurrentRTVCount = 1;
@@ -7686,6 +7706,8 @@ namespace irr
 				return Dxil.Native16Bit;
 			case EVDF_MULTIVIEW:
 				return ViewSupport.MaxViews != 0 && CommandList5;
+			case EVDF_SHADING_RATE_IMAGE:
+				return ShadingRateTileSize != 0;
 			case EVDF_PIXEL_SHADER_UAV:
 			case EVDF_PREDICATION:
 			case EVDF_NATIVE_DEFERRED_CONTEXT:

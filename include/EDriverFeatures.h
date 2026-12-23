@@ -308,6 +308,10 @@ namespace video
 		//! SRenderPassDesc::ViewMask, with SV_ViewID in user shaders. Needs EVDF_SHADER_MODEL_6.
 		EVDF_MULTIVIEW,
 
+		//! SRenderPassDesc::ShadingRateImage. The size of a tile is getDriverAttributes() "ShadingRateTileSize".
+		/** EVDF_VARIABLE_RATE_SHADING is about SMaterial::ShadingRate, which more devices have. */
+		EVDF_SHADING_RATE_IMAGE,
+
 		//! Only used for counting the elements of this enum
 		EVDF_COUNT
 	};

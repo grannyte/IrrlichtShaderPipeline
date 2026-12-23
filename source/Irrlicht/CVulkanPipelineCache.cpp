@@ -473,6 +473,8 @@ namespace irr
 			VkGraphicsPipelineCreateInfo desc = {};
 			desc.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
 			desc.pNext = &renderingInfo;
+			if (key.RateImage)
+				desc.flags |= VK_PIPELINE_CREATE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
 			desc.stageCount = stageCount;
 			desc.pStages = stages;
 			desc.pVertexInputState = &vertexInput;

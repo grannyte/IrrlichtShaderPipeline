@@ -3491,8 +3491,6 @@ namespace irr
 			const c8* problem = 0;
 			if (count > 8)
 				problem = "more than 8 color targets";
-			else if (desc.ShadingRateImage)
-				problem = "ShadingRateImage is not implemented";
 			else if (!count && !hasDepth && (!size.Width || !size.Height || size.Width > getMaxTextureSize().Width ||
 				size.Height > getMaxTextureSize().Height || !samples || samples > 8 || (samples & (samples - 1))))
 				problem = "without a target it takes a Size and 1, 2, 4 or 8 samples";
@@ -3553,6 +3551,23 @@ namespace irr
 			}
 			else if (!problem && slices > 1 && !queryFeature(EVDF_LAYERED_RENDERING))
 				problem = "SliceCount above 1 needs EVDF_LAYERED_RENDERING";
+			if (!problem && desc.ShadingRateImage)
+			{
+				const ITexture* const image = desc.ShadingRateImage;
+				if (!ShadingRateTileSize)
+					problem = "ShadingRateImage needs EVDF_SHADING_RATE_IMAGE";
+				else if (image->getDriverType() != getDriverType())
+					problem = "ShadingRateImage is not a texture of this driver";
+				else
+				{
+					const STextureInfo shape = getTextureInfo(image);
+					if (image->getColorFormat() != ECF_R8_UINT || image->getTextureType() != ETT_2D || shape.MipLevels != 1 || shape.Slices != 1 ||
+						shape.Samples != 1 || shape.IsTarget || shape.IsTiled || shape.Owner != image)
+						problem = "ShadingRateImage is an ECF_R8_UINT texture with one mip and slice, not a render target, view or tiled texture";
+					else if (image->getSize().Width * ShadingRateTileSize < size.Width || image->getSize().Height * ShadingRateTileSize < size.Height)
+						problem = "ShadingRateImage has fewer texels than the targets have tiles";
+				}
+			}
 			if (!problem && (desc.ReadOnlyDepth || desc.ReadOnlyStencil))
 			{
 				if (!queryFeature(EVDF_READ_ONLY_DEPTH))
