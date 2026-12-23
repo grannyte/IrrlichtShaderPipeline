@@ -253,7 +253,9 @@ namespace irr
 				entryPoints->TessControl);
 			addStage(VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, tessEvalShader, entryPoints->TessEval);
 			addStage(VK_SHADER_STAGE_GEOMETRY_BIT, geometryShader, entryPoints->Geometry);
-			addStage(VK_SHADER_STAGE_FRAGMENT_BIT, fragmentShader, entryPoints->Fragment);
+			// Without rasterization a pipeline has no fragment state, and may not have the stage either.
+			if (!key.RasterizerDiscard)
+				addStage(VK_SHADER_STAGE_FRAGMENT_BIT, fragmentShader, entryPoints->Fragment);
 
 			VkPipelineInputAssemblyStateCreateInfo inputAssembly = {};
 			inputAssembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
