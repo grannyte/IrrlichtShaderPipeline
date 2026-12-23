@@ -29,6 +29,9 @@ static const char* kPassVertexLayer =
 static const char* kPassTwo = VS_FLAT
 	"struct Out { float4 a : SV_Target0; float4 b : SV_Target1; };\n"
 	"Out psMain(VSOut i) { Out o; o.a = o.b = i.col; return o; }\n";
+static const char* kPassIntegers = VS_FLAT
+	"struct Out { int4 a : SV_Target0; float4 b : SV_Target1; uint4 c : SV_Target2; };\n"
+	"Out psMain(VSOut i) { Out o; int v = (int)(i.col.r * 255.0 + 0.5); o.a = int4(v, -v, v * 100, 3); o.b = i.col; o.c = (uint4)v * 1000; return o; }\n";
 static const char* kPassNoColor = VS_FLAT
 	"void psMain(VSOut i) { }\n";
 static const char* kPassCount = VS_FLAT
@@ -68,7 +71,7 @@ static const char* kPassHalfVolume =
 struct SPassMaterials
 {
 	s32 Flat, NoColor, Two, Targets, Show2D, ShowArray, ShowVolume, Layers, VertexLayer, Count, Half, HalfDepth, ShowCube, FillVolume, HalfVolume,
-		Soft, SoftArray;
+		Soft, SoftArray, Integers;
 };
 
 //! A channel of an A8R8G8B8 target: red, green, blue, alpha.
@@ -103,7 +106,7 @@ static void passParts(SStateTest& t, const SPassMaterials& mat)
 	using namespace video;
 	const SMaterial plain = flat(mat.Flat);
 	const core::dimension2d<u32> size(16, 16);
-	static ITexture *array, *cube, *volume, *other, *second;
+	static ITexture *array, *cube, *volume, *other, *second, *ints, *uints;
 	if (!t.Control)
 	{
 		array = t.D->addRenderTargetTexture(size, "passArray", ECF_A8R8G8B8, 1, 0, 4, ETT_2D_ARRAY, 4);
@@ -111,9 +114,11 @@ static void passParts(SStateTest& t, const SPassMaterials& mat)
 		volume = t.D->addRenderTargetTexture(size, "passVolume", ECF_A8R8G8B8, 1, 0, 8, ETT_3D, 3);
 		other = t.D->addRenderTargetTexture(size, "passOther", ECF_A8R8G8B8);
 		second = t.D->addRenderTargetTexture(size, "passSecond", ECF_A8R8G8B8);
+		ints = t.D->addRenderTargetTexture(size, "passInts", ECF_R16G16B16A16_SINT);
+		uints = t.D->addRenderTargetTexture(size, "passUints", ECF_R32_UINT);
 	}
-	check(array && cube && volume && other, "pass: textures");
-	if (!array || !cube || !volume || !other)
+	check(array && cube && volume && other && second && ints && uints, "pass: textures");
+	if (!array || !cube || !volume || !other || !second || !ints || !uints)
 		return;
 	auto pass = [&](const SRenderPassDesc& desc) { check(t.On->setRenderPass(desc), "pass: set"); };
 	auto back = [&] { t.On->setRenderTarget(t.Target, false, false, SColor(0)); };
@@ -241,6 +246,39 @@ static void passParts(SStateTest& t, const SPassMaterials& mat)
 		t.expect(passTexel(array, 4, 0, 3, 14), 23, "pass, targets: another pass in between");
 		t.expect(passTexel(second, 1, 0, 0, 14), 87, "pass, targets: with the same blending");
 	}
+
+	// ---- integers beside a color: cleared to numbers, never blended
+	t.frame(0, [&]
+	{
+		SRenderPassDesc desc;
+		desc.Color.push_back(passTarget(ints, 0, 0, 0));
+		desc.Color.push_back(passTarget(other, 0, 0, 100));
+		desc.Color.push_back(passTarget(uints, 0, 0, 0));
+		desc.Color[0].ClearColor = SColorf(-5.f, 300.f, 7.f, -9.f);
+		desc.Color[2].ClearColor = SColorf(70000.f, 0.f, 0.f, 0.f);
+		pass(desc);
+		SMaterial m = flat(mat.Integers);
+		m.setTargetBlend(0, EBO_ADD, pack_textureBlendFunc(EBF_ONE, EBF_ONE));
+		t.rect(m, 40, -1, 0);
+		t.rect(m, 40, -1, 0);
+		desc.Color[0].Clear = desc.Color[1].Clear = desc.Color[2].Clear = false;
+		desc.Color[0].ColorMask = ECP_GREEN;
+		pass(desc);
+		t.rect(m, 30, .5f, 1);
+	});
+	const s16* numbers = static_cast<const s16*>(ints->lock(ETLM_READ_ONLY));
+	const s16 want[3][4] = { { 40, -40, 4000, 3 }, { -5, 300, 7, -9 }, { -5, -30, 7, -9 } };
+	for (u32 i = 0; numbers && i < 3; ++i)
+		for (u32 channel = 0; channel < 4; ++channel)
+			t.expect(numbers[(i * 6 + 2) * 4 + channel], want[i][channel], "pass, integers: drawn, cleared, and masked");
+	check(numbers != 0, "pass, integers: read back");
+	ints->unlock();
+	const u32* single = static_cast<const u32*>(uints->lock(ETLM_READ_ONLY));
+	t.expect(single ? single[2] : -1, 40000, "pass, integers: unsigned, drawn");
+	t.expect(single ? single[9] : -1, 70000, "pass, integers: unsigned, cleared");
+	uints->unlock();
+	t.expect(passTexel(other, 1, 0, 0, 2), 180, "pass, integers: the color beside them is blended");
+	t.expect(passTexel(other, 1, 0, 0, 9), 100, "pass, integers: and cleared");
 
 	// ---- back to the older calls, with their depth buffer, viewport and blending
 	t.frame(0, [&]
@@ -716,13 +754,21 @@ static void passViews(SStateTest& t, const SPassMaterials& mat)
 {
 	using namespace video;
 	const core::dimension2d<u32> size(16, 16);
-	static ITexture *array, *depth, *cubes, *volume, *written, *bc1;
+	static ITexture *array, *depth, *cubes, *volume, *written, *bc1, *plain, *stored, *upload;
 	if (!t.Control)
 	{
 		array = t.D->addRenderTargetTexture(size, "viewArray", ECF_A8R8G8B8, 1, 0, 4, ETT_2D_ARRAY, 4);
 		depth = t.D->addRenderTargetTexture(size, "viewDepth", ECF_D32, 1, 0, 1, ETT_2D, 3);
 		cubes = t.D->addRenderTargetTexture(size, "viewCubes", ECF_A8R8G8B8, 1, 0, 12, ETT_CUBE_ARRAY);
 		volume = t.D->addRenderTargetTexture(size, "viewVolume", ECF_A8R8G8B8, 1, 0, 8, ETT_3D, 3);
+		plain = t.D->addRenderTargetTexture(size, "viewPlain", ECF_A8R8G8B8);
+		stored = t.D->addRenderTargetTexture(size, "viewStored", ECF_A8R8G8B8_SRGB);
+		upload = t.D->addTexture(core::dimension2d<u32>(32, 32), "viewUpload", ECF_A8R8G8B8);
+		if (u32* p = upload ? static_cast<u32*>(upload->lock(ETLM_WRITE_ONLY)) : 0)
+			for (u32 i = 0; i < upload->getPitch() / 4 * 32; ++i)
+				p[i] = 0xff7c1fff; // red 124, green 31
+		if (upload)
+			upload->unlock();
 		written = t.D->addUAVTexture3D(core::vector3d<u32>(4, 4, 4), "viewWritten", ECF_A8R8G8B8, 3);
 		u32 dds[32 + 8] = { 0x20534444, 124, 0x81007, 8, 8, 32 }; // 8x8, four BC1 blocks
 		dds[19] = 32; // size and flags of the pixel format
@@ -735,8 +781,8 @@ static void passViews(SStateTest& t, const SPassMaterials& mat)
 		bc1 = t.D->getTexture(file);
 		file->drop();
 	}
-	check(array && depth && cubes && volume && written && bc1, "view: textures");
-	if (!array || !depth || !cubes || !volume || !written || !bc1)
+	check(array && depth && cubes && volume && written && bc1 && plain && stored && upload, "view: textures");
+	if (!array || !depth || !cubes || !volume || !written || !bc1 || !plain || !stored || !upload)
 		return;
 	std::vector<ITexture*> views;
 	auto view = [&](ITexture* texture, const STextureViewDesc& desc)
@@ -930,6 +976,40 @@ static void passViews(SStateTest& t, const SPassMaterials& mat)
 		t.expect(t.P.at(3, 3), 132, "view, sRGB: the texture as before");
 	}
 
+	encoded.Format = ECF_A8R8G8B8_SRGB;
+	ITexture* gamma = view(plain, encoded);
+	ITexture* texels = view(upload, encoded);
+	encoded.Format = ECF_A8R8G8B8;
+	ITexture* bits = view(stored, encoded);
+	if (gamma && texels && bits)
+	{
+		t.frame(0, [&]
+		{
+			t.On->setRenderPass(passOf(passTarget(plain, 0, 0, 188)));
+			back();
+			show(mat.Show2D, gamma, 0, -1, 0);
+			show(mat.Show2D, texels, 0, 0, 1);
+		});
+		t.expect(t.P.at(3, 3), 128, "view, sRGB: of a render target");
+		t.expect(t.P.at(20, 3), 51, "view, sRGB: of a texture, its red");
+		t.frame(0, [&]
+		{
+			check(t.On->setRenderPass(passOf(passTarget(gamma, 0, 0, 51))), "view, sRGB: as the target");
+			t.rect(flat(mat.Flat), 128, -1, 0);
+			t.On->setRenderPass(passOf(passTarget(stored, 0, 0, 51)));
+			t.rect(flat(mat.Flat), 128, -1, 0);
+			back();
+			show(mat.Show2D, bits, 0, -1, 0);
+			show(mat.Show2D, stored, 0, 0, 1);
+		});
+		t.expect(passTexel(plain, 1, 0, 0, 3), 188, "view, sRGB: encoded what is drawn");
+		t.expect(passTexel(plain, 1, 0, 0, 13), 124, "view, sRGB: and the clear color");
+		t.expect(t.P.at(3, 3), 188, "view, sRGB: the bits of an sRGB target");
+		t.expect(t.P.at(20, 3), 0, "view, sRGB: nothing past the texture");
+		t.frame(0, [&] { show(mat.Show2D, stored, 0); });
+		t.expect(t.P.at(3, 3), 128, "view, sRGB: which decodes them itself");
+	}
+
 	// ---- the texture gone, a view of it left; then the view gone while a draw uses it
 	ITexture* shortLived = t.D->addRenderTargetTexture(size, "viewShort", ECF_A8R8G8B8, 1, 0, 2, ETT_2D_ARRAY);
 	ITexture* last = t.On->createTextureView(shortLived, viewOf(ETT_2D, 0, 0, 1));
@@ -1075,6 +1155,7 @@ static void renderPassChecks(video::E_DRIVER_TYPE type, bool multithreaded)
 	mat.NoColor = material(kPassNoColor);
 	mat.Two = material(kPassTwo);
 	mat.Targets = material(kPassTargets);
+	mat.Integers = material(kPassIntegers);
 	mat.Show2D = material(kPassShow2D);
 	mat.ShowArray = material(kPassShowArray);
 	mat.ShowVolume = material(kPassShowVolume);

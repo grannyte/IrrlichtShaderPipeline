@@ -52,7 +52,28 @@ namespace video
 		EVAT_INT,
 		EVAT_UINT,
 		EVAT_FLOAT,
-		EVAT_DOUBLE
+		EVAT_DOUBLE,
+
+		// The types from here on work on Direct3D 11, 12 and Vulkan. Those of 8 and 16 bits have 1, 2 or 4 elements,
+		// addAttribute() refuses 3. The shader sees floats, except for the two integer types.
+
+		//! 16 bit floating point.
+		EVAT_HALF,
+
+		//! Three elements of 10 bits (the first in the lowest) and one of 2 bits, 0 to 1. The element count is always 1.
+		EVAT_UINT_10_10_10_2,
+
+		//! 16 bits, -1 to 1. EVAT_SHORT gives the shader an integer.
+		EVAT_SHORT_NORM,
+
+		//! 16 bits, 0 to 1. EVAT_USHORT gives the shader an unsigned integer.
+		EVAT_USHORT_NORM,
+
+		//! 8 bits, an integer in the shader. EVAT_BYTE gives it -1 to 1.
+		EVAT_BYTE_INT,
+
+		//! 8 bits, an unsigned integer in the shader. EVAT_UBYTE gives it 0 to 1.
+		EVAT_UBYTE_INT
 	};
 
 	enum E_INSTANCE_DATA_STEP_RATE
@@ -95,6 +116,11 @@ namespace video
 		1 needs EVDF_INSTANCE_STEP_RATE; drawMeshBuffer() then draws that many times the records. */
 		virtual void setInstanceDataStepRate(E_INSTANCE_DATA_STEP_RATE rate, u32 bufferID, u32 IRate = 0) = 0;
 
+		//! Appends an attribute to the vertices of a buffer.
+		/** Direct3D wants each attribute at a multiple of its size, or of 4 bytes if it is larger: fill up what comes
+		before it with an attribute no shader reads. The mesh manipulator, the triangle selectors, the bounding box of a
+		mesh buffer and the other code that reads vertices on the CPU expects positions, normals and texture coordinates
+		as EVAT_FLOAT. Stream output writes 32 bit values, also into a layout with smaller types. */
 		virtual bool addAttribute(const core::stringc& name, u32 elementCount, E_VERTEX_ATTRIBUTE_SEMANTIC semantic, E_VERTEX_ATTRIBUTE_TYPE type, u32 bufferID) = 0;
 
 		virtual IVertexAttribute* getAttribute(u32 id) const = 0;

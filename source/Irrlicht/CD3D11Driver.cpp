@@ -20,6 +20,7 @@
 #include "CD3D11ParallaxMapRenderer.h"
 #include "CD3D11VertexDescriptor.h"
 #include "CDriverProfile.h"
+#include "CDXGIFormats.h"
 #include "CDXGISwapchainColorSpace.h"
 #include "HDROutput.h"
 #include <iostream>
@@ -1913,7 +1914,7 @@ namespace irr
 			}
 			else
 			{
-				ComputeSRV[slot] = tex ? tex->getShaderResourceView() : NULL;
+				ComputeSRV[slot] = tex ? tex->getShaderResourceView(Context) : NULL;
 				if (tex && slot >= ComputeSRVCount)
 					ComputeSRVCount = slot + 1;
 			}
@@ -2287,6 +2288,25 @@ namespace irr
 			HardwareBuffer.clear();
 		}
 
+		void CD3D11Driver::sendBlendState()
+		{
+			SD3D11_BLEND_DESC desc = BlendDesc;
+			// Blending into integers is an error. A logic op replaces it on every target already.
+			const u32 integers = desc.LogicOpEnable ? 0 : IntegerOutputMask;
+			if (integers || PassColorMask != 0xffffffff)
+			{
+				desc.IndependentBlendEnable |= integers || PassColorMask != (PassColorMask & 15) * 0x11111111u;
+				for (u32 i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
+				{
+					desc.RenderTarget[i] = BlendDesc.RenderTarget[BlendDesc.IndependentBlendEnable ? i : 0];
+					desc.RenderTarget[i].RenderTargetWriteMask &= (PassColorMask >> (4 * i)) & 15;
+					if (integers & (1u << i))
+						desc.RenderTarget[i].BlendEnable = FALSE;
+				}
+			}
+			BridgeCalls->setBlendState(desc, Material.BlendConstant);
+		}
+
 		void CD3D11Driver::noteOutputTextures(const SD3D11Pass& pass)
 		{
 			// D3D11 bound null for each SRV of the previous outputs set while they were current, which is not
@@ -2297,11 +2317,14 @@ namespace irr
 				OutputTextures[i]->drop();
 			}
 			OutputTextures.set_used(0);
+			IntegerOutputMask = 0;
 			for (u32 i = 0; i <= pass.ColorCount; ++i)
 				if (ITexture* output = i < pass.ColorCount ? pass.Color[i].Texture : pass.Depth.Texture)
 				{
 					output->grab();
 					OutputTextures.push_back(output);
+					if (i < pass.ColorCount && IImage::isIntegerFormat(output->getColorFormat()))
+						IntegerOutputMask |= 1u << i;
 				}
 
 			CurrentRenderTargetCount = pass.ColorCount;
@@ -2462,7 +2485,7 @@ namespace irr
 				!attachPart(pass.Color[0], texture, 0, arraySlice, 1))
 				return false;
 			if (clearTarget)
-				pass.Color[0].clear(SColorf(color));
+				pass.Color[0].clear(getTargetClearColor(texture, color, false));
 			bindPass(pass);
 			return true;
 		}
@@ -2506,10 +2529,7 @@ namespace irr
 			if (clearBackBuffer)
 			{
 				// Red and blue change places for a texture, not for the back buffer.
-				SColorf clear(color);
-				if (texture)
-					core::swap(clear.r, clear.b);
-				pass.Color[0].clear(clear);
+				pass.Color[0].clear(getTargetClearColor(texture, color, texture != 0));
 			}
 			if (clearZBuffer)
 				pass.ClearDepth = D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL;
@@ -2599,14 +2619,12 @@ namespace irr
 			SD3D11Pass pass;
 			pass.ColorCount = maxMultipleRTTs;
 			pass.Size = targets[0].RenderTexture->getSize();
-			SColorf clear(color);
-			core::swap(clear.r, clear.b); // as for a single texture
 			for (i = 0; i < maxMultipleRTTs; ++i)
 			{
 				attachPart(pass.Color[i], targets[i].RenderTexture, 0, 0,
 					static_cast<CD3D11Texture*>(targets[i].RenderTexture)->getNumberOfArraySlices());
 				if (clearBackBuffer.empty() || clearBackBuffer[min(i, clearBackBuffer.size() - 1)])
-					pass.Color[i].clear(clear);
+					pass.Color[i].clear(getTargetClearColor(targets[i].RenderTexture, color, true)); // as for a single texture
 			}
 			attachDepth(pass, targets[0].RenderTexture, depthStencil);
 			if (clearZBuffer)
@@ -2759,19 +2777,7 @@ namespace irr
 					return false;
 			}
 			BridgeCalls->setDepthStencilState(DepthStencilDesc, Material.Stencil.Ref);
-			if (PassColorMask != 0xffffffff)
-			{
-				SD3D11_BLEND_DESC blend = BlendDesc;
-				for (u32 i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
-				{
-					blend.RenderTarget[i] = BlendDesc.RenderTarget[BlendDesc.IndependentBlendEnable ? i : 0];
-					blend.RenderTarget[i].RenderTargetWriteMask &= (PassColorMask >> (4 * i)) & 15;
-				}
-				blend.IndependentBlendEnable = TRUE;
-				BridgeCalls->setBlendState(blend, Material.BlendConstant);
-			}
-			else
-				BridgeCalls->setBlendState(BlendDesc, Material.BlendConstant);
+			sendBlendState();
 			RasterizerDesc.ForcedSampleCount = PassForcedSamples;
 			BridgeCalls->setRasterizerState(RasterizerDesc);
 			return true;
@@ -4325,18 +4331,25 @@ namespace irr
 				os::Printer::log("CD3D11Driver::addRenderTargetTexture: a volume has a color format and one sample", name, ELL_ERROR);
 				return 0;
 			}
-			ITexture* tex = new CD3D11Texture(this, size, name, format, arraySlices, sampleCount, sampleQuality, false, type, mipLevels);
-			if (tex)
+			if (!checkRenderTargetFormat(format, sampleCount, mipLevels, name))
+				return 0;
+			CD3D11Texture* tex = new CD3D11Texture(this, size, name, format, arraySlices, sampleCount,
+				sampleCount > 1 ? sampleQuality : 0, false, type, mipLevels);
+			if (!tex->getTextureResource())
 			{
-				addTexture(tex);
 				tex->drop();
+				return 0;
 			}
+			addTexture(tex);
+			tex->drop();
 			return tex;
 		}
 
 		ITexture* CD3D11Driver::addUAVTexture3D(const core::vector3d<u32>& size,
 			const io::path& name, const ECOLOR_FORMAT format, u32 mipLevels)
 		{
+			if (!checkTextureFormat(format, EFU_UNORDERED_ACCESS, name))
+				return nullptr;
 			CD3D11Texture* tex = new CD3D11Texture(this, size, name, format, mipLevels);
 			if (!tex->getTextureResource())
 			{
@@ -4351,18 +4364,50 @@ namespace irr
 		ITexture* CD3D11Driver::addUAVTexture(const core::dimension2d<u32>& size,
 			const io::path& name, const ECOLOR_FORMAT format)
 		{
-			ITexture* tex = new CD3D11Texture(this, size, name, format, 1, 1, 0, true);
-			if (tex)
+			if (!checkTextureFormat(format, EFU_UNORDERED_ACCESS, name))
+				return nullptr;
+			CD3D11Texture* tex = new CD3D11Texture(this, size, name, format, 1, 1, 0, true);
+			if (!tex->getTextureResource())
 			{
-				addTexture(tex);
 				tex->drop();
+				return nullptr;
 			}
+			addTexture(tex);
+			tex->drop();
 			return tex;
 		}
 
 		video::ITexture* CD3D11Driver::createDeviceDependentTexture(IImage* surface, const io::path& name, void* mipmapData)
 		{
 			return new CD3D11Texture(surface, this, TextureCreationFlags, name, 1, mipmapData);
+		}
+
+		bool CD3D11Driver::queryTextureFormat(ECOLOR_FORMAT format, u32 usage) const
+		{
+			if (format >= ECF_UNKNOWN || !Device)
+				return false;
+			UINT support = 0, view = 0;
+			if (IImage::isDepthFormat(format))
+			{
+				if ((usage & (EFU_BLEND | EFU_UNORDERED_ACCESS)) || FAILED(Device->CheckFormatSupport(getDXGIFormat(format), &support)))
+					return false;
+				Device->CheckFormatSupport(getDepthViewDXGIFormat(format), &view);
+				support = (support & D3D11_FORMAT_SUPPORT_DEPTH_STENCIL ? D3D11_FORMAT_SUPPORT_RENDER_TARGET : 0) |
+					(view & (D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_SHADER_LOAD | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE));
+			}
+			else
+			{
+				const DXGI_FORMAT dxgi = getDXGIFormat(format);
+				const bool written = (usage & (EFU_RENDER_TARGET | EFU_BLEND | EFU_UNORDERED_ACCESS)) != 0;
+				if (FAILED(Device->CheckFormatSupport(written ? dxgi : getSampledDXGIFormat(dxgi), &support)))
+					return false;
+			}
+			auto lacks = [&](u32 asked, UINT needed) { return (usage & asked) && (support & needed) != needed; };
+			return !(lacks(EFU_SAMPLE, D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_SHADER_LOAD) ||
+				lacks(EFU_FILTER, D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE) ||
+				lacks(EFU_RENDER_TARGET, D3D11_FORMAT_SUPPORT_RENDER_TARGET) ||
+				lacks(EFU_BLEND, D3D11_FORMAT_SUPPORT_RENDER_TARGET | D3D11_FORMAT_SUPPORT_BLENDABLE) ||
+				lacks(EFU_UNORDERED_ACCESS, D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW));
 		}
 
 		u32 CD3D11Driver::queryMultisampleLevels(ECOLOR_FORMAT format, u32 numSamples) const
@@ -4629,32 +4674,7 @@ namespace irr
 		{
 			switch (format)
 			{
-			case ECF_A1R5G5B5:
-				return DXGI_FORMAT_B5G5R5A1_UNORM;
-			case ECF_R5G6B5:
-				return DXGI_FORMAT_B5G6R5_UNORM;
-			case ECF_R8G8B8:
-				return DXGI_FORMAT_R8G8B8A8_UNORM;
-			case ECF_A8R8G8B8:
-				return DXGI_FORMAT_R8G8B8A8_UNORM;
-			case ECF_A8R8G8B8S:
-				return DXGI_FORMAT_R8G8B8A8_SNORM;
-			case ECF_R8S:
-				return DXGI_FORMAT_R8_SNORM;
-			case ECF_R16F:
-				return DXGI_FORMAT_R16_FLOAT;
-			case ECF_G16R16F:
-				return DXGI_FORMAT_R16G16_FLOAT;
-			case ECF_A16B16G16R16F:
-				return DXGI_FORMAT_R16G16B16A16_FLOAT;
-			case ECF_R32F:
-				return DXGI_FORMAT_R32_FLOAT;
-			case ECF_G32R32F:
-				return DXGI_FORMAT_R32G32_FLOAT;
-			case ECF_B32G32R32F:
-				return DXGI_FORMAT_R32G32B32_FLOAT;
-			case ECF_A32B32G32R32F:
-				return DXGI_FORMAT_R32G32B32A32_FLOAT;
+			// Typeless, for a depth view and a shader view of the same texture.
 			case ECF_D16:
 				return DXGI_FORMAT_R16_TYPELESS;
 			case ECF_D32:
@@ -4663,151 +4683,19 @@ namespace irr
 				return DXGI_FORMAT_R24G8_TYPELESS;
 			case ECF_DF32S8:
 				return DXGI_FORMAT_R32G8X24_TYPELESS;
-			case ECF_R8:
-				return DXGI_FORMAT_R8_UNORM;
-			case ECF_R8G8:
-				return DXGI_FORMAT_R8G8_UNORM;
-			case ECF_R16:
-				return DXGI_FORMAT_R16_UNORM;
-			case ECF_R16G16:
-				return DXGI_FORMAT_R16G16_UNORM;
-			// Block-compressed. DXT2/DXT4 (premultiplied alpha) share BC2/BC3 with DXT3/DXT5.
-			case ECF_DXT1:
-				return DXGI_FORMAT_BC1_UNORM;
-			case ECF_DXT1_SRGB:
-				return DXGI_FORMAT_BC1_UNORM_SRGB;
-			case ECF_DXT2:
-			case ECF_DXT3:
-				return DXGI_FORMAT_BC2_UNORM;
-			case ECF_DXT3_SRGB:
-				return DXGI_FORMAT_BC2_UNORM_SRGB;
-			case ECF_DXT4:
-			case ECF_DXT5:
-				return DXGI_FORMAT_BC3_UNORM;
-			case ECF_DXT5_SRGB:
-				return DXGI_FORMAT_BC3_UNORM_SRGB;
-			case ECF_BC4_U:
-				return DXGI_FORMAT_BC4_UNORM;
-			case ECF_BC4_S:
-				return DXGI_FORMAT_BC4_SNORM;
-			case ECF_BC5_U:
-				return DXGI_FORMAT_BC5_UNORM;
-			case ECF_BC5_S:
-				return DXGI_FORMAT_BC5_SNORM;
-			case ECF_BC6_U:
-				return DXGI_FORMAT_BC6H_UF16;
-			case ECF_BC6_S:
-				return DXGI_FORMAT_BC6H_SF16;
-			case ECF_BC7_U:
-				return DXGI_FORMAT_BC7_UNORM;
-			case ECF_BC7_S:
-				return DXGI_FORMAT_BC7_UNORM_SRGB;
 			default:
-				std::cout << "Color format : " << format << "Unsupported in irrlicht dx11" << std::endl;
-				return DXGI_FORMAT_UNKNOWN;
+				break;
 			}
+			const DXGI_FORMAT result = getDXGIFormat(format);
+			if (result == DXGI_FORMAT_UNKNOWN)
+				os::Printer::log("CD3D11Driver: unsupported color format", core::stringc((s32)format).c_str(), ELL_ERROR);
+			return result;
 		}
 
 		ECOLOR_FORMAT CD3D11Driver::getColorFormatFromD3DFormat(DXGI_FORMAT format) const
 		{
-			switch (format)
-			{
-			case DXGI_FORMAT_B5G5R5A1_UNORM:
-				return ECF_A1R5G5B5;
-
-			case DXGI_FORMAT_B5G6R5_UNORM:
-				return ECF_R5G6B5;
-			case DXGI_FORMAT_B8G8R8A8_UNORM:
-			case DXGI_FORMAT_B8G8R8X8_UNORM:
-			case DXGI_FORMAT_R8G8B8A8_UNORM:
-				return ECF_A8R8G8B8;
-			case DXGI_FORMAT_R8_UNORM:
-				return ECF_R8;
-			case DXGI_FORMAT_R8_SNORM:
-				return ECF_R8S;
-			case DXGI_FORMAT_R8G8_UNORM:
-				return ECF_R8G8;
-			case DXGI_FORMAT_R16_UNORM:
-				return ECF_R16;
-			case DXGI_FORMAT_R16G16_UNORM:
-				return ECF_R16G16;
-
-			case DXGI_FORMAT_R16_FLOAT:
-				return ECF_R16F;
-
-			case DXGI_FORMAT_R16G16_FLOAT:
-				return ECF_G16R16F;
-
-			case DXGI_FORMAT_R16G16B16A16_FLOAT:
-				return ECF_A16B16G16R16F;
-
-			case DXGI_FORMAT_R32_FLOAT:
-				return ECF_R32F;
-
-			case DXGI_FORMAT_R32G32_FLOAT:
-				return ECF_G32R32F;
-
-			case DXGI_FORMAT_R32G32B32_FLOAT:
-				return ECF_B32G32R32F;
-			case DXGI_FORMAT_R32G32B32A32_FLOAT:
-				return ECF_A32B32G32R32F;
-			case DXGI_FORMAT_R8G8B8A8_SNORM:
-				return ECF_A8R8G8B8S;
-			case DXGI_FORMAT_D16_UNORM:
-			case DXGI_FORMAT_R16_TYPELESS:
-				return  ECF_D16;
-			case DXGI_FORMAT_D32_FLOAT:
-			case DXGI_FORMAT_R32_TYPELESS:
-				return ECF_D32;
-			case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
-			case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
-			case DXGI_FORMAT_D24_UNORM_S8_UINT:
-			case DXGI_FORMAT_R24G8_TYPELESS:
-				return ECF_D24S8;
-			case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-			case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
-			case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
-			case DXGI_FORMAT_R32G8X24_TYPELESS:
-				return ECF_DF32S8;
-			case DXGI_FORMAT_BC1_TYPELESS:
-			case DXGI_FORMAT_BC1_UNORM:
-				return ECF_DXT1;
-			case DXGI_FORMAT_BC1_UNORM_SRGB:
-				return ECF_DXT1_SRGB;
-			case DXGI_FORMAT_BC2_TYPELESS:
-			case DXGI_FORMAT_BC2_UNORM:
-				return ECF_DXT3;
-			case DXGI_FORMAT_BC2_UNORM_SRGB:
-				return ECF_DXT3_SRGB;
-			case DXGI_FORMAT_BC3_TYPELESS:
-			case DXGI_FORMAT_BC3_UNORM:
-				return ECF_DXT5;
-			case DXGI_FORMAT_BC3_UNORM_SRGB:
-				return ECF_DXT5_SRGB;
-			case DXGI_FORMAT_BC4_TYPELESS:
-			case DXGI_FORMAT_BC4_UNORM:
-				return ECF_BC4_U;
-			case DXGI_FORMAT_BC4_SNORM:
-				return ECF_BC4_S;
-			case DXGI_FORMAT_BC5_TYPELESS:
-			case DXGI_FORMAT_BC5_UNORM:
-				return ECF_BC5_U;
-			case DXGI_FORMAT_BC5_SNORM:
-				return ECF_BC5_S;
-			case DXGI_FORMAT_BC6H_TYPELESS:
-			case DXGI_FORMAT_BC6H_UF16:
-				return ECF_BC6_U;
-			case DXGI_FORMAT_BC6H_SF16:
-				return ECF_BC6_S;
-			case DXGI_FORMAT_BC7_TYPELESS:
-			case DXGI_FORMAT_BC7_UNORM:
-				return ECF_BC7_U;
-			case DXGI_FORMAT_BC7_UNORM_SRGB:
-				return ECF_BC7_S;
-
-			default:
-				return (ECOLOR_FORMAT)0;
-			}
+			const ECOLOR_FORMAT result = getColorFormatOfDXGI(format);
+			return result == ECF_UNKNOWN ? (ECOLOR_FORMAT)0 : result;
 		}
 
 		D3D11_PRIMITIVE_TOPOLOGY CD3D11Driver::getTopology(scene::E_PRIMITIVE_TYPE primType) const
@@ -5182,7 +5070,7 @@ namespace irr
 			if (FAILED(Device->CheckFormatSupport(format, &values)))
 				return false;
 
-			if (values && support)
+			if (values & support)
 				return true;
 
 			return false;

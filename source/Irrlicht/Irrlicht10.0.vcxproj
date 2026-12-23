@@ -1551,6 +1551,7 @@
     <ClInclude Include="CD3D12Driver.h">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
     </ClInclude>
+    <ClInclude Include="CDXGIFormats.h" />
     <ClInclude Include="CLiveDeviceObjects.h" />
     <ClInclude Include="CD3D12Helpers.h">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>

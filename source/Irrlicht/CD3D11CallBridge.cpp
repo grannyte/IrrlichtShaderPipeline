@@ -249,7 +249,7 @@ namespace irr
 				const u32 first = i;
 				for (; i < MATERIAL_MAX_TEXTURES && (textures & (1u << i)) && StageTextures[stage][i] != CurrentTextures[i]; ++i)
 				{
-					views[i] = CurrentTextures[i] ? static_cast<CD3D11Texture*>(CurrentTextures[i])->getShaderResourceView() : NULL;
+					views[i] = CurrentTextures[i] ? static_cast<CD3D11Texture*>(CurrentTextures[i])->getShaderResourceView(Context) : NULL;
 					StageTextures[stage][i] = CurrentTextures[i];
 				}
 				if (i > first)

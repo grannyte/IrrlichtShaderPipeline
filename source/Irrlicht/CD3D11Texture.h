@@ -89,8 +89,8 @@ namespace irr
 			//! `readOnly` has the D3D11_DSV_FLAG bits of a depth texture.
 			ID3D11View* getTargetView(u32 mip, u32 firstSlice, u32 sliceCount, u32 readOnly = 0);
 
-			//! return shader resource view
-			ID3D11ShaderResourceView* getShaderResourceView() const;
+			//! return shader resource view; a multisampled target is resolved on this context
+			ID3D11ShaderResourceView* getShaderResourceView(ID3D11DeviceContext* context) const;
 
 			//! return unordered access view (compute-writable textures only, see IsUnorderedAccess)
 			ID3D11UnorderedAccessView* getUnorderedAccessView() const;

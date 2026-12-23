@@ -8,6 +8,8 @@
 #include "CD3D12Helpers.h"
 #include "CDriverProfile.h"
 #include "CD3D12PipelineLibrary.h"
+#include "CDXGIFormats.h"
+#include "IImage.h"
 
 namespace irr
 {
@@ -234,15 +236,29 @@ namespace irr
 				}
 			}
 
+			// Blending into integers is refused; the other targets keep theirs.
+			for (UINT i = 0; i < desc.NumRenderTargets && !key.LogicOpEnable; ++i)
+			{
+				if (!IImage::isIntegerFormat(getColorFormatOfDXGI(key.RTVFormats[i])))
+					continue;
+				for (UINT slot = 1; slot < 8 && !desc.BlendState.IndependentBlendEnable; ++slot)
+					desc.BlendState.RenderTarget[slot] = rtBlend;
+				desc.BlendState.IndependentBlendEnable = TRUE;
+				desc.BlendState.RenderTarget[i].BlendEnable = FALSE;
+			}
+
 			if (key.PassColorMask != 0xffffffff)
+			{
+				const bool independent = desc.BlendState.IndependentBlendEnable;
+				desc.BlendState.IndependentBlendEnable |= key.PassColorMask != (key.PassColorMask & 15) * 0x11111111u;
 				for (UINT i = 8; i-- > 0;)
 				{
 					D3D12_RENDER_TARGET_BLEND_DESC& slot = desc.BlendState.RenderTarget[i];
-					if (!desc.BlendState.IndependentBlendEnable)
+					if (!independent)
 						slot = rtBlend;
 					slot.RenderTargetWriteMask &= (key.PassColorMask >> (4 * i)) & 15;
 				}
-			desc.BlendState.IndependentBlendEnable |= key.PassColorMask != 0xffffffff;
+			}
 		}
 
 	}

@@ -7,6 +7,7 @@
 #ifdef _IRR_COMPILE_WITH_VULKAN_
 
 #include "CVulkanTexture.h"
+#include "CNullDriver.h" // getIntegerClearColor
 #include "os.h"
 
 namespace irr
@@ -295,10 +296,18 @@ namespace irr
 				attachment.loadOp = loadOp(color.Clear);
 				// Always stored: a target only exists to be read by a later pass.
 				attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-				attachment.clearValue.color.float32[0] = color.ClearColor.r;
-				attachment.clearValue.color.float32[1] = color.ClearColor.g;
-				attachment.clearValue.color.float32[2] = color.ClearColor.b;
-				attachment.clearValue.color.float32[3] = color.ClearColor.a;
+				const f32 values[4] = { color.ClearColor.r, color.ClearColor.g, color.ClearColor.b, color.ClearColor.a };
+				const ECOLOR_FORMAT format = color.Texture ? color.Texture->getColorFormat() : ECF_UNKNOWN;
+				for (u32 channel = 0; channel < 4; ++channel)
+				{
+					// The numbers themselves, as the D3D drivers convert them.
+					if (IImage::isSignedIntegerFormat(format))
+						attachment.clearValue.color.int32[channel] = (s32)values[channel];
+					else if (IImage::isIntegerFormat(format))
+						attachment.clearValue.color.uint32[channel] = (u32)core::max_(values[channel], 0.f);
+					else
+						attachment.clearValue.color.float32[channel] = values[channel];
+				}
 			}
 
 			const bool hasDepth = Pass.Depth.View != VK_NULL_HANDLE;

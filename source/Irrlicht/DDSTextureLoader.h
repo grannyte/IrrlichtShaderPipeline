@@ -27,7 +27,7 @@ void CreateDDSTextureFromMemory(
     _In_ size_t maxsize = 0
 );
 
-// What a texture is created with so that a view can read it with and without sRGB: typeless for the block-compressed
+// What a texture is created with so that a view can read it with and without sRGB: typeless for the
 // formats that come in both, otherwise `format`. Direct3D 11 does not cast a typed one.
 DXGI_FORMAT getCastableFormat(DXGI_FORMAT format);
 

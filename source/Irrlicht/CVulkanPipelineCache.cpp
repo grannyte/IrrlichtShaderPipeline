@@ -411,6 +411,19 @@ namespace irr
 				target.alphaBlendOp = key.TargetAlphaBlendOp[i];
 				target.colorWriteMask = key.TargetWriteMask[i];
 			}
+			for (u32 i = 0; i < colorCount; ++i)
+			{
+				if (!blendAttachments[i].blendEnable)
+					continue;
+				VkFormatProperties properties = {};
+				vk::GetPhysicalDeviceFormatProperties(context.PhysicalDevice, key.ColorFormats[i], &properties);
+				if (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT)
+					continue;
+				// An integer format, say. Without independentBlend all have to stay the same.
+				blendAttachments[i].blendEnable = VK_FALSE;
+				for (u32 other = 0; other < colorCount && !context.HasIndependentBlend; ++other)
+					blendAttachments[other].blendEnable = VK_FALSE;
+			}
 
 			// The mask of the pass on top. Without independentBlend that of the first target serves for all.
 			for (u32 i = 0; i < colorCount; ++i)

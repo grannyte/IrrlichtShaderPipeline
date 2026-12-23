@@ -445,6 +445,11 @@ bool CCommandBufferDriver::setViewPortRanges(const core::array<SViewport>& viewp
 	return true;
 }
 
+bool CCommandBufferDriver::queryTextureFormat(ECOLOR_FORMAT format, u32 usage) const
+{
+	return Driver->queryTextureFormat(format, usage);
+}
+
 bool CCommandBufferDriver::setScissorRects(const core::array<core::rect<s32> >& rects)
 {
 	if (!Driver->queryFeature(EVDF_SCISSOR) || rects.size() > 16)

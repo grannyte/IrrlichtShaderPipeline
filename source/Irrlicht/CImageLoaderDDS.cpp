@@ -19,6 +19,7 @@
 #include "IReadFile.h"
 #include "os.h"
 #include "CColorConverter.h"
+#include "CDXGIFormats.h"
 #include "CImage.h"
 #include "irrString.h"
 #include <dxgiformat.h>
@@ -1004,6 +1005,10 @@ namespace
 		default:
 			break;
 		}
+		// The integer, packed and normalized 16 bit formats. Not 8 bit sRGB, which stays ECF_A8R8G8B8 below.
+		const ECOLOR_FORMAT other = getColorFormatOfDXGI((DXGI_FORMAT)dxgi);
+		if (other >= ECF_R8_UINT && other <= ECF_R16G16B16A16S)
+			return other;
 		rawOnly = false;
 
 		hasLayout = true;

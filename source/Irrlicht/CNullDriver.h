@@ -43,6 +43,29 @@ namespace irr
 		class IImageLoader;
 		class IImageWriter;
 
+		//! A clear color for a render target of an integer format, see IVideoDriver::addRenderTargetTexture().
+		template<class T> inline void getIntegerClearColor(ECOLOR_FORMAT format, SColor color, T (&out)[4])
+		{
+			const u32 highest = format == ECF_R8_SINT || format == ECF_R8G8_SINT || format == ECF_R8G8B8A8_SINT ? 127 : 255;
+			out[0] = static_cast<T>(core::min_(color.getRed(), highest));
+			out[1] = static_cast<T>(core::min_(color.getGreen(), highest));
+			out[2] = static_cast<T>(core::min_(color.getBlue(), highest));
+			out[3] = static_cast<T>(core::min_(color.getAlpha(), highest));
+		}
+
+		//! What a setRenderTarget() form clears `target` to, 0 for the back buffer. Numbers for an integer format.
+		inline SColorf getTargetClearColor(const ITexture* target, SColor color, bool swapRedBlue)
+		{
+			if (target && IImage::isIntegerFormat(target->getColorFormat()))
+			{
+				f32 numbers[4];
+				getIntegerClearColor(target->getColorFormat(), color, numbers);
+				return SColorf(numbers[0], numbers[1], numbers[2], numbers[3]);
+			}
+			const SColorf result(color);
+			return swapRedBlue ? SColorf(result.b, result.g, result.r, result.a) : result;
+		}
+
 		class CNullDriver : public CNullDriverCommon
 		{
 		public:
@@ -867,9 +890,10 @@ namespace irr
 			static u32 packColorMasks(const core::array<SRenderPassTarget>& targets)
 			{
 				u32 packed = 0xffffffff;
-				for (u32 i = 0; i < targets.size() && i < 8; ++i)
+				for (u32 i = 0; i < 8 && !targets.empty(); ++i)
 				{
-					const u32 mask = targets[i].ColorMask;
+					// Past the end the last one again: equal masks need no state per target.
+					const u32 mask = targets[core::min_(i, targets.size() - 1)].ColorMask;
 					const u32 bits = (mask & ECP_RED ? 1 : 0) | (mask & ECP_GREEN ? 2 : 0) | (mask & ECP_BLUE ? 4 : 0) | (mask & ECP_ALPHA ? 8 : 0);
 					packed &= ~((~bits & 15u) << (4 * i));
 				}
@@ -889,6 +913,13 @@ namespace irr
 
 			//! For a graphics slot whose buffer is no Buffer<T> where the shader wants one, or the reverse.
 			void warnBufferKind(u32 slot);
+
+			//! queryTextureFormat() for a function about to create a texture: false is logged.
+			bool checkTextureFormat(ECOLOR_FORMAT format, u32 usage, const io::path& name) const;
+
+			//! The same for a render target. Takes the samples and mips from an integer one: only averaging
+			//! its texels could resolve or fill them.
+			bool checkRenderTargetFormat(ECOLOR_FORMAT format, u32& sampleCount, u32& mipLevels, const io::path& name) const;
 
 			//! deletes all textures
 			void deleteAllTextures();

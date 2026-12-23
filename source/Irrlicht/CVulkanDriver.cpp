@@ -2745,6 +2745,31 @@ namespace irr
 			return core::dimension2du(limit ? limit : 2048, limit ? limit : 2048);
 		}
 
+		bool CVulkanDriver::queryTextureFormat(ECOLOR_FORMAT format, u32 usage) const
+		{
+			if (format >= ECF_UNKNOWN || Context.PhysicalDevice == VK_NULL_HANDLE)
+				return false;
+			const VkFormat vkFormat = CVulkanTexture::getCreatedFormat(Context, format,
+				(usage & (EFU_RENDER_TARGET | EFU_BLEND | EFU_UNORDERED_ACCESS)) != 0);
+			VkFormatProperties properties = {};
+			vk::GetPhysicalDeviceFormatProperties(Context.PhysicalDevice, vkFormat, &properties);
+
+			const VkFormatFeatureFlags target = CVulkanTexture::isDepthFormat(vkFormat) ?
+				VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+			VkFormatFeatureFlags needed = 0;
+			if (usage & (EFU_SAMPLE | EFU_FILTER))
+				needed |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+			if (usage & EFU_FILTER)
+				needed |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+			if (usage & EFU_RENDER_TARGET)
+				needed |= target;
+			if (usage & EFU_BLEND)
+				needed |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
+			if (usage & EFU_UNORDERED_ACCESS)
+				needed |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+			return (properties.optimalTilingFeatures & needed) == needed;
+		}
+
 		u32 CVulkanDriver::queryMultisampleLevels(ECOLOR_FORMAT format, u32 numSamples) const
 		{
 			if (numSamples <= 1)
@@ -5114,7 +5139,7 @@ namespace irr
 				return false;
 			// D3D11 swaps red and blue of the clear colour for a texture target (the default target is not swapped).
 			if (clearBackBuffer)
-				pass.Color[0].clear(SColorf(SColor(color.getAlpha(), color.getBlue(), color.getGreen(), color.getRed())));
+				pass.Color[0].clear(getTargetClearColor(texture, color, true));
 			pass.Depth.Clear = pass.ClearStencil = clearZBufferFlag;
 			return bindPass(pass);
 		}
@@ -5144,11 +5169,10 @@ namespace irr
 				return false;
 
 			// One flag per target; the last one stands for the targets past the end of the array, as
-			// on the D3D drivers. Swapped red/blue as in the single-target overload.
-			const SColorf clear(SColor(color.getAlpha(), color.getBlue(), color.getGreen(), color.getRed()));
+			// on the D3D drivers.
 			for (u32 i = 0; i < pass.ColorCount; ++i)
 				if (clearBackBuffer.empty() || clearBackBuffer[core::min_(i, (u32)clearBackBuffer.size() - 1)])
-					pass.Color[i].clear(clear);
+					pass.Color[i].clear(getTargetClearColor(textures[i], color, true));
 			pass.Depth.Clear = pass.ClearStencil = clearZBufferFlag;
 			bindPass(pass);
 
@@ -7270,6 +7294,8 @@ namespace irr
 		ITexture* CVulkanDriver::addUAVTexture(const core::dimension2d<u32>& size, const io::path& name,
 			const ECOLOR_FORMAT format)
 		{
+			if (!checkTextureFormat(format, EFU_UNORDERED_ACCESS, name))
+				return nullptr;
 			CVulkanTexture* texture = new CVulkanTexture(Context, *this, size, format, false, name, 1, true);
 			if (!texture->hasDeviceResource() || !texture->isUnorderedAccess())
 			{
@@ -7286,6 +7312,8 @@ namespace irr
 		ITexture* CVulkanDriver::addUAVTexture3D(const core::vector3d<u32>& size, const io::path& name,
 			const ECOLOR_FORMAT format, u32 mipLevels)
 		{
+			if (!checkTextureFormat(format, EFU_UNORDERED_ACCESS, name))
+				return nullptr;
 			CVulkanTexture* texture = new CVulkanTexture(Context, *this, size, format, name, mipLevels);
 			if (!texture->hasDeviceResource() || !texture->isUnorderedAccess())
 			{
@@ -7662,6 +7690,8 @@ namespace irr
 			// multisampled (its slices are written one at a time by full-screen blits), and a count
 			// the device cannot rasterize into colour and depth at once falls back to one sample.
 			u32 samples = (sampleCount > 1) ? sampleCount : 1;
+			if (!checkRenderTargetFormat(actual, samples, mipLevels, name))
+				return nullptr;
 			if (samples > 1 && arraySlices > 1)
 			{
 				os::Printer::log("CVulkanDriver::addRenderTargetTexture: an array target cannot be "
@@ -7713,7 +7743,7 @@ namespace irr
 			pass.Size = texture->getSize();
 			pass.Samples = static_cast<CVulkanTexture*>(texture)->getSampleCount();
 			if (clearTarget)
-				pass.Color[0].clear(SColorf(color));
+				pass.Color[0].clear(getTargetClearColor(texture, color, false));
 			return bindPass(pass);
 		}
 
