@@ -63,6 +63,13 @@ namespace irr
 
 			void clear();
 
+			//! A recording that used some of them is thrown away: what their layout is now is not known.
+			void forgetLayouts()
+			{
+				for (SVulkanRTTDepthBuffer* depth : Buffers)
+					depth->CurrentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+			}
+
 			VkFormat getDepthFormat() const { return DepthFormat; }
 			u32 getBufferCount() const { return (u32)Buffers.size(); }
 

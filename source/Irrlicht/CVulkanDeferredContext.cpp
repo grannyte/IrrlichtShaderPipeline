@@ -150,6 +150,8 @@ namespace irr
 			finishPass();
 			vk::EndCommandBuffer(Frames[CurrentFrameIndex].CommandBuffer);
 			SceneOpen = false;
+			if (DepthPool)
+				DepthPool->forgetLayouts();
 			// Its queries never reach the GPU: nothing may wait for them.
 			if (Occlusion)
 				Occlusion->cancelPending(RecordSerial);
