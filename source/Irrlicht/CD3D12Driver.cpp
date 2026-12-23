@@ -159,6 +159,7 @@ namespace irr
 				ShadingRates = sharedResources->ShadingRates;
 				SamplePositionCounts = sharedResources->SamplePositionCounts;
 				Dxil = sharedResources->Dxil;
+				HasMeshShaders = sharedResources->HasMeshShaders;
 				FeatureOptions3 = sharedResources->FeatureOptions3;
 			}
 
@@ -320,6 +321,7 @@ namespace irr
 				return false;
 			}
 			CommandList.As(&CommandList5);
+			CommandList.As(&CommandList6);
 			CommandList->Close();
 
 			hr = Device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&UploadAllocator));
@@ -547,6 +549,10 @@ namespace irr
 				else
 					os::Printer::log("CD3D12Driver: PreferShaderModel6 has no effect, user shaders compile with FXC: ", reason.c_str(), ELL_WARNING);
 			}
+			D3D12_FEATURE_DATA_D3D12_OPTIONS7 options7 = {};
+			HasMeshShaders = Dxil.Model > 5 &&
+				SUCCEEDED(Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &options7, sizeof(options7))) &&
+				options7.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
 			DriverAttributes->setAttribute("LogicOpOnUnorm", FeatureOptions.OutputMergerLogicOp != 0 &&
 				formatSupportsLogicOp(DXGI_FORMAT_R8G8B8A8_UNORM));
 			DriverAttributes->setAttribute("TiledResourcesTier", (s32)FeatureOptions.TiledResourcesTier);
@@ -1042,6 +1048,8 @@ namespace irr
 			// each. [7..] are tables: multiple user cbuffers per (stage, space) are possible, and a
 			// table is the only way to expose several without blowing up the number of root parameters.
 			D3D12_ROOT_PARAMETER1 rootParams[MaxRootParameters] = {};
+			const bool mesh = (layoutKey & MeshLayoutBit) != 0;
+			const D3D12_SHADER_VISIBILITY vertexVisibility = mesh ? D3D12_SHADER_VISIBILITY_MESH : D3D12_SHADER_VISIBILITY_VERTEX;
 
 			// The driver's internal CBVs (b0..b4) are in space4, NOT space0 -- see the long
 			// comment at the top of CD3D12DefaultShaders.h. In short: the engine's user shaders
@@ -1055,13 +1063,13 @@ namespace irr
 			rootParams[0].Descriptor.ShaderRegister = 0;
 			rootParams[0].Descriptor.RegisterSpace = DriverConstantRegisterSpace;
 			rootParams[0].Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
-			rootParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+			rootParams[0].ShaderVisibility = vertexVisibility;
 
 			rootParams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
 			rootParams[1].Descriptor.ShaderRegister = 1;
 			rootParams[1].Descriptor.RegisterSpace = DriverConstantRegisterSpace;
 			rootParams[1].Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
-			rootParams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+			rootParams[1].ShaderVisibility = vertexVisibility;
 
 			// MaxUserShaderTextureSlots (9) descriptors (t0..t8) instead of the earlier 2 (t0/t1)
 			// -- raised to 9 after surveying a real user shader catalog, whose most
@@ -1142,11 +1150,11 @@ namespace irr
 			// The ranges must outlive the D3D12SerializeVersionedRootSignature() call below (each root
 			// param's pDescriptorRanges just points at one), hence the array living in this function's
 			// scope rather than being built inline per stage.
-			static const D3D12_SHADER_VISIBILITY kStageVisibility[ED3D12UCS_COUNT] = {
-				D3D12_SHADER_VISIBILITY_VERTEX,   // ED3D12UCS_VERTEX
+			const D3D12_SHADER_VISIBILITY kStageVisibility[ED3D12UCS_COUNT] = {
+				vertexVisibility,                 // ED3D12UCS_VERTEX
 				D3D12_SHADER_VISIBILITY_PIXEL,    // ED3D12UCS_PIXEL
 				D3D12_SHADER_VISIBILITY_GEOMETRY, // ED3D12UCS_GEOMETRY
-				D3D12_SHADER_VISIBILITY_HULL,     // ED3D12UCS_HULL
+				mesh ? D3D12_SHADER_VISIBILITY_AMPLIFICATION : D3D12_SHADER_VISIBILITY_HULL, // ED3D12UCS_HULL
 				D3D12_SHADER_VISIBILITY_DOMAIN,   // ED3D12UCS_DOMAIN
 			};
 
@@ -1250,6 +1258,10 @@ namespace irr
 				flags |= D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS;
 			if (!hasDS)
 				flags |= D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS;
+			if (mesh)
+				flags = D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS | D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS |
+					D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS | D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS |
+					(hasHS ? D3D12_ROOT_SIGNATURE_FLAG_NONE : D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS);
 			desc.Desc_1_1.Flags = flags;
 
 			ComPtr<ID3DBlob> serialized, errors;
@@ -1292,7 +1304,7 @@ namespace irr
 				renderer->DS != nullptr, // ED3D12UCS_DOMAIN
 			};
 
-			u32 layoutKey = renderer->UsesPixelUAVs ? PixelUAVLayoutBit : 0;
+			u32 layoutKey = (renderer->UsesPixelUAVs ? PixelUAVLayoutBit : 0) | (renderer->Mesh ? MeshLayoutBit : 0);
 			for (UINT stage = 0; stage < ED3D12UCS_COUNT; ++stage)
 			{
 				if (stagePresent[stage])
@@ -1767,14 +1779,16 @@ namespace irr
 			std::vector<D3D12_INPUT_ELEMENT_DESC> layoutStorage;
 			const D3D12_INPUT_ELEMENT_DESC* layoutElements = nullptr;
 			UINT layoutCount = 0;
-			resolveInputLayout(descriptor, layoutStorage, layoutElements, layoutCount);
+			const CD3D12MaterialRenderer* renderer = getNativeMaterialRenderer(material);
+			key.Mesh = renderer && renderer->Mesh;
+			if (!key.Mesh)
+				resolveInputLayout(descriptor, layoutStorage, layoutElements, layoutCount);
 			key.InputLayoutHash = hashInputLayout(layoutElements, layoutCount);
 
 			// "Base" blend read from the CD3D12MaterialRenderer registered for this
 			// MaterialType (see createBuiltInMaterialRenderers() for the ~24 built-in types,
 			// registerUserShaderMaterial() for user shaders) -- replaces the old
 			// switch(material.MaterialType), same result for each type.
-			const CD3D12MaterialRenderer* renderer = getNativeMaterialRenderer(material);
 			if (renderer)
 			{
 				key.BlendMode = renderer->BlendMode;
@@ -1804,6 +1818,8 @@ namespace irr
 					key.DSHash = std::hash<void*>()(renderer->DS.Get());
 					key.TopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
 				}
+				else if (key.Mesh && renderer->HS)
+					key.HSHash = std::hash<void*>()(renderer->HS.Get());
 			}
 			else
 			{
@@ -2124,7 +2140,8 @@ namespace irr
 			std::vector<D3D12_INPUT_ELEMENT_DESC> layoutStorage;
 			const D3D12_INPUT_ELEMENT_DESC* layoutElements = nullptr;
 			UINT layoutCount = 0;
-			resolveInputLayout(descriptor, layoutStorage, layoutElements, layoutCount);
+			if (!key.Mesh)
+				resolveInputLayout(descriptor, layoutStorage, layoutElements, layoutCount);
 
 			// This material's OWN root signature (see CD3D12MaterialRenderer::RootSignature). Same
 			// rootSignatureForRenderer() buildPSOKeyFromMaterial() hashed into key.RootSignatureHash
@@ -3758,7 +3775,7 @@ namespace irr
 
 		bool CD3D12Driver::bindDrawState(const SMaterial& material, const core::matrix4& world,
 			const core::matrix4& view, const core::matrix4& proj, IVertexDescriptor* descriptor,
-			scene::E_PRIMITIVE_TYPE primitiveType)
+			scene::E_PRIMITIVE_TYPE primitiveType, bool meshDraw)
 		{
 			profile::SScopedNs profileScope(profile::Counters.BindDrawStateNs, profile::Counters.Draws);
 			// Outside a scene, CommandList is closed: anything recorded onto it would be purely and
@@ -3779,6 +3796,9 @@ namespace irr
 			}
 			if (usesDepthBounds(material) && material.DepthBoundsMin > material.DepthBoundsMax)
 				return false; // nothing would pass, and the runtime refuses such limits
+			const CD3D12MaterialRenderer* const chosen = getNativeMaterialRenderer(material);
+			if (!isRightMaterial(chosen && chosen->Mesh, meshDraw))
+				return false;
 			const SSceneSplitLock splitLock(SceneSplitLocks);
 			prepareOutputs();
 
@@ -4390,6 +4410,32 @@ namespace irr
 			else
 				CommandList->DrawInstanced(draw.ElementCount, draw.InstanceCount, draw.FirstElement, draw.FirstInstance);
 			return true;
+		}
+
+		bool CD3D12Driver::bindMeshDispatch()
+		{
+			if (StreamOutputCount)
+				return refuse("dispatchMesh", "a mesh shader writes no stream output");
+			if (GraphicsBufferMask)
+				prepareGraphicsBuffers(Material);
+			return bindDrawState(Material, Matrices[ETS_WORLD], Matrices[ETS_VIEW], Matrices[ETS_PROJECTION],
+				nullptr, scene::EPT_TRIANGLES, true);
+		}
+
+		bool CD3D12Driver::dispatchMesh(const core::vector3d<u32>& groupCount)
+		{
+			if (!resolveMeshDispatch(groupCount) || !bindMeshDispatch())
+				return false;
+			const SPredicatedDraw predicated(*this);
+			if (groupCount.X && groupCount.Y && groupCount.Z) // or the debug layer warns
+				CommandList6->DispatchMesh(groupCount.X, groupCount.Y, groupCount.Z);
+			return true;
+		}
+
+		bool CD3D12Driver::dispatchMeshIndirect(const SIndirectDraw& draw)
+		{
+			SIndirectDraw resolved = draw;
+			return resolveIndirectMeshDispatch(resolved) && drawIndirect(nullptr, resolved);
 		}
 
 		void CD3D12Driver::drawMeshBufferNormals(const scene::IMeshBuffer* mb, f32 length, SColor color)
@@ -7621,6 +7667,8 @@ namespace irr
 				return FeatureOptions.TiledResourcesTier != D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;
 			case EVDF_SHADER_MODEL_6:
 				return Dxil.isEnabled();
+			case EVDF_MESH_SHADER:
+				return HasMeshShaders && CommandList6;
 			case EVDF_SHADER_16BIT_TYPES:
 				return Dxil.Native16Bit;
 			case EVDF_PIXEL_SHADER_UAV:
@@ -8084,14 +8132,14 @@ namespace irr
 			return true;
 		}
 
-		ID3D12CommandSignature* CD3D12Driver::getDrawSignature(bool indexed, u32 stride)
+		ID3D12CommandSignature* CD3D12Driver::getDrawSignature(D3D12_INDIRECT_ARGUMENT_TYPE type, u32 stride)
 		{
-			ComPtr<ID3D12CommandSignature>& signature = DrawSignatures[std::make_pair(indexed, stride)];
+			ComPtr<ID3D12CommandSignature>& signature = DrawSignatures[std::make_pair(type, stride)];
 			if (signature || !Device)
 				return signature.Get();
 
 			D3D12_INDIRECT_ARGUMENT_DESC argument = {};
-			argument.Type = indexed ? D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED : D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+			argument.Type = type;
 			D3D12_COMMAND_SIGNATURE_DESC desc = {};
 			desc.ByteStride = stride;
 			desc.NumArgumentDescs = 1;
@@ -8683,8 +8731,9 @@ namespace irr
 				{ draw.InstanceBuffer, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, nullptr } };
 			for (auto& read : reads)
 				if (read.Source && !(read.Hardware = prepareComputeBuffer(read.Source)))
-					return refuse("drawMeshBufferIndirect", "a compute buffer has no device buffer");
-			ID3D12CommandSignature* const signature = getDrawSignature(isIndexed(mb), draw.ArgumentStride);
+					return refuse(mb ? "drawMeshBufferIndirect" : "dispatchMeshIndirect", "a compute buffer has no device buffer");
+			ID3D12CommandSignature* const signature = getDrawSignature(!mb ? D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH :
+				isIndexed(mb) ? D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED : D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, draw.ArgumentStride);
 			if (!signature)
 				return false;
 
@@ -8695,7 +8744,7 @@ namespace irr
 				instances.SizeInBytes = reads[2].Hardware->size();
 				instances.StrideInBytes = draw.InstanceStride;
 			}
-			if (!bindMeshBuffer(mb, draw.InstanceBuffer ? &instances : nullptr))
+			if (!(mb ? bindMeshBuffer(mb, draw.InstanceBuffer ? &instances : nullptr) : bindMeshDispatch()))
 				return false;
 
 			// Compute-written buffers step into their read state for this draw and are put
@@ -9570,7 +9619,7 @@ namespace irr
 				PipelineLibrary.prepareCompute(ComputeRootSignature.Get(), native->CS.Get());
 			else if (native)
 			{
-				ID3DBlob* const hs = native->DS ? native->HS.Get() : nullptr;
+				ID3DBlob* const hs = native->DS || native->Mesh ? native->HS.Get() : nullptr;
 				PipelineLibrary.prepare(native->RootSignature.Get(), native->VS.Get(), native->PS.Get(),
 					native->GS.Get(), hs, hs ? native->DS.Get() : nullptr);
 				if (native->VS2TCoords && native->PS2TCoords)
@@ -9851,6 +9900,32 @@ namespace irr
 				return -1;
 			}
 
+			// Milestone B : vertexTypeOut ne compte que si un GS a reellement ete fourni/compile —
+			// sinon c'est un parametre orphelin (VS+PS seul, pas de stream-output possible).
+			if (geometryShaderProgram && geometryShaderProgram[0] && vertexTypeOut)
+			{
+				vertexTypeOut->grab();
+				renderer->StreamOutputVertexType = vertexTypeOut;
+			}
+			return registerCompiledMaterial(renderer, callback, baseMaterial, userData);
+		}
+
+		s32 CD3D12Driver::addMeshShaderMaterial(const SMeshShaderDesc& desc)
+		{
+			if (!hasMeshShader("addMeshShaderMaterial"))
+				return -1;
+			CD3D12MaterialRenderer* renderer = new CD3D12MaterialRenderer();
+			if (!desc.Mesh.isUsed() || !desc.Pixel.isUsed())
+				refuse("addMeshShaderMaterial", "the mesh and the pixel shader have to be there");
+			else if (renderer->compileMeshFromHLSL(desc, FileSystem, Dxil))
+				return registerCompiledMaterial(renderer, desc.Callback, desc.BaseMaterial, desc.UserData);
+			renderer->drop();
+			return -1;
+		}
+
+		s32 CD3D12Driver::registerCompiledMaterial(CD3D12MaterialRenderer* renderer, IShaderConstantSetCallBack* callback,
+			E_MATERIAL_TYPE baseMaterial, s32 userData)
+		{
 			// Root signature propre a ce shader, construite a partir de la reflexion que
 			// compileFromHLSL() vient de faire (VSBuffers/PSBuffers/GSBuffers/HSBuffers/DSBuffers) :
 			// les 7 parametres fixes du driver plus une table CBV par couple (etage, espace de
@@ -9862,14 +9937,6 @@ namespace irr
 			{
 				renderer->drop();
 				return -1;
-			}
-
-			// Milestone B : vertexTypeOut ne compte que si un GS a reellement ete fourni/compile —
-			// sinon c'est un parametre orphelin (VS+PS seul, pas de stream-output possible).
-			if (geometryShaderProgram && geometryShaderProgram[0] && vertexTypeOut)
-			{
-				vertexTypeOut->grab();
-				renderer->StreamOutputVertexType = vertexTypeOut;
 			}
 
 			if (callback)

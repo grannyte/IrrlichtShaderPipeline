@@ -16,7 +16,7 @@ namespace irr
 		{
 			//! To be raised whenever SPSOKey or fillD3D12PipelineDesc() change meaning: a saved key
 			//! would otherwise name another pipeline.
-			const u32 PipelineFormat = (5u << 16) | (u32)sizeof(SPSOKey);
+			const u32 PipelineFormat = (6u << 16) | (u32)sizeof(SPSOKey);
 
 			//! A pipeline no run asked for in this many is forgotten.
 			const u32 MaxAge = 20;
@@ -61,22 +61,18 @@ namespace irr
 				T Value = {};
 			};
 
-			//! A graphics pipeline as a stream, the only description with the depth bounds test.
+			//! A pipeline as a stream, the only description with the depth bounds test and with mesh shaders.
+			//! This is what both kinds of pipeline have.
 			struct SPipelineStream
 			{
 				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, ID3D12RootSignature*> RootSignature;
-				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, D3D12_SHADER_BYTECODE> VS;
 				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_SHADER_BYTECODE> PS;
-				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS, D3D12_SHADER_BYTECODE> DS;
-				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS, D3D12_SHADER_BYTECODE> HS;
-				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, D3D12_SHADER_BYTECODE> GS;
-				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT, D3D12_STREAM_OUTPUT_DESC> StreamOutput;
+				//! A library does not find a mesh shader pipeline again without it.
+				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE> Topology;
 				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, D3D12_BLEND_DESC> Blend;
 				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, UINT> SampleMask;
 				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, D3D12_RASTERIZER_DESC> Rasterizer;
 				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, D3D12_DEPTH_STENCIL_DESC1> DepthStencil;
-				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, D3D12_INPUT_LAYOUT_DESC> InputLayout;
-				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE> Topology;
 				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, D3D12_RT_FORMAT_ARRAY> Targets;
 				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, DXGI_FORMAT> DepthFormat;
 				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, DXGI_SAMPLE_DESC> Samples;
@@ -84,20 +80,14 @@ namespace irr
 				SPipelineStream(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, const SPSOKey& key)
 				{
 					RootSignature.Value = desc.pRootSignature;
-					VS.Value = desc.VS;
 					PS.Value = desc.PS;
-					DS.Value = desc.DS;
-					HS.Value = desc.HS;
-					GS.Value = desc.GS;
-					StreamOutput.Value = desc.StreamOutput;
+					Topology.Value = desc.PrimitiveTopologyType;
 					Blend.Value = desc.BlendState;
 					SampleMask.Value = desc.SampleMask;
 					Rasterizer.Value = desc.RasterizerState;
 					const D3D12_DEPTH_STENCIL_DESC& depth = desc.DepthStencilState;
 					DepthStencil.Value = { depth.DepthEnable, depth.DepthWriteMask, depth.DepthFunc, depth.StencilEnable,
 						depth.StencilReadMask, depth.StencilWriteMask, depth.FrontFace, depth.BackFace, key.DepthBounds };
-					InputLayout.Value = desc.InputLayout;
-					Topology.Value = desc.PrimitiveTopologyType;
 					memcpy(Targets.Value.RTFormats, desc.RTVFormats, sizeof(desc.RTVFormats));
 					Targets.Value.NumRenderTargets = desc.NumRenderTargets;
 					DepthFormat.Value = desc.DSVFormat;
@@ -105,28 +95,77 @@ namespace irr
 				}
 			};
 
+			struct SVertexPipelineStream : SPipelineStream
+			{
+				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, D3D12_SHADER_BYTECODE> VS;
+				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS, D3D12_SHADER_BYTECODE> DS;
+				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS, D3D12_SHADER_BYTECODE> HS;
+				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, D3D12_SHADER_BYTECODE> GS;
+				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT, D3D12_STREAM_OUTPUT_DESC> StreamOutput;
+				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, D3D12_INPUT_LAYOUT_DESC> InputLayout;
+
+				SVertexPipelineStream(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, const SPSOKey& key)
+					: SPipelineStream(desc, key)
+				{
+					VS.Value = desc.VS;
+					DS.Value = desc.DS;
+					HS.Value = desc.HS;
+					GS.Value = desc.GS;
+					StreamOutput.Value = desc.StreamOutput;
+					InputLayout.Value = desc.InputLayout;
+				}
+			};
+
+			struct SMeshPipelineStream : SPipelineStream
+			{
+				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, D3D12_SHADER_BYTECODE> AS;
+				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, D3D12_SHADER_BYTECODE> MS;
+
+				SMeshPipelineStream(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, const SPSOKey& key)
+					: SPipelineStream(desc, key)
+				{
+					AS.Value = desc.HS;
+					MS.Value = desc.VS;
+				}
+			};
+
+			//! Calls `use` with the stream for `key`.
+			template <class T>
+			HRESULT withStream(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, const SPSOKey& key, const T& use)
+			{
+				if (key.Mesh)
+				{
+					SMeshPipelineStream stream(desc, key);
+					return use(D3D12_PIPELINE_STATE_STREAM_DESC{ sizeof(stream), &stream });
+				}
+				SVertexPipelineStream stream(desc, key);
+				return use(D3D12_PIPELINE_STATE_STREAM_DESC{ sizeof(stream), &stream });
+			}
+
 			HRESULT createGraphics(ID3D12Device2* device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, const SPSOKey& key,
 				ComPtr<ID3D12PipelineState>& out)
 			{
-				if (!key.DepthBounds)
+				if (!key.DepthBounds && !key.Mesh)
 					return device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&out));
-				SPipelineStream stream(desc, key);
-				const D3D12_PIPELINE_STATE_STREAM_DESC streamDesc = { sizeof(stream), &stream };
-				return device->CreatePipelineState(&streamDesc, IID_PPV_ARGS(&out));
+				return withStream(desc, key, [&](const D3D12_PIPELINE_STATE_STREAM_DESC& stream)
+				{
+					return device->CreatePipelineState(&stream, IID_PPV_ARGS(&out));
+				});
 			}
 
 			HRESULT loadGraphics(ID3D12PipelineLibrary* library, const wchar_t* name,
 				const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, const SPSOKey& key, ComPtr<ID3D12PipelineState>& out)
 			{
-				if (!key.DepthBounds)
+				if (!key.DepthBounds && !key.Mesh)
 					return library->LoadGraphicsPipeline(name, &desc, IID_PPV_ARGS(&out));
 				ComPtr<ID3D12PipelineLibrary1> library1;
 				const HRESULT hr = library->QueryInterface(IID_PPV_ARGS(&library1));
 				if (FAILED(hr))
 					return hr;
-				SPipelineStream stream(desc, key);
-				const D3D12_PIPELINE_STATE_STREAM_DESC streamDesc = { sizeof(stream), &stream };
-				return library1->LoadPipeline(name, &streamDesc, IID_PPV_ARGS(&out));
+				return withStream(desc, key, [&](const D3D12_PIPELINE_STATE_STREAM_DESC& stream)
+				{
+					return library1->LoadPipeline(name, &stream, IID_PPV_ARGS(&out));
+				});
 			}
 
 			template <class T>

@@ -28,6 +28,7 @@
 
 #include "IVertexDescriptor.h" // IMaterialRenderer::OnRender() needs this, not included by IMaterialRenderer.h itself
 #include "IMaterialRenderer.h"
+#include "IGPUProgrammingServices.h"
 #include "IShaderConstantSetCallBack.h"
 #include "EShaderTypes.h"
 #include "CD3D12PSOCache.h" // SPSOKey::EBlendMode
@@ -109,16 +110,22 @@ namespace irr
 			UINT Space = 0;
 		};
 
+		struct SD3D12StageSource;
+
 		class CD3D12MaterialRenderer : public IMaterialRenderer
 		{
 		public:
+			//! compileMeshFromHLSL(): VS is the mesh shader and HS the amplification shader, if any,
+			//! the VSBuffers, HSBuffers and so on included.
+			bool Mesh = false;
 			ComPtr<ID3DBlob> VS;
 			ComPtr<ID3DBlob> PS;
 			//! EVT_2TCOORDS variant, non-null only for the multi-texture built-in materials.
 			ComPtr<ID3DBlob> VS2TCoords;
 			ComPtr<ID3DBlob> PS2TCoords;
 			ComPtr<ID3DBlob> GS;
-			//! HS/DS only exist together; HS present means this material draws with PATCH topology.
+			//! HS/DS only exist together, except for Mesh; both present means this material draws with
+			//! PATCH topology.
 			ComPtr<ID3DBlob> HS;
 			ComPtr<ID3DBlob> DS;
 			ComPtr<ID3DBlob> CS;
@@ -236,10 +243,17 @@ namespace irr
 				const c8* computeShaderEntryPointName, E_COMPUTE_SHADER_TYPE csCompileTarget,
 				io::IFileSystem* fileSystem = nullptr, const SD3D12DxilSupport& dxil = SD3D12DxilSupport());
 
+			//! Renderer of addMeshShaderMaterial(). FXC has no such stages, so `dxil` has to have 6.5.
+			bool compileMeshFromHLSL(const SMeshShaderDesc& desc, io::IFileSystem* fileSystem, const SD3D12DxilSupport& dxil);
+
 			//! Mirrors CD3D11MaterialRenderer::getConstantBufferID().
 			s32 getConstantBufferID(const c8* name, E_SHADER_TYPE stage) const;
 
 		private:
+			//! Compiles the stages, at most 5, reflects them and keeps their code.
+			bool compileAndReflect(const SD3D12StageSource* stages, u32 count, io::IFileSystem* fileSystem,
+				const SD3D12DxilSupport& dxil);
+
 			//! Reflects a compiled blob into outBuffers/outVariables. A cbuffer whose register
 			//! overflows the table, or a duplicate at an already-used register, is skipped with a
 			//! warning rather than failing the whole compilation.

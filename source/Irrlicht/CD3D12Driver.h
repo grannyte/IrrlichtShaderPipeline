@@ -377,6 +377,9 @@ namespace irr
 
 			virtual bool drawMeshBufferIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw) override;
 
+			virtual bool dispatchMesh(const core::vector3d<u32>& groupCount) override;
+			virtual bool dispatchMeshIndirect(const SIndirectDraw& draw) override;
+
 			virtual void drawMeshBufferInstancedIndirect(const scene::IMeshBuffer* mb,
 				scene::IComputeBuffer* instanceBuffer, u32 instanceStride,
 				scene::IComputeBuffer* argBuffer, u32 byteOffset) _IRR_OVERRIDE_;
@@ -740,6 +743,7 @@ namespace irr
 				E_COMPUTE_SHADER_TYPE csCompileTarget = ECST_CS_4_0, IShaderConstantSetCallBack* callback = 0, s32 userData = 0) _IRR_OVERRIDE_;
 			virtual s32 addComputeShaderFromFile(const io::path& computeShaderProgramFileName, const c8* pixelShaderEntryPointName = 0,
 				E_COMPUTE_SHADER_TYPE csCompileTarget = ECST_CS_4_0, IShaderConstantSetCallBack* callback = 0, s32 userData = 0) _IRR_OVERRIDE_;
+			virtual s32 addMeshShaderMaterial(const SMeshShaderDesc& desc) _IRR_OVERRIDE_;
 
 			// --- IVideoDriver: textures ---
 			//! Single texture hook on CNullDriver (same role as
@@ -1280,6 +1284,8 @@ namespace irr
 			static const u32 UserCBVLayoutStageBit = ED3D12UCS_COUNT * MaxUserShaderRegisterSpaces;
 			//! Set for a pixel shader that declares UAVs: the u0..u7 table comes last.
 			static const u32 PixelUAVLayoutBit = 1u << (UserCBVLayoutStageBit + ED3D12UCS_COUNT);
+			//! The vertex stage is a mesh shader and the hull stage an amplification shader.
+			static const u32 MeshLayoutBit = PixelUAVLayoutBit << 1;
 
 			//! Compiles the mipmap-generation HLSL shader (D3D12MipGenShaderHLSL,
 			//! CD3D12DefaultShaders.h -- full-screen triangle from SV_VertexID, bilinear sampling of the
@@ -1361,6 +1367,10 @@ namespace irr
 				const c8* domainShaderProgram, const c8* domainShaderEntryPointName, E_DOMAIN_SHADER_TYPE dsCompileTarget,
 				IVertexDescriptor* vertexTypeOut,
 				IShaderConstantSetCallBack* callback, E_MATERIAL_TYPE baseMaterial, s32 userData);
+			//! The end of every registration: root signature, callback and blending of a compiled renderer, which
+			//! this drops. Returns the material type, or -1.
+			s32 registerCompiledMaterial(CD3D12MaterialRenderer* renderer, IShaderConstantSetCallBack* callback,
+				E_MATERIAL_TYPE baseMaterial, s32 userData);
 
 			//! Separate root signature for compute (no graphics state to share) -- SRV t0 table (Src
 			//! buffer), UAV u0 table (Dst buffer), CBV b0..b7/space0 table (user cbuffers, same
@@ -1401,9 +1411,9 @@ namespace irr
 			//! Creates the two ID3D12CommandSignatures (dispatch, draw-indexed) on first use.
 			bool ensureCommandSignatures();
 
-			ID3D12CommandSignature* getDrawSignature(bool indexed, u32 stride);
+			ID3D12CommandSignature* getDrawSignature(D3D12_INDIRECT_ARGUMENT_TYPE type, u32 stride);
 
-			//! The arguments are checked already.
+			//! The arguments are checked already. No mesh buffer: a dispatchMeshIndirect().
 			bool drawIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw);
 
 			//! Copies a CPU-only descriptor (SRV or UAV, same CBV/SRV/UAV heap as the CBVs -- see
@@ -1615,6 +1625,8 @@ namespace irr
 			//! Uploads and binds the buffers of a mesh buffer, and the state of the current material.
 			//! instances replaces the per-instance buffers.
 			bool bindMeshBuffer(const scene::IMeshBuffer* mb, const D3D12_VERTEX_BUFFER_VIEW* instances = nullptr);
+			//! The same for dispatchMesh(), which has no buffers.
+			bool bindMeshDispatch();
 
 			//! Binds PSO/root signature/CBV b0-b1/SRV t0 table for this material and these transforms
 			//! (transposed before upload, see drawMeshBuffer()). Shared by drawMeshBuffer() and all
@@ -1625,9 +1637,10 @@ namespace irr
 			//! EVT_STANDARD).
 			//! primitiveType: passed through to getPSOForMaterial()/buildPSOKeyFromMaterial() as-is --
 			//! EPT_TRIANGLES by default.
+			//! meshDraw: a dispatchMesh() follows. Refuses a material for the other kind of draw.
 			bool bindDrawState(const SMaterial& material, const core::matrix4& world,
 				const core::matrix4& view, const core::matrix4& proj, IVertexDescriptor* descriptor = nullptr,
-				scene::E_PRIMITIVE_TYPE primitiveType = scene::EPT_TRIANGLES);
+				scene::E_PRIMITIVE_TYPE primitiveType = scene::EPT_TRIANGLES, bool meshDraw = false);
 
 			//! The part of bindDrawState() that doesn't pick a PSO -- just the CBV b0/b1/b2, the SRV t0
 			//! table and the sampler s0 table. Used directly by shadow volumes, which need to force a
@@ -1771,6 +1784,8 @@ namespace irr
 			D3D12_FEATURE_DATA_D3D12_OPTIONS3 FeatureOptions3 = {};
 			//! How user shaders compile, see SIrrlichtCreationParameters::PreferShaderModel6.
 			SD3D12DxilSupport Dxil;
+			//! Mesh and amplification shaders, and Dxil has shader model 6.5.
+			bool HasMeshShaders = false;
 			//! One-time warnings for a material asking for what the device lacks (const key builder).
 			mutable bool WarnedNoLogicOp = false;
 			mutable bool WarnedLogicOpFormat = false;
@@ -1792,6 +1807,8 @@ namespace irr
 			ComPtr<ID3D12GraphicsCommandList> CommandList;
 			//! The same list, for the depth bounds and the shading rate. Null before Windows 10 1903.
 			ComPtr<ID3D12GraphicsCommandList5> CommandList5;
+			//! For dispatchMesh(). Null before Windows 10 2004.
+			ComPtr<ID3D12GraphicsCommandList6> CommandList6;
 			//! E_SHADING_RATE in force on CommandList, which forgets it when it is reset.
 			u8 CurrentShadingRate = ESR_1X1;
 			//! For a draw that is about to be recorded.
@@ -2290,8 +2307,8 @@ namespace irr
 			CD3DX12_CPU_DESCRIPTOR_HANDLE NullBufferUAV;
 
 			ComPtr<ID3D12CommandSignature> DispatchIndirectSignature;
-			//! By indexed and stride.
-			std::map<std::pair<bool, u32>, ComPtr<ID3D12CommandSignature>> DrawSignatures;
+			//! By type and stride.
+			std::map<std::pair<D3D12_INDIRECT_ARGUMENT_TYPE, u32>, ComPtr<ID3D12CommandSignature>> DrawSignatures;
 
 			// --- Material registry (built-in types + user shaders) ---
 			// Each CD3D12MaterialRenderer compiles its own blobs (see createBuiltInMaterialRenderers()/
