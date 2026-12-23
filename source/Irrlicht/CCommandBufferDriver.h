@@ -452,6 +452,12 @@ namespace irr
 
 			void computeBarrierAll() override;
 
+			void dispatchComputeShaderIndirect(scene::IComputeBuffer* argBuffer, u32 byteOffset) override;
+
+			void copyStructureCount(scene::IComputeBuffer* dst, u32 dstByteOffset, scene::IComputeBuffer* appendBuffer) override;
+
+			void resetStructureCount(scene::IComputeBuffer* appendBuffer, u32 value) override;
+
 			// Deferred: the copy is recorded in order with the dispatches that fill the buffer.
 			bool beginComputeReadback(scene::IComputeBuffer* buffer, u32 slot) override;
 

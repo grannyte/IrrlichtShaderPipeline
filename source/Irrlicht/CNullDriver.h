@@ -954,6 +954,18 @@ namespace irr
 				return packed;
 			}
 
+			//! What SMaterial::TargetColorMask leaves of the packed masks of `count` bound targets.
+			static u32 combineColorMasks(u32 packed, u32 targetColorMask, u32 count)
+			{
+				// E_COLOR_PLANE starts with alpha.
+				packed &= ((targetColorMask >> 1) & 0x77777777) | ((targetColorMask & 0x11111111) << 3);
+				const u32 bound = count < 8 ? (1u << (4 * count)) - 1 : 0xffffffff;
+				return (packed & bound) | ((packed & 15) * 0x11111111u & ~bound);
+			}
+
+			//! Whether packed masks need no state per target.
+			static bool sameColorMasks(u32 packed) { return packed == (packed & 15) * 0x11111111u; }
+
 			//! The scissor of one viewport as IVideoDriver::setScissorRects() defines it, within `bounds`.
 			static core::rect<s32> getScissor(const core::array<core::rect<s32> >& rects, u32 viewport,
 				const core::rect<s32>& bounds)

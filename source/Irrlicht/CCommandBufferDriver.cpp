@@ -89,6 +89,14 @@ IImageWriter* CCommandBufferDriver::getImageWriter(u32 n)
 	return Driver->getImageWriter(n);
 }
 
+//! Holds a reference for as long as a recorded call exists, executed or discarded.
+template <class T> static std::shared_ptr<T> hold(T* object)
+{
+	if (object)
+		object->grab();
+	return std::shared_ptr<T>(object, [](T* held) { if (held) held->drop(); });
+}
+
 // FIX: SMaterial holds raw ITexture* in TextureLayer[]. grab() every
 // non-null one before pushing so the material's textures can't be deleted
 // out from under the recorded call, drop() them all after replay.
@@ -413,8 +421,8 @@ bool CCommandBufferDriver::setRenderTarget(E_RENDER_TARGET target, bool clearTar
 bool CCommandBufferDriver::setStreamOutputBuffer(scene::IVertexBuffer* buffer)
 {
 	std::lock_guard<std::mutex> lock(QueueMutex);
-	deferedcalls.push([buffer](IVideoDriver* driver) {
-		driver->setStreamOutputBuffer(buffer);
+	deferedcalls.push([buffer = hold(buffer)](IVideoDriver* driver) {
+		driver->setStreamOutputBuffer(buffer.get());
 		});
 	return true;
 }
@@ -1369,8 +1377,8 @@ std::shared_ptr<IHardwareBuffer> CCommandBufferDriver::createHardwareBuffer(scen
 void CCommandBufferDriver::dispatchComputeShader(const core::vector3d<u32>& groupCount, scene::IComputeBuffer* Src, scene::IComputeBuffer* Dst)
 {
 	std::lock_guard<std::mutex> lock(QueueMutex);
-	deferedcalls.push([groupCount, Src, Dst](IVideoDriver* driver) {
-		driver->dispatchComputeShader(groupCount, Src, Dst);
+	deferedcalls.push([groupCount, Src = hold(Src), Dst = hold(Dst)](IVideoDriver* driver) {
+		driver->dispatchComputeShader(groupCount, Src.get(), Dst.get());
 		});
 }
 
@@ -1413,8 +1421,32 @@ void CCommandBufferDriver::unbindComputeResources()
 void CCommandBufferDriver::computeBarrier(scene::IComputeBuffer* buffer)
 {
 	std::lock_guard<std::mutex> lock(QueueMutex);
-	deferedcalls.push([buffer](IVideoDriver* driver) {
-		driver->computeBarrier(buffer);
+	deferedcalls.push([buffer = hold(buffer)](IVideoDriver* driver) {
+		driver->computeBarrier(buffer.get());
+		});
+}
+
+void CCommandBufferDriver::dispatchComputeShaderIndirect(scene::IComputeBuffer* argBuffer, u32 byteOffset)
+{
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([argBuffer = hold(argBuffer), byteOffset](IVideoDriver* driver) {
+		driver->dispatchComputeShaderIndirect(argBuffer.get(), byteOffset);
+		});
+}
+
+void CCommandBufferDriver::copyStructureCount(scene::IComputeBuffer* dst, u32 dstByteOffset, scene::IComputeBuffer* appendBuffer)
+{
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([dst = hold(dst), dstByteOffset, appendBuffer = hold(appendBuffer)](IVideoDriver* driver) {
+		driver->copyStructureCount(dst.get(), dstByteOffset, appendBuffer.get());
+		});
+}
+
+void CCommandBufferDriver::resetStructureCount(scene::IComputeBuffer* appendBuffer, u32 value)
+{
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([appendBuffer = hold(appendBuffer), value](IVideoDriver* driver) {
+		driver->resetStructureCount(appendBuffer.get(), value);
 		});
 }
 
@@ -1429,8 +1461,8 @@ void CCommandBufferDriver::computeBarrierAll()
 bool CCommandBufferDriver::beginComputeReadback(scene::IComputeBuffer* buffer, u32 slot)
 {
 	std::lock_guard<std::mutex> lock(QueueMutex);
-	deferedcalls.push([buffer, slot](IVideoDriver* driver) {
-		driver->beginComputeReadback(buffer, slot);
+	deferedcalls.push([buffer = hold(buffer), slot](IVideoDriver* driver) {
+		driver->beginComputeReadback(buffer.get(), slot);
 		});
 	return true;
 }

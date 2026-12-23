@@ -78,6 +78,7 @@ struct SStencilState
 SStencilState Stencil;
 SColorf BlendConstant;			// dynamic state, for EBF_CONSTANT
 void setTargetBlend(u32 target, E_BLEND_OPERATION operation, f32 factor);	// 0: BlendOperation, BlendFactor
+void setTargetColorMask(u32 target, u32 mask);	// on top of ColorMask
 f32 PolygonOffsetDepthBias = 0.f;	// upstream names; both 0: PolygonOffsetFactor decides
 f32 PolygonOffsetSlopeScale = 0.f;
 f32 PolygonOffsetClamp = 0.f;
@@ -148,8 +149,8 @@ virtual bool setScissorRects(const core::array<core::rect<s32> >& rects) { retur
   calls and `setRenderTargetSlice()` keep working, and the drivers route them through the same code.
 - Inside a scene only. No `DepthStencil` means no depth: the drivers add none of their own, as `setRenderTarget()`
   does. A depth texture needs at least the slices of the colors.
-- Blending belongs to the material (`SMaterial::setTargetBlend()`), also per target. Only the write mask is part of the
-  pass, on top of the one of the material.
+- Blending belongs to the material (`SMaterial::setTargetBlend()`), also per target. Only a write mask is part of the
+  pass too, on top of those of the material (`ColorMask`, `setTargetColorMask()`).
 - `ClearColor` is what a shader would write. `setRenderTarget()` still changes red and blue where it always did.
 - A material that would write a read-only depth or stencil is not drawn, with a line in the log. Everything else that a
   pass can't have is refused, and the targets stay the ones from before.
@@ -367,11 +368,11 @@ virtual bool startTransientTarget(ITexture* target) { return false; }
   | 3000 draws of a small mesh, CPU | 23 ms | 29 ms | 24 ms | 31 ms |
 
   (-: not finished in the time given.) D3D12 already copies large dynamic buffers to video memory once per version, so the
-  GPU gains nothing. On Vulkan it does read them faster, but the driver allocates new memory every few updates of a dynamic
-  buffer, and the first write to new memory is slow: 30 ms for 2 MB in a test outside of the engine, 0.2 ms from the second
-  on. That fits the 69 ms above. The driver has to reuse its memory first, as D3D12 does, which should help without video
-  memory too: the 20 written meshes take 30 to 37 ms per frame, most of it outside of the draw calls. Reading back what was written is
-  slower as well, 14 MB/s instead of 200.
+  GPU gains nothing. On Vulkan it does read them faster, but the driver allocated new memory every few updates of a dynamic
+  buffer then, and the first write to new memory is slow: 30 ms for 2 MB in a test outside of the engine, 0.2 ms from the
+  second on. That fits the 69 ms above. It reuses the memory of these buffers since, which took the slow frames away in
+  system memory too; video memory was not measured again. Reading back what was written is slower there as well, 14 MB/s
+  instead of 200.
 - Shared textures are done (`EVDF_SHARED_TEXTURES`). Each device draws into a render target of its own, and sending and
   receiving copy between that and the shared memory. The copy is what keeps the rest of the drivers out of it: a
   Direct3D 12 texture that Direct3D 11 can open falls back to the common state after every submission, which the state
