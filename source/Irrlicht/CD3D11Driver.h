@@ -1039,6 +1039,10 @@ namespace irr
 			// (Context/BridgeCalls swapped) or not.
 			virtual CD3D11CallBridge* getBridgeCalls() override { return BridgeCalls; }
 			virtual ID3D11DeviceContext* getContext() override { return Context; }
+			//! Whether UpdateSubresource() adds the position of its box to the address of the data. The runtime does
+			//! that in deferred contexts where the driver has no command lists of its own. The documentation says to
+			//! take it off first.
+			bool addsBoxToSource() const;
 			virtual const SMaterial& getDrawnMaterial() const override { return Material; }
 
 		protected:

@@ -559,9 +559,9 @@ namespace irr
 			Version (int) Version of the driver. Should be Major*100+Minor
 			ShaderLanguageVersion (int) Version of the high level shader language. Should be Major*100+Minor.
 			AntiAlias (int) Number of Samples the driver uses for each pixel. 0 and 1 means anti aliasing is off, typical values are 2,4,8,16,32
-			ShaderModel (int) Highest HLSL shader model user shaders are compiled for, 10*Major+Minor: 66 is 6.6. 60 and more goes with EVDF_SHADER_MODEL_6. Only Direct3D 11, Direct3D 12 and Vulkan.
 			ShadingRates (int) Bit n is set when SMaterial::ShadingRate may be E_SHADING_RATE n. 0 or missing without EVDF_VARIABLE_RATE_SHADING.
 			ShadingRateTileSize (int) Width and height in pixels of what one texel of a shading rate image covers. 0 or missing when the device has no such images.
+			ShaderModel (int) Highest HLSL shader model user shaders are compiled for, 10*Major+Minor: 66 is 6.6. 60 and more goes with EVDF_SHADER_MODEL_6. Only Direct3D 11, Direct3D 12 and Vulkan.
 			*/
 			virtual const io::IAttributes& getDriverAttributes() const = 0;
 
@@ -2199,6 +2199,27 @@ namespace irr
 			\return Ticket for the next send of the other device, 0 on failure. */
 			virtual u64 receiveSharedTexture(ITexture* texture, u64 after) { return 0; }
 
+			//! Where the samples of a multisampled target lie within each pixel. EVDF_SAMPLE_POSITIONS.
+			/** For targets with exactly `count` samples; the others keep the standard pattern. Takes effect with
+			the next beginScene() or call that sets a render target, not on the one that is set, and lasts over
+			the frames until the next call.
+
+			A depth buffer is only valid with the positions it was cleared with. So a change needs a target that
+			is set with clearZBuffer, or a render pass that clears depth and stencil. Without, the target goes on
+			with the positions of its depth buffer, and the driver says so once. That includes the depth buffer
+			which targets of one size share, and a depth texture; do not change the positions of one that a
+			deferred context is using.
+
+			A shader does not learn of the positions: GetSamplePosition() and EvaluateAttributeAtSample() are
+			undefined with them, and what a shader reads from a multisampled depth texture may be the depth at the
+			standard positions on Direct3D 12. A deferred context has positions of its own.
+			\param positions Offset of each sample from the center of the pixel, in pixels: x to the right, y down,
+			from -0.5 to 0.4375. Rounded to 1/16.
+			\param count Number of positions: 2, 4, 8 or 16. 0 returns to the standard pattern.
+			\return false when nothing was changed: a position out of range, or a sample count for which the device
+			has only the standard pattern. */
+			virtual bool setSamplePositions(const core::vector2df* positions, u32 count) { return false; }
+
 			//! A ticket for the end of everything issued so far on the graphics queue: draws, dispatches, copies. EVDF_FENCES.
 			/** Neither submits nor waits. Inside a scene the ticket may only be reached with the scene's end.
 			It is a number, with nothing to release. The tickets of one queue are reached in the order they were
@@ -2239,27 +2260,6 @@ namespace irr
 			//! Submits what was issued since beginQueue().
 			/** \return a ticket for the end of it, 0 when no queue was open. */
 			virtual u64 endQueue() { return 0; }
-
-			//! Where the samples of a multisampled target lie within each pixel. EVDF_SAMPLE_POSITIONS.
-			/** For targets with exactly `count` samples; the others keep the standard pattern. Takes effect with
-			the next beginScene() or call that sets a render target, not on the one that is set, and lasts over
-			the frames until the next call.
-
-			A depth buffer is only valid with the positions it was cleared with. So a change needs a target that
-			is set with clearZBuffer, or a render pass that clears depth and stencil. Without, the target goes on
-			with the positions of its depth buffer, and the driver says so once. That includes the depth buffer
-			which targets of one size share, and a depth texture; do not change the positions of one that a
-			deferred context is using.
-
-			A shader does not learn of the positions: GetSamplePosition() and EvaluateAttributeAtSample() are
-			undefined with them, and what a shader reads from a multisampled depth texture may be the depth at the
-			standard positions on Direct3D 12. A deferred context has positions of its own.
-			\param positions Offset of each sample from the center of the pixel, in pixels: x to the right, y down,
-			from -0.5 to 0.4375. Rounded to 1/16.
-			\param count Number of positions: 2, 4, 8 or 16. 0 returns to the standard pattern.
-			\return false when nothing was changed: a position out of range, or a sample count for which the device
-			has only the standard pattern. */
-			virtual bool setSamplePositions(const core::vector2df* positions, u32 count) { return false; }
 
 			//! Draw into the given mips and slices of textures from now on. EVDF_RENDER_PASS: D3D11, D3D12, Vulkan.
 			/** The pass lasts until the next setRenderPass() or setRenderTarget(); setRenderTarget(0) goes back to the

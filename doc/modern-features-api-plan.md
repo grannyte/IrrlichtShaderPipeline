@@ -1,11 +1,11 @@
 # API plan for the features the engine does not expose
 
-Proposal of 2026-12-22. Phases 0 and 1 are implemented. So are the draws of section 4 (`SDrawRange`, `SIndirectDraw`, step rates, primitives and stream output)
-and its buffers (`bindGraphicsBuffer()` and `setElementFormat()`), section 3 except the view mask and the shading rate
-image, which are refused, the texture views and multisampled textures of section 5, and of phase 4 shader model 6 on
-Vulkan and the tickets and queues of section 6. The rest is not. It says how the public headers would grow to cover
-the gaps listed in `unexposed-features.md`. The conventions of `d3d11-feature-api.md` stay in force; the signatures
-below are drafts to be settled when each phase starts.
+Proposal of 2026-12-22. Phases 0 and 1 are implemented. So are section 3 except the view mask and the shading rate
+image, which are refused, the draws of section 4 (`SDrawRange`, `SIndirectDraw`, step rates, primitives and stream
+output) and its buffers (`bindGraphicsBuffer()` and `setElementFormat()`), the texture views and multisampled textures
+of section 5, shader model 6 on Vulkan, sample positions, and all of section 6 except transient targets. The rest is
+not. It says how the public headers would grow to cover the gaps listed in `unexposed-features.md`. The conventions of
+`d3d11-feature-api.md` stay in force; the signatures below are drafts to be settled when each phase starts.
 
 Pixel-stage UAVs, predication, timers by id, pipeline statistics and tiled resources were ported to the
 three drivers separately and are not planned here.

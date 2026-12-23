@@ -93,12 +93,12 @@ marked "probed", fails when the answer differs from what the driver does.
 | `SHARED_TEXTURES` | immediate driver, Windows 10 | immediate driver | immediate driver, device | by the `sharing` run |
 | `HDR_METADATA` | immediate driver | immediate driver | immediate driver, device | by the `presentation` run |
 | `FRAME_LATENCY` | immediate driver | immediate driver | immediate driver | by the `presentation` run |
-| `SHADER_16BIT_TYPES` | no | with `SHADER_MODEL_6`, device | with `SHADER_MODEL_6`, device | by the `devices` run |
-| `FENCES` | yes | yes | yes | by the `queues` run |
-| `ASYNC_COMPUTE` | no | yes | device | by the `queues` run |
 | `DEPTH_BOUNDS` | no | device | device | yes, and by the `raster` run |
 | `VARIABLE_RATE_SHADING` | no | device | device | by the `raster` run |
 | `SAMPLE_POSITIONS` | no | device | device | by the `raster` run |
+| `SHADER_16BIT_TYPES` | no | with `SHADER_MODEL_6`, device | with `SHADER_MODEL_6`, device | by the `devices` run |
+| `FENCES` | yes | yes | yes | by the `queues` run |
+| `ASYNC_COMPUTE` | no | yes | device | by the `queues` run |
 | `RENDER_PASS` | yes | yes | yes | by the `renderpass` run |
 | `LAYERED_RENDERING` | level 10.0 | yes | device | by the `renderpass` run |
 | `LAYER_FROM_VERTEX_SHADER` | device | device | device | by the `renderpass` run |
@@ -167,6 +167,15 @@ marked "probed", fails when the answer differs from what the driver does.
 - `FRAME_LATENCY`: `setMaxFrameLatency()` and `waitForNextFrame()`. The D3D drivers replace the swapchain with a waitable
   one, which counts a frame until it is shown. Vulkan waits for the GPU to finish the frame; frames that wait for the display
   after that are not counted, as neither driver at hand has `VK_KHR_present_wait`. It never has more than two frames under way.
+- `DEPTH_BOUNDS`: `SMaterial::DepthBoundsMin` and `DepthBoundsMax`, compared with the depth in the buffer, which is
+  reversed: 0 is far and cleared.
+- `VARIABLE_RATE_SHADING`: `SMaterial::ShadingRate`, a rate per draw. 1x1, 1x2, 2x1 and 2x2 are common; the
+  attribute `ShadingRates` tells which ones the device has, and another one becomes the largest allowed rate that
+  is neither wider nor taller. There is no rate image yet; `ShadingRateTileSize` is the size of its texels.
+- `SAMPLE_POSITIONS`: `setSamplePositions()`, one pattern for all pixels of the targets with that many samples. A
+  Vulkan device may refuse some sample counts. The depth buffer has to be cleared for a change, and a target set
+  without that goes on with the positions of its depth buffer. The drivers keep them with each depth buffer and
+  depth texture, for copies and for reading in a shader.
 - `SHADER_MODEL_6`: wave intrinsics in compute and pixel shaders. Without `PreferShaderModel6` HLSL compiles as before:
   FXC on D3D12, DXC for `vulkan1.0` on Vulkan. With it Vulkan compiles for 1.2, or 1.1 on such a device.
   The driver attribute `ShaderModel` is the model used: 66 is 6.6. D3D12 takes the newest one that the device, the
@@ -184,15 +193,6 @@ marked "probed", fails when the answer differs from what the driver does.
   families, except for render targets: a dispatch that binds one runs on the graphics queue. The graphics queue waits
   for a job when a command of its own uses what the job writes or writes what it reads; executing a deferred context
   waits for every job.
-- `DEPTH_BOUNDS`: `SMaterial::DepthBoundsMin` and `DepthBoundsMax`, compared with the depth in the buffer, which is
-  reversed: 0 is far and cleared.
-- `VARIABLE_RATE_SHADING`: `SMaterial::ShadingRate`, a rate per draw. 1x1, 1x2, 2x1 and 2x2 are common; the
-  attribute `ShadingRates` tells which ones the device has, and another one becomes the largest allowed rate that
-  is neither wider nor taller. There is no rate image yet; `ShadingRateTileSize` is the size of its texels.
-- `SAMPLE_POSITIONS`: `setSamplePositions()`, one pattern for all pixels of the targets with that many samples. A
-  Vulkan device may refuse some sample counts. The depth buffer has to be cleared for a change, and a target set
-  without that goes on with the positions of its depth buffer. The drivers keep them with each depth buffer and
-  depth texture, for copies and for reading in a shader.
 - `RENDER_PASS`: `setRenderPass()`, inside a scene. A sample count without any target is 1, 2, 4 or 8, as far as the
   device has it.
 - `LAYERED_RENDERING`: `SRenderPassTarget::SliceCount` above 1, and `setRenderTarget()` with an array. A geometry

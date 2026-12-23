@@ -267,6 +267,15 @@ namespace video
 		//! addSharedTexture(), openSharedTexture(), sendSharedTexture() and receiveSharedTexture().
 		EVDF_SHARED_TEXTURES,
 
+		//! SMaterial::DepthBoundsMin and DepthBoundsMax.
+		EVDF_DEPTH_BOUNDS,
+
+		//! SMaterial::ShadingRate. The allowed rates are getDriverAttributes() "ShadingRates".
+		EVDF_VARIABLE_RATE_SHADING,
+
+		//! IVideoDriver::setSamplePositions(), for at least one sample count.
+		EVDF_SAMPLE_POSITIONS,
+
 		//! float16_t, int16_t and uint16_t in user shaders, in buffers and constants as well. Needs
 		//! EVDF_SHADER_MODEL_6.
 		EVDF_SHADER_16BIT_TYPES,
@@ -276,15 +285,6 @@ namespace video
 
 		//! What beginQueue(EGQ_COMPUTE) encloses runs beside the graphics work, on a queue of its own.
 		EVDF_ASYNC_COMPUTE,
-
-		//! SMaterial::DepthBoundsMin and DepthBoundsMax.
-		EVDF_DEPTH_BOUNDS,
-
-		//! SMaterial::ShadingRate. The allowed rates are getDriverAttributes() "ShadingRates".
-		EVDF_VARIABLE_RATE_SHADING,
-
-		//! IVideoDriver::setSamplePositions(), for at least one sample count.
-		EVDF_SAMPLE_POSITIONS,
 
 		//! setRenderPass().
 		EVDF_RENDER_PASS,

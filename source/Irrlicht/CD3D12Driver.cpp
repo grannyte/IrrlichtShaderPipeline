@@ -155,10 +155,10 @@ namespace irr
 			if (sharedResources)
 			{
 				FeatureOptions = sharedResources->FeatureOptions; // same device, and draws depend on it
-				Dxil = sharedResources->Dxil;
 				FeatureOptions2 = sharedResources->FeatureOptions2;
 				ShadingRates = sharedResources->ShadingRates;
 				SamplePositionCounts = sharedResources->SamplePositionCounts;
+				Dxil = sharedResources->Dxil;
 				FeatureOptions3 = sharedResources->FeatureOptions3;
 			}
 

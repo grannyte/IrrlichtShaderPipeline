@@ -431,7 +431,10 @@ namespace irr
 				box.right = offset + length;
 				box.bottom = 1;
 				box.back = 1;
-				uploadContext->UpdateSubresource(Buffer, 0, &box, sysData, 0, 0);
+				const u8* source = static_cast<const u8*>(sysData);
+				if (uploader && uploader->addsBoxToSource())
+					source -= offset;
+				uploadContext->UpdateSubresource(Buffer, 0, &box, source, 0, 0);
 			}
 			else if (Buffer && Mapping != scene::EHM_STATIC)
 			{

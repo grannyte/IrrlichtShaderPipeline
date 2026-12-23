@@ -485,6 +485,18 @@ namespace irr
 			Device->QueryInterface(__uuidof(ID3D11Device3), reinterpret_cast<void**>(&Device3));
 			Context->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&Context1));
 			Context->QueryInterface(__uuidof(ID3D11DeviceContext2), reinterpret_cast<void**>(&Context2));
+			ID3D11InfoQueue* messages = NULL;
+			if (SUCCEEDED(Device->QueryInterface(__uuidof(ID3D11InfoQueue), reinterpret_cast<void**>(&messages))))
+			{
+				// Comes with every box in a deferred context, but addsBoxToSource() allows for that bug. The call
+				// it prefers left wrong texels in large boxes on an AMD card.
+				D3D11_MESSAGE_ID known[] = { D3D11_MESSAGE_ID_UPDATESUBRESOURCE_PREFERUPDATESUBRESOURCE1 };
+				D3D11_INFO_QUEUE_FILTER filter = {};
+				filter.DenyList.NumIDs = 1;
+				filter.DenyList.pIDList = known;
+				messages->AddStorageFilterEntries(&filter);
+				messages->Release();
+			}
 			if (FAILED(Device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &FeatureOptions, sizeof(FeatureOptions))))
 				::ZeroMemory(&FeatureOptions, sizeof(FeatureOptions));
 			if (FAILED(Device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS1, &FeatureOptions1, sizeof(FeatureOptions1))))
@@ -4622,6 +4634,14 @@ namespace irr
 				region.Y + shape.alignToBlocks(region.Height), region.Z + region.Depth);
 		}
 
+		bool CD3D11Driver::addsBoxToSource() const
+		{
+			D3D11_FEATURE_DATA_THREADING threading = {};
+			return Context->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED &&
+				SUCCEEDED(Device->CheckFeatureSupport(D3D11_FEATURE_THREADING, &threading, sizeof(threading))) &&
+				!threading.DriverCommandLists;
+		}
+
 		bool CD3D11Driver::updateTextureRegion(ITexture* texture, const STextureRegion& where, const void* data,
 			u32 rowPitch, u32 slicePitch)
 		{
@@ -4640,18 +4660,10 @@ namespace irr
 				slicePitch = rowPitch * layout.Rows;
 
 			const u8* source = static_cast<const u8*>(data);
-			if (Context->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED)
-			{
-				// Where the driver leaves command lists to the runtime, that adds the position of the box to
-				// the address of the data. Taking it off first is the workaround in the documentation of
-				// UpdateSubresource().
-				D3D11_FEATURE_DATA_THREADING threading = {};
-				if (SUCCEEDED(Device->CheckFeatureSupport(D3D11_FEATURE_THREADING, &threading, sizeof(threading))) &&
-					!threading.DriverCommandLists)
-					source -= static_cast<size_t>(region.Z) * slicePitch +
-						static_cast<size_t>(region.Y / shape.BlockSize) * rowPitch +
-						static_cast<size_t>(region.X / shape.BlockSize) * shape.BlockBytes;
-			}
+			if (addsBoxToSource())
+				source -= static_cast<size_t>(region.Z) * slicePitch +
+					static_cast<size_t>(region.Y / shape.BlockSize) * rowPitch +
+					static_cast<size_t>(region.X / shape.BlockSize) * shape.BlockBytes;
 			const D3D11_BOX box = getRegionBox(shape, region);
 			Context->UpdateSubresource(target->getTextureResource(),
 				D3D11CalcSubresource(region.MipLevel, region.ArraySlice, shape.MipLevels), &box, source, rowPitch, slicePitch);
