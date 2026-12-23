@@ -219,6 +219,7 @@ static bool close(long a, long b) { return a >= b - 1 && a <= b + 1; }
 #include "raster.inl"
 #include "renderpass.inl"
 #include "mesh.inl"
+#include "threads.inl"
 
 int main(int argc, char** argv)
 {
@@ -322,6 +323,12 @@ int main(int argc, char** argv)
 	{
 		meshChecks(params.DriverType);
 		printf("%s MESH CHECK %s (%d failures)\n", name, failures ? "FAILED" : "PASSED", failures);
+		return failures ? 1 : 0;
+	}
+	if (argc > 2 && !strcmp(argv[2], "threads"))
+	{
+		threadChecks(params.DriverType);
+		printf("%s THREAD CHECK %s (%d failures)\n", name, failures ? "FAILED" : "PASSED", failures);
 		return failures ? 1 : 0;
 	}
 	if (argc > 2) // the checks that create devices of their own, as a process beside the others

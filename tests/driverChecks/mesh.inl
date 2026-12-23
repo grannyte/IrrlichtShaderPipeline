@@ -264,6 +264,23 @@ static void meshColumns(SMeshTest& t)
 	draw.MaxDrawCount = 4;
 	indirect("four records");
 	t.columns({ 160, 120, 80, 40, 0 }, "four records");
+	if (!t.Control) // a deferred context belongs to one thread
+	{
+		auto job = [](const std::function<void()>& work) { std::thread(work).join(); };
+		t.frame(0, [&]
+		{
+			job([&] { t.compute(t.M.Records, { args, count }); });
+			job([&]
+			{
+				t.Constants->Value = 40;
+				t.On->setMaterial(add);
+				t.On->dispatchMeshIndirect(draw);
+			});
+			t.mesh(plain, 1, 1, 1, 10);
+			job([&] { t.mesh(add, 2, 1, 1, 5); });
+		});
+		t.columns({ 15, 125, 80, 40, 0 }, "from several threads in turn");
+	}
 	if (t.D->queryFeature(EVDF_INDIRECT_COUNT))
 	{
 		draw.Count = count;
