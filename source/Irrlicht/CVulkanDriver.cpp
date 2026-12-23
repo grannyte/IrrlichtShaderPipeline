@@ -2459,8 +2459,11 @@ namespace irr
 			// for the default target. Both end with the same viewport/scissor setup.
 			if (RenderTargetActive)
 			{
-				if (CVulkanTexture* const rates = RenderTarget->getPass().RateImage) // may be in its layout since an earlier submission
-					noteUse(frame.CommandBuffer, rates->getComputeUse(), false);
+				if (CVulkanTexture* const rates = RenderTarget->getPass().RateImage)
+				{
+					noteUse(frame.CommandBuffer, rates->getComputeUse(), true); // the change of the layout
+					RenderTarget->beginRateImage(frame.CommandBuffer);
+				}
 				const VkRenderingInfo& targetInfo = RenderTarget->getRenderingInfo(!resume && !clearsApart);
 				vk::CmdBeginRendering(frame.CommandBuffer, &targetInfo);
 				RenderingActive = true;
@@ -2549,6 +2552,7 @@ namespace irr
 			if (ViewMask)
 				endStatistics();
 			vk::CmdEndRendering(Frames[CurrentFrameIndex].CommandBuffer);
+			RenderTarget->endRateImage(Frames[CurrentFrameIndex].CommandBuffer);
 			RenderingActive = false;
 			if (ViewMask)
 				beginStatistics();

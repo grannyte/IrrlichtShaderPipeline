@@ -165,6 +165,12 @@ namespace irr
 			//! depth buffer has no sampled usage and stays.
 			void unbind(VkCommandBuffer commandBuffer);
 
+			//! The shading rate image into its layout before vkCmdBeginRendering, and back after vkCmdEndRendering.
+			/** Its tracked layout stays the sampled one: a texture that a deferred context only reads may be
+			filled by another thread before the recording is executed. */
+			void beginRateImage(VkCommandBuffer commandBuffer);
+			void endRateImage(VkCommandBuffer commandBuffer);
+
 			//! A populated VkRenderingInfo for vk::CmdBeginRendering, its arrays owned here and valid
 			//! until the next call to this method. storeOp is always STORE; without `clear` everything is
 			//! loaded, for a pass that goes on.
@@ -189,6 +195,7 @@ namespace irr
 
 		private:
 			SVulkanPass Pass;
+			bool RateImageBegun = false;
 
 			// Storage read through by CmdBeginRendering, hence members and not locals.
 			VkRenderingAttachmentInfo ColorAttachments[SVulkanPass::MaxColorAttachments] = {};

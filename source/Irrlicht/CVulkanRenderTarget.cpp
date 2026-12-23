@@ -214,6 +214,7 @@ namespace irr
 			if (Pass.RateImage)
 				Pass.RateImage->drop();
 			Pass = SVulkanPass();
+			RateImageBegun = false;
 		}
 
 		bool CVulkanRenderTarget::uses(const CVulkanTexture* texture, const SSubresourceRange& range) const
@@ -257,8 +258,6 @@ namespace irr
 				Pass.Color[i].Texture->transitionTo(commandBuffer, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, Pass.Color[i].Range);
 			}
 
-			if (Pass.RateImage)
-				Pass.RateImage->transitionTo(commandBuffer, VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR);
 			if (Pass.Depth.Texture)
 			{
 				Pass.Depth.Texture->transitionTo(commandBuffer, Pass.getDepthLayout(), Pass.Depth.Range);
@@ -285,8 +284,26 @@ namespace irr
 				Pass.Color[i].Texture->transitionTo(commandBuffer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, Pass.Color[i].Range);
 			if (Pass.Depth.Texture)
 				Pass.Depth.Texture->transitionTo(commandBuffer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, Pass.Depth.Range);
-			if (Pass.RateImage)
-				Pass.RateImage->transitionTo(commandBuffer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+		}
+
+		void CVulkanRenderTarget::beginRateImage(VkCommandBuffer commandBuffer)
+		{
+			if (!Pass.RateImage || RateImageBegun)
+				return;
+			CVulkanTexture& image = *Pass.RateImage;
+			image.transitionTo(commandBuffer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+			transitionImageLayout(commandBuffer, image.getImage(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+				VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR, image.getAspectMask());
+			RateImageBegun = true;
+		}
+
+		void CVulkanRenderTarget::endRateImage(VkCommandBuffer commandBuffer)
+		{
+			if (!RateImageBegun)
+				return;
+			RateImageBegun = false;
+			transitionImageLayout(commandBuffer, Pass.RateImage->getImage(), VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR,
+				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, Pass.RateImage->getAspectMask());
 		}
 
 		const VkRenderingInfo& CVulkanRenderTarget::getRenderingInfo(bool clear)
