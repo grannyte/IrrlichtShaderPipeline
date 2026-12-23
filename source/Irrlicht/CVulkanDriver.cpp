@@ -1408,6 +1408,8 @@ namespace irr
 			accelerationStructure.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
 			VkPhysicalDeviceRayQueryFeaturesKHR rayQuery = {};
 			rayQuery.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+			VkPhysicalDeviceMaintenance5FeaturesKHR maintenance5 = {};
+			maintenance5.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR;
 			VkPhysicalDeviceBufferDeviceAddressFeatures bufferAddress = {};
 			bufferAddress.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
 			if (apiVersion >= VK_API_VERSION_1_1 && vk::GetPhysicalDeviceFeatures2 && vk::GetPhysicalDeviceProperties2)
@@ -1437,6 +1439,12 @@ namespace irr
 					chain(&timeline, &timeline.pNext);
 				if (offered(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME, VK_API_VERSION_1_2))
 					chain(&indexing, &indexing.pNext);
+				// HLSL has no output for the size of a point. Only with this one is that a size of 1.
+				if (hasExtension(available, VK_KHR_MAINTENANCE_5_EXTENSION_NAME))
+				{
+					extensions.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+					chain(&maintenance5, &maintenance5.pNext);
+				}
 				// Fills in what is supported, and that is what gets enabled.
 				vk::GetPhysicalDeviceFeatures2(Context.PhysicalDevice, &features2);
 #ifdef VK_USE_PLATFORM_WIN32_KHR
