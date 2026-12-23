@@ -516,6 +516,103 @@ D3D12_GPU_VIRTUAL_ADDRESS CD3D12Driver::useRayScene(u32 slot, ID3D12GraphicsComm
 	return memory->getAddress();
 }
 
+bool CD3D12Driver::createRayPipeline(CD3D12MaterialRenderer& renderer)
+{
+	SD3D12RayPipeline& rays = *renderer.Rays;
+	const SRayShaders& shaders = rays.Shaders;
+	// Two sources may have functions of the same name, so each gets another one here.
+	std::vector<std::wstring> functions, names, groupNames;
+	for (size_t i = 0; i < shaders.Shaders.size(); ++i)
+	{
+		const core::stringc& function = shaders.Shaders[i].EntryPoint;
+		functions.push_back(std::wstring(function.c_str(), function.c_str() + function.size()));
+		names.push_back(L"Shader" + std::to_wstring(i));
+	}
+	for (size_t i = 0; i < shaders.HitGroups.size(); ++i)
+		groupNames.push_back(L"HitGroup" + std::to_wstring(i));
+
+	std::vector<std::vector<D3D12_EXPORT_DESC>> exports(rays.Libraries.size());
+	for (size_t i = 0; i < shaders.Shaders.size(); ++i)
+		exports[shaders.Shaders[i].Source].push_back({ names[i].c_str(), functions[i].c_str(), D3D12_EXPORT_FLAG_NONE });
+	std::vector<D3D12_DXIL_LIBRARY_DESC> libraries;
+	for (size_t i = 0; i < rays.Libraries.size(); ++i)
+		libraries.push_back({ { rays.Libraries[i]->GetBufferPointer(), rays.Libraries[i]->GetBufferSize() },
+			(UINT)exports[i].size(), exports[i].data() });
+	const auto name = [&](s32 shader) { return shader < 0 ? nullptr : names[shader].c_str(); };
+	std::vector<D3D12_HIT_GROUP_DESC> groups;
+	for (size_t i = 0; i < shaders.HitGroups.size(); ++i)
+		if (shaders.HitGroups[i].isUsed())
+			groups.push_back({ groupNames[i].c_str(), D3D12_HIT_GROUP_TYPE_TRIANGLES,
+				name(shaders.HitGroups[i].AnyHit), name(shaders.HitGroups[i].ClosestHit), nullptr });
+
+	const D3D12_RAYTRACING_SHADER_CONFIG sizes = { shaders.MaxPayloadSize, 2 * sizeof(f32) }; // the barycentrics
+	const D3D12_RAYTRACING_PIPELINE_CONFIG pipeline = { shaders.MaxRecursion };
+	const D3D12_GLOBAL_ROOT_SIGNATURE signature = { (renderer.UsesBindless ? ComputeBindlessRootSignature : ComputeRootSignature).Get() };
+	std::vector<D3D12_STATE_SUBOBJECT> parts;
+	for (const D3D12_DXIL_LIBRARY_DESC& library : libraries)
+		parts.push_back({ D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &library });
+	for (const D3D12_HIT_GROUP_DESC& group : groups)
+		parts.push_back({ D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP, &group });
+	parts.push_back({ D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG, &sizes });
+	parts.push_back({ D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG, &pipeline });
+	parts.push_back({ D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE, &signature });
+	const D3D12_STATE_OBJECT_DESC desc = { D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, (UINT)parts.size(), parts.data() };
+	ComPtr<ID3D12Device5> device5;
+	ComPtr<ID3D12StateObjectProperties> properties;
+	HRESULT hr = Device->QueryInterface(IID_PPV_ARGS(&device5));
+	if (SUCCEEDED(hr))
+		hr = device5->CreateStateObject(&desc, IID_PPV_ARGS(&rays.Object));
+	if (SUCCEEDED(hr))
+		hr = rays.Object.As(&properties);
+	if (FAILED(hr))
+	{
+		logD3D12Failure("CD3D12Driver: ray tracing pipeline", hr, Device.Get());
+		return false;
+	}
+
+	static_assert(SRayTables::RecordSize == D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES &&
+		SRayTables::RecordSize % D3D12_RAYTRACING_SHADER_RECORD_BYTE_ALIGNMENT == 0 &&
+		SRayTables::Alignment == D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT, "the tables are laid out as D3D12 wants them");
+	SRayTables tables(shaders);
+	tables.set(0, properties->GetShaderIdentifier(name(shaders.RayGeneration)));
+	for (size_t i = 0; i < shaders.Miss.size(); ++i)
+		if (shaders.Miss[i] >= 0)
+			tables.setMiss(i, properties->GetShaderIdentifier(name(shaders.Miss[i])));
+	for (size_t i = 0; i < shaders.HitGroups.size(); ++i)
+		if (shaders.HitGroups[i].isUsed())
+			tables.setHitGroup(i, properties->GetShaderIdentifier(groupNames[i].c_str()));
+	const UINT64 bytes = tables.Data.size();
+	hr = createRayBuffer(Device.Get(), D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_NONE, rays.Table);
+	if (SUCCEEDED(hr))
+	{
+		PendingComputeScope scope(this);
+		ID3D12Resource* upload = nullptr;
+		UINT64 offset = 0;
+		u8* mapped = nullptr;
+		if (scope.commandList() && allocatePendingUploadLocked(bytes, upload, offset, mapped))
+		{
+			memcpy(mapped, tables.Data.data(), tables.Data.size());
+			scope.commandList()->CopyBufferRegion(rays.Table.Get(), 0, upload, offset, bytes);
+			scope.keep(rays.Table);
+		}
+		else
+			hr = E_FAIL;
+	}
+	if (FAILED(hr))
+	{
+		logD3D12Failure("CD3D12Driver: shader tables", hr, Device.Get());
+		return false;
+	}
+	// Once the copy is done the buffer is in the common state for good, and any list of any queue may read it.
+	flushPendingCompute(true);
+
+	const D3D12_GPU_VIRTUAL_ADDRESS start = rays.Table->GetGPUVirtualAddress();
+	rays.Dispatch.RayGenerationShaderRecord = { start, SRayTables::RecordSize };
+	rays.Dispatch.MissShaderTable = { start + tables.MissStart, tables.MissSize, SRayTables::RecordSize };
+	rays.Dispatch.HitGroupTable = { start + tables.HitGroupStart, tables.HitGroupSize, SRayTables::RecordSize };
+	return true;
+}
+
 } // end namespace video
 } // end namespace irr
 

@@ -6,6 +6,7 @@
 #ifdef _IRR_COMPILE_WITH_DIRECT3D_12_
 
 #include <d3d12shader.h> // D3DReflect(), see reflectCBuffer()
+#include <algorithm>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -293,29 +294,16 @@ namespace irr
 			return code;
 		}
 
-		bool CD3D12MaterialRenderer::reflectCBuffer(ID3DBlob* code, std::vector<SD3D12UserShaderCBuffer>& outBuffers,
-			std::vector<SD3D12UserShaderVariable>& outVariables)
+		//! Adds the cbuffers among the `count` resources of a shader, or of a function in a library.
+		/** \param shared What is there already is of other shaders that use the same buffers: one at the same register has
+		to be the same one, or this returns false. */
+		template <class T> static bool addCBuffers(T& reflector, UINT count, bool shared,
+			std::vector<SD3D12UserShaderCBuffer>& outBuffers, std::vector<SD3D12UserShaderVariable>& outVariables)
 		{
-			outBuffers.clear();
-			outVariables.clear();
-			if (!code)
-				return true; // stage absent (PS/VS optional in the generic API) -- nothing to reflect
-
-			ComPtr<ID3D12ShaderReflection> reflector;
-			HRESULT hr = CD3D12DxilCompiler::reflect(code, IID_PPV_ARGS(&reflector));
-			if (FAILED(hr))
-			{
-				os::Printer::log("CD3D12MaterialRenderer: reflection failed on a user shader", ELL_ERROR);
-				return false;
-			}
-
-			D3D12_SHADER_DESC shaderDesc = {};
-			reflector->GetDesc(&shaderDesc);
-
-			for (UINT i = 0; i < shaderDesc.BoundResources; ++i)
+			for (UINT i = 0; i < count; ++i)
 			{
 				D3D12_SHADER_INPUT_BIND_DESC bindDesc = {};
-				reflector->GetResourceBindingDesc(i, &bindDesc);
+				reflector.GetResourceBindingDesc(i, &bindDesc);
 				if (bindDesc.Type != D3D_SIT_CBUFFER)
 					continue;
 
@@ -342,31 +330,33 @@ namespace irr
 					continue;
 				}
 
-				bool duplicate = false;
-				for (const SD3D12UserShaderCBuffer& existing : outBuffers)
-				{
-					if (existing.BindPoint == bindDesc.BindPoint && existing.Space == bindDesc.Space)
-					{
-						os::Printer::log("CD3D12MaterialRenderer: two cbuffers reflected at the same "
-							"register/space, keeping the first, skipped: ", bindDesc.Name, ELL_WARNING);
-						duplicate = true;
-						break;
-					}
-				}
-				if (duplicate)
-					continue;
-
-				ID3D12ShaderReflectionConstantBuffer* cbuffer = reflector->GetConstantBufferByName(bindDesc.Name);
+				ID3D12ShaderReflectionConstantBuffer* cbuffer = reflector.GetConstantBufferByName(bindDesc.Name);
 				D3D12_SHADER_BUFFER_DESC bufferDesc = {};
 				cbuffer->GetDesc(&bufferDesc);
 
-				SD3D12UserShaderCBuffer newBuffer;
-				newBuffer.Name = bindDesc.Name;
-				newBuffer.BindPoint = bindDesc.BindPoint;
-				newBuffer.Space = bindDesc.Space;
-				newBuffer.Size = bufferDesc.Size;
-				outBuffers.push_back(newBuffer);
-				const s32 bufferIndex = static_cast<s32>(outBuffers.size() - 1);
+				s32 bufferIndex = 0;
+				while (bufferIndex < (s32)outBuffers.size() && (outBuffers[bufferIndex].BindPoint != bindDesc.BindPoint ||
+					outBuffers[bufferIndex].Space != bindDesc.Space))
+					++bufferIndex;
+				const bool duplicate = bufferIndex < (s32)outBuffers.size();
+				if (duplicate && !shared)
+				{
+					os::Printer::log("CD3D12MaterialRenderer: two cbuffers reflected at the same "
+						"register/space, keeping the first, skipped: ", bindDesc.Name, ELL_WARNING);
+					continue;
+				}
+				const auto inBuffer = [&](const SD3D12UserShaderVariable& v) { return v.Buffer == bufferIndex; };
+				bool same = !duplicate || (outBuffers[bufferIndex].Name == bindDesc.Name && outBuffers[bufferIndex].Size == bufferDesc.Size &&
+					std::count_if(outVariables.begin(), outVariables.end(), inBuffer) == (ptrdiff_t)bufferDesc.Variables);
+				if (!duplicate)
+				{
+					SD3D12UserShaderCBuffer newBuffer;
+					newBuffer.Name = bindDesc.Name;
+					newBuffer.BindPoint = bindDesc.BindPoint;
+					newBuffer.Space = bindDesc.Space;
+					newBuffer.Size = bufferDesc.Size;
+					outBuffers.push_back(newBuffer);
+				}
 
 				for (UINT v = 0; v < bufferDesc.Variables; ++v)
 				{
@@ -395,11 +385,41 @@ namespace irr
 						}
 					}
 
-					outVariables.push_back(sv);
+					if (duplicate)
+						same = same && std::find(outVariables.begin(), outVariables.end(), sv) != outVariables.end();
+					else
+						outVariables.push_back(sv);
+				}
+				if (!same)
+				{
+					os::Printer::log("CD3D12MaterialRenderer: the shaders of the material declare different things at one "
+						"register: ", bindDesc.Name, ELL_ERROR);
+					return false;
 				}
 			}
 
 			return true;
+		}
+
+		bool CD3D12MaterialRenderer::reflectCBuffer(ID3DBlob* code, std::vector<SD3D12UserShaderCBuffer>& outBuffers,
+			std::vector<SD3D12UserShaderVariable>& outVariables)
+		{
+			outBuffers.clear();
+			outVariables.clear();
+			if (!code)
+				return true; // stage absent (PS/VS optional in the generic API) -- nothing to reflect
+
+			ComPtr<ID3D12ShaderReflection> reflector;
+			HRESULT hr = CD3D12DxilCompiler::reflect(code, IID_PPV_ARGS(&reflector));
+			if (FAILED(hr))
+			{
+				os::Printer::log("CD3D12MaterialRenderer: reflection failed on a user shader", ELL_ERROR);
+				return false;
+			}
+
+			D3D12_SHADER_DESC shaderDesc = {};
+			reflector->GetDesc(&shaderDesc);
+			return addCBuffers(*reflector.Get(), shaderDesc.BoundResources, false, outBuffers, outVariables);
 		}
 
 		bool CD3D12MaterialRenderer::reflectTextureDimensions(ID3DBlob* code, bool& declaresUAV)
@@ -419,11 +439,15 @@ namespace irr
 			for (UINT i = 0; i < shaderDesc.OutputParameters; ++i)
 				NamesSlice = NamesSlice || (SUCCEEDED(reflector->GetOutputParameterDesc(i, &parameter)) &&
 					parameter.SystemValueType == D3D_NAME_RENDER_TARGET_ARRAY_INDEX);
+			return recordResources(*reflector.Get(), shaderDesc.BoundResources, declaresUAV);
+		}
 
-			for (UINT i = 0; i < shaderDesc.BoundResources; ++i)
+		template <class T> bool CD3D12MaterialRenderer::recordResources(T& reflector, UINT resources, bool& declaresUAV)
+		{
+			for (UINT i = 0; i < resources; ++i)
 			{
 				D3D12_SHADER_INPUT_BIND_DESC bindDesc = {};
-				reflector->GetResourceBindingDesc(i, &bindDesc);
+				reflector.GetResourceBindingDesc(i, &bindDesc);
 				switch (bindDesc.Type)
 				{
 				case D3D_SIT_UAV_RWTYPED:
@@ -661,16 +685,8 @@ namespace irr
 			// space1..3 fails compilation with a clear message instead of reflecting "successfully"
 			// and then silently getting a null CBV at dispatch time (allocateUserCBVTable() filters
 			// by space; only space0 has a real table for compute).
-			for (const SD3D12UserShaderCBuffer& buf : CSBuffers)
-			{
-				if (buf.Space != UserShaderRegisterSpace)
-				{
-					os::Printer::log("CD3D12MaterialRenderer::compileComputeFromHLSL: compute shader cbuffer "
-						"must use space0 (UserShaderRegisterSpace) -- the compute root signature doesn't "
-						"support other spaces yet, unlike the graphics stages: ", buf.Name.c_str(), ELL_ERROR);
-					return false;
-				}
-			}
+			if (!areComputeBuffersInSpace0())
+				return false;
 
 			CS = cs;
 
@@ -680,6 +696,84 @@ namespace irr
 #endif
 
 			return true;
+		}
+
+		bool CD3D12MaterialRenderer::areComputeBuffersInSpace0() const
+		{
+			for (const SD3D12UserShaderCBuffer& buf : CSBuffers)
+				if (buf.Space != UserShaderRegisterSpace)
+				{
+					os::Printer::log("CD3D12MaterialRenderer: the cbuffers of a compute or ray tracing shader must use space0 "
+						"-- the compute root signature doesn't support other spaces yet, unlike the graphics stages: ",
+						buf.Name.c_str(), ELL_ERROR);
+					return false;
+				}
+			return true;
+		}
+
+		namespace
+		{
+			//! The function of a library that is this shader, with a line in the log when it is not there.
+			ID3D12FunctionReflection* findRayShader(ID3D12LibraryReflection& library, const SRayShaders::SShader& shader, D3D12_FUNCTION_DESC& desc)
+			{
+				static const UINT kinds[] = { D3D12_SHVER_RAY_GENERATION_SHADER, D3D12_SHVER_MISS_SHADER, D3D12_SHVER_CLOSEST_HIT_SHADER, D3D12_SHVER_ANY_HIT_SHADER };
+				D3D12_LIBRARY_DESC all = {};
+				library.GetDesc(&all);
+				for (UINT i = 0; i < all.FunctionCount; ++i)
+				{
+					ID3D12FunctionReflection* const function = library.GetFunctionByIndex(i);
+					if (!function || FAILED(function->GetDesc(&desc)) || !desc.Name || D3D12_SHVER_GET_TYPE(desc.Version) != kinds[shader.Stage])
+						continue;
+					// As C++ decorates it: "\1?name@@...".
+					const c8* const name = desc.Name + strspn(desc.Name, "\1?");
+					const u32 length = shader.EntryPoint.size();
+					if (!strncmp(name, shader.EntryPoint.c_str(), length) && (!name[length] || name[length] == '@'))
+						return function;
+				}
+				core::stringc message = "CD3D12MaterialRenderer: the source has no function with [shader(\"";
+				message += SRayShaders::getStageName(shader.Stage);
+				message += "\")] and this name: ";
+				os::Printer::log(message.c_str(), shader.EntryPoint.c_str(), ELL_ERROR);
+				return nullptr;
+			}
+		}
+
+		bool CD3D12MaterialRenderer::compileRayTracing(const SRayTracingDesc& desc, io::IFileSystem* fileSystem,
+			const SD3D12DxilSupport& dxil, bool bindless)
+		{
+			Rays.reset(new SD3D12RayPipeline());
+			SRayShaders& shaders = Rays->Shaders;
+			shaders.set(desc);
+			std::vector<SD3D12StageSource> stages;
+			for (const c8* source : shaders.Sources)
+				stages.push_back({ EST_RAY_TRACING_SHADER, "ray tracing shader", source, "", nullptr,
+					// A branch around TraceRay() can not be flattened.
+					getOptimizationFlags(nullptr, nullptr, source, false) & ~(UINT)D3DCOMPILE_AVOID_FLOW_CONTROL, nullptr, nullptr, nullptr });
+			Rays->Libraries.resize(stages.size());
+			if (!compileStages(stages.data(), (u32)stages.size(), fileSystem, dxil, bindless, Rays->Libraries.data()))
+				return false;
+
+			for (u32 library = 0; library < stages.size(); ++library)
+			{
+				ComPtr<ID3D12LibraryReflection> reflector;
+				if (FAILED(CD3D12DxilCompiler::reflect(Rays->Libraries[library].Get(), IID_PPV_ARGS(&reflector))))
+				{
+					os::Printer::log("CD3D12MaterialRenderer: reflection failed on ray tracing shaders", ELL_ERROR);
+					return false;
+				}
+				for (const SRayShaders::SShader& shader : shaders.Shaders)
+				{
+					if (shader.Source != library)
+						continue;
+					D3D12_FUNCTION_DESC desc = {};
+					bool declaresUAV = false;
+					ID3D12FunctionReflection* const function = findRayShader(*reflector.Get(), shader, desc);
+					if (!function || !addCBuffers(*function, desc.BoundResources, true, CSBuffers, CSVariables) ||
+						!recordResources(*function, desc.BoundResources, declaresUAV))
+						return false;
+				}
+			}
+			return areComputeBuffersInSpace0();
 		}
 
 		std::vector<SD3D12UserShaderCBuffer>* CD3D12MaterialRenderer::getStageBuffers(E_D3D12_USER_CBV_STAGE stage)

@@ -392,6 +392,7 @@ namespace irr
 			virtual IAccelerationStructure* createMeshAccelerationStructure(const core::array<SRayGeometry>& parts, bool allowUpdate = false) override;
 			virtual IAccelerationStructure* createSceneAccelerationStructure(u32 maxInstances) override;
 			virtual bool updateAccelerationStructure(IAccelerationStructure* mesh, bool rebuild = false) override;
+			virtual bool dispatchRays(const core::vector3d<u32>& size) override;
 			virtual bool buildSceneAccelerationStructure(IAccelerationStructure* scene, const SRayInstance* instances, u32 count) override;
 			void freeRaySize(s32& slot);
 
@@ -762,6 +763,7 @@ namespace irr
 			virtual s32 addComputeShaderFromFile(const io::path& computeShaderProgramFileName, const c8* pixelShaderEntryPointName = 0,
 				E_COMPUTE_SHADER_TYPE csCompileTarget = ECST_CS_4_0, IShaderConstantSetCallBack* callback = 0, s32 userData = 0) _IRR_OVERRIDE_;
 			virtual s32 addMeshShaderMaterial(const SMeshShaderDesc& desc) _IRR_OVERRIDE_;
+			virtual s32 addRayTracingMaterial(const SRayTracingDesc& desc) _IRR_OVERRIDE_;
 
 			// --- IVideoDriver: textures ---
 			//! Single texture hook on CNullDriver (same role as
@@ -1452,6 +1454,8 @@ namespace irr
 			void compactRayMesh(CD3D12AccelerationStructure& mesh);
 			//! What `list` finds at t<slot>, 0 for nothing.
 			D3D12_GPU_VIRTUAL_ADDRESS useRayScene(u32 slot, ID3D12GraphicsCommandList* list);
+			//! The state object and the shader tables of a compiled material. False (logged) on failure.
+			bool createRayPipeline(CD3D12MaterialRenderer& renderer);
 			//! On a deferred context: what the open recording uses, and the meshes of the scenes it builds.
 			void holdForRecording(CD3D12AccelerationStructure* structure);
 			void finishRecordedRayScenes(bool executed);
@@ -1476,8 +1480,9 @@ namespace irr
 			//! OnSetConstants(), then Dispatch()es -- or ExecuteIndirect()s with `indirectArgs` -- with
 			//! UAV barriers after. The immediate driver records on the pending compute list and does
 			//! not wait; a deferred context still runs it on an UploadScope and waits.
-			void dispatchBoundResources(const core::vector3d<u32>& groupCount,
-				CD3D12HardwareBuffer* indirectArgs, u32 indirectOffset);
+			//! `rays`: for dispatchRays(), with the number of rays for groupCount and no arguments. False if nothing ran.
+			bool dispatchBoundResources(const core::vector3d<u32>& groupCount,
+				CD3D12HardwareBuffer* indirectArgs, u32 indirectOffset, bool rays = false);
 
 			//! Creates the stream's descriptor heap and the two null buffer descriptors on first use.
 			bool ensureComputeDescriptorHeap(SD3D12ComputeStream& stream);

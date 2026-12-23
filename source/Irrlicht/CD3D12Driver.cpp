@@ -570,6 +570,7 @@ namespace irr
 			HasRayQuery = Dxil.Model > 5 &&
 				SUCCEEDED(Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options5, sizeof(options5))) &&
 				options5.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1;
+			DriverAttributes->setAttribute("MaxRayRecursion", HasRayQuery ? D3D12_RAYTRACING_MAX_DECLARABLE_TRACE_RECURSION_DEPTH : 0);
 			RaySizes = std::make_shared<SD3D12RaySizes>();
 			DriverAttributes->setAttribute("LogicOpOnUnorm", FeatureOptions.OutputMergerLogicOp != 0 &&
 				formatSupportsLogicOp(DXGI_FORMAT_R8G8B8A8_UNORM));
@@ -7956,6 +7957,7 @@ namespace irr
 			case EVDF_MESH_SHADER:
 				return HasMeshShaders && CommandList6;
 			case EVDF_RAY_QUERY:
+			case EVDF_RAY_TRACING_PIPELINE:
 				return HasRayQuery;
 			case EVDF_SHADER_16BIT_TYPES:
 				return Dxil.Native16Bit;
@@ -8518,30 +8520,37 @@ namespace irr
 			dispatchBoundResources(core::vector3d<u32>(1, 1, 1), args, byteOffset);
 		}
 
-		void CD3D12Driver::dispatchBoundResources(const core::vector3d<u32>& groupCount,
-			CD3D12HardwareBuffer* indirectArgs, u32 indirectOffset)
+		bool CD3D12Driver::dispatchRays(const core::vector3d<u32>& size)
+		{
+			return resolveRayDispatch(size) && dispatchBoundResources(size, nullptr, 0, true);
+		}
+
+		bool CD3D12Driver::dispatchBoundResources(const core::vector3d<u32>& groupCount,
+			CD3D12HardwareBuffer* indirectArgs, u32 indirectOffset, bool rays)
 		{
 			followScene();
 			// getNativeRenderer() bounds-checks the index itself and returns null for a type that is
 			// not a compute material.
 			CD3D12MaterialRenderer* renderer = getNativeRenderer(Material.MaterialType);
-			if (!renderer || !renderer->CS)
+			if (rays && (!renderer || !renderer->Rays))
+				return refuse("dispatchRays", "the material is not one of addRayTracingMaterial()");
+			if (!rays && (!renderer || !renderer->CS))
 			{
 				os::Printer::log("CD3D12Driver::dispatchComputeShaderBound: the active material has no "
 					"compute shader", ELL_ERROR);
-				return;
+				return false;
 			}
 			const bool bindless = renderer->UsesBindless;
-			ID3D12PipelineState* pso = getOrCreateComputePSO(renderer->CS.Get(), bindless);
+			ID3D12PipelineState* pso = rays ? nullptr : getOrCreateComputePSO(renderer->CS.Get(), bindless);
 			{
 				std::lock_guard<std::mutex> lock(UploadMutex);
-				if (!pso || !ResourceOwner->ensureComputeDescriptorHeap(ResourceOwner->Direct))
-					return;
+				if ((!pso && !rays) || !ResourceOwner->ensureComputeDescriptorHeap(ResourceOwner->Direct))
+					return false;
 			}
 			if (indirectArgs && !ensureCommandSignatures())
-				return;
+				return false;
 			if (!indirectArgs && (groupCount.X == 0 || groupCount.Y == 0 || groupCount.Z == 0))
-				return;
+				return false;
 
 			// Pass one, OUTSIDE the upload scope (creating a buffer opens one of its own): every
 			// bound buffer brought up to date, every texture checked.
@@ -8550,11 +8559,11 @@ namespace irr
 			CD3D12HardwareBuffer* uavBuffers[EMCS_MAX_COMPUTE_UAV_SLOTS] = {};
 			CD3D12Texture* uavTextures[EMCS_MAX_COMPUTE_UAV_SLOTS] = {};
 
-			bool traces = false;
+			u32 traces = 0; // a bit for each slot with a scene
 			for (u32 s = 0; s < EMCS_MAX_COMPUTE_SRV_SLOTS; ++s)
 			{
 				if (renderer->TextureDimensions[s] == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE)
-					traces = true;
+					traces |= 1u << s;
 				else if (ComputeSRV[s].Buffer)
 				{
 					srvBuffers[s] = prepareComputeBuffer(ComputeSRV[s].Buffer);
@@ -8562,7 +8571,7 @@ namespace irr
 					{
 						os::Printer::log("CD3D12Driver::dispatchComputeShaderBound: an SRV buffer has no "
 							"device buffer", ELL_ERROR);
-						return;
+						return false;
 					}
 				}
 				else if (ComputeSRV[s].Texture)
@@ -8583,7 +8592,7 @@ namespace irr
 					{
 						os::Printer::log("CD3D12Driver::dispatchComputeShaderBound: a UAV buffer has no "
 							"device buffer", ELL_ERROR);
-						return;
+						return false;
 					}
 				}
 				else if (ComputeUAV[u].Texture)
@@ -8593,6 +8602,9 @@ namespace irr
 						uavTextures[u] = texture;
 				}
 			}
+
+			if (rays && !areHitGroupsInside(traces, (u32)renderer->Rays->Shaders.HitGroups.size()))
+				return false;
 
 			// A deferred context records on its own list, with its frame's descriptors and constants.
 			// The immediate driver records on the pending list, ahead of the scene's, so what the scene
@@ -8639,7 +8651,7 @@ namespace irr
 				{
 					PendingComputeScope direct(this);
 					if (!direct.commandList())
-						return;
+						return false;
 					if (bindless)
 						ResourceOwner->readyBindless(direct.commandList(), true, false, true);
 					for (CD3D12Texture* texture : srvTextures)
@@ -8659,7 +8671,7 @@ namespace irr
 			{
 				if (!reserveShaderVisibleSRVDescriptors(Frames[CurrentFrameIndex], ComputeDescriptorsPerDispatch) ||
 					(bindless && !prepareBindless(ComputeDescriptorsPerDispatch)))
-					return;
+					return false;
 				SD3D12FrameContext& frame = Frames[CurrentFrameIndex];
 				destCPU = frame.ShaderVisibleSRVHeapStartCPU;
 				destCPU.ptr += static_cast<SIZE_T>(frame.ShaderVisibleSRVNext) * CBVSRVUAVDescriptorSize;
@@ -8672,7 +8684,7 @@ namespace irr
 			{
 				pending.reset(new PendingComputeScope(this, async));
 				if (!pending->allocateDescriptors(destCPU, srvTable, bindless))
-					return;
+					return false;
 				cmdList = pending->commandList();
 				if (bindless)
 				{
@@ -8759,7 +8771,11 @@ namespace irr
 				indirectArgs->transitionTo(cmdList, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
 
 			cmdList->SetComputeRootSignature((bindless ? ResourceOwner->ComputeBindlessRootSignature : ResourceOwner->ComputeRootSignature).Get());
-			cmdList->SetPipelineState(pso);
+			ComPtr<ID3D12GraphicsCommandList4> rayList;
+			if (!rays)
+				cmdList->SetPipelineState(pso);
+			else if (SUCCEEDED(cmdList->QueryInterface(IID_PPV_ARGS(&rayList))))
+				rayList->SetPipelineState1(renderer->Rays->Object.Get());
 
 			// Same convention as bindDrawState(): ActiveMaterialRendererIndex is set before the
 			// callback so getComputeShaderConstantID()/setComputeShaderConstant() (called from
@@ -8809,7 +8825,7 @@ namespace irr
 					{
 						os::Printer::log("CD3D12Driver::dispatchComputeShaderBound: no memory for the constants", ELL_ERROR);
 						ActiveMaterialRendererIndex = -1;
-						return;
+						return false;
 					}
 					cbvDesc.BufferLocation = va;
 					cbvDesc.SizeInBytes = static_cast<UINT>((constants.size() + alignment - 1) & ~(alignment - 1));
@@ -8832,7 +8848,15 @@ namespace irr
 			if (indirectArgs)
 				cmdList->ExecuteIndirect(DispatchIndirectSignature.Get(), 1, indirectArgs->getResource(),
 					indirectOffset, nullptr, 0);
-			else
+			else if (rayList)
+			{
+				D3D12_DISPATCH_RAYS_DESC desc = renderer->Rays->Dispatch;
+				desc.Width = groupCount.X;
+				desc.Height = groupCount.Y;
+				desc.Depth = groupCount.Z;
+				rayList->DispatchRays(&desc);
+			}
+			else if (!rays)
 				cmdList->Dispatch(groupCount.X, groupCount.Y, groupCount.Z);
 
 			// UAV barriers after the dispatch, so a later dispatch or copy on this list sees the writes
@@ -8868,6 +8892,7 @@ namespace irr
 					indirectArgs->transitionTo(cmdList, argsState);
 			}
 			ActiveMaterialRendererIndex = -1;
+			return !rays || rayList;
 		}
 
 		void CD3D12Driver::unbindComputeResources()
@@ -9952,7 +9977,7 @@ namespace irr
 			// Its pipelines of the previous run, ahead of the first draw.
 			if (native && native->CS)
 				PipelineLibrary.prepareCompute((native->UsesBindless ? ComputeBindlessRootSignature : ComputeRootSignature).Get(), native->CS.Get());
-			else if (native)
+			else if (native && !native->Rays)
 			{
 				ID3DBlob* const hs = native->DS || native->Mesh ? native->HS.Get() : nullptr;
 				PipelineLibrary.prepare(native->RootSignature.Get(), native->VS.Get(), native->PS.Get(),
@@ -10256,6 +10281,24 @@ namespace irr
 				return registerCompiledMaterial(renderer, desc.Callback, desc.BaseMaterial, desc.UserData);
 			renderer->drop();
 			return -1;
+		}
+
+		s32 CD3D12Driver::addRayTracingMaterial(const SRayTracingDesc& desc)
+		{
+			if (!resolveRayTracing(desc))
+				return -1;
+			CD3D12MaterialRenderer* const renderer = new CD3D12MaterialRenderer();
+			s32 materialType = -1;
+			if (renderer->compileRayTracing(desc, FileSystem, Dxil, queryFeature(EVDF_BINDLESS)) && createRayPipeline(*renderer))
+			{
+				if (desc.Callback)
+					desc.Callback->grab();
+				renderer->CallBack = desc.Callback;
+				renderer->UserData = desc.UserData;
+				materialType = addMaterialRenderer(renderer, nullptr);
+			}
+			renderer->drop(); // the driver has its own reference
+			return materialType;
 		}
 
 		s32 CD3D12Driver::registerCompiledMaterial(CD3D12MaterialRenderer* renderer, IShaderConstantSetCallBack* callback,

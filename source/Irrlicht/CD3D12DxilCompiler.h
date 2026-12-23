@@ -45,6 +45,7 @@ namespace irr
 			//! Compiles one stage.
 			/** \param fxcFlags The D3DCOMPILE_ flags FXC would get: optimisation, debug
 			information, flow control and IEEE strictness are passed on.
+			\param entryPoint Not for EST_RAY_TRACING_SHADER, whose functions tell their stage.
 			\param bindless Defines IRR_BINDLESS for IrrBindless.hlsl.
 			\param outError Diagnostics of the compiler when it returns false. */
 			static bool compile(const SD3D12DxilSupport& support, const c8* source, const c8* entryPoint,

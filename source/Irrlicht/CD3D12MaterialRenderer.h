@@ -25,6 +25,7 @@
 #include <wrl/client.h>
 #include <vector>
 #include <array>
+#include <memory>
 
 #include "IVertexDescriptor.h" // IMaterialRenderer::OnRender() needs this, not included by IMaterialRenderer.h itself
 #include "IMaterialRenderer.h"
@@ -33,6 +34,7 @@
 #include "EShaderTypes.h"
 #include "CD3D12PSOCache.h" // SPSOKey::EBlendMode
 #include "CD3D12DxilCompiler.h"
+#include "CAccelerationStructure.h"
 
 namespace irr
 {
@@ -76,6 +78,12 @@ namespace irr
 			//! packing). core::matrix4 is row-major, so these must be transposed on the way in or
 			//! every matrix arrives transposed and the geometry is destroyed.
 			u8 TransposeFloats = 0; // 16 for a float4x4, 12 for a float4x3
+
+			bool operator==(const SD3D12UserShaderVariable& other) const
+			{
+				return Name == other.Name && Buffer == other.Buffer && Offset == other.Offset && Size == other.Size &&
+					TransposeFloats == other.TransposeFloats;
+			}
 		};
 
 		//! A reflected cbuffer. BindPoint/Space decide which descriptor table covers it. Its values
@@ -112,6 +120,18 @@ namespace irr
 
 		struct SD3D12StageSource;
 
+		//! What dispatchRays() runs, see CD3D12MaterialRenderer::compileRayTracing().
+		struct SD3D12RayPipeline
+		{
+			SRayShaders Shaders;
+			std::vector<ComPtr<ID3DBlob>> Libraries; //!< one for each source
+
+			//! CD3D12Driver::createRayPipeline() makes these.
+			ComPtr<ID3D12StateObject> Object;
+			ComPtr<ID3D12Resource> Table;
+			D3D12_DISPATCH_RAYS_DESC Dispatch = {}; //!< but for the size
+		};
+
 		class CD3D12MaterialRenderer : public IMaterialRenderer
 		{
 		public:
@@ -129,6 +149,9 @@ namespace irr
 			ComPtr<ID3DBlob> HS;
 			ComPtr<ID3DBlob> DS;
 			ComPtr<ID3DBlob> CS;
+			//! Only of compileRayTracing(), which has none of the stages above. CSBuffers and CSVariables are those of all
+			//! its shaders.
+			std::unique_ptr<SD3D12RayPipeline> Rays;
 			std::vector<SD3D12UserShaderCBuffer> VSBuffers;
 			std::vector<SD3D12UserShaderCBuffer> PSBuffers;
 			std::vector<SD3D12UserShaderCBuffer> GSBuffers;
@@ -258,6 +281,10 @@ namespace irr
 			bool compileMeshFromHLSL(const SMeshShaderDesc& desc, io::IFileSystem* fileSystem, const SD3D12DxilSupport& dxil,
 				bool bindless);
 
+			//! Renderer of addRayTracingMaterial(), whose description is checked already. Needs DXC as well.
+			bool compileRayTracing(const SRayTracingDesc& desc, io::IFileSystem* fileSystem, const SD3D12DxilSupport& dxil,
+				bool bindless);
+
 			//! Mirrors CD3D11MaterialRenderer::getConstantBufferID().
 			s32 getConstantBufferID(const c8* name, E_SHADER_TYPE stage) const;
 
@@ -280,6 +307,11 @@ namespace irr
 			 * @return false, logged, when a register was recorded as another kind of resource.
 			 */
 			bool reflectTextureDimensions(ID3DBlob* code, bool& declaresUAV);
+			//! The part of it about resources, `count` of them, for the reflection of a shader or of a function in a library.
+			template <class T> bool recordResources(T& reflector, UINT count, bool& declaresUAV);
+
+			//! The compute root signature has the cbuffers of space0 only.
+			bool areComputeBuffersInSpace0() const;
 		};
 
 		//! An entry in the CD3D12Driver::MaterialRenderers registry, indexed by

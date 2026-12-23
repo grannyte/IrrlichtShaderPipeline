@@ -111,6 +111,7 @@ namespace irr
 			case EST_COMPUTE_SHADER: prefix = L"cs_6_"; break;
 			case EST_MESH_SHADER: prefix = L"ms_6_"; break;
 			case EST_AMPLIFICATION_SHADER: prefix = L"as_6_"; break;
+			case EST_RAY_TRACING_SHADER: prefix = L"lib_6_"; break;
 			default: break;
 			}
 			if (!support.isEnabled() || !prefix)
@@ -132,7 +133,17 @@ namespace irr
 			const std::wstring profile = prefix + std::to_wstring(support.Model - 1);
 			const std::wstring entry = widen(entryPoint);
 			// -HV 2018: FXC's language rules (non-short-circuit vector logic) rather than HLSL 2021's.
-			std::vector<const wchar_t*> arguments = { L"-E", entry.c_str(), L"-T", profile.c_str(), L"-HV", L"2018" };
+			std::vector<const wchar_t*> arguments = { L"-T", profile.c_str(), L"-HV", L"2018" };
+			if (stage != EST_RAY_TRACING_SHADER)
+				arguments.insert(arguments.end(), { L"-E", entry.c_str() });
+			else
+			{
+				// Of itself DXC gives no register to what a library declares without one.
+				arguments.insert(arguments.end(), { L"-auto-binding-space", L"0" });
+				// 6.7 asks for [raypayload] on every payload, which the models before it do not know.
+				if (support.Model > 7)
+					arguments.push_back(L"-disable-payload-qualifiers");
+			}
 			if (fxcFlags & D3DCOMPILE_SKIP_OPTIMIZATION)
 				arguments.push_back(L"-Od");
 			else
