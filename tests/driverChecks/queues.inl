@@ -450,6 +450,61 @@ static void computeQueueChecks(SQueueTest& test)
 			check(close(samples->getElement(i), want[i]), name, samples->getElement(i), want[i]);
 	}
 
+	// ---- the same through views: what they wait for is the texture behind them
+	if (d->queryFeature(video::EVDF_TEXTURE_VIEWS) && d->queryFeature(video::EVDF_RENDER_PASS))
+	{
+		video::ITexture* mips = d->addRenderTargetTexture(size, "queueMips", video::ECF_A8R8G8B8, 0, true);
+		video::STextureViewDesc all, second;
+		second.FirstMip = second.MipCount = 1;
+		video::ITexture* imageView = d->createTextureView(image, all);
+		video::ITexture* mipView = mips ? d->createTextureView(mips, second) : 0;
+		check(imageView && mipView, "views for the queue");
+		auto clearMip = [&](u32 mip, u32 g)
+		{
+			video::SRenderPassDesc pass;
+			video::SRenderPassTarget color;
+			color.Texture = mips;
+			color.MipLevel = mip;
+			color.Clear = true;
+			color.ClearColor = grey(g);
+			pass.Color.push_back(color);
+			const bool set = d->setRenderPass(pass);
+			d->setRenderTarget((video::ITexture*)0, false, false, grey(0));
+			return set;
+		};
+		for (u32 round = 0; imageView && mipView && round < 2; ++round)
+		{
+			d->beginScene(true, true, grey(0));
+			check(clearMip(0, 5) && clearMip(1, 60 + round), "passes in front of the job");
+			d->beginQueue(video::EGQ_COMPUTE);
+			test.slowStart();
+			test.fillTexture(image, 70 + round);
+			test.dispatch(test.Sample, 8, samples, 0, mipView);
+			d->endQueue();
+			check(clearMip(1, 120 + round), "a pass behind the job");
+			d->setRenderTarget(out, true, true, grey(0));
+			test.draw(quad, test.Textured, imageView);
+			d->setRenderTarget((video::ITexture*)0, false, false, grey(0));
+			d->beginQueue(video::EGQ_COMPUTE);
+			test.slowStart();
+			test.dispatch(test.Sample, 9, samples, 0, mipView);
+			test.dispatch(test.Sample, 10, samples, 0, imageView);
+			d->endQueue();
+			test.fillTexture(image, 170 + round);
+			d->beginQueue(video::EGQ_COMPUTE);
+			test.dispatch(test.Sample, 11, samples, 0, imageView);
+			d->endQueue();
+			d->endScene();
+			check(close(texel(out), 70 + round), "a view drawn behind the job that writes its texture", texel(out), 70 + round);
+			samples->downloadFromGPU();
+			const long want[4] = { 60, 120, 70, 170 };
+			const char* what[4] = { "the job reads a view of a mip that a pass wrote, and a later pass waits", "the next job reads what that pass wrote",
+				"a write on the graphics queue waits for the job that reads a view", "and the job behind that write sees it" };
+			for (u32 i = 0; i < 4; ++i)
+				check(close(samples->getElement(8 + i), want[i] + round), what[i], samples->getElement(8 + i), want[i] + round);
+		}
+	}
+
 	// ---- parts of a texture updated, copied and read back between two jobs
 	if (d->queryFeature(video::EVDF_TEXTURE_REGIONS))
 	{

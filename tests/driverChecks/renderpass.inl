@@ -979,16 +979,19 @@ static void passViews(SStateTest& t, const SPassMaterials& mat)
 	t.expect(t.P.at(1, 1), 140, "view, volume: the mip in between");
 	if (ITexture* queued = t.Control ? 0 : t.D->addUAVTexture3D(core::vector3d<u32>(4, 4, 4), "viewQueued", ECF_A8R8G8B8, 3))
 	{
-		t.frame(0, [&]
+		for (u32 round = 0; round < 2; ++round) // the second one finds the mips as the draws left them
 		{
-			check(t.D->beginQueue(EGQ_COMPUTE), "view, volume: a compute queue");
-			computeMips(queued);
-			check(t.D->endQueue() != 0, "view, volume: its ticket");
-			show(mat.ShowVolume, queued, 2);
-			show(mat.ShowVolume, queued, 16 + 1, -.9375f, 1); // all but the first column
-		});
-		t.expect(t.P.at(0, 0), 100, "view, volume: each mip computed on the compute queue");
-		t.expect(t.P.at(1, 1), 140, "view, volume: the mip in between, on the compute queue");
+			t.frame(0, [&]
+			{
+				check(t.D->beginQueue(EGQ_COMPUTE), "view, volume: a compute queue");
+				computeMips(queued);
+				check(t.D->endQueue() != 0, "view, volume: its ticket");
+				show(mat.ShowVolume, queued, 2);
+				show(mat.ShowVolume, queued, 16 + 1, -.9375f, 1); // all but the first column
+			});
+			t.expect(t.P.at(0, 0), 100, "view, volume: each mip computed on the compute queue");
+			t.expect(t.P.at(1, 1), 140, "view, volume: the mip in between, on the compute queue");
+		}
 	}
 
 	// ---- the same bits as sRGB

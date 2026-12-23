@@ -941,6 +941,7 @@ namespace irr
 				{
 					CSubresourceStates<D3D12_RESOURCE_STATES> First{ Untouched };	//!< What the recording expects when it starts.
 					CSubresourceStates<D3D12_RESOURCE_STATES> Last{ Untouched };
+					SSamplePositions SamplePositions;	//!< Of the depth when the recording starts, which may clear it with others.
 				};
 				std::atomic<ID3D12GraphicsCommandList*> List{ nullptr };
 				std::mutex Mutex;	//!< Recorded on one thread, resources may be destroyed on another.

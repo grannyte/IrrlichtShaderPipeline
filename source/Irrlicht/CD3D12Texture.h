@@ -236,9 +236,11 @@ namespace irr
 			bool hasDeviceResource() const { return Resource != nullptr; }
 
 			//! Records the barriers that bring the range to newState. No-op if it is there already, among other
-			//! read states as well unless `exactly`.
+			//! read states as well.
+			//! `opening` is for the states a recording starts from: exactly those, as its barriers name them, and with
+			//! the sample positions the depth has by then instead of those the recording leaves.
 			void transitionTo(ID3D12GraphicsCommandList* cmdList, D3D12_RESOURCE_STATES newState,
-				const SSubresourceRange& range = SSubresourceRange(), bool exactly = false);
+				const SSubresourceRange& range = SSubresourceRange(), const SSamplePositions* opening = nullptr);
 
 			//! Whether some of the range is in a state that `state` is not part of.
 			bool needsTransition(D3D12_RESOURCE_STATES state, const SSubresourceRange& range = SSubresourceRange()) const;

@@ -874,23 +874,23 @@ namespace irr
 		}
 
 		void CD3D12Texture::transitionTo(ID3D12GraphicsCommandList* cmdList, D3D12_RESOURCE_STATES newState,
-			const SSubresourceRange& range, bool exactly)
+			const SSubresourceRange& range, const SSamplePositions* opening)
 		{
 			if (!cmdList || !Resource)
 				return;
 			if (Owner)
 			{
-				Owner->transitionTo(cmdList, newState, getOwnerRange(range), exactly);
+				Owner->transitionTo(cmdList, newState, getOwnerRange(range), opening);
 				return;
 			}
-			const bool changes = exactly ? !States.is(newState, range) : needsTransition(newState, range);
+			const bool changes = opening ? !States.is(newState, range) : needsTransition(newState, range);
 			Driver->noteUse(SceneUse, cmdList, newState, changes);
 
 			const auto record = [&](const D3D12_RESOURCE_BARRIER& barrier)
 			{
 				if (IsDepth)
 				{
-					const SD3D12SamplePositionScope scope(cmdList, SamplePositions);
+					const SD3D12SamplePositionScope scope(cmdList, opening ? *opening : SamplePositions);
 					cmdList->ResourceBarrier(1, &barrier);
 				}
 				else
@@ -919,6 +919,7 @@ namespace irr
 				fresh.First.reset(CD3D12Driver::SRecordedStates::Untouched, States.whole().MipCount,
 					States.whole().SliceCount, States.whole().PlaneCount);
 				fresh.Last = fresh.First;
+				fresh.SamplePositions = SamplePositions;
 				CD3D12Driver::SRecordedStates::STexture& own = recorded->Textures.emplace(this, fresh).first->second;
 				own.Last.set(range, newState, [&](D3D12_RESOURCE_STATES before, const SSubresourceRange& part)
 				{

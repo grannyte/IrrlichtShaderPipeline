@@ -300,7 +300,7 @@ static void rasterSamplePositions(SStateTest& t, const SRasterMaterials& mats, u
 
 	sprintf_s(name, "rasterStencil%u%u", count, t.Control ? 1 : 0);
 	ITexture* const stencil = t.D->addRenderTargetTexture(size, name, ECF_D24S8, count, 0, 1);
-	auto pass = [&](ITexture* depth, bool clearDepth, bool clearStencil)
+	auto pass = [&](ITexture* depth, bool clearDepth, bool clearStencil, bool readOnly = false)
 	{
 		SRenderPassDesc desc;
 		SRenderPassTarget color;
@@ -310,6 +310,7 @@ static void rasterSamplePositions(SStateTest& t, const SRasterMaterials& mats, u
 		desc.DepthStencil.Texture = depth;
 		desc.ClearDepth = clearDepth;
 		desc.ClearStencil = clearStencil;
+		desc.ReadOnlyDepth = desc.ReadOnlyStencil = readOnly;
 		check(t.On->setRenderPass(desc), "a render pass with sample positions");
 	};
 	setCorners(t.On, count, count / 2);
@@ -325,6 +326,36 @@ static void rasterSamplePositions(SStateTest& t, const SRasterMaterials& mats, u
 			pass(stencil, true, false);
 			edge(200);
 		}, 200, "kept with a stencil that is not cleared");
+		SMaterial slope = flat(mats.Flat);
+		slope.ZBuffer = ECFN_ALWAYS;
+		slope.ZWriteEnable = true;
+		SMaterial equal = slope;
+		equal.ZBuffer = ECFN_EQUAL;
+		equal.ZWriteEnable = false;
+		for (u32 readOnly = 0; readOnly < (t.D->queryFeature(EVDF_READ_ONLY_DEPTH) ? 2u : 1u); ++readOnly)
+		{
+			auto again = [&](u32 inside)
+			{
+				setCorners(t.On, count, inside);
+				t.On->setRenderTarget(other, false, false, SColor(0));
+				pass(stencil, false, false, readOnly != 0);
+			};
+			coverage([&]
+			{
+				setCorners(t.On, count, count);
+				pass(stencil, true, true);
+				again(0);
+				edge(200);
+			}, 200, readOnly ? "kept in a pass that only reads its depth" : "kept in a pass that loads its depth");
+			coverage([&]
+			{
+				setCorners(t.On, count, count / 2);
+				pass(stencil, true, true);
+				t.rect(slope, 100, -1, 1, 0, 1);
+				again(count);
+				t.rect(equal, 200, -1, 1, 0, 1);
+			}, 200, readOnly ? "the depth that a pass only reads is met again" : "the depth that a pass loads is met again");
+		}
 	}
 	else
 		printf("SKIP: D24S8 with %u samples\n", count);

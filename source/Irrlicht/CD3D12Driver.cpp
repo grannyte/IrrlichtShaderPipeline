@@ -7133,7 +7133,7 @@ namespace irr
 				entry.second.First.forEach(SSubresourceRange(), [&](D3D12_RESOURCE_STATES state, const SSubresourceRange& part)
 				{
 					if (state != SRecordedStates::Untouched)
-						entry.first->transitionTo(list, state, part, true); // the recorded barriers name it
+						entry.first->transitionTo(list, state, part, &entry.second.SamplePositions);
 				});
 		}
 
