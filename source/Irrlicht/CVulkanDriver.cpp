@@ -2440,11 +2440,7 @@ namespace irr
 
 			// A target still bound at endScene() has to be released before the present transition,
 			// or its colour textures stay in the attachment layout and cannot be sampled next frame.
-			if (RenderTargetActive)
-			{
-				RenderTarget->unbind(frame.CommandBuffer);
-				RenderTargetActive = false;
-			}
+			unbindRenderTarget();
 
 			endDebugEvents();
 
