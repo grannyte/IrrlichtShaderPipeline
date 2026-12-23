@@ -818,6 +818,13 @@ static void bufferRefusals()
 		ctx->unbindPixelShaderResources();
 		ctx->bindComputeBuffer(0, buffer, video::EHBT_COMPUTE);
 		check(buffer->getReferenceCount() == 2, "null driver: a recording keeps what it binds", buffer->getReferenceCount(), 2);
+		ctx->computeBarrier(buffer);
+		ctx->beginComputeReadback(buffer, 0);
+		ctx->resetStructureCount(buffer);
+		ctx->copyStructureCount(buffer, 0, buffer);
+		ctx->dispatchComputeShaderIndirect(buffer, 0);
+		ctx->dispatchComputeShader(core::vector3d<u32>(1, 1, 1), buffer, buffer);
+		check(buffer->getReferenceCount() == 10, "null driver: and what it computes with", buffer->getReferenceCount(), 10);
 		d->executeDeferredContext(ctx->getDeferredContextControl());
 		check(buffer->getReferenceCount() == 1, "null driver: until it was executed", buffer->getReferenceCount(), 1);
 		ctx->bindComputeBuffer(0, buffer, video::EHBT_COMPUTE);
