@@ -199,6 +199,8 @@ namespace irr
 				pass.Color[i].Texture->grab();
 			if (pass.Depth.Texture)
 				pass.Depth.Texture->grab();
+			if (pass.RateImage)
+				pass.RateImage->grab();
 			reset();
 			Pass = pass;
 		}
@@ -209,6 +211,8 @@ namespace irr
 				Pass.Color[i].Texture->drop();
 			if (Pass.Depth.Texture)
 				Pass.Depth.Texture->drop();
+			if (Pass.RateImage)
+				Pass.RateImage->drop();
 			Pass = SVulkanPass();
 		}
 
@@ -217,6 +221,8 @@ namespace irr
 			for (u32 i = 0; i < Pass.ColorCount; ++i)
 				if (texture->overlaps(Pass.Color[i].Texture, Pass.Color[i].Range))
 					return true;
+			if (Pass.RateImage && texture->overlaps(Pass.RateImage))
+				return true;
 			return Pass.Depth.Texture && !Pass.ReadOnlyDepth && texture->overlaps(Pass.Depth.Texture, Pass.Depth.Range);
 		}
 
@@ -246,6 +252,8 @@ namespace irr
 				Pass.Color[i].Texture->transitionTo(commandBuffer, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, Pass.Color[i].Range);
 			}
 
+			if (Pass.RateImage)
+				Pass.RateImage->transitionTo(commandBuffer, VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR);
 			if (Pass.Depth.Texture)
 			{
 				Pass.Depth.Texture->transitionTo(commandBuffer, Pass.getDepthLayout(), Pass.Depth.Range);
@@ -272,6 +280,8 @@ namespace irr
 				Pass.Color[i].Texture->transitionTo(commandBuffer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, Pass.Color[i].Range);
 			if (Pass.Depth.Texture)
 				Pass.Depth.Texture->transitionTo(commandBuffer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, Pass.Depth.Range);
+			if (Pass.RateImage)
+				Pass.RateImage->transitionTo(commandBuffer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 		}
 
 		const VkRenderingInfo& CVulkanRenderTarget::getRenderingInfo(bool clear)
@@ -336,7 +346,8 @@ namespace irr
 			RenderingInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
 			RenderingInfo.renderArea.extent.width = Pass.Size.Width;
 			RenderingInfo.renderArea.extent.height = Pass.Size.Height;
-			RenderingInfo.layerCount = Pass.Layers;
+			RenderingInfo.layerCount = Pass.Layers; // ignored with a view mask
+			RenderingInfo.viewMask = Pass.ViewMask;
 			RenderingInfo.colorAttachmentCount = Pass.ColorCount;
 			// The arrays are members, so these pointers stay valid until the next call here.
 			RenderingInfo.pColorAttachments = ColorAttachments;
@@ -344,6 +355,15 @@ namespace irr
 			// Stencil is described only when the format actually carries one; pointing a
 			// stencil attachment at a depth-only format is invalid.
 			RenderingInfo.pStencilAttachment = (hasDepth && Pass.hasStencil()) ? &StencilAttachment : nullptr;
+
+			if (Pass.RateImage)
+			{
+				RateAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR;
+				RateAttachment.imageView = Pass.RateImage->getImageView();
+				RateAttachment.imageLayout = VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR;
+				RateAttachment.shadingRateAttachmentTexelSize = { Pass.RateTileSize, Pass.RateTileSize };
+				RenderingInfo.pNext = &RateAttachment;
+			}
 
 			return RenderingInfo;
 		}

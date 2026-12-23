@@ -1327,7 +1327,8 @@ namespace irr
 					shadingRate.pipelineFragmentShadingRate = VK_TRUE;
 					extensions.push_back(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
 					chain(&shadingRate, &shadingRate.pNext);
-					readShadingRates();
+					readShadingRates(shadingRateQuery.attachmentFragmentShadingRate == VK_TRUE);
+					shadingRate.attachmentFragmentShadingRate = Context.HasShadingRateImages ? VK_TRUE : VK_FALSE;
 				}
 				// ROVs: pixel interlock is what RasterizerOrdered* compile to.
 				if (hasExtension(available, VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME) &&
@@ -1391,6 +1392,9 @@ namespace irr
 			timeline.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
 			VkPhysicalDeviceMeshShaderFeaturesEXT meshShader = {};
 			meshShader.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
+			VkPhysicalDeviceMultiviewFeatures multiview = {};
+			multiview.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES;
+			SViewSupport views;
 			if (apiVersion >= VK_API_VERSION_1_1 && vk::GetPhysicalDeviceFeatures2 && vk::GetPhysicalDeviceProperties2)
 			{
 				// A structure is only known to the device with the extension that brought it.
@@ -1407,6 +1411,7 @@ namespace irr
 				features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
 				features2.pNext = &storage16;
 				chain(&storage16, &storage16.pNext);
+				chain(&multiview, &multiview.pNext);
 				if (offered(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME, VK_API_VERSION_1_2))
 					chain(&float16, &float16.pNext);
 				if (offered(VK_KHR_SHADER_SUBGROUP_EXTENDED_TYPES_EXTENSION_NAME, VK_API_VERSION_1_2))
@@ -1430,6 +1435,9 @@ namespace irr
 
 				VkPhysicalDeviceSubgroupProperties subgroup = {};
 				subgroup.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+				VkPhysicalDeviceMultiviewProperties viewLimits = {};
+				viewLimits.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES;
+				subgroup.pNext = &viewLimits;
 				VkPhysicalDeviceProperties2 properties2 = {};
 				properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
 				properties2.pNext = &subgroup;
@@ -1450,6 +1458,10 @@ namespace irr
 						storage16.storageBuffer16BitAccess && storage16.uniformAndStorageBuffer16BitAccess;
 					target.StageIO16 = storage16.storageInputOutput16 == VK_TRUE;
 					os::Printer::log("CVulkanDriver: user shaders compile as shader model 6", core::stringc(target.Model).c_str(), ELL_INFORMATION);
+					// SV_ViewID came with shader model 6.1.
+					if (multiview.multiview)
+						views = { core::min_(viewLimits.maxMultiviewViewCount, 32u), multiview.multiviewGeometryShader == VK_TRUE,
+							multiview.multiviewTessellationShader == VK_TRUE };
 				}
 				// Mesh shaders are HLSL of model 6.5: that asks for SPIR-V 1.4, the packed dot products and the
 				// wave intrinsics in these stages too.
@@ -1472,6 +1484,7 @@ namespace irr
 					}
 				}
 			}
+			setViewSupport(views);
 			if (Params.PreferShaderModel6 && !Context.HlslTarget.Waves)
 				os::Printer::log("CVulkanDriver: PreferShaderModel6 has no effect, the device has no wave intrinsics", ELL_WARNING);
 			DriverAttributes->setAttribute("ShaderModel", Context.HlslTarget.Waves ? (s32)(60 + Context.HlslTarget.Model) : 50);
@@ -1537,7 +1550,7 @@ namespace irr
 				vk::CreateDevice(Context.PhysicalDevice, &info, nullptr, &Context.Device));
 		}
 
-		void CVulkanDriver::readShadingRates()
+		void CVulkanDriver::readShadingRates(bool attachments)
 		{
 			u32 count = 0;
 			vk::GetPhysicalDeviceFragmentShadingRatesKHR(Context.PhysicalDevice, &count, nullptr);
@@ -1560,9 +1573,16 @@ namespace irr
 			properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
 			properties2.pNext = &properties;
 			vk::GetPhysicalDeviceProperties2(Context.PhysicalDevice, &properties2);
-			// The smallest square one. A device without such images says 0.
-			ShadingRateTileSize = core::max_(properties.minFragmentShadingRateAttachmentTexelSize.width,
-				properties.minFragmentShadingRateAttachmentTexelSize.height);
+			VkFormatProperties format = {};
+			vk::GetPhysicalDeviceFormatProperties(Context.PhysicalDevice, VK_FORMAT_R8_UINT, &format);
+			// The smallest square tile. Taking the coarser of two rates is not a trivial combiner.
+			const VkExtent2D least = properties.minFragmentShadingRateAttachmentTexelSize, most = properties.maxFragmentShadingRateAttachmentTexelSize;
+			const u32 tile = core::max_(least.width, least.height);
+			Context.HasShadingRateImages = attachments && properties.fragmentShadingRateNonTrivialCombinerOps && tile &&
+				tile <= most.width && tile <= most.height &&
+				(format.optimalTilingFeatures & VK_FORMAT_FEATURE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR);
+			if (Context.HasShadingRateImages)
+				ShadingRateTileSize = tile;
 		}
 
 		bool CVulkanDriver::pickSurfaceFormat(E_SWAPCHAIN_COLOR_SPACE space, VkSurfaceFormatKHR& out) const
@@ -2348,25 +2368,30 @@ namespace irr
 					pickSamplePositions(RenderTarget->getPass().Samples, RenderTarget->getDepthSamplePositions(), RenderTarget->getPass().clearsDepth()) :
 					pickSamplePositions(SwapchainSamples, &DepthSamplePositions, clearDepth);
 
-			// Two instances on the same attachments are not ordered by themselves: this one may load
-			// what an earlier one wrote, and the depth buffers are shared by the frames in flight.
-			VkMemoryBarrier barrier = {};
-			barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-			barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-			barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-				VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-			const VkPipelineStageFlags attachmentStages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
-				VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-			vk::CmdPipelineBarrier(frame.CommandBuffer, attachmentStages, attachmentStages, 0, 1, &barrier,
-				0, nullptr, 0, nullptr);
+			// A query begun before a pass with views may not go on inside.
+			if (ViewMask)
+			{
+				endStatistics();
+				endStreamPiece();
+			}
+			else
+				beginStreamPiece();
+			const bool clearsApart = !resume && RenderTargetActive && RenderTarget->getPass().hasViewGap();
+			if (clearsApart)
+				clearViewRuns();
+			recordAttachmentBarrier();
 
 			// A bound render target describes its own attachments; the swapchain path below is only
 			// for the default target. Both end with the same viewport/scissor setup.
 			if (RenderTargetActive)
 			{
-				const VkRenderingInfo& targetInfo = RenderTarget->getRenderingInfo(!resume);
+				if (CVulkanTexture* const rates = RenderTarget->getPass().RateImage) // may be in its layout since an earlier submission
+					noteUse(frame.CommandBuffer, rates->getComputeUse(), false);
+				const VkRenderingInfo& targetInfo = RenderTarget->getRenderingInfo(!resume && !clearsApart);
 				vk::CmdBeginRendering(frame.CommandBuffer, &targetInfo);
 				RenderingActive = true;
+				if (ViewMask)
+					beginStatistics();
 
 				if (!resume)
 					resetViewPorts(RenderTarget->getSize());
@@ -2426,14 +2451,33 @@ namespace irr
 			beginConditionalBlock();
 		}
 
+		void CVulkanDriver::recordAttachmentBarrier()
+		{
+			// Two instances on the same attachments are not ordered by themselves: this one may load
+			// what an earlier one wrote, and the depth buffers are shared by the frames in flight.
+			VkMemoryBarrier barrier = {};
+			barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+			barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+			barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+				VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+			const VkPipelineStageFlags attachmentStages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+				VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+			vk::CmdPipelineBarrier(Frames[CurrentFrameIndex].CommandBuffer, attachmentStages, attachmentStages, 0, 1, &barrier,
+				0, nullptr, 0, nullptr);
+		}
+
 		void CVulkanDriver::endRendering()
 		{
 			RenderingSuspended = false;
 			if (!RenderingActive)
 				return;
 			endConditionalBlock();
+			if (ViewMask)
+				endStatistics();
 			vk::CmdEndRendering(Frames[CurrentFrameIndex].CommandBuffer);
 			RenderingActive = false;
+			if (ViewMask)
+				beginStatistics();
 
 			if (PixelUavWritten)
 			{
@@ -2455,7 +2499,10 @@ namespace irr
 			// Before the base call below, which is what polls updateAllGpuTimers(false) -- matches
 			// the D3D11 driver's own ordering for GPU_TIMER_WHOLE_FRAME.
 			if (SceneOpen && GpuTimer && GpuTimer->isValid())
+			{
+				leaveViews();
 				GpuTimer->endTimer(Frames[CurrentFrameIndex].CommandBuffer, GPU_TIMER_WHOLE_FRAME, CurrentFrameIndex);
+			}
 
 			CNullDriver::endScene();
 			if (!SceneOpen)
@@ -2469,11 +2516,7 @@ namespace irr
 
 			// A target still bound at endScene() has to be released before the present transition,
 			// or its colour textures stay in the attachment layout and cannot be sampled next frame.
-			if (RenderTargetActive)
-			{
-				RenderTarget->unbind(frame.CommandBuffer);
-				RenderTargetActive = false;
-			}
+			unbindRenderTarget();
 
 			endDebugEvents();
 
@@ -3664,6 +3707,10 @@ namespace irr
 				return Context.HasMeshShader && Context.HlslTarget.Waves && vk::CmdDrawMeshTasksEXT && vk::CmdDrawMeshTasksIndirectEXT;
 			case EVDF_SHADER_16BIT_TYPES:
 				return Context.HlslTarget.Native16Bit;
+			case EVDF_MULTIVIEW:
+				return ViewSupport.MaxViews != 0;
+			case EVDF_SHADING_RATE_IMAGE:
+				return ShadingRateTileSize != 0;
 			case EVDF_PIXEL_SHADER_UAV:
 				return Context.HasFragmentStores;
 			case EVDF_RASTERIZER_ORDERED_VIEWS:
@@ -3825,22 +3872,68 @@ namespace irr
 			if (!ensureRendering() || (RenderTargetActive && RenderTarget->getDepthFormat() == VK_FORMAT_UNDEFINED))
 				return;
 
-			VkClearAttachment clear = {};
-			if (!writesReadOnly(true, false))
-				clear.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+			VkImageAspectFlags aspects = writesReadOnly(true, false) ? 0 : VK_IMAGE_ASPECT_DEPTH_BIT;
 			// Stencil goes with it, as the D3D12 driver's ClearDepthStencilView() clears both.
 			if (currentTargetHasStencil() && !writesReadOnly(false, true))
-				clear.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
-			if (!clear.aspectMask)
-				return;
-			clear.clearValue.depthStencil.depth = 0.0f; // reversed-Z, see beginRendering()
-			clear.clearValue.depthStencil.stencil = 0;
+				aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
+			if (aspects)
+				clearDepthStencil(aspects);
+		}
 
+		void CVulkanDriver::clearDepthStencil(VkImageAspectFlags aspects)
+		{
+			VkClearAttachment clear = {}; // to 0: reversed-Z, see beginRendering()
+			clear.aspectMask = aspects;
+			if (RenderTargetActive && RenderTarget->getPass().hasViewGap())
+			{
+				suspendRendering();
+				clearViewRuns(&clear, 1);
+				ensureRendering();
+			}
+			else
+				recordClears(&clear, 1);
+		}
+
+		void CVulkanDriver::recordClears(const VkClearAttachment* clears, u32 count)
+		{
 			VkClearRect rect = {};
 			rect.rect.extent.width = CurrentRenderTargetSize.Width;
 			rect.rect.extent.height = CurrentRenderTargetSize.Height;
-			rect.layerCount = RenderTargetActive ? RenderTarget->getPass().Layers : 1;
-			vk::CmdClearAttachments(Frames[CurrentFrameIndex].CommandBuffer, 1, &clear, 1, &rect);
+			rect.layerCount = RenderTargetActive ? RenderTarget->getPass().getClearLayers() : 1;
+			vk::CmdClearAttachments(Frames[CurrentFrameIndex].CommandBuffer, count, clears, 1, &rect);
+		}
+
+		void CVulkanDriver::clearViewRuns()
+		{
+			VkClearAttachment clears[SVulkanPass::MaxColorAttachments + 1];
+			u32 count = 0;
+			const SVulkanPass& pass = RenderTarget->getPass();
+			const VkRenderingInfo& info = RenderTarget->getRenderingInfo(true);
+			for (u32 i = 0; i < pass.ColorCount; ++i)
+				if (pass.Color[i].Clear)
+					clears[count++] = { VK_IMAGE_ASPECT_COLOR_BIT, i, info.pColorAttachments[i].clearValue };
+			if (pass.Depth.Clear || pass.ClearStencil)
+				clears[count++] = { (pass.Depth.Clear ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u) |
+					(pass.ClearStencil && pass.hasStencil() ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u), 0, {} };
+			if (count)
+				clearViewRuns(clears, count);
+		}
+
+		void CVulkanDriver::clearViewRuns(const VkClearAttachment* clears, u32 count)
+		{
+			const VkCommandBuffer commandBuffer = Frames[CurrentFrameIndex].CommandBuffer;
+			endStatistics();
+			VkRenderingInfo info = RenderTarget->getRenderingInfo(false);
+			for (u32 rest = ViewMask; rest; rest &= ~info.viewMask)
+			{
+				info.viewMask = rest & ~(rest + (rest & (~rest + 1))); // up to the next bit that is not set
+				recordAttachmentBarrier();
+				vk::CmdBeginRendering(commandBuffer, &info);
+				beginConditionalBlock();
+				recordClears(clears, count);
+				endConditionalBlock();
+				vk::CmdEndRendering(commandBuffer);
+			}
 		}
 
 		void CVulkanDriver::resolveDrawProgram(const SMaterial& material,
@@ -3982,6 +4075,7 @@ namespace irr
 				key.DepthFormat = pass.Depth.Format;
 				key.SampleCount = pass.Samples;
 				key.PassColorMask = pass.ColorMask;
+				key.ViewMask = pass.ViewMask;
 			}
 			else
 			{
@@ -4114,7 +4208,8 @@ namespace irr
 			key.DepthBiasClamp = Context.HasDepthBiasClamp ? offset.Clamp : 0.0f;
 			key.DepthClamp = material.DepthClamp && Context.HasDepthClamp;
 			key.DepthBounds = hasDepth && usesDepthBounds(material);
-			key.ShadingRate = getShadingRate(material, Context.ShadingRates) != ESR_1X1;
+			key.RateImage = RenderTargetActive && RenderTarget->getPass().RateImage;
+			key.ShadingRate = key.RateImage || getShadingRate(material, Context.ShadingRates) != ESR_1X1;
 			key.SampleLocations = CurrentSamplePositions.Count != 0;
 
 			// A stencil state against a depth-only attachment is refused by the pipeline, so it is
@@ -4797,6 +4892,9 @@ namespace irr
 				key.PatchControlPoints = patchControlPoints;
 			if (!key.RasterizerDiscard && writesReadOnly(key.writesDepth(), key.writesStencil()))
 				return false;
+			if (refusesViews(chosen && chosen->NamesSlice, program.Geometry != VK_NULL_HANDLE,
+				program.TessControl != VK_NULL_HANDLE, key.RasterizerDiscard, key.Mesh))
+				return false;
 
 			// A patch list with no HS+DS pair makes pipeline creation invalid.
 			if (key.Topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST &&
@@ -4869,9 +4967,10 @@ namespace irr
 			{
 				const core::dimension2d<u32> rate = getShadingRateSize(getShadingRate(material, Context.ShadingRates));
 				const VkExtent2D size = { rate.Width, rate.Height };
-				const VkFragmentShadingRateCombinerOpKHR keep[2] = { VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
-					VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR };
-				vk::CmdSetFragmentShadingRateKHR(Frames[CurrentFrameIndex].CommandBuffer, &size, keep);
+				// With the rate of the primitive, which there is none of, and then with that of the image.
+				const VkFragmentShadingRateCombinerOpKHR combiners[2] = { VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
+					key.RateImage ? VK_FRAGMENT_SHADING_RATE_COMBINER_OP_MAX_KHR : VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR };
+				vk::CmdSetFragmentShadingRateKHR(Frames[CurrentFrameIndex].CommandBuffer, &size, combiners);
 			}
 
 			if (!bindDriverUniforms(material, world, view, proj, program.Layout))
@@ -4894,7 +4993,7 @@ namespace irr
 
 		void CVulkanDriver::beginTransformFeedbackForDraw()
 		{
-			if (StreamOutputTargets.empty() || !Context.HasTransformFeedback || TransformFeedbackActive)
+			if (StreamOutputTargets.empty() || !Context.HasTransformFeedback || TransformFeedbackActive || ViewMask)
 				return;
 
 			VkBuffer buffers[MaxStreamOutputBuffers] = {};
@@ -5749,6 +5848,7 @@ namespace irr
 			RenderTargetActive = false;
 			RenderTarget->reset();
 			ReadOnlyDepth = ReadOnlyStencil = false;
+			ViewMask = 0;
 		}
 
 		bool CVulkanDriver::attachPart(SVulkanAttachment& attachment, ITexture* texture, u32 mip, u32 firstSlice, u32 sliceCount)
@@ -5854,6 +5954,7 @@ namespace irr
 			RenderTargetActive = true;
 			ReadOnlyDepth = pass.ReadOnlyDepth;
 			ReadOnlyStencil = pass.ReadOnlyStencil;
+			ViewMask = pass.ViewMask;
 			RenderTarget->bind(Frames[CurrentFrameIndex].CommandBuffer);
 			CurrentRenderTargetSize = pass.Size;
 			// A different target resets the viewport to the full surface, as on every other backend.
@@ -5883,6 +5984,7 @@ namespace irr
 			shape.MipLevels = native->getMipLevelCount();
 			shape.Slices = native->getLayerCount() * native->getDepth();
 			shape.Samples = native->getSampleCount();
+			shape.IsTiled = native->getTiledRecord() != nullptr;
 			shape.Owner = native->getOwner();
 			shape.FirstMip = native->getOwnerRange().FirstMip;
 			shape.FirstSlice = native->getOwnerRange().FirstSlice;
@@ -6000,6 +6102,15 @@ namespace irr
 
 			pass.ColorCount = desc.Color.size();
 			pass.ColorMask = packColorMasks(desc.Color);
+			pass.ViewMask = desc.ViewMask;
+			pass.RateImage = static_cast<CVulkanTexture*>(desc.ShadingRateImage);
+			pass.RateTileSize = ShadingRateTileSize;
+			if (desc.ViewMask) // the attachments end with the last view, see clearViewRuns()
+			{
+				pass.Layers = desc.DepthStencil.SliceCount = getViewCount(desc.ViewMask);
+				for (u32 i = 0; i < pass.ColorCount; ++i)
+					desc.Color[i].SliceCount = pass.Layers;
+			}
 			for (u32 i = 0; i < pass.ColorCount; ++i)
 			{
 				const SRenderPassTarget& target = desc.Color[i];
@@ -7035,17 +7146,7 @@ namespace irr
 				CVulkanImmediateGeometry::build2DProjection(CurrentRenderTargetSize), &test);
 
 			if (clearStencilBuffer && !writesReadOnly(false, true))
-			{
-				VkClearAttachment clear = {};
-				clear.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
-				clear.clearValue.depthStencil.stencil = 0;
-
-				VkClearRect rect = {};
-				rect.rect.extent.width = CurrentRenderTargetSize.Width;
-				rect.rect.extent.height = CurrentRenderTargetSize.Height;
-				rect.layerCount = RenderTargetActive ? RenderTarget->getPass().Layers : 1;
-				vk::CmdClearAttachments(Frames[CurrentFrameIndex].CommandBuffer, 1, &clear, 1, &rect);
-			}
+				clearDepthStencil(VK_IMAGE_ASPECT_STENCIL_BIT);
 		}
 
 		// ================================ occlusion queries ================================
@@ -7076,6 +7177,11 @@ namespace irr
 		{
 			if (!node || !Occlusion || !Occlusion->isValid() || !ensureRendering())
 				return;
+			if (ViewMask)
+			{
+				refuse("runOcclusionQuery", "not in a pass with a ViewMask");
+				return;
+			}
 
 			const u32 slot = Occlusion->getSlot(node);
 			const s32 baseIndex = CNullDriver::OcclusionQueries.linear_search(SOccQuery(node));
@@ -7206,6 +7312,7 @@ namespace irr
 			followScene();
 			if (!GpuTimer || !GpuTimer->isValid() || !SceneOpen)
 				return;
+			leaveViews();
 			GpuTimer->endTimer(Frames[CurrentFrameIndex].CommandBuffer, name, CurrentFrameIndex);
 		}
 
@@ -7356,11 +7463,18 @@ namespace irr
 		{
 			StatsPaused = false;
 			u32& pieces = StatsPieces[CurrentFrameIndex];
-			if (!StatsArmed || !StatsPool || StatsOpen || pieces >= MaxStatisticsPieces)
+			u32 count = 1;
+			if (ViewMask && RenderingActive)
+			{
+				count = 0;
+				for (u32 mask = ViewMask; mask; mask &= mask - 1)
+					++count;
+			}
+			if (!StatsArmed || !StatsPool || StatsOpen || pieces + count > MaxStatisticsPieces)
 				return;
-			vk::CmdBeginQuery(Frames[CurrentFrameIndex].CommandBuffer, StatsPool,
-				CurrentFrameIndex * MaxStatisticsPieces + pieces, 0);
-			++pieces;
+			OpenStatsQuery = CurrentFrameIndex * MaxStatisticsPieces + pieces;
+			vk::CmdBeginQuery(Frames[CurrentFrameIndex].CommandBuffer, StatsPool, OpenStatsQuery, 0);
+			pieces += count;
 			StatsOpen = true;
 		}
 
@@ -7368,8 +7482,7 @@ namespace irr
 		{
 			if (!StatsOpen)
 				return;
-			vk::CmdEndQuery(Frames[CurrentFrameIndex].CommandBuffer, StatsPool,
-				CurrentFrameIndex * MaxStatisticsPieces + StatsPieces[CurrentFrameIndex] - 1);
+			vk::CmdEndQuery(Frames[CurrentFrameIndex].CommandBuffer, StatsPool, OpenStatsQuery);
 			StatsOpen = false;
 		}
 
@@ -7386,6 +7499,7 @@ namespace irr
 				WarnedTimerReuse = true;
 				return;
 			}
+			leaveViews();
 			vk::CmdWriteTimestamp(Frames[CurrentFrameIndex].CommandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
 				TimestampPool, CurrentFrameIndex * 2 * EMCS_MAX_TIMER_QUERIES + 2 * id);
 			TimerUsed[CurrentFrameIndex][id] = true;
@@ -7397,6 +7511,7 @@ namespace irr
 			if (!SceneOpen || id >= EMCS_MAX_TIMER_QUERIES || !TimestampPool ||
 				!TimerUsed[CurrentFrameIndex][id] || TimerEnded[CurrentFrameIndex][id])
 				return;
+			leaveViews();
 			vk::CmdWriteTimestamp(Frames[CurrentFrameIndex].CommandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
 				TimestampPool, CurrentFrameIndex * 2 * EMCS_MAX_TIMER_QUERIES + 2 * id + 1);
 			TimerEnded[CurrentFrameIndex][id] = true;

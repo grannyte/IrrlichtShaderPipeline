@@ -1,11 +1,11 @@
 # API plan for the features the engine does not expose
 
-Proposal of 2026-12-22. Phases 0 and 1 are implemented. So are section 3 except the view mask and the shading rate
-image, which are refused, the draws of section 4 (`SDrawRange`, `SIndirectDraw`, step rates, primitives and stream
-output) and its buffers (`bindGraphicsBuffer()` and `setElementFormat()`), the texture views and multisampled textures
-of section 5, shader model 6 on Vulkan, sample positions, and all of section 6. The rest is not. It says how the
-public headers would grow to cover the gaps listed in `unexposed-features.md`. The conventions of
-`d3d11-feature-api.md` stay in force; the signatures below are drafts to be settled when each phase starts.
+Proposal of 2026-12-22. Phases 0 and 1 are implemented. So are section 3, the draws of section 4
+(`SDrawRange`, `SIndirectDraw`, step rates, primitives and stream output) and its buffers (`bindGraphicsBuffer()` and
+`setElementFormat()`), the texture views and multisampled textures of section 5, shader model 6 on Vulkan, sample
+positions, mesh shaders, and all of section 6. The rest is not. It says how the public headers would grow to cover the
+gaps listed in `unexposed-features.md`. The conventions of `d3d11-feature-api.md` stay in force; the signatures below
+are drafts to be settled when each phase starts.
 
 Pixel-stage UAVs, predication, timers by id, pipeline statistics and tiled resources were ported to the
 three drivers separately and are not planned here.
@@ -105,7 +105,7 @@ f32 MaxLod;				// no limit, as today
   its maximum is skipped, since D3D12 refuses such limits. Without a depth buffer the test passes.
 - Of a shading rate the device lacks, the largest allowed one that is neither wider nor taller is used, so a picture
   never gets coarser than asked for. The attribute `ShadingRates` holds a bit per allowed `E_SHADING_RATE`, and
-  `ShadingRateTileSize` what a texel of `SRenderPassDesc::ShadingRateImage` will cover.
+  `ShadingRateTileSize` what a texel of `SRenderPassDesc::ShadingRateImage` covers.
 - New override flags start at `0x800000`: `EMF_STENCIL`, `EMF_DEPTH_CLAMP`.
   `EMF_BLEND_OPERATION` and `EMF_BLEND_FACTOR` cover all render targets.
 - To extend with the fields: assignment, comparison, attribute reading and writing, and the pipeline and
@@ -155,6 +155,11 @@ virtual bool setScissorRects(const core::array<core::rect<s32> >& rects) { retur
 - A material that would write a read-only depth or stencil is not drawn, with a line in the log. Everything else that a
   pass can't have is refused, and the targets stay the ones from before.
 - Without a target the sample count is 1, 2, 4 or 8.
+- A bit of `ViewMask` counts from `FirstSlice`, and `SV_ViewID` is its number. A pass clears and draws to the slices of the
+  mask only, so a gap in it keeps what is there: cascades can be drawn at different intervals. The mask replaces
+  `SV_RenderTargetArrayIndex`; D3D12 would add the two, Vulkan has only one of them.
+- The rate image is an ordinary `ECF_R8_UINT` texture, since both APIs read the same numbers from one. Its rate and the one
+  of the material combine to the larger width and height, and all slices of the targets share the image.
 - A scissor lasts until the next viewport or target change, which resets it to the viewport as today.
 - Rendering to one mip while sampling another needs a texture view (section 5) for the sampled part, and
   state tracking per subresource in D3D12 and Vulkan. This is the largest internal change of the first
@@ -474,7 +479,7 @@ Appended before `EVDF_COUNT`:
 | any | `EVDF_FRAME_LATENCY`, `EVDF_HDR_METADATA`, `EVDF_VIDEO_MEMORY_INFO`, `EVDF_SHARED_TEXTURES`, `EVDF_TRANSIENT_TARGETS` |
 | 4 | `EVDF_MULTI_DRAW_INDIRECT`, `EVDF_INDIRECT_COUNT`, `EVDF_FENCES`, `EVDF_ASYNC_COMPUTE`, `EVDF_BINDLESS` |
 | any | `EVDF_TESSELLATION`, `EVDF_STREAM_OUTPUT_BUFFERS` |
-| 5 | `EVDF_MESH_SHADER`, `EVDF_RAY_QUERY`, `EVDF_VARIABLE_RATE_SHADING`, `EVDF_MULTIVIEW`, `EVDF_DEPTH_BOUNDS`, `EVDF_SAMPLE_POSITIONS` |
+| 5 | `EVDF_MESH_SHADER`, `EVDF_RAY_QUERY`, `EVDF_VARIABLE_RATE_SHADING`, `EVDF_SHADING_RATE_IMAGE`, `EVDF_MULTIVIEW`, `EVDF_DEPTH_BOUNDS`, `EVDF_SAMPLE_POSITIONS` |
 
 ## 9. Phases
 
@@ -485,7 +490,7 @@ Appended before `EVDF_COUNT`:
 | 2 | Integer and packed formats (done), buffers in graphics shaders, draw ranges (done), texture updates and readback | 1 |
 | 3 (done) | Render passes, texture views, multisampled textures, layered rendering on Vulkan, read-only depth | 1 |
 | 4 | Vulkan shader model 6, tickets and async compute, multi-draw indirect (done), bindless | 2 |
-| 5 | Multiview, variable rate shading (per draw: done), mesh shaders (done), ray queries | 3 and 4 |
+| 5 | Multiview (done), variable rate shading (done), mesh shaders (done), ray queries | 3 and 4 |
 
 Vertex formats, adjacency, larger patches, stream output, frame latency, HDR metadata, the memory budget and transient
 targets are done.

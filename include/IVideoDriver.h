@@ -442,8 +442,26 @@ namespace irr
 			//! The same for the stencil plane. Without ReadOnlyDepth the texture can not be sampled.
 			bool ReadOnlyStencil = false;
 
-			//! Not implemented: any other value is refused.
+			//! Bit n: every draw goes to slice n of all targets as well, counted from their FirstSlice. EVDF_MULTIVIEW.
+			/** User shaders read n as SV_ViewID, in any stage, and pick a matrix with it. The other materials draw the same
+			in every slice. Without a mask a draw goes to one slice, the first or the one of SV_RenderTargetArrayIndex.
+
+			A pass with a mask clears and draws to the slices it names and to no other. The highest one has to be among
+			the slices of the targets and below the driver attribute "MaxViews". These are left out, with one line in the
+			log: draws whose shaders have SV_RenderTargetArrayIndex, dispatchMesh(), stream output, runOcclusionQuery(), and draws with a
+			geometry or tessellation shader where "MultiviewGeometry" or "MultiviewTessellation" is 0. */
 			u32 ViewMask = 0;
+
+			//! A shading rate for each tile of the targets, null for none. EVDF_SHADING_RATE_IMAGE.
+			/** Texel (x, y) holds the rate of "ShadingRateTileSize" x "ShadingRateTileSize" pixels (a driver attribute),
+			from getShadingRateTexel(). A shader that fills it writes log2(width) * 4 + log2(height). Use only the rates of
+			the attribute "ShadingRates". Between SMaterial::ShadingRate and the image, the larger width and the larger
+			height count: a material with ESR_1X1 gets the rate of the image, an image of 1x1 leaves the material its own.
+			2D draws and stencil shadows of the pass take the rate of the image too.
+
+			A texture of addTexture() or addUAVTexture(), ECF_R8_UINT, with one mip and one slice and at least the size of
+			the targets divided by the tile size, rounded up. All slices of the targets use the same one. Fill it before
+			the pass, by a dispatch, lock() or updateTextureRegion(); the draws of the pass can not read or write it. */
 			ITexture* ShadingRateImage = 0;
 
 			//! Pixels and samples of a pass without any target, whose pixel shaders write to UAVs. Ignored otherwise.
@@ -587,7 +605,10 @@ namespace irr
 			ShaderLanguageVersion (int) Version of the high level shader language. Should be Major*100+Minor.
 			AntiAlias (int) Number of Samples the driver uses for each pixel. 0 and 1 means anti aliasing is off, typical values are 2,4,8,16,32
 			ShadingRates (int) Bit n is set when SMaterial::ShadingRate may be E_SHADING_RATE n. 0 or missing without EVDF_VARIABLE_RATE_SHADING.
-			ShadingRateTileSize (int) Width and height in pixels of what one texel of a shading rate image covers. 0 or missing when the device has no such images.
+			ShadingRateTileSize (int) Width and height in pixels of what one texel of SRenderPassDesc::ShadingRateImage covers. 0 or missing without EVDF_SHADING_RATE_IMAGE.
+			MaxViews (int) SRenderPassDesc::ViewMask may have the bits below this one. 0 or missing without EVDF_MULTIVIEW.
+			MultiviewGeometry (int) 1 if a geometry shader may draw into a pass with a ViewMask, 0 if not.
+			MultiviewTessellation (int) The same for hull and domain shaders.
 			ShaderModel (int) Highest HLSL shader model user shaders are compiled for, 10*Major+Minor: 66 is 6.6. 60 and more goes with EVDF_SHADER_MODEL_6. Only Direct3D 11, Direct3D 12 and Vulkan.
 			*/
 			virtual const io::IAttributes& getDriverAttributes() const = 0;
@@ -2363,7 +2384,8 @@ namespace irr
 			//! Draws with a material of IGPUProgrammingServices::addMeshShaderMaterial(). EVDF_MESH_SHADER.
 			/** Transformations, material, textures, bindGraphicsBuffer() and the render target apply as for
 			drawMeshBuffer(). There are no vertices and no indices: the shaders make them. Nothing is added to
-			getPrimitiveCountDrawn(). While setStreamOutputBuffer() is on the call is refused.
+			getPrimitiveCountDrawn(). While setStreamOutputBuffer() is on, and in a pass with a SRenderPassDesc::ViewMask,
+			the call is refused.
 			\param groupCount Groups of the amplification shader, or of the mesh shader without one. At most 65535
 			in each direction and 4194304 in all.
 			\return false when nothing was drawn. */

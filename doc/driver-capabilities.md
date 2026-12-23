@@ -103,6 +103,8 @@ marked "probed", fails when the answer differs from what the driver does.
 | `LAYERED_RENDERING` | level 10.0 | yes | device | by the `renderpass` run |
 | `LAYER_FROM_VERTEX_SHADER` | device | device | device | by the `renderpass` run |
 | `READ_ONLY_DEPTH` | level 11.0 | yes | yes | by the `renderpass` run |
+| `MULTIVIEW` | no | with `SHADER_MODEL_6`, device | with `SHADER_MODEL_6`, device | by the `views` run |
+| `SHADING_RATE_IMAGE` | no | device | device | by the `views` run |
 | `TEXTURE_VIEWS` | yes | yes | yes | by the `renderpass` run |
 | `MULTISAMPLE_TEXTURES` | level 10.1 | yes | yes | by the `renderpass` run |
 | `TRANSIENT_TARGETS` | no | yes | yes | yes |
@@ -175,7 +177,11 @@ marked "probed", fails when the answer differs from what the driver does.
   reversed: 0 is far and cleared.
 - `VARIABLE_RATE_SHADING`: `SMaterial::ShadingRate`, a rate per draw. 1x1, 1x2, 2x1 and 2x2 are common; the
   attribute `ShadingRates` tells which ones the device has, and another one becomes the largest allowed rate that
-  is neither wider nor taller. There is no rate image yet; `ShadingRateTileSize` is the size of its texels.
+  is neither wider nor taller. See `SHADING_RATE_IMAGE` for a rate per tile.
+- `SHADING_RATE_IMAGE`: `SRenderPassDesc::ShadingRateImage`, an `ECF_R8_UINT` texture with a texel per tile of
+  `ShadingRateTileSize` pixels, which holds `log2(width) * 4 + log2(height)` on both APIs. Of the image and the material
+  the larger width and the larger height count. Vulkan needs `VK_KHR_fragment_shading_rate` with attachments, a square
+  tile, combiners beyond keep and replace, and the format for it; llvmpipe has no shading rates at all.
 - `SAMPLE_POSITIONS`: `setSamplePositions()`, one pattern for all pixels of the targets with that many samples. A
   Vulkan device may refuse some sample counts. The depth buffer has to be cleared for a change, and a target set
   without that goes on with the positions of its depth buffer. The drivers keep them with each depth buffer and
@@ -203,6 +209,10 @@ marked "probed", fails when the answer differs from what the driver does.
 - `LAYERED_RENDERING`: `SRenderPassTarget::SliceCount` above 1, and `setRenderTarget()` with an array. A geometry
   shader says which slice. `LAYER_FROM_VERTEX_SHADER`: a vertex or domain shader may do so as well.
 - `READ_ONLY_DEPTH`: `SRenderPassDesc::ReadOnlyDepth`. A material that would write what is read-only is not drawn.
+- `MULTIVIEW`: `SRenderPassDesc::ViewMask`, a draw into several slices, with `SV_ViewID` in the shaders. It needs shader
+  model 6.1, so `PreferShaderModel6`. The attribute `MaxViews` is 4 on D3D12 and at least 6 on Vulkan. A pass with a mask has
+  no stream output, no occlusion queries, no mesh shaders and no `SV_RenderTargetArrayIndex`. A user shader that only FXC
+  compiles can not be drawn there on D3D12.
 - `TEXTURE_VIEWS`: `createTextureView()`. The other format is the same with or without sRGB. D3D12 needs a device
   feature for that one, which every current driver has.
 - `TEXTURE_MULTISAMPLING` is the averaged kind, `MULTISAMPLE_TEXTURES` the one that a shader reads as `Texture2DMS`:

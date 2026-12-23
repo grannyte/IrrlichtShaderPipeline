@@ -856,8 +856,8 @@ namespace irr
 			//! falling back to the first suitable device.
 			bool pickPhysicalDevice();
 			bool createLogicalDevice();
-			//! Fills Context.ShadingRates and ShadingRateTileSize.
-			void readShadingRates();
+			//! Fills Context.ShadingRates and, when the device has such attachments, ShadingRateTileSize.
+			void readShadingRates(bool attachments);
 			//! Swapchain, depth buffer and, with Params.AntiAlias, the multisampled colour buffer.
 			//! Tries `space`, then the space in use, then the 8-bit default.
 			bool createSwapchain(const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space);
@@ -906,6 +906,14 @@ namespace irr
 			//! with a suspended pass: nothing is cleared and the viewports stay.
 			void beginRendering(bool clearColor, bool clearDepth, SColor color, bool resume = false);
 			void endRendering();
+			void recordAttachmentBarrier();
+			//! Clears the whole of the bound depth or stencil, in the middle of a pass.
+			void clearDepthStencil(VkImageAspectFlags aspects);
+			void recordClears(const VkClearAttachment* clears, u32 count);
+			//! For a ViewMask with a gap, an instance per run of set bits: AMD's driver clears the slices in the
+			//! gap as well with a load operation, and misses some with CmdClearAttachments() over several runs.
+			void clearViewRuns(const VkClearAttachment* clears, u32 count);
+			void clearViewRuns();	//!< what the bound pass clears when it begins
 			//! Puts the swapchain back in play after a render target pass, without clearing.
 			void unbindRenderTarget();
 
@@ -1246,14 +1254,17 @@ namespace irr
 			//! Reads the timers and statistics frame slot `frame` recorded; its fence has passed.
 			void harvestQueryFrame(u32 frame);
 			//! A query cannot span two command buffers: a frame submitted in pieces has one statistics
-			//! query per piece, added up by harvestQueryFrame().
+			//! query per piece, added up by harvestQueryFrame(). A pass with a ViewMask is a piece of its own and
+			//! has a query per view.
 			void beginStatistics();
 			void endStatistics();
+			//! Before a timestamp, which takes one query per view inside a pass with a ViewMask.
+			void leaveViews() { if (ViewMask) suspendRendering(); }
 			//! The conditional block of a predicated run lives inside one rendering instance, so every
 			//! instance opened meanwhile starts its own.
 			void beginConditionalBlock();
 			void endConditionalBlock();
-			static const u32 MaxStatisticsPieces = 32;
+			static const u32 MaxStatisticsPieces = 128;
 			bool QueryResourcesCreated = false;
 			VkQueryPool TimestampPool = VK_NULL_HANDLE;	//!< FrameCount x 2 x EMCS_MAX_TIMER_QUERIES
 			VkQueryPool StatsPool = VK_NULL_HANDLE;		//!< FrameCount x MaxStatisticsPieces
@@ -1268,6 +1279,7 @@ namespace irr
 			bool StatsOpen = false;
 			//! The statistics of Vulkan may not be on around a mesh shader draw: off until the next other draw.
 			bool StatsPaused = false;
+			u32 OpenStatsQuery = 0;
 			SPipelineStatistics LastStats;
 			bool StatsValid = false;
 			//! One 32-bit occlusion result per query slot, copied by beginPredicatedDraws().
@@ -1298,7 +1310,6 @@ namespace irr
 			bool HasGeometryShader = false;
 
 			//! Pixels covered by one texel of a shading rate image, 0 without such images.
-			u32 ShadingRateTileSize = 0;
 
 			//! In force in the open rendering instance.
 			SSamplePositions CurrentSamplePositions;

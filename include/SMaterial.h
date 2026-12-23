@@ -362,6 +362,13 @@ namespace video
 		ESR_4X4
 	};
 
+	//! What a texel of SRenderPassDesc::ShadingRateImage holds for a rate: log2(width) * 4 + log2(height)
+	inline u8 getShadingRateTexel(E_SHADING_RATE rate)
+	{
+		static const u8 texels[ESR_4X4 + 1] = { 0, 1, 4, 5, 6, 9, 10 };
+		return texels[rate];
+	}
+
 	//! Maximum number of texture an SMaterial can have.
 	const u32 MATERIAL_MAX_TEXTURES = _IRR_MATERIAL_MAX_TEXTURES_;
 
@@ -740,7 +747,8 @@ namespace video
 		device lacks, the largest allowed one that is neither wider nor taller is used. Bit n of
 		IVideoDriver::getDriverAttributes() "ShadingRates" says that E_SHADING_RATE n is allowed. Fewer pixels may be
 		shaded together, down to one, on a multisampled target and with a shader that writes depth or runs per
-		sample. Needs EVDF_VARIABLE_RATE_SHADING, ignored with a warning elsewhere. */
+		sample. Needs EVDF_VARIABLE_RATE_SHADING, ignored with a warning elsewhere. For a rate per part of the target,
+		see SRenderPassDesc::ShadingRateImage. */
 		u8 ShadingRate;
 
 		//! Gets the texture transformation matrix for level i

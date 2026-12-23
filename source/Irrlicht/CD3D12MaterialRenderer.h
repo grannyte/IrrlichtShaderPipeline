@@ -195,6 +195,8 @@ namespace irr
 			std::array<D3D12_UAV_DIMENSION, MATERIAL_MAX_TEXTURES> UAVTextureDimensions = {};
 			//! The pixel shader declares UAVs in space0: their table is at PixelUAVRootSlot.
 			bool UsesPixelUAVs = false;
+			//! A stage reads or writes SV_RenderTargetArrayIndex.
+			bool NamesSlice = false;
 			UINT PixelUAVRootSlot = 0;
 
 			//! The reflected cbuffers of one stage, so callers can walk all 5 in a loop.
@@ -214,6 +216,10 @@ namespace irr
 			//! if both given, additionally compile VS2TCoords/PS2TCoords.
 			bool compileBuiltIn(const c8* hlslSource, const c8* vertexShaderEntryPoint, const c8* pixelShaderEntryPoint,
 				const c8* vertexShaderEntryPoint2TCoords = nullptr, const c8* pixelShaderEntryPointUV2 = nullptr);
+
+			//! A built-in shader for a pipeline with view instancing, which takes no DXBC: compiled on first use.
+			//! Any other shader comes back as it is.
+			static ID3DBlob* getBuiltInDxil(ID3DBlob* code, const SD3D12DxilSupport& dxil);
 
 			//! Interface parity with CD3D11MaterialRenderer: returns VS, or GS if there is no VS.
 			//! D3D12 does not need it internally -- the PSO embeds the input layout.

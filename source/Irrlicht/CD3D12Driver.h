@@ -1774,6 +1774,8 @@ namespace irr
 			//! default shader/root signature/input layout (see CD3D12PSOCache.h), but with stencil/
 			//! write-mask states buildPSOKeyFromMaterial() never builds for a normal SMaterial.
 			ID3D12PipelineState* getOrCreateAuxPSO(const SPSOKey& key);
+			//! Built-in shaders of a pipeline for a pass with a ViewMask.
+			void useDxilForViews(SD3D12PipelineInputs& inputs) const;
 
 			//! Occlusion query resources (see OcclusionQueries below).
 			//! Adds OcclusionBlockSize free query slots.
@@ -1833,6 +1835,10 @@ namespace irr
 			//! Those DepthStencilBuffer was cleared with.
 			SSamplePositions DepthSamplePositions;
 			void useSamplePositions(const SSamplePositions& positions);
+			//! ViewMask and RateImage of the bound pass. CommandList has neither after a Reset().
+			void recordPassState();
+			CD3D12Texture* RateImage = nullptr;	//!< among the Outputs, which hold it
+			bool RateImageRecorded = false;		//!< whether CommandList has one
 			//! After a Reset() of CommandList.
 			void forgetListState();
 			//! Makes a depth buffer the current one, with the sample positions for it and the current sample count.
@@ -1939,6 +1945,8 @@ namespace irr
 			//! creation failed). Read by clearZBuffer() (IVideoDriver, callable outside
 			//! setRenderTarget()) to target the right DSV rather than assuming the back buffer.
 			D3D12_CPU_DESCRIPTOR_HANDLE CurrentDSVHandle = {};
+			//! What clears it, see SD3D12Attachment::ClearViews.
+			std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> CurrentDepthClearViews;
 
 			// Command allocator + command list + fence dedicated to beginUpload()/endUploadAndWait(),
 			// separate from the per-frame allocators/Fence so they never conflict with a frame's Reset()
@@ -2104,7 +2112,7 @@ namespace irr
 				SSubresourceRange Range;
 				D3D12_RESOURCE_STATES State;
 			};
-			std::array<SOutput, 10> Outputs = {};
+			std::array<SOutput, 11> Outputs = {}; // 8 colors, two planes of depth, the shading rate image
 			u32 OutputCount = 0;
 			void addOutput(CD3D12Texture* texture, const SSubresourceRange& range, D3D12_RESOURCE_STATES state);
 			void clearOutputs();
@@ -2488,6 +2496,8 @@ namespace irr
 				CD3D12Texture* Texture = nullptr;	//!< Null for the back buffer and a pooled depth buffer.
 				SSubresourceRange Range;
 				D3D12_CPU_DESCRIPTOR_HANDLE View = {};
+				//! The slices a clear goes to one by one, when a ViewMask leaves out some of View. Empty: all of View.
+				std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> ClearViews;
 				DXGI_FORMAT Format = DXGI_FORMAT_UNKNOWN;
 				SSamplePositions* SamplePositions = nullptr;	//!< Those kept with a depth buffer.
 				bool Clear = false;
@@ -2510,12 +2520,16 @@ namespace irr
 				core::dimension2d<u32> Size;
 				u32 SampleCount = 1;
 				u32 ColorMask = 0xffffffff;
+				u32 ViewMask = 0;
+				CD3D12Texture* RateImage = nullptr;
 				bool BackBuffer = false;
 				bool ReadOnlyDepth = false;
 				bool ReadOnlyStencil = false;
 			};
 			bool bindPass(const SD3D12Pass& pass);
-			static void attachPart(SD3D12Attachment& attachment, CD3D12Texture* texture, u32 mip, u32 firstSlice, u32 sliceCount, u32 readOnly = 0);
+			//! \return false, logged, when there is no descriptor for it.
+			static bool attachPart(SD3D12Attachment& attachment, CD3D12Texture* texture, u32 mip, u32 firstSlice, u32 sliceCount,
+				u32 readOnly = 0, u32 viewMask = 0);
 			void attachDepth(SD3D12Pass& pass, video::ITexture* depthStencil, u32 slices);
 			virtual STextureInfo getTextureInfo(const ITexture* texture) const _IRR_OVERRIDE_;
 
@@ -2527,6 +2541,7 @@ namespace irr
 					key.RTVFormats[i] = i < CurrentRTVCount ? CurrentRTVFormats[i] : DXGI_FORMAT_UNKNOWN;
 				key.SampleCount = CurrentRTVSampleCount;
 				key.PassColorMask = PassColorMask;
+				key.ViewCount = static_cast<UINT8>(getViewCount(ViewMask));
 			}
 
 			// --- Occlusion queries ---

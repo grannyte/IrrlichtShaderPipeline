@@ -149,6 +149,8 @@ namespace irr
 			//! u# range: only then does a draw have to look at the buffers bound to those slots.
 			bool ReadsStorageBuffers = false;
 			bool UsesUnorderedAccess = false;
+			//! A stage has SV_RenderTargetArrayIndex or gl_Layer, which a pass with a view mask rules out.
+			bool NamesSlice = false;
 
 			IShaderConstantSetCallBack* CallBack = nullptr; //!< grab()'d by the driver, drop()'d here.
 			s32 UserData = 0;

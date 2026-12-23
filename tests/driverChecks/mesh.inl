@@ -354,6 +354,29 @@ static void meshColumns(SMeshTest& t)
 		t.columns({ 100, 100, 20 }, "and not after it");
 		capture->drop();
 	}
+	if (t.D->queryFeature(EVDF_MULTIVIEW))
+	{
+		static ITexture* slices;
+		if (!t.Control)
+			slices = t.D->addRenderTargetTexture(core::dimension2d<u32>(16, 16), "meshSlices", ECF_A8R8G8B8, 1, 0, 2);
+		check(slices != 0, "two slices");
+		bool bound = false;
+		t.frame(20, [&]
+		{
+			SRenderPassTarget target;
+			target.Texture = slices;
+			target.SliceCount = 2;
+			SRenderPassDesc desc;
+			desc.Color.push_back(target);
+			desc.ViewMask = 3;
+			bound = t.On->setRenderPass(desc);
+			drawn = t.mesh(plain, 1);
+			t.On->setRenderTarget(t.Target, false, false, SColor(0));
+			t.mesh(plain, 2);
+		});
+		t.expectTrue(bound && (t.Control || !drawn), "refused in a pass with a ViewMask");
+		t.columns({ 100, 100, 20 }, "and not after it, either");
+	}
 	noFlag->drop();
 	args->drop();
 	count->drop();
