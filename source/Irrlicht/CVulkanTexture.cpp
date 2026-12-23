@@ -504,9 +504,13 @@ namespace irr
 				return;
 
 			// Ordered: the slices are existing textures, possibly rendered to earlier this frame.
+			for (u32 i = 0; i < count; ++i)
+				if (slices[i]->isRenderTarget() || slices[i]->isUnorderedAccess())
+					Upload.followScene();
 			VkCommandBuffer commandBuffer = Upload.beginOrdered();
 			if (commandBuffer == VK_NULL_HANDLE)
 				return;
+			Upload.noteUse(commandBuffer, ComputeUse, true);
 
 			transitionImageLayout(commandBuffer, Image, VK_IMAGE_LAYOUT_UNDEFINED,
 				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, Aspect, MipLevelCount, LayerCount);
@@ -1543,6 +1547,8 @@ namespace irr
 			if (mode != ETLM_WRITE_ONLY)
 			{
 				// Behind the draws that produced this image, which may still sit in the open frame.
+				if (IsRenderTarget || IsUnorderedAccess)
+					Upload.followScene();
 				VkCommandBuffer commandBuffer = Upload.beginOrdered();
 				if (commandBuffer == VK_NULL_HANDLE)
 				{
@@ -1608,7 +1614,7 @@ namespace irr
 					}
 				}
 
-				VkCommandBuffer commandBuffer = Upload.beginOrdered();
+				VkCommandBuffer commandBuffer = Upload.beginOrdered(getFillUse());
 				if (commandBuffer != VK_NULL_HANDLE)
 				{
 					const VkImageSubresourceLayers& target = Lock.Regions[0].imageSubresource;
@@ -1691,7 +1697,10 @@ namespace irr
 				return;
 			}
 
-			VkCommandBuffer commandBuffer = fresh ? Upload.beginUpload() : Upload.beginOrdered();
+			// A target was drawn by any thread; a texture that is only loaded may get its mips beside the frame.
+			if (!fresh && (IsRenderTarget || IsUnorderedAccess))
+				Upload.followScene();
+			VkCommandBuffer commandBuffer = fresh ? Upload.beginUpload() : Upload.beginOrdered(getFillUse());
 			if (commandBuffer == VK_NULL_HANDLE)
 				return;
 

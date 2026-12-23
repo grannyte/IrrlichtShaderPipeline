@@ -2646,6 +2646,7 @@ namespace irr
 
 		bool CD3D12Driver::bindStreamOutput(scene::IVertexBuffer* const* buffers, u32 count)
 		{
+			followScene();
 			endStreamPiece();
 			CountingStreamOutput = false;
 
@@ -2785,6 +2786,7 @@ namespace irr
 						return;
 					if (capture.FenceValue > FenceValue)
 					{
+						followScene();
 						if (!canSplitScene())
 							return;
 						flushCommandList(false);
@@ -3786,6 +3788,7 @@ namespace irr
 			const core::matrix4& view, const core::matrix4& proj, IVertexDescriptor* descriptor,
 			scene::E_PRIMITIVE_TYPE primitiveType, D3D12_INDEX_BUFFER_STRIP_CUT_VALUE stripCut)
 		{
+			followScene();
 			profile::SScopedNs profileScope(profile::Counters.BindDrawStateNs, profile::Counters.Draws);
 			// Outside a scene, CommandList is closed: anything recorded onto it would be purely and
 			// simply lost (the debug layer flags it, the release driver doesn't). D3D11's
@@ -4068,6 +4071,7 @@ namespace irr
 		void CD3D12Driver::drawImmediate(const S3DVertex* vertices, u32 vertexCount, D3D_PRIMITIVE_TOPOLOGY topology,
 			const SMaterial& material, const core::matrix4& world, const core::matrix4& view, const core::matrix4& proj)
 		{
+			followScene();
 			if (!vertexCount)
 				return;
 
@@ -4322,6 +4326,7 @@ namespace irr
 
 		bool CD3D12Driver::bindMeshBuffer(const scene::IMeshBuffer* mb, const D3D12_VERTEX_BUFFER_VIEW* instances)
 		{
+			followScene();
 			const u32 vbCount = mb->getVertexBufferCount();
 			if (vbCount > D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT)
 				return refuse("draw", "more vertex buffers than the input assembler has slots");
@@ -5012,6 +5017,7 @@ namespace irr
 					if (!readback.Recording && value > FenceValue)
 					{
 						// Still in the open scene.
+						followScene();
 						if (!canSplitScene())
 							return false;
 						flushCommandList(false);
@@ -5038,6 +5044,7 @@ namespace irr
 
 		void CD3D12Driver::clearZBuffer()
 		{
+			followScene();
 			// Targets the DSV actually bound by the last setRenderTarget() (back buffer or
 			// a render-target-texture's dedicated depth buffer), not always DSVHandle (back buffer).
 			// Clears to 0.0f (not 1.0f): this fork uses an inverted depth convention
@@ -5752,6 +5759,7 @@ namespace irr
 
 		void CD3D12Driver::drawStencilShadowVolume(const core::array<core::vector3df>& triangles, bool zfail, u32 debugDataVisible)
 		{
+			followScene();
 			const u32 count = triangles.size();
 			if (!count || !SceneOpen)
 				return; // records straight onto CommandList, closed outside a scene
@@ -5804,6 +5812,7 @@ namespace irr
 		void CD3D12Driver::drawStencilShadow(bool clearStencilBuffer, video::SColor leftUpEdge,
 			video::SColor rightUpEdge, video::SColor leftDownEdge, video::SColor rightDownEdge)
 		{
+			followScene();
 			if (!SceneOpen)
 				return; // records straight onto CommandList, closed outside a scene
 			prepareOutputs();
@@ -5904,6 +5913,7 @@ namespace irr
 
 		void CD3D12Driver::runOcclusionQuery(std::shared_ptr<irr::scene::ISceneNode> node, bool visible)
 		{
+			followScene();
 			if (!node || !SceneOpen)
 				return;
 			if (ViewMask)
@@ -5994,6 +6004,7 @@ namespace irr
 				{
 					// Run in the scene still being recorded: submit it first, as GetData() does on D3D11.
 					// A deferred context cannot, its recording belongs to execute().
+					followScene();
 					if (!canSplitScene())
 						return;
 					flushCommandList(false);
@@ -6105,6 +6116,7 @@ namespace irr
 		//! Start timing name. D3D12_QUERY_TYPE_TIMESTAMP is an EndQuery-only query type.
 		void CD3D12Driver::beginGpuTimer(const core::stringc& name)
 		{
+			followScene();
 			if (!SceneOpen || !queryFeature(EVDF_GPU_TIMER))
 				return;
 			stampGpuTimerBegin(name);
@@ -6113,6 +6125,7 @@ namespace irr
 		//! Stop timing name, and resolve this frame's pair into the readback ring.
 		void CD3D12Driver::endGpuTimer(const core::stringc& name)
 		{
+			followScene();
 			if (!SceneOpen || !GpuTimerQueryHeap)
 				return;
 			const s32 index = GpuTimers.linear_search(SGpuTimer(name));
@@ -6223,6 +6236,7 @@ namespace irr
 
 		void CD3D12Driver::beginTimer(u32 id)
 		{
+			followScene();
 			if (!SceneOpen || id >= EMCS_MAX_TIMER_QUERIES || !queryFeature(EVDF_TIMER_QUERY))
 				return;
 			if (IdTimers[id].BeginIssued[GpuTimerWriteSlot])
@@ -6238,6 +6252,7 @@ namespace irr
 
 		void CD3D12Driver::endTimer(u32 id)
 		{
+			followScene();
 			if (SceneOpen && id < EMCS_MAX_TIMER_QUERIES && IdTimers[id].BeginIssued[GpuTimerWriteSlot] &&
 				!IdTimers[id].EndIssued[GpuTimerWriteSlot])
 				stampGpuTimerEnd(IdTimers[id]);
@@ -6352,6 +6367,7 @@ namespace irr
 
 		void CD3D12Driver::beginPredicatedDraws(std::shared_ptr<scene::ISceneNode> node)
 		{
+			followScene();
 			if (PredicationActive || !SceneOpen || !node || !queryFeature(EVDF_PREDICATION))
 				return;
 			// A node whose query never ran draws normally: there is no result to decide on.
@@ -6384,6 +6400,7 @@ namespace irr
 
 		void CD3D12Driver::endPredicatedDraws()
 		{
+			followScene();
 			if (!PredicationActive || !SceneOpen)
 				return;
 			const CD3DX12_RESOURCE_BARRIER toCopy = CD3DX12_RESOURCE_BARRIER::Transition(PredicationBuffer.Get(),
@@ -6692,6 +6709,7 @@ namespace irr
 		bool CD3D12Driver::updateTileMappings(ITexture* texture, const STileRegion* regions, u32 regionCount,
 			ITilePool* pool, const u32* poolTileIndices)
 		{
+			followScene();
 			const c8* const caller = "CD3D12Driver::updateTileMappings";
 			STiledTextureRecord* const record = getTiledRecord(texture, caller);
 			CD3D12TilePool* const d3dPool = static_cast<CD3D12TilePool*>(pool);
@@ -7036,6 +7054,7 @@ namespace irr
 
 		bool CD3D12Driver::beginQueue(E_GPU_QUEUE queue)
 		{
+			followScene();
 			if (!openQueue(true))
 				return false;
 			if (queue == EGQ_COMPUTE && createComputeQueue())
@@ -7045,6 +7064,7 @@ namespace irr
 
 		u64 CD3D12Driver::endQueue()
 		{
+			followScene();
 			if (!openQueue(false))
 				return 0;
 			if (!ComputeThread.exchange(0))
@@ -7087,6 +7107,7 @@ namespace irr
 
 		u64 CD3D12Driver::insertFence()
 		{
+			followScene();
 			return (SceneOpen ? FenceValue + 1 : signalFence()) << 1;
 		}
 
@@ -7099,6 +7120,8 @@ namespace irr
 			// ~0 once the device is lost.
 			if (Fence->GetCompletedValue() >= ticket)
 				return true;
+			if (wait)
+				followScene();
 			if (ticket > FenceValue && canSplitScene())
 				flushCommandList(false);
 			if (!wait || ticket > FenceValue)
@@ -7481,6 +7504,7 @@ namespace irr
 
 		bool CD3D12Driver::endScene()
 		{
+			followScene();
 			// Sans scene ouverte, CommandList est fermee : Close() echouerait, et
 			// ExecuteCommandLists() sur une liste dans cet etat retire le device
 			// (DXGI_ERROR_INVALID_CALL) -- ce qui fait ensuite echouer TOUTE creation de PSO et de
@@ -8028,6 +8052,7 @@ namespace irr
 
 		CD3D12HardwareBuffer* CD3D12Driver::prepareComputeBuffer(scene::IComputeBuffer* buffer)
 		{
+			followScene();
 			if (!buffer || buffer->getStructureCount() == 0)
 				return nullptr;
 
@@ -8260,6 +8285,7 @@ namespace irr
 		void CD3D12Driver::dispatchBoundResources(const core::vector3d<u32>& groupCount,
 			CD3D12HardwareBuffer* indirectArgs, u32 indirectOffset)
 		{
+			followScene();
 			// getNativeRenderer() bounds-checks the index itself and returns null for a type that is
 			// not a compute material.
 			CD3D12MaterialRenderer* renderer = getNativeRenderer(Material.MaterialType);
@@ -8752,6 +8778,7 @@ namespace irr
 
 		bool CD3D12Driver::drawIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw)
 		{
+			followScene();
 			if (!SceneOpen)
 				return false; // bindDrawState() would only warn; the command list is not recording
 
@@ -8837,6 +8864,7 @@ namespace irr
 		{
 			if (driver->SceneOpen)
 			{
+				driver->followScene();
 				List = driver->CommandList.Get();
 				return;
 			}

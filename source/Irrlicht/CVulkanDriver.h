@@ -676,11 +676,16 @@ namespace irr
 			virtual void endUploadAndWait(VkCommandBuffer commandBuffer) _IRR_OVERRIDE_;
 			virtual VkCommandBuffer beginCopy(VkDeviceSize bytes) _IRR_OVERRIDE_;
 			virtual bool endCopyAndWait(VkCommandBuffer commandBuffer) _IRR_OVERRIDE_;
-			virtual VkCommandBuffer beginOrdered() _IRR_OVERRIDE_;
+			virtual void followScene() _IRR_OVERRIDE_
+			{
+				if (OwnsDevice && SceneOpen && RecordThread.load() != std::this_thread::get_id())
+					RecordThread = std::this_thread::get_id();
+			}
+			virtual VkCommandBuffer beginOrdered(const SVulkanComputeUse* filled = nullptr) _IRR_OVERRIDE_;
 			virtual void endOrdered(VkCommandBuffer commandBuffer, const SVulkanStaging* staging = nullptr,
 				SVulkanTicket* ticket = nullptr) _IRR_OVERRIDE_;
 			virtual void endOrderedAndWait(VkCommandBuffer commandBuffer) _IRR_OVERRIDE_;
-			virtual VkCommandBuffer beginCompute() _IRR_OVERRIDE_;
+			virtual VkCommandBuffer beginCompute(const SVulkanComputeUse* filled = nullptr) _IRR_OVERRIDE_;
 			virtual void noteUse(VkCommandBuffer commandBuffer, SVulkanComputeUse& use, bool writes) _IRR_OVERRIDE_;
 			virtual bool isComplete(const SVulkanTicket& ticket, bool wait) _IRR_OVERRIDE_;
 			virtual void retire(const SVulkanRetired& retired) _IRR_OVERRIDE_;
@@ -791,8 +796,10 @@ namespace irr
 
 			u64 RecordSerial = 1;			//!< Of the commands being recorded now.
 			u64 CompletedRecordSerial = 0;
-			//! The thread that called beginScene(): the only one allowed to touch the open frame.
+			//! The only thread allowed to touch the open frame: the one that called beginScene(), then the
+			//! last one that recorded something, see followScene().
 			std::atomic<std::thread::id> RecordThread;
+			std::atomic<std::thread::id> SceneThread; //!< The one that called beginScene().
 			VkFence FlushFence = VK_NULL_HANDLE;
 			//! insertFence(): where each ticket the GPU has not been seen to reach yet stands, oldest first.
 			std::deque<SVulkanTicket> Tickets;
@@ -806,6 +813,22 @@ namespace irr
 			bool canRecordIntoFrame() const
 			{
 				return (!OwnsDevice || RecordThread.load() == std::this_thread::get_id()) && SceneOpen;
+			}
+			//! followScene() for a copy, unless both ends are textures that are only loaded.
+			void followCopy(const ITexture* to, const ITexture* from)
+			{
+				if (to->isRenderTarget() || to->isUnorderedAccess() || from->isRenderTarget() || from->isUnorderedAccess())
+					followScene();
+			}
+			//! canRecordIntoFrame() for a write from the CPU, see beginOrdered(). `filled` may be null.
+			bool canFillInFrame(const SVulkanComputeUse* filled) const
+			{
+				if (!canRecordIntoFrame())
+					return false;
+				if (!filled || !OwnsDevice || RecordThread.load() == SceneThread.load())
+					return true;
+				const u64 used = filled->Frame;
+				return used == RecordSerial || used == SVulkanComputeUse::AnyFrame;
 			}
 			//! Submits what the open frame has recorded and carries on in a new command buffer.
 			//! `fence` may be null. The rendering instance is left suspended.

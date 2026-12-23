@@ -428,7 +428,7 @@ namespace irr
 			// A buffer just created has no recorded user, so its content may jump ahead of the frame
 			// and spare it a rendering-instance split. An existing one is overwritten in order.
 			VkCommandBuffer commandBuffer = fresh ? Upload.beginUpload() :
-				Type == EHBT_COMPUTE ? Upload.beginCompute() : Upload.beginOrdered();
+				Type == EHBT_COMPUTE ? Upload.beginCompute(&ComputeUse) : Upload.beginOrdered(&ComputeUse);
 			if (commandBuffer == VK_NULL_HANDLE)
 			{
 				Upload.retireBuffer(staging.Buffer, staging.Memory);
@@ -652,6 +652,8 @@ namespace irr
 			if (readOnly)
 			{
 				// Pull the current content down first, and wait: the caller reads on return.
+				if (Type == EHBT_COMPUTE || Type == EHBT_STREAM_OUTPUT)
+					Upload.followScene(); // the GPU wrote it
 				VkCommandBuffer commandBuffer = Upload.beginOrdered();
 				if (commandBuffer == VK_NULL_HANDLE)
 				{
@@ -688,7 +690,7 @@ namespace irr
 			// A read lock had nothing to give back; a write lock still has to reach the GPU.
 			if (!StagingIsReadback)
 			{
-				VkCommandBuffer commandBuffer = Upload.beginOrdered();
+				VkCommandBuffer commandBuffer = Upload.beginOrdered(&ComputeUse);
 				if (commandBuffer != VK_NULL_HANDLE)
 				{
 					recordCopyFromStaging(commandBuffer, StagingBuffer, Size);

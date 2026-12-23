@@ -284,6 +284,7 @@ namespace irr
 
 			// The recording executes here, after everything the immediate driver was told before this
 			// call: what its open frame has so far goes first.
+			ImmediateDriver->followScene();
 			ImmediateDriver->submitOpenFrame(VK_NULL_HANDLE);
 			// What the recording uses is not known here, so it waits for all of the compute queue.
 			ImmediateDriver->submitCompute();
