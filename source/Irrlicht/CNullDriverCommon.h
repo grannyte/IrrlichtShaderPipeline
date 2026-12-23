@@ -35,6 +35,38 @@ namespace irr
 		class IImageLoader;
 		class IImageWriter;
 
+		//! What a slot of a shader holds: a buffer, a texture or nothing. Keeps a reference.
+		struct SResourceSlot
+		{
+			scene::IComputeBuffer* Buffer = 0;
+			ITexture* Texture = 0;
+			u32 Mip = 0; //!< the level of Texture a UAV slot writes
+
+			SResourceSlot() {}
+			SResourceSlot(const SResourceSlot& other) { *this = other; }
+			~SResourceSlot() { set(0, 0); }
+			SResourceSlot& operator=(const SResourceSlot& other)
+			{
+				set(other.Buffer, other.Texture, other.Mip);
+				return *this;
+			}
+			void set(scene::IComputeBuffer* buffer, ITexture* texture, u32 mip = 0)
+			{
+				if (buffer)
+					buffer->grab();
+				if (texture)
+					texture->grab();
+				if (Buffer)
+					Buffer->drop();
+				if (Texture)
+					Texture->drop();
+				Buffer = buffer;
+				Texture = texture;
+				Mip = mip;
+			}
+			bool empty() const { return !Buffer && !Texture; }
+		};
+
 		//! The blending a material asks for on one render target
 		struct SMaterialBlend
 		{

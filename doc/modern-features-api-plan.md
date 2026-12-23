@@ -361,11 +361,11 @@ virtual u64 receiveSharedTexture(ITexture* texture, u64 after) { return 0; }
   | 3000 draws of a small mesh, CPU | 23 ms | 29 ms | 24 ms | 31 ms |
 
   (-: not finished in the time given.) D3D12 already copies large dynamic buffers to video memory once per version, so the
-  GPU gains nothing. On Vulkan it does read them faster, but the driver allocates new memory every few updates of a dynamic
-  buffer, and the first write to new memory is slow: 30 ms for 2 MB in a test outside of the engine, 0.2 ms from the second
-  on. That fits the 69 ms above. The driver has to reuse its memory first, as D3D12 does, which should help without video
-  memory too: the 20 written meshes take 30 to 37 ms per frame, most of it outside of the draw calls. Reading back what was written is
-  slower as well, 14 MB/s instead of 200.
+  GPU gains nothing. On Vulkan it does read them faster, but the driver allocated new memory every few updates of a dynamic
+  buffer then, and the first write to new memory is slow: 30 ms for 2 MB in a test outside of the engine, 0.2 ms from the
+  second on. That fits the 69 ms above. It reuses the memory of these buffers since, which took the slow frames away in
+  system memory too; video memory was not measured again. Reading back what was written is slower there as well, 14 MB/s
+  instead of 200.
 - Shared textures are done (`EVDF_SHARED_TEXTURES`). Each device draws into a render target of its own, and sending and
   receiving copy between that and the shared memory. The copy is what keeps the rest of the drivers out of it: a
   Direct3D 12 texture that Direct3D 11 can open falls back to the common state after every submission, which the state

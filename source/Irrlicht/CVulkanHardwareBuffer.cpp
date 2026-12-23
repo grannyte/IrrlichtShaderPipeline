@@ -19,8 +19,10 @@ namespace irr
 
 			// Region starts stay aligned for vertex attributes and 32-bit index binds.
 			const VkDeviceSize RegionAlignment = 16;
-			// Smallest renaming arena, so a buffer updated many times a frame retires one per few updates.
+			// Smallest renaming arena, and what one may always double up to when a buffer is updated many
+			// times a frame.
 			const VkDeviceSize MinArenaSize = 16 * 1024;
+			const VkDeviceSize GrownArenaSize = 1024 * 1024;
 
 			//! Same rule as CD3D11HardwareBuffer: a scene::EBT_STREAM source is a stream-output
 			//! target, anything else is plain geometry.
@@ -300,21 +302,52 @@ namespace irr
 			}
 
 			ArenaCapacity = Size;
-			ArenaNext = (static_cast<VkDeviceSize>(Size) + RegionAlignment - 1) & ~(RegionAlignment - 1);
 			RegionOffset = 0;
+			if (Renames)
+				useRegion(0, Size);
 
 			RequiredUpdate = false;
 			return true;
 		}
 
+		void CVulkanHardwareBuffer::useRegion(VkDeviceSize begin, VkDeviceSize bytes)
+		{
+			RegionOffset = begin;
+			RegionHold = std::make_shared<char>();
+			Regions.push_back({ begin, begin + bytes, RegionHold });
+		}
+
 		bool CVulkanHardwareBuffer::renameOnUpdate(u32 size, const void* data)
 		{
 			const VkDeviceSize needed = (static_cast<VkDeviceSize>(size) + RegionAlignment - 1) & ~(RegionAlignment - 1);
-			if (Buffer == VK_NULL_HANDLE || ArenaNext + needed > ArenaCapacity)
+			while (!Regions.empty() && Regions.front().InUse.expired())
+				Regions.pop_front();
+
+			// Behind the content up to the end of the arena, then from its start up to the oldest region in use.
+			VkDeviceSize begin = 0, end = 0;
+			if (!Regions.empty())
 			{
-				VkDeviceSize capacity = needed * 4;
-				if (capacity < MinArenaSize)
-					capacity = MinArenaSize;
+				begin = (Regions.back().End + RegionAlignment - 1) & ~(RegionAlignment - 1);
+				end = Regions.front().Begin;
+				if (Regions.back().Begin >= end)
+				{
+					if (begin + needed <= ArenaCapacity)
+						end = ArenaCapacity;
+					else
+						begin = 0;
+				}
+			}
+
+			if (begin + needed <= end)
+			{
+				SVulkanRetired replaced;
+				replaced.Held = std::move(RegionHold);
+				Upload.retire(replaced);
+			}
+			else
+			{
+				const VkDeviceSize grown = core::min_(ArenaCapacity * 2, core::max_(needed * 16, GrownArenaSize));
+				const VkDeviceSize capacity = core::max_(needed * 4, grown, MinArenaSize);
 
 				VkBuffer buffer = VK_NULL_HANDLE;
 				VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -340,12 +373,12 @@ namespace irr
 				Memory = memory;
 				MappedData = mapped;
 				ArenaCapacity = capacity;
-				ArenaNext = 0;
+				Regions.clear();
+				begin = 0;
 			}
 
-			RegionOffset = ArenaNext;
+			useRegion(begin, needed);
 			memcpy(static_cast<u8*>(MappedData) + RegionOffset, data, size);
-			ArenaNext += needed;
 			if (size > Size)
 				Size = size;
 			return true;
@@ -376,9 +409,10 @@ namespace irr
 			Upload.retireBuffer(Buffer, Memory);
 			Buffer = VK_NULL_HANDLE;
 			Memory = VK_NULL_HANDLE;
+			Regions.clear();
 		}
 
-		bool CVulkanHardwareBuffer::uploadThroughStaging(const void* data, u32 size, bool fresh)
+		bool CVulkanHardwareBuffer::uploadThroughStaging(const void* data, u32 size, bool fresh, u32 offset)
 		{
 			if (Buffer == VK_NULL_HANDLE || !data || size == 0)
 				return false;
@@ -401,7 +435,7 @@ namespace irr
 				return false;
 			}
 
-			recordCopyFromStaging(commandBuffer, staging.Buffer, size);
+			recordCopyFromStaging(commandBuffer, staging.Buffer, size, offset);
 			if (fresh)
 				Upload.endUpload(commandBuffer, &staging);
 			else
@@ -410,13 +444,14 @@ namespace irr
 		}
 
 		void CVulkanHardwareBuffer::recordCopyFromStaging(VkCommandBuffer commandBuffer, VkBuffer staging,
-			VkDeviceSize size)
+			VkDeviceSize size, VkDeviceSize offset)
 		{
 			Upload.noteUse(commandBuffer, ComputeUse, true);
 			recordBarrier(commandBuffer, Buffer,
 				VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 				VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
 			VkBufferCopy region = {};
+			region.dstOffset = offset;
 			region.size = size;
 			vk::CmdCopyBuffer(commandBuffer, staging, Buffer, 1, &region);
 			recordBarrier(commandBuffer, Buffer,
@@ -582,6 +617,20 @@ namespace irr
 			}
 
 			RequiredUpdate = false;
+			return true;
+		}
+
+		bool CVulkanHardwareBuffer::updateRange(const scene::E_HARDWARE_MAPPING mapping, const u32 size, const void* data)
+		{
+			const u32 begin = RangeBegin;
+			const u32 end = core::min_(RangeEnd, size);
+			if (!DeviceLocal || Type != EHBT_COMPUTE || !RangedUpdate || !data || size != Size || begin >= end ||
+				!uploadThroughStaging(static_cast<const u8*>(data) + begin, end - begin, false, begin))
+				return update(mapping, size, data);
+
+			Mapping = mapping;
+			RequiredUpdate = false;
+			RangedUpdate = false;
 			return true;
 		}
 

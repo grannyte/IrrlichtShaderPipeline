@@ -795,8 +795,8 @@ namespace irr
 			//! on a format without it is undefined, so setBasicRenderStates() drops it (warned once).
 			std::map<DXGI_FORMAT, bool> LogicOpFormatSupport;
 			bool formatSupportsLogicOp(DXGI_FORMAT format);
-			//! The format of the render target view currently bound (the back buffer's when none).
-			DXGI_FORMAT currentRenderTargetFormat() const;
+			//! Every render target view currently bound.
+			bool targetsSupportLogicOp();
 
 			// Back and depth buffers
 			ID3D11RenderTargetView* DefaultBackBuffer;
@@ -843,7 +843,7 @@ namespace irr
 			void bindPass(const SD3D11Pass& pass);
 			//! False, logged, when the texture has no such view.
 			static bool attachPart(SD3D11Attachment& attachment, ITexture* texture, u32 mip, u32 firstSlice, u32 sliceCount, u32 readOnly = 0);
-			void attachDepth(SD3D11Pass& pass, ITexture* target, ITexture* depthStencil);
+			void attachDepth(SD3D11Pass& pass, ITexture* target, u32 slices, ITexture* depthStencil);
 			virtual STextureInfo getTextureInfo(const ITexture* texture) const _IRR_OVERRIDE_;
 			//! Before each draw: the depth, blend and rasterizer descriptions, with what the pass adds.
 			//! False when the draw writes a depth or stencil that the pass has read only.
@@ -1153,12 +1153,10 @@ namespace irr
 			friend class CD3D11CallBridge;
 
 			// Multi-slot compute bindings, valid until unbindComputeResources().
-			ID3D11ShaderResourceView* ComputeSRV[EMCS_MAX_COMPUTE_SRV_SLOTS] = {};
-			u32 ComputeMultisampled = 0;	//!< One bit per slot whose texture has getNumMultiSamples().
-			//! ComputeSRV to the context, for the shader that is set.
-			void bindComputeInputs();
-			ID3D11UnorderedAccessView* ComputeUAV[EMCS_MAX_COMPUTE_UAV_SLOTS] = {};
-			scene::IComputeBuffer* ComputeUAVSource[EMCS_MAX_COMPUTE_UAV_SLOTS] = {};
+			SResourceSlot ComputeSRV[EMCS_MAX_COMPUTE_SRV_SLOTS];
+			SResourceSlot ComputeUAV[EMCS_MAX_COMPUTE_UAV_SLOTS];
+			//! Puts them on the context for a dispatch.
+			void applyComputeBindings();
 			// -1 keeps an append buffer's current counter; resetStructureCount() overrides it,
 			// since D3D11 only applies initial counts at CSSetUnorderedAccessViews time.
 			u32 ComputeUAVInitialCounts[EMCS_MAX_COMPUTE_UAV_SLOTS] = {};

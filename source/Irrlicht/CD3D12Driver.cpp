@@ -209,6 +209,7 @@ namespace irr
 			removeAllGpuTimers();
 			for (u32 i = 0; i < MaxPixelUAVSlots; ++i)
 				setPixelUAV(i, nullptr, nullptr, "");
+			CD3D12Driver::unbindComputeResources();
 			unbindGraphicsBuffers();
 			clearOutputs();
 
@@ -677,7 +678,8 @@ namespace irr
 			ExposedData.D3D12.SwapChain = SwapChain.Get();
 			FrameLatency.open(SwapChain.Get());
 			resizeBackBuffers(size, space);
-			CurrentRTVFormats[0] = getSwapchainViewFormat(SwapchainColorSpace);
+			if (BackBufferBound)
+				CurrentRTVFormats[0] = getSwapchainViewFormat(SwapchainColorSpace);
 			CurrentFrameIndex = SwapChain->GetCurrentBackBufferIndex();
 			return true;
 		}
@@ -1750,6 +1752,14 @@ namespace irr
 			return ok;
 		}
 
+		bool CD3D12Driver::targetsSupportLogicOp() const
+		{
+			for (UINT i = 0; i < CurrentRTVCount && i < 8; ++i)
+				if (!formatSupportsLogicOp(CurrentRTVFormats[i]))
+					return false;
+			return true;
+		}
+
 		D3D12_COMPARISON_FUNC CD3D12Driver::getD3D12DepthFunc(E_COMPARISON_FUNC func)
 		{
 			switch (func)
@@ -2041,12 +2051,12 @@ namespace irr
 						os::Printer::log("CD3D12Driver: SMaterial::LogicOp needs EVDF_LOGIC_OP, ignored", ELL_WARNING);
 					WarnedNoLogicOp = true;
 				}
-				else if (CurrentRTVCount && !formatSupportsLogicOp(CurrentRTVFormats[0]))
+				else if (!targetsSupportLogicOp())
 				{
 					// The runtime refuses the PSO otherwise (UNORM targets on most hardware; see
 					// getDriverAttributes() "LogicOpOnUnorm").
 					if (!WarnedLogicOpFormat)
-						os::Printer::log("CD3D12Driver: the bound render target format does not support "
+						os::Printer::log("CD3D12Driver: the format of a bound render target does not support "
 							"logic ops (use an integer format), SMaterial::LogicOp ignored", ELL_WARNING);
 					WarnedLogicOpFormat = true;
 				}
@@ -2115,9 +2125,10 @@ namespace irr
 		}
 
 		ID3D12PipelineState* CD3D12Driver::getPSOForMaterial(const SMaterial& material, IVertexDescriptor* descriptor,
-			scene::E_PRIMITIVE_TYPE primitiveType)
+			scene::E_PRIMITIVE_TYPE primitiveType, D3D12_INDEX_BUFFER_STRIP_CUT_VALUE stripCut)
 		{
 			SPSOKey key = buildPSOKeyFromMaterial(material, descriptor, primitiveType);
+			key.StripCut = stripCut;
 			const CD3D12MaterialRenderer* renderer = getNativeMaterialRenderer(material);
 			ID3DBlob* gs = (renderer && renderer->GS) ? renderer->GS.Get() : nullptr;
 			ID3DBlob* hs = (renderer && renderer->HS) ? renderer->HS.Get() : nullptr;
@@ -3775,7 +3786,7 @@ namespace irr
 
 		bool CD3D12Driver::bindDrawState(const SMaterial& material, const core::matrix4& world,
 			const core::matrix4& view, const core::matrix4& proj, IVertexDescriptor* descriptor,
-			scene::E_PRIMITIVE_TYPE primitiveType, bool meshDraw)
+			scene::E_PRIMITIVE_TYPE primitiveType, D3D12_INDEX_BUFFER_STRIP_CUT_VALUE stripCut, bool meshDraw)
 		{
 			profile::SScopedNs profileScope(profile::Counters.BindDrawStateNs, profile::Counters.Draws);
 			// Outside a scene, CommandList is closed: anything recorded onto it would be purely and
@@ -3802,7 +3813,7 @@ namespace irr
 			const SSceneSplitLock splitLock(SceneSplitLocks);
 			prepareOutputs();
 
-			ID3D12PipelineState* pso = getPSOForMaterial(material, descriptor, primitiveType);
+			ID3D12PipelineState* pso = getPSOForMaterial(material, descriptor, primitiveType, stripCut);
 			if (!pso)
 				return false;
 
@@ -4353,8 +4364,13 @@ namespace irr
 				topology = D3D_PRIMITIVE_TOPOLOGY_POINTLIST;
 			if (topology == D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)
 				return refuse("draw", "unsupported E_PRIMITIVE_TYPE");
+			D3D12_INDEX_BUFFER_STRIP_CUT_VALUE stripCut = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+			if (isIndexed(mb) && (topology == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP || topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP ||
+				topology == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ || topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ))
+				stripCut = mb->getIndexBuffer()->getType() == EIT_32BIT ? D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF :
+					D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF;
 
-			if (!bindDrawState(Material, Matrices[ETS_WORLD], Matrices[ETS_VIEW], Matrices[ETS_PROJECTION], descriptor, type))
+			if (!bindDrawState(Material, Matrices[ETS_WORLD], Matrices[ETS_VIEW], Matrices[ETS_PROJECTION], descriptor, type, stripCut))
 				return false;
 
 			CommandList->IASetPrimitiveTopology(topology);
@@ -4419,7 +4435,7 @@ namespace irr
 			if (GraphicsBufferMask)
 				prepareGraphicsBuffers(Material);
 			return bindDrawState(Material, Matrices[ETS_WORLD], Matrices[ETS_VIEW], Matrices[ETS_PROJECTION],
-				nullptr, scene::EPT_TRIANGLES, true);
+				nullptr, scene::EPT_TRIANGLES, D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED, true);
 		}
 
 		bool CD3D12Driver::dispatchMesh(const core::vector3d<u32>& groupCount)
@@ -6365,17 +6381,7 @@ namespace irr
 			}
 
 			finishPixelUAVs();
-			if (buffer)
-				buffer->grab();
-			if (texture)
-				texture->grab();
-			SD3D12ComputeSlot& uav = PixelUAV[slot];
-			if (uav.Buffer)
-				uav.Buffer->drop();
-			if (uav.Texture)
-				uav.Texture->drop();
-			uav.Buffer = buffer;
-			uav.Texture = texture;
+			PixelUAV[slot].set(buffer, texture);
 			return true;
 		}
 
@@ -7952,10 +7958,8 @@ namespace irr
 
 			const SD3D12ComputeSlot savedSRV0 = ComputeSRV[0];
 			const SD3D12ComputeSlot savedUAV0 = ComputeUAV[0];
-			ComputeSRV[0].Buffer = Src;
-			ComputeSRV[0].Texture = nullptr;
-			ComputeUAV[0].Buffer = Dst;
-			ComputeUAV[0].Texture = nullptr;
+			ComputeSRV[0].set(Src, nullptr);
+			ComputeUAV[0].set(Dst, nullptr);
 			dispatchBoundResources(groupCount, nullptr, 0);
 			ComputeSRV[0] = savedSRV0;
 			ComputeUAV[0] = savedUAV0;
@@ -7979,10 +7983,8 @@ namespace irr
 
 			const SD3D12ComputeSlot savedSRV0 = ComputeSRV[0];
 			const SD3D12ComputeSlot savedUAV0 = ComputeUAV[0];
-			ComputeSRV[0].Buffer = Src;
-			ComputeSRV[0].Texture = nullptr;
-			ComputeUAV[0].Buffer = nullptr;
-			ComputeUAV[0].Texture = Dst;
+			ComputeSRV[0].set(Src, nullptr);
+			ComputeUAV[0].set(nullptr, Dst);
 			dispatchBoundResources(groupCount, nullptr, 0);
 			ComputeSRV[0] = savedSRV0;
 			ComputeUAV[0] = savedUAV0;
@@ -8163,9 +8165,7 @@ namespace irr
 				return;
 			}
 
-			SD3D12ComputeSlot& target = asUAV ? ComputeUAV[slot] : ComputeSRV[slot];
-			target.Buffer = buffer;
-			target.Texture = nullptr;
+			(asUAV ? ComputeUAV : ComputeSRV)[slot].set(buffer, nullptr);
 		}
 
 		void CD3D12Driver::bindComputeTexture(u32 slot, ITexture* texture, bool asUAV, u32 mipSlice)
@@ -8187,10 +8187,7 @@ namespace irr
 				return;
 			}
 
-			SD3D12ComputeSlot& target = asUAV ? ComputeUAV[slot] : ComputeSRV[slot];
-			target.Buffer = nullptr;
-			target.Texture = texture;
-			target.Mip = mipSlice;
+			(asUAV ? ComputeUAV : ComputeSRV)[slot].set(nullptr, texture, mipSlice);
 		}
 
 		void CD3D12Driver::dispatchComputeShaderBound(const core::vector3d<u32>& groupCount)

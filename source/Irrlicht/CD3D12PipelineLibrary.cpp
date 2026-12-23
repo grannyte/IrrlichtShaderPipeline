@@ -16,7 +16,7 @@ namespace irr
 		{
 			//! To be raised whenever SPSOKey or fillD3D12PipelineDesc() change meaning: a saved key
 			//! would otherwise name another pipeline.
-			const u32 PipelineFormat = (6u << 16) | (u32)sizeof(SPSOKey);
+			const u32 PipelineFormat = (7u << 16) | (u32)sizeof(SPSOKey);
 
 			//! A pipeline no run asked for in this many is forgotten.
 			const u32 MaxAge = 20;
@@ -103,6 +103,7 @@ namespace irr
 				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, D3D12_SHADER_BYTECODE> GS;
 				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT, D3D12_STREAM_OUTPUT_DESC> StreamOutput;
 				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, D3D12_INPUT_LAYOUT_DESC> InputLayout;
+				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE, D3D12_INDEX_BUFFER_STRIP_CUT_VALUE> StripCut;
 
 				SVertexPipelineStream(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, const SPSOKey& key)
 					: SPipelineStream(desc, key)
@@ -113,6 +114,7 @@ namespace irr
 					GS.Value = desc.GS;
 					StreamOutput.Value = desc.StreamOutput;
 					InputLayout.Value = desc.InputLayout;
+					StripCut.Value = desc.IBStripCutValue;
 				}
 			};
 

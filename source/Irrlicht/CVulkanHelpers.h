@@ -391,6 +391,7 @@ namespace irr
 			VkSampler Sampler = VK_NULL_HANDLE;
 			VkDeviceMemory Memory = VK_NULL_HANDLE;
 			VkSemaphore Semaphore = VK_NULL_HANDLE;
+			std::shared_ptr<void> Held; //!< Let go with the rest: a weak_ptr to it expires once the GPU is done.
 		};
 
 		//! Destroys what `retired` holds; the caller has proved the GPU is done with it.
