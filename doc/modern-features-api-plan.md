@@ -78,6 +78,7 @@ struct SStencilState
 SStencilState Stencil;
 SColorf BlendConstant;			// dynamic state, for EBF_CONSTANT
 void setTargetBlend(u32 target, E_BLEND_OPERATION operation, f32 factor);	// 0: BlendOperation, BlendFactor
+void setTargetColorMask(u32 target, u32 mask);	// on top of ColorMask
 f32 PolygonOffsetDepthBias = 0.f;	// upstream names; both 0: PolygonOffsetFactor decides
 f32 PolygonOffsetSlopeScale = 0.f;
 f32 PolygonOffsetClamp = 0.f;
@@ -148,8 +149,8 @@ virtual bool setScissorRects(const core::array<core::rect<s32> >& rects) { retur
   calls and `setRenderTargetSlice()` keep working, and the drivers route them through the same code.
 - Inside a scene only. No `DepthStencil` means no depth: the drivers add none of their own, as `setRenderTarget()`
   does. A depth texture needs at least the slices of the colors.
-- Blending belongs to the material (`SMaterial::setTargetBlend()`), also per target. Only the write mask is part of the
-  pass, on top of the one of the material.
+- Blending belongs to the material (`SMaterial::setTargetBlend()`), also per target. Only a write mask is part of the
+  pass too, on top of those of the material (`ColorMask`, `setTargetColorMask()`).
 - `ClearColor` is what a shader would write. `setRenderTarget()` still changes red and blue where it always did.
 - A material that would write a read-only depth or stencil is not drawn, with a line in the log. Everything else that a
   pass can't have is refused, and the targets stay the ones from before.

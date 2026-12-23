@@ -2380,13 +2380,13 @@ namespace irr
 			SD3D11_BLEND_DESC desc = BlendDesc;
 			// Blending into integers is an error. A logic op replaces it on every target already.
 			const u32 integers = desc.LogicOpEnable ? 0 : IntegerOutputMask;
-			if (integers || PassColorMask != 0xffffffff)
+			if (integers || TargetColorMask != 0xffffffff)
 			{
-				desc.IndependentBlendEnable |= integers || PassColorMask != (PassColorMask & 15) * 0x11111111u;
+				desc.IndependentBlendEnable |= integers || !sameColorMasks(TargetColorMask);
 				for (u32 i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
 				{
 					desc.RenderTarget[i] = BlendDesc.RenderTarget[BlendDesc.IndependentBlendEnable ? i : 0];
-					desc.RenderTarget[i].RenderTargetWriteMask &= (PassColorMask >> (4 * i)) & 15;
+					desc.RenderTarget[i].RenderTargetWriteMask &= (TargetColorMask >> (4 * i)) & 15;
 					if (integers & (1u << i))
 						desc.RenderTarget[i].BlendEnable = FALSE;
 				}
@@ -3971,6 +3971,7 @@ namespace irr
 
 			// Sample mask: OMSetBlendState()'s third argument, carried by the blend description.
 			BlendDesc.SampleMask = material.SampleMask;
+			TargetColorMask = combineColorMasks(PassColorMask, material.TargetColorMask, CurrentRenderTargetCount);
 
 			// Logic op (11.1): E_LOGIC_OP minus ELO_NONE lists the D3D11_LOGIC_OP values in order.
 			// Only on a target format that reports logic-op support (integer formats everywhere,
@@ -3988,8 +3989,8 @@ namespace irr
 				else if (!targetsSupportLogicOp())
 				{
 					if (!WarnedLogicOpFormat)
-						os::Printer::log("CD3D11Driver: the format of a bound render target does not support "
-							"logic ops (use an integer format), SMaterial::LogicOp ignored", ELL_WARNING);
+						os::Printer::log("CD3D11Driver: SMaterial::LogicOp ignored, it needs render targets of a format "
+							"with logic ops (use an integer format), all with one color mask", ELL_WARNING);
 					WarnedLogicOpFormat = true;
 				}
 				else
@@ -4375,7 +4376,7 @@ namespace irr
 		{
 			ID3D11RenderTargetView* views[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
 			Context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, views, NULL);
-			bool supported = true;
+			bool supported = !MrtBlendActive && sameColorMasks(TargetColorMask);
 			for (ID3D11RenderTargetView* view : views)
 			{
 				if (!view)

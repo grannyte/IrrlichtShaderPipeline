@@ -101,7 +101,8 @@ namespace video
 		//! on D3D11, D3D12 and Vulkan, IRenderTarget
 		EVDF_MRT_BLEND,
 
-		//! Supports separate color masks for multiple render targets
+		//! Supports separate color masks for multiple render targets: SMaterial::setTargetColorMask()
+		//! on D3D11, D3D12 and Vulkan, IRenderTarget
 		EVDF_MRT_COLOR_MASK,
 
 		//! Supports separate blend functions for multiple render targets

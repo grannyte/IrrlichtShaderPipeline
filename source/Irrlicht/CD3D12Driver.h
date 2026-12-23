@@ -1805,8 +1805,8 @@ namespace irr
 			//! logic op on a format without it is refused by the runtime, so the key builder drops it.
 			mutable std::map<DXGI_FORMAT, bool> LogicOpFormatSupport;
 			bool formatSupportsLogicOp(DXGI_FORMAT format) const;
-			//! Every render target of the draw.
-			bool targetsSupportLogicOp() const;
+			//! False as well when they need a blend state each, which excludes a logic op.
+			bool targetsSupportLogicOp(u32 colorMasks) const;
 
 			ComPtr<ID3D12CommandQueue> DirectQueue;
 			ComPtr<IDXGISwapChain4> SwapChain;
