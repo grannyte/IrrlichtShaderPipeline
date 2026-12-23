@@ -413,6 +413,7 @@ namespace irr
 			destroyUploads();
 
 			destroyComputeQueue();
+			destroyCopyQueue();
 
 			if (UploadPool)
 				vk::DestroyCommandPool(Context.Device, UploadPool, nullptr);
@@ -465,6 +466,7 @@ namespace irr
 
 			vk::GetDeviceQueue(Context.Device, Context.GraphicsQueueFamily, 0, &Context.GraphicsQueue);
 			createComputeQueue();
+			createCopyQueue();
 			loadPipelineCache();
 
 			VkCommandPoolCreateInfo poolInfo = {};
@@ -1413,22 +1415,28 @@ namespace irr
 			// The compute queue comes from a family without graphics. A second queue of the graphics
 			// family, where that is all there is, does not run beside the first (lavapipe).
 			const float priority = 1.0f;
-			VkDeviceQueueCreateInfo queueInfos[2] = {};
-			for (u32 i = 0; i < 2; ++i)
+			for (u32 i = familyCount; i-- > 0;)
+			{
+				const VkQueueFlags kind = families[i].queueFlags &
+					(VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT);
+				if (timeline.timelineSemaphore && (kind & ~VK_QUEUE_TRANSFER_BIT) == VK_QUEUE_COMPUTE_BIT)
+					Context.ComputeQueueFamily = i;
+				else if (kind == VK_QUEUE_TRANSFER_BIT)
+					Context.CopyQueueFamily = i;
+			}
+			Context.QueueFamilies[0] = Context.GraphicsQueueFamily;
+			if (Context.ComputeQueueFamily != SVulkanContext::NoQueueFamily)
+				Context.QueueFamilies[Context.QueueFamilyCount++] = Context.ComputeQueueFamily;
+			if (Context.CopyQueueFamily != SVulkanContext::NoQueueFamily)
+				Context.QueueFamilies[Context.QueueFamilyCount++] = Context.CopyQueueFamily;
+			VkDeviceQueueCreateInfo queueInfos[3] = {};
+			for (u32 i = 0; i < Context.QueueFamilyCount; ++i)
 			{
 				queueInfos[i].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-				queueInfos[i].queueFamilyIndex = Context.GraphicsQueueFamily;
+				queueInfos[i].queueFamilyIndex = Context.QueueFamilies[i];
 				queueInfos[i].queueCount = 1;
 				queueInfos[i].pQueuePriorities = &priority;
 			}
-			Context.QueueFamilies[0] = Context.GraphicsQueueFamily;
-			for (u32 i = 0; timeline.timelineSemaphore && Context.QueueFamilyCount == 1 && i < familyCount; ++i)
-				if ((families[i].queueFlags & (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT)) == VK_QUEUE_COMPUTE_BIT)
-				{
-					queueInfos[1].queueFamilyIndex = i;
-					Context.QueueFamilies[1] = i;
-					Context.QueueFamilyCount = 2;
-				}
 
 			VkDeviceCreateInfo info = {};
 			info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -2628,16 +2636,85 @@ namespace irr
 			isComplete(ticket, true);
 		}
 
-		// ============================ the compute queue ============================
+		// ============================ the copy queue ============================
 
-		void CVulkanDriver::createComputeQueue()
+		void CVulkanDriver::createCopyQueue()
 		{
-			if (Context.QueueFamilyCount < 2 || !vk::GetSemaphoreCounterValue || !vk::WaitSemaphores)
+			if (Context.CopyQueueFamily == SVulkanContext::NoQueueFamily)
 				return;
 			VkCommandPoolCreateInfo pool = {};
 			pool.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
 			pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-			pool.queueFamilyIndex = Context.QueueFamilies[1];
+			pool.queueFamilyIndex = Context.CopyQueueFamily;
+			VkCommandBufferAllocateInfo info = {};
+			info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+			info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+			info.commandBufferCount = 1;
+			VkFenceCreateInfo fence = {};
+			fence.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+			if (vulkanFailed("CVulkanDriver: copy command pool", vk::CreateCommandPool(Context.Device, &pool, nullptr, &CopyPool)))
+				return;
+			info.commandPool = CopyPool;
+			if (vulkanFailed("CVulkanDriver: copy command buffer", vk::AllocateCommandBuffers(Context.Device, &info, &CopyCommands)) ||
+				vulkanFailed("CVulkanDriver: copy fence", vk::CreateFence(Context.Device, &fence, nullptr, &CopyFence)))
+				return;
+			vk::GetDeviceQueue(Context.Device, Context.CopyQueueFamily, 0, &CopyQueue);
+		}
+
+		void CVulkanDriver::destroyCopyQueue()
+		{
+			if (CopyFence)
+				vk::DestroyFence(Context.Device, CopyFence, nullptr);
+			if (CopyPool)
+				vk::DestroyCommandPool(Context.Device, CopyPool, nullptr);
+		}
+
+		VkCommandBuffer CVulkanDriver::beginCopy(VkDeviceSize bytes)
+		{
+			const VkDeviceSize worthIt = 1024 * 1024; // less is through the graphics queue in a tenth of a millisecond
+			const std::thread::id rendering = RecordThread.load();
+			if (!CopyQueue || bytes < worthIt || rendering == std::thread::id() || rendering == std::this_thread::get_id())
+				return VK_NULL_HANDLE;
+			CopyMutex.lock();
+			VkCommandBufferBeginInfo begin = {};
+			begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+			begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+			if (!vulkanFailed("CVulkanDriver: begin copy", vk::BeginCommandBuffer(CopyCommands, &begin)))
+				return CopyCommands;
+			CopyMutex.unlock();
+			return VK_NULL_HANDLE;
+		}
+
+		bool CVulkanDriver::endCopyAndWait(VkCommandBuffer commandBuffer)
+		{
+			std::lock_guard<std::mutex> copy(CopyMutex, std::adopt_lock);
+			if (vulkanFailed("CVulkanDriver: end copy", vk::EndCommandBuffer(commandBuffer)))
+				return false;
+			VkSubmitInfo submit = {};
+			submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+			submit.commandBufferCount = 1;
+			submit.pCommandBuffers = &commandBuffer;
+			{
+				std::lock_guard<std::mutex> queueLock(QueueMutex); // for those who wait for the whole device
+				if (vulkanFailed("CVulkanDriver: submit copy", vk::QueueSubmit(CopyQueue, 1, &submit, CopyFence)))
+					return false;
+			}
+			const bool done = !vulkanFailed("CVulkanDriver: wait for copy",
+				vk::WaitForFences(Context.Device, 1, &CopyFence, VK_TRUE, UINT64_MAX));
+			vk::ResetFences(Context.Device, 1, &CopyFence);
+			return done;
+		}
+
+		// ============================ the compute queue ============================
+
+		void CVulkanDriver::createComputeQueue()
+		{
+			if (Context.ComputeQueueFamily == SVulkanContext::NoQueueFamily || !vk::GetSemaphoreCounterValue || !vk::WaitSemaphores)
+				return;
+			VkCommandPoolCreateInfo pool = {};
+			pool.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+			pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+			pool.queueFamilyIndex = Context.ComputeQueueFamily;
 			VkSemaphoreTypeCreateInfo type = {};
 			type.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
 			type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
@@ -2648,7 +2725,7 @@ namespace irr
 				vulkanFailed("CVulkanDriver: compute semaphore", vk::CreateSemaphore(Context.Device, &semaphore, nullptr, &ComputeTimeline)) ||
 				vulkanFailed("CVulkanDriver: compute semaphore", vk::CreateSemaphore(Context.Device, &semaphore, nullptr, &OrderTimeline)))
 				return;
-			vk::GetDeviceQueue(Context.Device, Context.QueueFamilies[1], 0, &ComputeQueue);
+			vk::GetDeviceQueue(Context.Device, Context.ComputeQueueFamily, 0, &ComputeQueue);
 		}
 
 		void CVulkanDriver::destroyComputeQueue()

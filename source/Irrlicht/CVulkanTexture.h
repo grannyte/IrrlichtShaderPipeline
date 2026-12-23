@@ -166,7 +166,10 @@ namespace irr
 			//! LayerCount layers) and its view.
 			bool createMultisampleImage(VkImageUsageFlags usage);
 
-			//! Staging buffer + copy into mip 0 of layer 0, ending in SHADER_READ_ONLY_OPTIMAL.
+			//! Fills the new image, ending in SHADER_READ_ONLY_OPTIMAL. Takes `staging` over.
+			bool fillNewImage(const SVulkanStaging& staging, const VkBufferImageCopy* regions, u32 count);
+
+			//! Staging buffer + fillNewImage() of mip 0 of layer 0.
 			//! `expandR8G8B8` widens 24 bit source rows to 32 bit with alpha 0xFF.
 			bool uploadImageData(const void* data, u32 sourcePitchBytes, u32 dataSizeBytes,
 				bool expandR8G8B8);

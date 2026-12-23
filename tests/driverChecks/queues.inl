@@ -617,6 +617,110 @@ static void computeQueueChecks(SQueueTest& test)
 		check(right, "and its textures");
 	}
 
+	// ---- large ones, which may go through a queue of their own, drawn as soon as they are there
+	{
+		const u32 count = 8, top = 2048;
+		const core::dimension2d<u32> large(1200, 700);
+		core::array<video::IImage*> images;
+		for (u32 i = 0; i < count; ++i)
+		{
+			video::IImage* source;
+			if (i % 2)
+			{
+				// BC1 with a chain of mips, each level in a green of its own.
+				std::vector<u32> dds(32, 0);
+				const u32 header[6] = { 0x20534444, 124, 0x21007, top, top, 0 };
+				memcpy(dds.data(), header, sizeof(header));
+				dds[7] = 12;
+				dds[19] = 32;
+				dds[20] = 4;
+				dds[21] = 0x31545844; // "DXT1"
+				dds[27] = 0x401008;
+				for (u32 level = 0; level < 12; ++level)
+				{
+					const u32 blocks = core::max_((top >> level) / 4, 1u), green = 20 + i + level;
+					for (u32 b = 0; b < blocks * blocks; ++b)
+					{
+						dds.push_back(green << 5 | green << 21);
+						dds.push_back(0);
+					}
+				}
+				io::IReadFile* file = test.Device->getFileSystem()->createMemoryReadFile(dds.data(), (s32)(dds.size() * 4), "queueLarge.dds");
+				source = d->createImageFromFile(file);
+				file->drop();
+			}
+			else
+			{
+				source = d->createImage(video::ECF_A8R8G8B8, large);
+				u32* p = (u32*)source->lock();
+				for (u32 y = 0; y < large.Height; ++y)
+					for (u32 x = 0; x < large.Width; ++x)
+						p[y * large.Width + x] = 0xff000000 | (((x / 8 + y / 8 + i) & 0x7f) * 0x010101);
+				source->unlock();
+			}
+			images.push_back(source);
+		}
+		video::ITexture* made[count] = {};
+		std::atomic<u32> there(0);
+		d->setTextureCreationFlag(video::ETCF_CREATE_MIP_MAPS, true);
+		std::thread loader([&]
+		{
+			for (u32 i = 0; i < count; ++i)
+			{
+				char name[32];
+				sprintf_s(name, "queueLarge%u", i);
+				made[i] = images[i] ? d->addTexture(name, images[i]) : 0;
+				there = i + 1;
+			}
+		});
+		auto drawn = [&](video::ITexture* texture)
+		{
+			d->beginScene(true, true, grey(0));
+			d->setRenderTarget(out, true, true, grey(0));
+			test.draw(quad, test.Textured, texture);
+			d->setRenderTarget((video::ITexture*)0, false, false, grey(0));
+			d->endScene();
+			return texel(out);
+		};
+		long compressed[count] = {};
+		for (u32 next = 0; next < count;)
+		{
+			if (next == there)
+				test.frame();
+			else
+			{
+				compressed[next] = drawn(made[next]);
+				++next;
+			}
+		}
+		loader.join();
+		d->setTextureCreationFlag(video::ETCF_CREATE_MIP_MAPS, false);
+		u32 whole = 0, mips = 0, blocks = 0, levels = 0;
+		for (u32 i = 0; i < count && made[i]; ++i)
+		{
+			if (i % 2)
+			{
+				test.dispatch(test.Sample, 0, samples, 0, made[i]);
+				blocks += close(test.value(samples, 0), (20 + i) * 255 / 63);
+				levels += close(compressed[i], (20 + i + 6) * 255 / 63); // 2048 texels on 32
+				continue;
+			}
+			bool same = true;
+			for (u32 y = 3; y < large.Height; y += 172)
+				for (u32 x = 3; x < large.Width; x += 171)
+					same = same && texelAt(made[i], x, y) == (long)((x / 8 + y / 8 + i) & 0x7f);
+			whole += same;
+			mips += texelAt(made[i], 1, 1, 1) == (long)i && texelAt(made[i], 597, 1, 1) == (long)((149 + i) & 0x7f);
+		}
+		check(whole == count / 2, "large textures of a loader thread", whole, count / 2);
+		check(mips == count / 2, "and their mips", mips, count / 2);
+		check(blocks == count / 2, "large .dds files of a loader thread", blocks, count / 2);
+		check(levels == count / 2, "and their mips, drawn at once", levels, count / 2);
+		for (u32 i = 0; i < count; ++i)
+			if (images[i])
+				images[i]->drop();
+	}
+
 	// ---- the frame's timers, and a change of size with a job in flight
 	d->addGpuTimer("queueTimer");
 	f32 timed = -1;

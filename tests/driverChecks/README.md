@@ -37,14 +37,14 @@ All but the last may run side by side, and so may the three drivers.
 - `buffers.inl`: `bindGraphicsBuffer()` in every stage, between dispatches, beside textures, on the driver and in a
   deferred context; `IComputeBuffer::setElementFormat()`; prints what a draw costs with and without a buffer
 - `queues.inl`: `insertFence()` and what goes with it, while the GPU is busy; `beginQueue()` and what the two queues
-  share. The Direct3D 12 debug layer runs one queue at a time, so a debug build skips the checks for the overlap there
+  share; textures that another thread loads. The Direct3D 12 debug layer runs one queue at a time, so a debug build skips the checks for the overlap there
 - `windowmode.inl`: `IrrlichtDevice::setWindowMode()` and the size of everything after it
 - `crash.cpp`: prints a stack on a crash, or after 60 seconds without a finished check
 
 Environment:
 
-- `IRR_TEST_SM6=1`: Direct3D 12 and Vulkan compile every user shader of the main run, `state` and `draws` as
-  shader model 6 (`PARITY_SM6=1` for `tests/vulkanParity`)
+- `IRR_TEST_SM6=1`: Direct3D 12 and Vulkan compile every user shader of the main run, `state`, `draws` and
+  `buffers` as shader model 6 (`PARITY_SM6=1` for `tests/vulkanParity`)
 - `IRR_D3D12_NO_BREAK=1`: a debug build logs a Direct3D 12 error instead of breaking. A validation
   message fails the run
 - `VK_DRIVER_FILES`: the manifest of a software Vulkan driver, on a machine without another

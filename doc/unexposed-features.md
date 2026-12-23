@@ -90,7 +90,7 @@ Partly exposed, or different from one driver to the next:
 
 | Feature | D3D12 | Vulkan | Note |
 |---|---|---|---|
-| Async compute queue, copy queue | yes | opt | Both drivers use one graphics queue |
+| Copy queue for the uploads of D3D12 | yes | done | Vulkan uses it for the textures of loader threads. On D3D12 their uploads made no frame longer |
 | Bindless resources | opt | opt | Needs a new root signature / descriptor indexing |
 | Mesh and amplification/task shaders | opt | opt | |
 | Ray tracing: pipelines and inline ray queries | opt | opt | |

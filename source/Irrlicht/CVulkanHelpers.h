@@ -283,11 +283,14 @@ namespace irr
 			VkPhysicalDeviceProperties DeviceProperties = {};
 			VkQueue GraphicsQueue = VK_NULL_HANDLE;
 			u32 GraphicsQueueFamily = 0;
-			//! The families of the graphics and the compute queue, the latter only where it is another one.
-			u32 QueueFamilies[2] = {};
+			enum { NoQueueFamily = 0xffffffff };
+			u32 ComputeQueueFamily = NoQueueFamily;	//!< One without graphics.
+			u32 CopyQueueFamily = NoQueueFamily;	//!< One without graphics and compute.
+			//! Those of them there are, the graphics queue's first.
+			u32 QueueFamilies[3] = {};
 			u32 QueueFamilyCount = 1;
-			//! For what both queues may use: a buffer, or an image nothing is rendered to.
-			template <class T> void shareWithComputeQueue(T& createInfo) const
+			//! For what several queues may use: a buffer, or an image nothing is rendered to.
+			template <class T> void shareBetweenQueues(T& createInfo) const
 			{
 				if (QueueFamilyCount < 2)
 					return;
@@ -405,6 +408,14 @@ namespace irr
 				SVulkanTicket* ticket = nullptr) = 0;
 			//! Submits and blocks until this submission (not the whole queue) has completed.
 			virtual void endUploadAndWait(VkCommandBuffer commandBuffer) = 0;
+
+			//! For filling a new image of `bytes` from a staging buffer without delaying the frames: a command
+			//! buffer of the copy queue. VK_NULL_HANDLE where beginUpload() is to be used, because there is no
+			//! such queue, the caller is the rendering thread (which would wait for it), or it is not worth it.
+			//! Holds a lock until endCopyAndWait().
+			virtual VkCommandBuffer beginCopy(VkDeviceSize bytes) = 0;
+			//! Returns when the copy is done, so that what follows on the other queues has nothing to wait for.
+			virtual bool endCopyAndWait(VkCommandBuffer commandBuffer) = 0;
 
 			//! Outside any rendering instance; VK_NULL_HANDLE on failure (already logged).
 			virtual VkCommandBuffer beginOrdered() = 0;

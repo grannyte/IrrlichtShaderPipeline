@@ -308,7 +308,13 @@ virtual bool getVideoMemoryInfo(SVideoMemoryInfo& out) const { return false; }
   parallel.
 - There is no call that makes one queue wait for the other. The drivers know which buffers and textures a job uses and
   add the waits themselves, so the result never depends on the queue; the application decides when it looks at one.
-- Uploads through the copy queue and through CPU-visible video memory stay internal to the drivers.
+- **Uploads** stay internal to the drivers. On Vulkan the copy into a new texture of 1 MB or more goes through the copy
+  queue, where the device has one, if another thread than the rendering one loads it. That thread waits for the copy,
+  so no frame has to; when `addTexture()` returns, the texture can be drawn. Measured with uncompressed 4096 x 4096
+  textures (64 MB each) loaded beside frames of 5 to 9 ms on a Radeon Pro V620: the median of the longest frame around
+  an upload was 18.0 ms against 11.2 ms without one, and with the copy queue 9.5 ms against 8.3 ms. On D3D12 the direct
+  queue showed no longer frames (10.7 ms against 14.4 ms), so it has no copy queue. The machine was not quiet, the
+  numbers are of one run each. Uploads through CPU-visible video memory are not there yet.
 - Transient targets and shared textures are designed in their phase, when there is a first user.
 
 ## 7. Features of D3D12 and Vulkan

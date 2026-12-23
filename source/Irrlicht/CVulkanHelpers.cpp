@@ -957,7 +957,7 @@ namespace irr
 			bufferInfo.size = size;
 			bufferInfo.usage = usage;
 			bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-			context.shareWithComputeQueue(bufferInfo);
+			context.shareBetweenQueues(bufferInfo);
 
 			// Built into locals so the caller's handles stay untouched if any step fails. No
 			// allocation callbacks anywhere in the driver, the host allocator is fine.

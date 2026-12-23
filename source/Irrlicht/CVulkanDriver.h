@@ -641,6 +641,8 @@ namespace irr
 			virtual void endUpload(VkCommandBuffer commandBuffer, const SVulkanStaging* staging = nullptr,
 				SVulkanTicket* ticket = nullptr) _IRR_OVERRIDE_;
 			virtual void endUploadAndWait(VkCommandBuffer commandBuffer) _IRR_OVERRIDE_;
+			virtual VkCommandBuffer beginCopy(VkDeviceSize bytes) _IRR_OVERRIDE_;
+			virtual bool endCopyAndWait(VkCommandBuffer commandBuffer) _IRR_OVERRIDE_;
 			virtual VkCommandBuffer beginOrdered() _IRR_OVERRIDE_;
 			virtual void endOrdered(VkCommandBuffer commandBuffer, const SVulkanStaging* staging = nullptr,
 				SVulkanTicket* ticket = nullptr) _IRR_OVERRIDE_;
@@ -684,6 +686,15 @@ namespace irr
 			void reclaimUploads(u64 waitSerial);
 			//! Frees everything the one-shot submissions and retire() still hold; the device is idle.
 			void destroyUploads();
+
+			// --- the copy queue, the ResourceOwner's only, guarded by its CopyMutex; null without one ---
+			std::mutex CopyMutex;
+			VkQueue CopyQueue = VK_NULL_HANDLE;
+			VkCommandPool CopyPool = VK_NULL_HANDLE;
+			VkCommandBuffer CopyCommands = VK_NULL_HANDLE;	//!< One at a time, its thread waits for it.
+			VkFence CopyFence = VK_NULL_HANDLE;
+			void createCopyQueue();
+			void destroyCopyQueue();
 
 			// --- deferred destruction, the ResourceOwner's only, guarded by its RetireMutex ---
 			//! A retired handle may be used by any recording that was open when it was retired. It
