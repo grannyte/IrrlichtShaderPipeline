@@ -330,6 +330,22 @@ static void passParts(SStateTest& t, const SPassMaterials& mat)
 	});
 	t.expect(passTexel(other, 1, 0, 0, 2), 55, "pass, after it: setRenderTarget() with several targets");
 	t.expect(passTexel(other, 1, 0, 0, 12), 100, "pass, after it: cleared");
+	for (u32 order = 0; order < 2; ++order)
+	{
+		targets[order].RenderTexture = array; // four slices
+		targets[1 - order].RenderTexture = other;
+		t.frame(0, [&]
+		{
+			core::array<bool> clear;
+			clear.push_back(true);
+			t.On->setRenderTarget(targets, clear, true, SColor(100, 80, 80, 80));
+			t.rect(flat(mat.Two), 65 + order, -1, 0);
+		});
+		t.expect(passTexel(array, 4, 0, 0, 2), 65 + order, "pass, after it: a target of several slices beside one of a single slice");
+		t.expect(passTexel(other, 1, 0, 0, 2), 65 + order, "pass, after it: and the single one");
+		t.expect(passTexel(array, 4, 0, 0, 12), 80, "pass, after it: the first slice cleared");
+		t.expect(passTexel(other, 1, 0, 0, 12), 80, "pass, after it: and the single one");
+	}
 
 	// ---- a texture gone while it is the target
 	t.frame(0, [&]

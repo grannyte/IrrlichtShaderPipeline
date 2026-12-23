@@ -2428,9 +2428,8 @@ namespace irr
 
 		// The depth buffer of a target set: the texture the caller passed, or one of the pool, which has a
 		// single slice and so does not go with a layered target. D3D11 wants as many slices as the target has.
-		void CD3D11Driver::attachDepth(SD3D11Pass& pass, ITexture* target, ITexture* depthStencil)
+		void CD3D11Driver::attachDepth(SD3D11Pass& pass, ITexture* target, u32 slices, ITexture* depthStencil)
 		{
-			const u32 slices = static_cast<CD3D11Texture*>(target)->getNumberOfArraySlices();
 			if (!depthStencil && slices == 1)
 				depthStencil = checkDepthBuffer(target);
 			if (depthStencil && static_cast<CD3D11Texture*>(depthStencil)->getNumberOfArraySlices() >= slices)
@@ -2604,8 +2603,9 @@ namespace irr
 			if (texture)
 			{
 				pass.Size = texture->getSize();
-				attachPart(pass.Color[0], texture, 0, 0, static_cast<CD3D11Texture*>(texture)->getNumberOfArraySlices());
-				attachDepth(pass, texture, depthStencil);
+				const u32 slices = static_cast<CD3D11Texture*>(texture)->getNumberOfArraySlices();
+				attachPart(pass.Color[0], texture, 0, 0, slices);
+				attachDepth(pass, texture, slices, depthStencil);
 			}
 			else
 			{
@@ -2706,14 +2706,17 @@ namespace irr
 			SD3D11Pass pass;
 			pass.ColorCount = maxMultipleRTTs;
 			pass.Size = targets[0].RenderTexture->getSize();
+			// Views that differ in slices do not go together: the ones all targets have.
+			u32 slices = ~0u;
+			for (i = 0; i < maxMultipleRTTs; ++i)
+				slices = core::min_(slices, static_cast<CD3D11Texture*>(targets[i].RenderTexture)->getNumberOfArraySlices());
 			for (i = 0; i < maxMultipleRTTs; ++i)
 			{
-				attachPart(pass.Color[i], targets[i].RenderTexture, 0, 0,
-					static_cast<CD3D11Texture*>(targets[i].RenderTexture)->getNumberOfArraySlices());
+				attachPart(pass.Color[i], targets[i].RenderTexture, 0, 0, slices);
 				if (clearBackBuffer.empty() || clearBackBuffer[min(i, clearBackBuffer.size() - 1)])
 					pass.Color[i].clear(getTargetClearColor(targets[i].RenderTexture, color, true)); // as for a single texture
 			}
-			attachDepth(pass, targets[0].RenderTexture, depthStencil);
+			attachDepth(pass, targets[0].RenderTexture, slices, depthStencil);
 			if (clearZBuffer)
 				pass.ClearDepth = D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL;
 			bindPass(pass);

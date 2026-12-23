@@ -843,7 +843,7 @@ namespace irr
 			void bindPass(const SD3D11Pass& pass);
 			//! False, logged, when the texture has no such view.
 			static bool attachPart(SD3D11Attachment& attachment, ITexture* texture, u32 mip, u32 firstSlice, u32 sliceCount, u32 readOnly = 0);
-			void attachDepth(SD3D11Pass& pass, ITexture* target, ITexture* depthStencil);
+			void attachDepth(SD3D11Pass& pass, ITexture* target, u32 slices, ITexture* depthStencil);
 			virtual STextureInfo getTextureInfo(const ITexture* texture) const _IRR_OVERRIDE_;
 			//! Before each draw: the depth, blend and rasterizer descriptions, with what the pass adds.
 			//! False when the draw writes a depth or stencil that the pass has read only.
