@@ -11,6 +11,7 @@
 #include "matrix4.h"
 #include "os.h"
 #include <algorithm>
+#include <map>
 #include <stdlib.h>
 #include <string.h>
 
@@ -28,7 +29,7 @@ namespace irr
 			// understand the instruction it is stepping over.
 			enum
 			{
-				SpvOpName = 5, SpvOpMemberName = 6,
+				SpvOpName = 5, SpvOpMemberName = 6, SpvOpExtension = 10, SpvOpCapability = 17,
 				SpvOpTypeBool = 20, SpvOpTypeInt = 21, SpvOpTypeFloat = 22, SpvOpTypeVector = 23,
 				SpvOpTypeMatrix = 24, SpvOpTypeImage = 25, SpvOpTypeSampler = 26,
 				SpvOpTypeSampledImage = 27, SpvOpTypeArray = 28, SpvOpTypeRuntimeArray = 29,
@@ -43,8 +44,10 @@ namespace irr
 				SpvDecorationBlock = 2, SpvDecorationBufferBlock = 3, SpvDecorationRowMajor = 4,
 				SpvDecorationColMajor = 5, SpvDecorationArrayStride = 6, SpvDecorationMatrixStride = 7,
 				SpvDecorationBuiltIn = 11, SpvDecorationLocation = 30,
-				SpvDecorationBinding = 33, SpvDecorationDescriptorSet = 34, SpvDecorationOffset = 35
+				SpvDecorationBinding = 33, SpvDecorationDescriptorSet = 34, SpvDecorationOffset = 35,
+				SpvDecorationPerPrimitive = 5271
 			};
+			const u32 SpvCapabilityMeshShading = 5283;
 
 			enum
 			{
@@ -129,6 +132,112 @@ namespace irr
 				}
 
 				return text;
+			}
+
+			//! "TexCoord2" is TEXCOORD and 2, "COLOR" is COLOR and 0.
+			u32 splitSemantic(const core::stringc& semantic, core::stringc& outName)
+			{
+				u32 digits = 0;
+				while (digits < semantic.size() && semantic[semantic.size() - 1 - digits] >= '0' &&
+					semantic[semantic.size() - 1 - digits] <= '9')
+					++digits;
+				outName = semantic.subString(0, (s32)(semantic.size() - digits));
+				outName.make_upper();
+				return (digits && digits < semantic.size()) ? (u32)atoi(semantic.c_str() + semantic.size() - digits) : 0;
+			}
+
+			//! An input or output between two stages, by the semantic in the name DXC gives it.
+			struct SStageAttribute
+			{
+				u32 Id = 0;
+				size_t LocationWord = 0; //!< where the module has its location, 0 for a system value
+				bool PerPrimitive = false;
+			};
+
+			//! The variables called `prefix`<SEMANTIC> of a module that reflectSpirv() can walk.
+			std::map<core::stringc, SStageAttribute> readStageAttributes(const std::vector<u32>& spirv, const c8* prefix)
+			{
+				const u32 prefixLength = (u32)strlen(prefix);
+				std::map<u32, core::stringc> names;
+				std::map<core::stringc, SStageAttribute> attributes;
+				// The names of a module stand before its decorations.
+				for (size_t i = SpirvHeaderSize / sizeof(u32), words = 0; i < spirv.size(); i += words)
+				{
+					words = spirv[i] >> 16;
+					if (!words || i + words > spirv.size())
+						break;
+					const u32 opcode = spirv[i] & 0xFFFFu;
+					if (opcode == SpvOpName && words >= 3)
+					{
+						const core::stringc name = decodeSpirvString(&spirv[i + 2], (u32)words - 2);
+						if (name.size() > prefixLength && name.subString(0, prefixLength) == prefix)
+						{
+							core::stringc semantic;
+							const u32 index = splitSemantic(name.subString(prefixLength, (s32)(name.size() - prefixLength)), semantic);
+							semantic += core::stringc(index);
+							names[spirv[i + 1]] = semantic;
+							attributes[semantic].Id = spirv[i + 1];
+						}
+					}
+					else if (opcode == SpvOpDecorate && words >= 3 && names.count(spirv[i + 1]))
+					{
+						SStageAttribute& attribute = attributes[names[spirv[i + 1]]];
+						if (spirv[i + 2] == SpvDecorationLocation && words >= 4)
+							attribute.LocationWord = i + 3;
+						else if (spirv[i + 2] == SpvDecorationPerPrimitive)
+							attribute.PerPrimitive = true;
+					}
+				}
+				return attributes;
+			}
+
+			//! What the signatures do on D3D12: a pixel shader finds its inputs in the outputs of the mesh
+			//! shader by semantic. DXC compiles it alone, so it numbers them in the order of declaration, and
+			//! does not know which ones are per primitive.
+			bool linkToMeshShader(const std::vector<u32>& mesh, std::vector<u32>& pixel, core::stringc& outError)
+			{
+				const std::map<core::stringc, SStageAttribute> outputs = readStageAttributes(mesh, "out.var.");
+				std::vector<u32> decorations;
+				size_t decorationsAt = 0;
+				bool declared = false;
+				for (const auto& input : readStageAttributes(pixel, "in.var."))
+				{
+					if (!input.second.LocationWord)
+						continue;
+					const auto output = outputs.find(input.first);
+					if (output == outputs.end() || !output->second.LocationWord)
+					{
+						outError = "the mesh shader does not write ";
+						outError += input.first;
+						return false;
+					}
+					pixel[input.second.LocationWord] = mesh[output->second.LocationWord];
+					declared = declared || input.second.PerPrimitive;
+					if (output->second.PerPrimitive && !input.second.PerPrimitive)
+					{
+						const u32 decorate[3] = { (3u << 16) | SpvOpDecorate, input.second.Id, SpvDecorationPerPrimitive };
+						decorations.insert(decorations.end(), decorate, decorate + 3);
+						decorationsAt = core::max_(decorationsAt, input.second.LocationWord + 1);
+					}
+				}
+				if (decorations.empty())
+					return true;
+
+				// From the back, so that the earlier positions stay right.
+				pixel.insert(pixel.begin() + decorationsAt, decorations.begin(), decorations.end());
+				if (!declared)
+				{
+					const c8 name[20] = "SPV_EXT_mesh_shader";
+					u32 extension[6] = { (6u << 16) | SpvOpExtension };
+					memcpy(extension + 1, name, sizeof(name));
+					const u32 capability[2] = { (2u << 16) | SpvOpCapability, SpvCapabilityMeshShading };
+					size_t at = SpirvHeaderSize / sizeof(u32);
+					while (at < pixel.size() && (pixel[at] & 0xFFFFu) == SpvOpCapability)
+						at += pixel[at] >> 16;
+					pixel.insert(pixel.begin() + at, extension, extension + 6);
+					pixel.insert(pixel.begin() + at, capability, capability + 2);
+				}
+				return true;
 			}
 
 			//! Size in bytes a type occupies inside a block. `matrixStride` and `major`
@@ -233,6 +342,9 @@ namespace irr
 				{ EST_HULL_SHADER, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, "hull" },
 				{ EST_DOMAIN_SHADER, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, "domain" },
 			};
+			//! In the places of the vertex and the hull shader, see CVulkanUserMaterial::Mesh.
+			const SVulkanUserStageInfo MeshStageInfo = { EST_MESH_SHADER, VK_SHADER_STAGE_MESH_BIT_EXT, "mesh" };
+			const SVulkanUserStageInfo AmplificationStageInfo = { EST_AMPLIFICATION_SHADER, VK_SHADER_STAGE_TASK_BIT_EXT, "amplification" };
 
 			//! "CVulkanUserMaterial: <stage> shader: <what><detail>", the shape of every log below.
 			void logStage(const c8* stageName, const c8* what, const c8* detail, ELOG_LEVEL level)
@@ -778,15 +890,8 @@ namespace irr
 					if (scalarType < ids.size() && ids[scalarType].Op == SpvOpTypeInt)
 						numericClass = ids[scalarType].Word1 ? 1 : 2;
 
-					const core::stringc semantic = self.Name.subString(7, (s32)self.Name.size() - 7);
-					u32 digits = 0;
-					while (digits < semantic.size() && semantic[semantic.size() - 1 - digits] >= '0' &&
-						semantic[semantic.size() - 1 - digits] <= '9')
-						++digits;
-					core::stringc name = semantic.subString(0, (s32)(semantic.size() - digits));
-					name.make_upper();
-					const u32 index = (digits && digits < semantic.size()) ?
-						(u32)atoi(semantic.c_str() + semantic.size() - digits) : 0;
+					core::stringc name;
+					const u32 index = splitSemantic(self.Name.subString(7, (s32)self.Name.size() - 7), name);
 					for (u32 l = 0; l < locations; ++l)
 					{
 						SVulkanVertexSemanticInput input;
@@ -841,7 +946,7 @@ namespace irr
 				}
 			}
 
-			if (stage == EVUS_VERTEX)
+			if (stage == EVUS_VERTEX && !Mesh)
 			{
 				// Every input named by DXC: matched by semantic. Otherwise the fixed GLSL location table applies.
 				SemanticVertexInputs = semanticInputCount == vertexInputCount && (HlslSource || vertexInputCount > 0);
@@ -854,7 +959,8 @@ namespace irr
 		bool CVulkanUserMaterial::compileStage(const SVulkanContext& context, E_GPU_SHADING_LANGUAGE lang,
 			const SVulkanUserShaderStageSource& source, E_VULKAN_USER_STAGE stage)
 		{
-			const SVulkanUserStageInfo& info = StageInfos[stage];
+			const SVulkanUserStageInfo& info = !Mesh || stage == EVUS_FRAGMENT ? StageInfos[stage] :
+				stage == EVUS_VERTEX ? MeshStageInfo : AmplificationStageInfo;
 			const c8* entryPoint = (source.EntryPoint && source.EntryPoint[0]) ? source.EntryPoint : "main";
 
 			std::vector<u32> spirv;
@@ -882,6 +988,8 @@ namespace irr
 			options.DirectXLayout = context.HasScalarBlockLayout;
 			options.DrawParameters = context.HasDrawParameters;
 			options.Target = context.HlslTarget;
+			if (Mesh)
+				options.Target.Model = 5; // the first one with mesh shaders
 
 			if (!CVulkanShaderCompiler::compileToSpirv(source.Source, source.SourceLength, entryPoint,
 				info.ShaderType, lang, spirv, compileError, FileSystem, directory.size() ? directory.c_str() : 0,
@@ -912,6 +1020,19 @@ namespace irr
 				if (patchWarnings.size())
 					logStage(info.Name, "stream output: ", patchWarnings.c_str(), ELL_WARNING);
 				StreamOutput = true;
+			}
+
+			if (Mesh && stage == EVUS_VERTEX)
+				MeshSpirv = spirv;
+			else if (Mesh && stage == EVUS_FRAGMENT)
+			{
+				core::stringc linkError;
+				if (!linkToMeshShader(MeshSpirv, spirv, linkError))
+				{
+					logStage(info.Name, linkError.c_str(), nullptr, ELL_ERROR);
+					return false;
+				}
+				MeshSpirv = std::vector<u32>();
 			}
 
 			// Reflect before creating the module: a set outside the user range is a hard error, and
@@ -972,7 +1093,7 @@ namespace irr
 
 			// Tessellation is a pair: a control shader without an evaluation shader (or the reverse)
 			// cannot produce a pipeline, same rule as the D3D12 hull/domain pair.
-			if (hasStageSource(stages[EVUS_HULL]) != hasStageSource(stages[EVUS_DOMAIN]))
+			if (!Mesh && hasStageSource(stages[EVUS_HULL]) != hasStageSource(stages[EVUS_DOMAIN]))
 			{
 				os::Printer::log("CVulkanUserMaterial: hull and domain shaders must be supplied "
 					"together or not at all", ELL_ERROR);

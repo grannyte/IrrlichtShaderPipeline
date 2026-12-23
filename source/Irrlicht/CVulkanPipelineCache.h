@@ -152,6 +152,9 @@ namespace irr
 			bool ConservativeRaster = false;
 			//! SMaterial::SampleMask, VkPipelineMultisampleStateCreateInfo::pSampleMask.
 			u32 SampleMask = 0xffffffffu;
+			//! The vertex module is a mesh shader and the tessellation control module, if any, an
+			//! amplification shader. Vertex input and topology do not matter then.
+			bool Mesh = false;
 			//! setViewPorts(): the count is pipeline state even with dynamic viewports.
 			u32 ViewportCount = 1;
 
@@ -207,7 +210,7 @@ namespace irr
 						TargetWriteMask[i] != other.TargetWriteMask[i])
 						return false;
 				}
-				return VSHash == other.VSHash && PSHash == other.PSHash &&
+				return VSHash == other.VSHash && PSHash == other.PSHash && Mesh == other.Mesh &&
 					AlphaToCoverage == other.AlphaToCoverage &&
 					RasterizerDiscard == other.RasterizerDiscard &&
 					LogicOpEnable == other.LogicOpEnable && LogicOp == other.LogicOp &&
@@ -313,6 +316,7 @@ namespace irr
 				combine(static_cast<size_t>(ConservativeRaster));
 				combine(static_cast<size_t>(SampleMask));
 				combine(static_cast<size_t>(ViewportCount));
+				combine(static_cast<size_t>(Mesh));
 				combine(static_cast<size_t>(PassColorMask));
 				combine(static_cast<size_t>(TargetOverrideMask));
 				for (u32 i = 0; i < 8; ++i)

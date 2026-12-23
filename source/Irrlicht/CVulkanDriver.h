@@ -429,6 +429,9 @@ namespace irr
 				u32 bytes, bool wait) _IRR_OVERRIDE_;
 			virtual bool drawMeshBufferRange(const scene::IMeshBuffer* mb, const SDrawRange& range) _IRR_OVERRIDE_;
 			virtual bool drawMeshBufferIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw) _IRR_OVERRIDE_;
+			virtual s32 addMeshShaderMaterial(const SMeshShaderDesc& desc) _IRR_OVERRIDE_;
+			virtual bool dispatchMesh(const core::vector3d<u32>& groupCount) _IRR_OVERRIDE_;
+			virtual bool dispatchMeshIndirect(const SIndirectDraw& draw) _IRR_OVERRIDE_;
 			virtual bool beginQueue(E_GPU_QUEUE queue) _IRR_OVERRIDE_;
 			virtual u64 endQueue() _IRR_OVERRIDE_;
 			virtual u64 insertFence() _IRR_OVERRIDE_;
@@ -965,7 +968,8 @@ namespace irr
 			//! attributes become the transform feedback layout of that stage (see CVulkanSpirvXfb.h).
 			s32 registerUserShaderMaterial(const SVulkanUserShaderStageSource* stages,
 				E_GPU_SHADING_LANGUAGE lang, IShaderConstantSetCallBack* callback,
-				E_MATERIAL_TYPE baseMaterial, s32 userData, IVertexDescriptor* streamOutputLayout = nullptr);
+				E_MATERIAL_TYPE baseMaterial, s32 userData, IVertexDescriptor* streamOutputLayout = nullptr,
+				bool mesh = false);
 
 			//! Transform feedback around one draw: bindDrawState() begins it after the pipeline is
 			//! bound (a pipeline cannot be bound while it is active), the draw sites end it.
@@ -1013,16 +1017,20 @@ namespace irr
 
 			//! Pipeline + descriptor sets for one draw: the counterpart of the D3D12 driver's
 			//! bindDrawState(). False (already logged, or silent outside a scene) means "skip it".
+			//! meshDraw: a dispatchMesh() follows. Refuses a material for the other kind of draw.
 			bool bindDrawState(const SMaterial& material, const core::matrix4& world,
 				const core::matrix4& view, const core::matrix4& proj, IVertexDescriptor* descriptor,
 				const SVulkanVertexInputState& vertexInput, VkPrimitiveTopology topology,
-				const SVulkanStencilOverride* stencil = nullptr, u32 patchControlPoints = 3);
+				const SVulkanStencilOverride* stencil = nullptr, u32 patchControlPoints = 3, bool meshDraw = false);
 
 			//! Uploads and binds the buffers of a mesh buffer, and the state of the current material.
 			//! instances replaces the per-instance buffers. The draw call has to follow.
 			bool bindMeshBuffer(const scene::IMeshBuffer* mb, CVulkanHardwareBuffer* instances = nullptr);
 
-			//! The arguments are checked already.
+			//! The same for dispatchMesh(), which has no buffers.
+			bool bindMeshDispatch();
+
+			//! The arguments are checked already. No mesh buffer: a dispatchMeshIndirect().
 			bool drawIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw);
 
 			//! Set 4: the five uniform blocks, each sub-allocated from the frame's ring. Bound
@@ -1236,6 +1244,8 @@ namespace irr
 			mutable bool StatsArmed = false;
 			u32 StatsPieces[FrameCount] = {};
 			bool StatsOpen = false;
+			//! The statistics of Vulkan may not be on around a mesh shader draw: off until the next other draw.
+			bool StatsPaused = false;
 			SPipelineStatistics LastStats;
 			bool StatsValid = false;
 			//! One 32-bit occlusion result per query slot, copied by beginPredicatedDraws().

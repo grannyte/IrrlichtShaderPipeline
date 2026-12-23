@@ -179,6 +179,10 @@ namespace irr
 			//! draws capture into the bound stream-output buffer and rasterize nothing.
 			bool StreamOutput = false;
 
+			//! A material of addMeshShaderMaterial(), set before compileFromSource(): EVUS_VERTEX holds the
+			//! mesh shader and EVUS_HULL the amplification shader, if any.
+			bool Mesh = false;
+
 			//! Where HLSL #includes are opened; set before compileFromSource(), 0 falls back to fopen().
 			io::IFileSystem* FileSystem = nullptr;
 
@@ -288,6 +292,8 @@ namespace irr
 			bool PreferFlowControl = false;
 			bool IeeeStrict = false;
 			bool HlslSource = false;
+			//! The mesh shader, kept until the pixel shader is linked to it.
+			std::vector<u32> MeshSpirv;
 		};
 
 	} // end namespace video
