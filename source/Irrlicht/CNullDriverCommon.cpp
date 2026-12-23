@@ -138,6 +138,25 @@ bool CNullDriverCommon::waitForTicket(u64 ticket)
 	return ticket == 0 || refuse("waitForTicket", NoFences);
 }
 
+bool CNullDriverCommon::beginQueue(E_GPU_QUEUE)
+{
+	return refuse("beginQueue", NoFences);
+}
+
+u64 CNullDriverCommon::endQueue()
+{
+	refuse("endQueue", NoFences);
+	return 0;
+}
+
+bool CNullDriverCommon::openQueue(bool open)
+{
+	if (QueueOpen == open)
+		return open ? refuse("beginQueue", "a queue is open already") : refuse("endQueue", "no queue is open");
+	QueueOpen = open;
+	return true;
+}
+
 } // end namespace video
 } // end namespace irr
 

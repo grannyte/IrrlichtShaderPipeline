@@ -79,6 +79,7 @@ static const char* const kFeatureNames[] =
 	"INDIRECT_COUNT",
 	"SHADER_16BIT_TYPES",
 	"FENCES",
+	"ASYNC_COMPUTE",
 };
 static_assert(sizeof(kFeatureNames) / sizeof(kFeatureNames[0]) == video::EVDF_COUNT, "a name for every EVDF_* flag");
 

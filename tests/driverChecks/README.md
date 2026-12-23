@@ -12,7 +12,7 @@ driverChecks.exe <driver> materials           what one material leaves behind fo
 driverChecks.exe <driver> capabilities        every EVDF_* flag beside what the driver does
 driverChecks.exe <driver> state               stencil, blend equations, depth bias and clamp, scissors, depth ranges
 driverChecks.exe <driver> draws               draw ranges, step rates, indirect draws, patches, adjacency, stream output
-driverChecks.exe <driver> queues              tickets for the progress of the GPU
+driverChecks.exe <driver> queues              tickets for the progress of the GPU, compute work beside the frames
 driverChecks.exe <driver> window              window modes; takes the whole screen, run one at a time
 ```
 
@@ -30,7 +30,8 @@ The first seven may run side by side, and so may the three drivers.
   targets at once, scissors and samplers, on the driver and in a deferred context
 - `draws.inl`: `drawMeshBufferRange()`, `drawMeshBufferIndirect()`, the primitive types and `setStreamOutputBuffers()`,
   on the driver and in a deferred context
-- `queues.inl`: `insertFence()` and what goes with it, while the GPU is busy
+- `queues.inl`: `insertFence()` and what goes with it, while the GPU is busy; `beginQueue()` and what the two queues
+  share. The Direct3D 12 debug layer runs one queue at a time, so a debug build skips the checks for the overlap there
 - `windowmode.inl`: `IrrlichtDevice::setWindowMode()` and the size of everything after it
 - `crash.cpp`: prints a stack on a crash, or after 60 seconds without a finished check
 

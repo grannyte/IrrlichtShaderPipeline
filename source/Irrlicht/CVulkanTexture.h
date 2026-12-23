@@ -127,6 +127,15 @@ namespace irr
 			//! Barrier over every mip and layer, then updates CurrentLayout. No-op if already there.
 			void transitionTo(VkCommandBuffer commandBuffer, VkImageLayout newLayout);
 
+			//! False for what is rendered to: such an image belongs to the family of the graphics queue, for
+			//! sharing one costs its compression.
+			bool isForComputeQueue() const
+			{
+				return !IsRenderTarget && !IsDepthStencil && (CurrentLayout == VK_IMAGE_LAYOUT_GENERAL ||
+					CurrentLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+			}
+			SVulkanComputeUse ComputeUse;
+
 			//! For a layout change the texture did not record, e.g. a pass' finalLayout.
 			void setImageLayout(VkImageLayout layout) { CurrentLayout = layout; }
 

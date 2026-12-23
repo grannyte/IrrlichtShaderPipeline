@@ -206,7 +206,10 @@ namespace irr
 
 		void CD3D12HardwareBuffer::transitionCounterTo(ID3D12GraphicsCommandList* cmdList, D3D12_RESOURCE_STATES newState)
 		{
-			if (!cmdList || !CounterResource || CounterState == newState)
+			if (!cmdList || !CounterResource)
+				return;
+			Driver->noteUse(SceneUse, cmdList, newState, false);
+			if (CounterState == newState)
 				return;
 
 			CD3DX12_RESOURCE_BARRIER barrier = CD3DX12_RESOURCE_BARRIER::Transition(
@@ -257,17 +260,20 @@ namespace irr
 			}
 
 			orderAfterScene(D3D12_RESOURCE_STATE_COPY_SOURCE);
-			CD3D12Driver::PendingComputeScope pending(Driver);
+			CD3D12Driver::PendingComputeScope pending(Driver, true);
 			ID3D12GraphicsCommandList* cmdList = pending.commandList();
 			if (!cmdList)
 				return false;
 
+			if (readback.Async && !pending.isAsync())
+				Driver->wantAsync(readback.FenceValue); // the slot's previous copy
 			const D3D12_RESOURCE_STATES previous = CurrentState;
 			transitionTo(cmdList, D3D12_RESOURCE_STATE_COPY_SOURCE);
 			cmdList->CopyBufferRegion(readback.Resource.Get(), 0, Resources[0].Get(), 0, Size);
-			transitionTo(cmdList, previous);
+			transitionTo(cmdList, Driver->getBufferState(cmdList, previous));
 
 			readback.FenceValue = Driver->pendingComputeFenceLocked();
+			readback.Async = pending.isAsync();
 			readback.Ready = true;
 			if (profile::on())
 				profile::add(profile::Counters.AsyncReadbacks, 1);
@@ -283,7 +289,7 @@ namespace irr
 			if (!readback.Ready || !readback.Resource)
 				return false;
 			// Not reached yet: dst stays untouched, as a D3D11 DO_NOT_WAIT map.
-			if (readback.FenceValue && !Driver->reachUploadFence(readback.FenceValue, wait))
+			if (readback.FenceValue && !Driver->reachUploadFence(readback.FenceValue, wait, readback.Async))
 				return false;
 			readback.FenceValue = 0;
 
@@ -606,7 +612,7 @@ namespace irr
 				if (Resources.empty() || !Resources[0])
 					return 0;
 				if (recorder == Driver)
-					Driver->noteSceneUse(SceneUse, Driver->getSceneCommandList(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+					Driver->noteUse(SceneUse, Driver->getSceneCommandList(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, false);
 				return Resources[0]->GetGPUVirtualAddress();
 			}
 			if (Versions.empty())
@@ -803,13 +809,14 @@ namespace irr
 		{
 			if (!cmdList || Resources.empty() || !Resources[0])
 				return;
-			Driver->noteSceneUse(SceneUse, cmdList, newState);
+			// A buffer may be read in several states, and has none between two lists.
+			Driver->noteUse(SceneUse, cmdList, newState, false);
 			D3D12_RESOURCE_STATES before = newState;
 			if (!Driver->changeState(cmdList, this, nullptr, newState, CurrentState, before))
 				return;
 
 			CD3DX12_RESOURCE_BARRIER barrier = CD3DX12_RESOURCE_BARRIER::Transition(
-				Resources[0].Get(), before, newState);
+				Resources[0].Get(), Driver->getBufferState(cmdList, before), newState);
 			cmdList->ResourceBarrier(1, &barrier);
 			if (profile::on())
 				profile::add(profile::Counters.Barriers, 1);
@@ -827,7 +834,7 @@ namespace irr
 				return false;
 
 			orderAfterScene(D3D12_RESOURCE_STATE_COPY_DEST);
-			CD3D12Driver::PendingComputeScope pending(Driver);
+			CD3D12Driver::PendingComputeScope pending(Driver, true);
 			ID3D12GraphicsCommandList* cmdList = pending.commandList();
 			ID3D12Resource* staging = nullptr;
 			UINT64 stagingOffset = 0;
@@ -839,7 +846,7 @@ namespace irr
 			const D3D12_RESOURCE_STATES restore = CurrentState;
 			transitionTo(cmdList, D3D12_RESOURCE_STATE_COPY_DEST);
 			cmdList->CopyBufferRegion(Resources[0].Get(), offset, staging, stagingOffset, length);
-			transitionTo(cmdList, restore);
+			transitionTo(cmdList, Driver->getBufferState(cmdList, restore));
 			return true;
 		}
 

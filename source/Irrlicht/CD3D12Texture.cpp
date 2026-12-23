@@ -876,10 +876,10 @@ namespace irr
 
 			cmdList->ResolveSubresource(ResolvedResource.Get(), 0, Resource.Get(), 0, DxgiFormat);
 
+			ResolvedState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 			CD3DX12_RESOURCE_BARRIER toShaderResource = CD3DX12_RESOURCE_BARRIER::Transition(
-				ResolvedResource.Get(), D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+				ResolvedResource.Get(), D3D12_RESOURCE_STATE_RESOLVE_DEST, ResolvedState);
 			cmdList->ResourceBarrier(1, &toShaderResource);
-			ResolvedState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 
 			// Falls back to RENDER_TARGET, the state CD3D12Driver::setRenderTarget()
 			// expects when this texture is bound again.
@@ -987,7 +987,7 @@ namespace irr
 		{
 			if (!cmdList || !Resource)
 				return;
-			Driver->noteSceneUse(SceneUse, cmdList, newState);
+			Driver->noteUse(SceneUse, cmdList, newState, CD3D12Driver::needsTransition(CurrentState, newState));
 			D3D12_RESOURCE_STATES before = newState;
 			if (!Driver->changeState(cmdList, this, this, newState, CurrentState, before))
 				return;
@@ -1001,7 +1001,7 @@ namespace irr
 
 		void CD3D12Texture::orderAfterScene(D3D12_RESOURCE_STATES newState)
 		{
-			Driver->orderAfterScene(SceneUse, CurrentState != newState,
+			Driver->orderAfterScene(SceneUse, CD3D12Driver::needsTransition(CurrentState, newState),
 				(newState & (D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_COPY_DEST)) != 0);
 		}
 

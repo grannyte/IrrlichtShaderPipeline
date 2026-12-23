@@ -275,9 +275,9 @@ virtual bool queryTextureFormat(ECOLOR_FORMAT format, u32 usage = EFU_SAMPLE) co
 ## 6. Queues, presentation and memory
 
 ```cpp
-enum E_GPU_QUEUE { EGQ_GRAPHICS = 0, EGQ_COMPUTE, EGQ_COPY };
+enum E_GPU_QUEUE { EGQ_GRAPHICS = 0, EGQ_COMPUTE };
 
-//! Compute calls go to this queue until endQueue(). Draws are refused in between.
+//! Compute calls go to this queue until endQueue(). Draws stay on the graphics queue.
 virtual bool beginQueue(E_GPU_QUEUE queue) { return false; }
 //! Submits, and returns a ticket for the end of that work. 0: failed.
 virtual u64 endQueue() { return 0; }
@@ -285,8 +285,6 @@ virtual u64 endQueue() { return 0; }
 virtual u64 insertFence() { return 0; }
 virtual bool isTicketDone(u64 ticket) { return ticket == 0; }
 virtual bool waitForTicket(u64 ticket) { return ticket == 0; }
-//! The queue waits on the GPU, the CPU does not.
-virtual void queueWait(E_GPU_QUEUE queue, u64 ticket) {}
 
 virtual bool setMaxFrameLatency(u32 frames) { return false; }
 virtual void waitForNextFrame() {}
@@ -298,8 +296,12 @@ virtual bool getVideoMemoryInfo(SVideoMemoryInfo& out) const { return false; }
 
 - **Tickets** (done, `EVDF_FENCES`). A ticket is a number rather than an object, so there is nothing to release.
   Asking about one submits what is still being recorded, or a poll inside a scene would never end.
-- On D3D11, or without the hardware queue, `beginQueue()` succeeds and the work runs on the main queue in
-  call order. The application has one code path, and `EVDF_ASYNC_COMPUTE` tells whether it runs in parallel.
+  Tickets are ordered within a queue, not between the two.
+- **Queues** (done, `EVDF_ASYNC_COMPUTE`). On D3D11, or without the hardware queue, `beginQueue()` succeeds and the
+  work runs on the main queue in call order. The application has one code path, and the flag tells whether it runs in
+  parallel.
+- There is no call that makes one queue wait for the other. The drivers know which buffers and textures a job uses and
+  add the waits themselves, so the result never depends on the queue; the application decides when it looks at one.
 - Uploads through the copy queue and through CPU-visible video memory stay internal to the drivers.
 - Transient targets and shared textures are designed in their phase, when there is a first user.
 

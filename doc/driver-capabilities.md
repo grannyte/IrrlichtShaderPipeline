@@ -88,6 +88,7 @@ marked "probed", fails when the answer differs from what the driver does.
 | `INDIRECT_COUNT` | no | yes | device | by the `draws` run |
 | `SHADER_16BIT_TYPES` | no | with `SHADER_MODEL_6`, device | with `SHADER_MODEL_6`, device | by the `devices` run |
 | `FENCES` | yes | yes | yes | by the `queues` run |
+| `ASYNC_COMPUTE` | no | yes | device | by the `queues` run |
 
 ## Why a flag is "no"
 
@@ -140,3 +141,9 @@ marked "probed", fails when the answer differs from what the driver does.
 - `FENCES`: `insertFence()`, `isTicketDone()` and `waitForTicket()`, on the immediate driver. Behind them are the fences
   the driver has for its frames and submissions, and an event query on D3D11: asking costs no submission of its own,
   except when the ticket is still in the command list being recorded.
+- `ASYNC_COMPUTE`: what `beginQueue(EGQ_COMPUTE)` and `endQueue()` enclose runs on a compute queue. The calls work
+  wherever `FENCES` is set; without the flag the work runs on the graphics queue, in order. Vulkan needs a queue
+  family with compute and without graphics, and timeline semaphores. Buffers and images are shared between the two
+  families, except for render targets: a dispatch that binds one runs on the graphics queue. The graphics queue waits
+  for a job when a command of its own uses what the job writes or writes what it reads; executing a deferred context
+  waits for every job.

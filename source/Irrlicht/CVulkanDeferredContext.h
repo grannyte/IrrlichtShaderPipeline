@@ -52,6 +52,8 @@ namespace irr
 			virtual u64 insertFence() _IRR_OVERRIDE_ { return CNullDriver::insertFence(); }
 			virtual bool isTicketDone(u64 ticket) _IRR_OVERRIDE_ { return CNullDriver::isTicketDone(ticket); }
 			virtual bool waitForTicket(u64 ticket) _IRR_OVERRIDE_ { return CNullDriver::waitForTicket(ticket); }
+			virtual bool beginQueue(E_GPU_QUEUE queue) _IRR_OVERRIDE_ { return CNullDriver::beginQueue(queue); }
+			virtual u64 endQueue() _IRR_OVERRIDE_ { return CNullDriver::endQueue(); }
 
 			//! A null texture (ERT_FRAME_BUFFER) means this context's own target, not the owner's
 			//! swapchain; any other texture binds as on the immediate driver.

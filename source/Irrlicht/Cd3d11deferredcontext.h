@@ -92,6 +92,8 @@ namespace irr
 			virtual u64 insertFence() override { return CNullDriver::insertFence(); }
 			virtual bool isTicketDone(u64 ticket) override { return CNullDriver::isTicketDone(ticket); }
 			virtual bool waitForTicket(u64 ticket) override { return CNullDriver::waitForTicket(ticket); }
+			virtual bool beginQueue(E_GPU_QUEUE queue) override { return CNullDriver::beginQueue(queue); }
+			virtual u64 endQueue() override { return CNullDriver::endQueue(); }
 
 			// Same table as getRendererFor() below -- this object's own count is always 0.
 			virtual u32 getMaterialRendererCount() const override

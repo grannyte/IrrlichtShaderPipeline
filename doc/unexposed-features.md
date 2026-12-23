@@ -34,6 +34,7 @@ statistics: `drawMeshBufferRange()`, `drawMeshBufferIndirect()`, `setInstanceDat
 Shader model 6 on Vulkan, native 16-bit types and models above 6.6 on D3D12 have been added too, behind
 `PreferShaderModel6`: `EVDF_SHADER_MODEL_6`, `EVDF_SHADER_16BIT_TYPES` and the `ShaderModel` driver attribute.
 So have fences the application can poll and wait for: `insertFence()`, `isTicketDone()` and `waitForTicket()`.
+And compute work beside the graphics: `beginQueue()` and `endQueue()`, with `EVDF_ASYNC_COMPUTE`.
 
 Partly exposed, or different from one driver to the next:
 
@@ -136,5 +137,5 @@ Video decode/encode and protected content exist in all three families and are no
    ordinary rendering code.
 4. UINT/SINT and packed formats, starting with `R32_UINT`.
 5. Mip and slice targets, Vulkan layered rendering, partial texture updates and async texture readback.
-6. Async compute. Draw ranges and multi-draw indirect: done.
+6. Async compute, draw ranges and multi-draw indirect: done.
 7. Bindless, mesh shaders, ray tracing and variable rate shading: large, and they need a use first.

@@ -728,6 +728,8 @@ namespace irr
 			imageInfo.usage = usage;
 			imageInfo.flags = flags;
 			imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+			if (!IsRenderTarget && !IsDepthStencil)
+				Context.shareWithComputeQueue(imageInfo);
 			imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 			// A cube view can only be created over an image that was declared cube compatible.
 			if (cube)
@@ -1224,6 +1226,7 @@ namespace irr
 			if (Image == VK_NULL_HANDLE || newLayout == CurrentLayout)
 				return;
 
+			Upload.noteUse(commandBuffer, ComputeUse, true);
 			transitionImageLayout(commandBuffer, Image, CurrentLayout, newLayout, Aspect, MipLevelCount, LayerCount);
 			CurrentLayout = newLayout;
 		}

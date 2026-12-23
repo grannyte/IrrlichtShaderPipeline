@@ -30,6 +30,9 @@ namespace irr
 		{
 			UINT64 Used = 0;
 			UINT64 Written = 0;
+			//! The same on the compute queue, as values of its fence; 0 once the GPU is past them.
+			UINT64 AsyncUsed = 0;
+			UINT64 AsyncWritten = 0;
 		};
 
 		struct CD3DX12_DEFAULT {};

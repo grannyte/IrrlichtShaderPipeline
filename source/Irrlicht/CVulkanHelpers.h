@@ -21,6 +21,7 @@
 #include "IrrCompileConfig.h"
 #ifdef _IRR_COMPILE_WITH_VULKAN_
 
+#include <atomic>
 #include <vector>
 #include "irrTypes.h"
 
@@ -112,6 +113,8 @@ namespace irr
 			extern PFN_vkGetFenceStatus GetFenceStatus;
 			extern PFN_vkCreateSemaphore CreateSemaphore;
 			extern PFN_vkDestroySemaphore DestroySemaphore;
+			extern PFN_vkGetSemaphoreCounterValue GetSemaphoreCounterValue; //!< null without timeline semaphores
+			extern PFN_vkWaitSemaphores WaitSemaphores;
 
 			// --- Device: memory and resources ---
 			extern PFN_vkAllocateMemory AllocateMemory;
@@ -279,6 +282,18 @@ namespace irr
 			VkPhysicalDeviceProperties DeviceProperties = {};
 			VkQueue GraphicsQueue = VK_NULL_HANDLE;
 			u32 GraphicsQueueFamily = 0;
+			//! The families of the graphics and the compute queue, the latter only where it is another one.
+			u32 QueueFamilies[2] = {};
+			u32 QueueFamilyCount = 1;
+			//! For what both queues may use: a buffer, or an image nothing is rendered to.
+			template <class T> void shareWithComputeQueue(T& createInfo) const
+			{
+				if (QueueFamilyCount < 2)
+					return;
+				createInfo.sharingMode = VK_SHARING_MODE_CONCURRENT;
+				createInfo.queueFamilyIndexCount = QueueFamilyCount;
+				createInfo.pQueueFamilyIndices = QueueFamilies;
+			}
 			//! What the implementation compiled so far, shared by every pipeline of the device and kept
 			//! between two runs, see CVulkanDriver::loadPipelineCache(). Null is a valid value.
 			VkPipelineCache PipelineCache = VK_NULL_HANDLE;
@@ -359,6 +374,15 @@ namespace irr
 			u64 Upload = 0; //!< Serial of a one-shot submission, 0 if it went into a frame.
 			u64 Record = 0; //!< Serial of the frame recording it went into, 0 if it did not.
 			u32 Slice = 0;  //!< Which of the frame's command buffers.
+			u64 Compute = 0; //!< Serial of a batch of the compute queue, 0 if it went to the graphics queue.
+		};
+
+		//! The last batches of the compute queue that used and that wrote a resource, see
+		//! IVulkanUploadContext::noteUse(). Contexts on other threads read it.
+		struct SVulkanComputeUse
+		{
+			std::atomic<u64> Used{ 0 };
+			std::atomic<u64> Written{ 0 };
 		};
 
 		//! Command recording for the resource classes. Two kinds of scope:
@@ -387,6 +411,11 @@ namespace irr
 				SVulkanTicket* ticket = nullptr) = 0;
 			//! For a CPU readback: submits everything recorded so far and waits for it.
 			virtual void endOrderedAndWait(VkCommandBuffer commandBuffer) = 0;
+
+			//! beginOrdered(), on the compute queue between beginQueue() and endQueue(). Closed by endOrdered().
+			virtual VkCommandBuffer beginCompute() = 0;
+			//! Orders `commandBuffer` with the compute queue; called for whatever that queue may use too.
+			virtual void noteUse(VkCommandBuffer commandBuffer, SVulkanComputeUse& use, bool writes) = 0;
 
 			//! Whether the commands behind `ticket` have executed; `wait` blocks (and submits the open
 			//! frame's commands when they are still in it) until they have.

@@ -175,6 +175,8 @@ namespace irr
 			virtual u64 insertFence() _IRR_OVERRIDE_ { return CNullDriver::insertFence(); }
 			virtual bool isTicketDone(u64 ticket) _IRR_OVERRIDE_ { return CNullDriver::isTicketDone(ticket); }
 			virtual bool waitForTicket(u64 ticket) _IRR_OVERRIDE_ { return CNullDriver::waitForTicket(ticket); }
+			virtual bool beginQueue(E_GPU_QUEUE queue) _IRR_OVERRIDE_ { return CNullDriver::beginQueue(queue); }
+			virtual u64 endQueue() _IRR_OVERRIDE_ { return CNullDriver::endQueue(); }
 
 			// --- Material renderer registry: delegated to the immediate driver, same reason ---
 			//! Not a copy: a material registered on the immediate driver AFTER this context was

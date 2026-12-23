@@ -125,6 +125,8 @@ namespace irr
 			virtual u64 insertFence() override;
 			virtual bool isTicketDone(u64 ticket) override;
 			virtual bool waitForTicket(u64 ticket) override;
+			virtual bool beginQueue(E_GPU_QUEUE queue) override;
+			virtual u64 endQueue() override;
 
 				//! Create a named GPU timer. No-op here; EVDF_GPU_TIMER is off unless overridden.
 				virtual void addGpuTimer(const core::stringc& name) override
@@ -186,6 +188,10 @@ namespace irr
 			bool refuse(const c8* call, const c8* reason);
 
 			std::vector<const c8*> LoggedRefusals;
+
+			//! For the drivers with EVDF_FENCES: false, logged, when beginQueue() and endQueue() do not alternate.
+			bool openQueue(bool open);
+			bool QueueOpen = false;
 
 			core::rect<s32> ViewPort;
 			core::matrix4 TransformationMatrix;

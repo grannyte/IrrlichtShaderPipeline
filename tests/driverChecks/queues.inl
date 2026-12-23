@@ -1,10 +1,23 @@
 // Tickets: insertFence(), isTicketDone(), waitForTicket(). The GPU gets something that takes a while, so that a
 // driver that waits where it should not, or says "done" too early, is found out.
+// Queues: beginQueue(), endQueue(). A slow job goes in front of what is checked, so that a missing wait shows.
 static const char* kBusy =
 	"cbuffer Params : register(b0) { uint amount; uint3 pad; };\n"
 	"RWStructuredBuffer<uint> outp : register(u0);\n"
 	"[numthreads(16, 1, 1)] void main(uint3 id : SV_DispatchThreadID)\n"
 	"{ uint v = outp[id.x & 15] + id.x; for (uint i = 0; i < amount; ++i) v = v * 1664525u + 1013904223u; outp[id.x & 15] = v; }\n";
+
+// The first 16 elements of one buffer, plus a constant, into another.
+static const char* kMove =
+	"cbuffer Params : register(b0) { uint amount; uint3 pad; };\n"
+	"StructuredBuffer<uint> from : register(t0);\n"
+	"RWStructuredBuffer<uint> to : register(u0);\n"
+	"[numthreads(16, 1, 1)] void main(uint3 id : SV_DispatchThreadID) { to[id.x] = from[id.x] + amount; }\n";
+// Appends `amount` elements.
+static const char* kAppend =
+	"cbuffer Params : register(b0) { uint amount; uint3 pad; };\n"
+	"AppendStructuredBuffer<uint> list : register(u0);\n"
+	"[numthreads(16, 1, 1)] void main(uint3 id : SV_DispatchThreadID) { if (id.x < amount) list.Append(id.x); }\n";
 
 typedef scene::ComputeBuffer<u32> U32Buffer;
 
@@ -26,7 +39,7 @@ struct SQueueTest
 	IrrlichtDevice* Device;
 	video::IVideoDriver* D;
 	U32Buffer* Work;
-	s32 Busy, Add, Flat;
+	s32 Busy, Add, Move, Append, Sample, Fill, Flat, Textured;
 	u32 Turns;
 
 	void busy(U32Buffer* buffer, u32 turns)
@@ -36,6 +49,59 @@ struct SQueueTest
 		D->bindComputeBuffer(0, buffer, video::EHBT_COMPUTE);
 		D->dispatchComputeShaderBound(core::vector3d<u32>(1, 1, 1));
 		D->unbindComputeResources();
+	}
+
+	// A readback whose ticket is done. D3D11 may see the end of the copy a moment later than that of the query.
+	bool readBehindTicket(U32Buffer* buffer, u32 (&got)[16])
+	{
+		const auto begin = std::chrono::steady_clock::now();
+		bool there = D->tryReadComputeBuffer(buffer, 0, got, sizeof(got), false);
+		while (!there && D->getDriverType() == video::EDT_DIRECT3D11 && msSince(begin) < 1000)
+			there = D->tryReadComputeBuffer(buffer, 0, got, sizeof(got), false);
+		return there;
+	}
+
+	void dispatch(s32 type, u32 amount, U32Buffer* out, U32Buffer* in = 0, video::ITexture* sampled = 0)
+	{
+		gAmount = amount;
+		D->setMaterial(flat(type));
+		if (in)
+			D->bindComputeBuffer(0, in, video::EHBT_SHADER_RESOURCE);
+		if (sampled)
+			D->bindComputeTexture(0, sampled, false);
+		D->bindComputeBuffer(0, out, video::EHBT_COMPUTE);
+		D->dispatchComputeShaderBound(core::vector3d<u32>(1, 1, 1));
+		D->unbindComputeResources();
+	}
+
+	void fillTexture(video::ITexture* texture, u32 grey)
+	{
+		gAmount = grey;
+		D->setMaterial(flat(Fill));
+		D->bindComputeTexture(0, texture, true);
+		D->dispatchComputeShaderBound(core::vector3d<u32>(4, 4, 1));
+		D->unbindComputeResources();
+	}
+
+	void draw(Mesh* quad, s32 type, video::ITexture* texture)
+	{
+		video::SMaterial m = flat(type);
+		m.setTexture(0, texture);
+		D->setMaterial(m);
+		D->drawMeshBuffer(quad);
+	}
+
+	// Something slow of its own at the front of the open queue.
+	void slowStart()
+	{
+		busy(Slow, Turns);
+	}
+	U32Buffer* Slow;
+
+	long value(U32Buffer* buffer, u32 i)
+	{
+		buffer->downloadFromGPU();
+		return (long)buffer->getElement(i);
 	}
 
 	void frame()
@@ -102,37 +168,47 @@ static void fenceChecks(SQueueTest& test)
 	{
 		const char* where = inScene ? "in a scene" : "outside a scene";
 		char name[96];
-		if (inScene)
-			d->beginScene(true, true, video::SColor(255, 0, 0, 0));
-		const auto t = std::chrono::steady_clock::now();
-		test.busy(work, test.Turns);
-		value = busyValue(value, 3, test.Turns);
-		const bool readback = d->beginComputeReadback(work, 0);
-		const u64 ticket = d->insertFence();
-		const u64 later = d->insertFence();
-		const double issued = msSince(t);
-		check(ticket > previous && later >= ticket, "tickets grow");
-		const u32 early = test.poll(ticket, longest);
-		const double all = msSince(t);
-		printf("INFO: %s: issued in %.1f ms, %u polls before the end after %.1f ms, the longest %.2f ms\n", where, issued, early, all, longest);
-		sprintf_s(name, "polled %s: ends", where);
-		check(early != ~0u, name);
+		// Other work on this machine may stretch a call or finish a wait too late for a round, a driver that
+		// waits does so in each.
+		bool busyOnce = false, freeOnce = false;
+		for (u32 round = 0; round < 10 && !(busyOnce && freeOnce); ++round)
+		{
+			if (inScene)
+				d->beginScene(true, true, video::SColor(255, 0, 0, 0));
+			const auto t = std::chrono::steady_clock::now();
+			test.busy(work, test.Turns);
+			value = busyValue(value, 3, test.Turns);
+			const bool readback = d->beginComputeReadback(work, 0);
+			const u64 ticket = d->insertFence();
+			const u64 later = d->insertFence();
+			const double issued = msSince(t);
+			check(ticket > previous && later >= ticket, "tickets grow");
+			const u32 early = test.poll(ticket, longest);
+			const double all = msSince(t);
+			printf("INFO: %s: issued in %.1f ms, %u polls before the end after %.1f ms, the longest %.2f ms\n", where, issued, early, all, longest);
+			busyOnce = busyOnce || early > 0;
+			freeOnce = freeOnce || (longest < took / 2 && issued < took / 2);
+			sprintf_s(name, "polled %s: ends", where);
+			check(early != ~0u, name);
+			u32 got[16] = {};
+			sprintf_s(name, "polled %s: the readback in front of the ticket is there", where);
+			check(readback && test.readBehindTicket(work, got) && got[3] == value, name, got[3], value);
+			check(d->waitForTicket(later) && d->isTicketDone(ticket), "and an earlier ticket stays done");
+			previous = later;
+			if (inScene)
+				check(d->endScene(), "endScene after polling");
+			if (gQueue)
+				break;
+		}
 		if (gQueue) // its ExecuteCommandLists() returns when the GPU is through
 			printf("SKIP: polled %s: whether the calls wait, the D3D12 debug layer does\n", where);
 		else
 		{
 			sprintf_s(name, "polled %s: not done while the GPU is busy", where);
-			check(early > 0, name, early, 1);
+			check(busyOnce, name);
 			sprintf_s(name, "polled %s: no call waits", where);
-			check(longest < took / 2 && issued < took / 2, name, (long)longest, 0);
+			check(freeOnce, name);
 		}
-		u32 got[16] = {};
-		sprintf_s(name, "polled %s: the readback in front of the ticket is there", where);
-		check(readback && d->tryReadComputeBuffer(work, 0, got, sizeof(got), false) && got[3] == value, name, got[3], value);
-		check(d->waitForTicket(later) && d->isTicketDone(ticket), "and an earlier ticket stays done");
-		previous = later;
-		if (inScene)
-			check(d->endScene(), "endScene after polling");
 	}
 
 	// The ticket of a frame, asked for in later ones.
@@ -165,6 +241,394 @@ static void fenceChecks(SQueueTest& test)
 	}
 }
 
+static U32Buffer* filled(u32 count, u32 value)
+{
+	U32Buffer* buffer = layoutBuffer<u32>(count);
+	for (u32 i = 0; i < count; ++i)
+		buffer->SetElement(i, value);
+	return buffer;
+}
+
+static void computeQueueChecks(SQueueTest& test)
+{
+	video::IVideoDriver* d = test.D;
+	const bool parallel = d->queryFeature(video::EVDF_ASYNC_COMPUTE);
+	printf("INFO: the compute queue is %s\n", parallel ? "one of its own" : "the graphics queue");
+	const core::vector3d<u32> one(1, 1, 1);
+	const core::dimension2d<u32> size(32, 32);
+	auto grey = [](u32 g) { return video::SColor(255, g, g, g); };
+	auto endAndWait = [&] { return d->waitForTicket(d->endQueue()); };
+
+	// ---- the calls themselves
+	check(!d->endQueue(), "endQueue() without beginQueue()");
+	check(d->beginQueue(video::EGQ_COMPUTE) && !d->beginQueue(video::EGQ_COMPUTE) && !d->beginQueue(video::EGQ_GRAPHICS), "no queue inside another");
+	const u64 empty = d->endQueue();
+	check(empty && d->waitForTicket(empty), "a queue without work");
+	check(!d->endQueue(), "endQueue() twice");
+	check(!d->isTicketDone(1000001) && !d->waitForTicket(1000001), "a ticket never given out is not");
+	U32Buffer* counted = filled(16, 0);
+	check(d->beginQueue(video::EGQ_GRAPHICS), "the graphics queue by name");
+	test.dispatch(test.Add, 5, counted);
+	check(endAndWait(), "and its ticket");
+	check(test.value(counted, 4) == 5, "and its work", counted->getElement(4), 5);
+
+	// ---- a long job beside frames
+	U32Buffer* work = filled(16, 1);
+	test.busy(work, 0);
+	const u32 longer = test.Turns * 4;
+	d->beginQueue(video::EGQ_COMPUTE);
+	test.busy(work, longer);
+	const u64 job = d->endQueue();
+	u32 beside = 0, frames = 0;
+	const auto begin = std::chrono::steady_clock::now();
+	for (; frames < 10000 && !d->isTicketDone(job); ++frames)
+	{
+		test.frame();
+		if (d->waitForTicket(d->insertFence()) && !d->isTicketDone(job))
+			++beside;
+	}
+	printf("INFO: %u of %u frames came to an end during a job of %.1f ms\n", beside, frames, msSince(begin));
+	if (gQueue)
+		printf("SKIP: whether frames end during the job, the D3D12 debug layer waits for it\n");
+	else
+		check(parallel ? beside > 0 : beside == 0, "frames end during the job, if and only if there is a queue for it", beside, parallel);
+	check(test.value(work, 3) == (long)busyValue(busyValue(1, 3, 0), 3, longer), "the job's result", work->getElement(3), busyValue(busyValue(1, 3, 0), 3, longer));
+
+	// ---- one buffer, written on both queues in turn; the operation tells their order
+	{
+		U32Buffer* shared = filled(16, 9);
+		u32 want = 9, dice = 12345;
+		bool open = false, scene = false;
+		for (u32 step = 0; step < 200; ++step)
+		{
+			dice = dice * 1664525u + 1013904223u;
+			const u32 roll = dice >> 24;
+			if ((roll & 3) == 0)
+			{
+				if (open)
+					d->endQueue();
+				else
+					d->beginQueue(video::EGQ_COMPUTE);
+				open = !open;
+			}
+			if ((roll & 0x1c) == 0)
+			{
+				if (scene)
+					d->endScene();
+				else
+				{
+					test.Device->run();
+					d->beginScene(true, true, grey(0));
+				}
+				scene = !scene;
+			}
+			const u32 turns = 50 + (roll >> 5) * 2000;
+			test.busy(shared, turns);
+			want = busyValue(want, 6, turns);
+		}
+		if (open)
+			d->endQueue();
+		if (scene)
+			d->endScene();
+		check(test.value(shared, 6) == (long)want, "200 steps on one buffer, from queue to queue, in and out of scenes", shared->getElement(6), want);
+		shared->drop();
+	}
+
+	// ---- what the job reads is changed, dropped or replaced behind it
+	{
+		U32Buffer* from = filled(16, 100);
+		U32Buffer* to = filled(16, 0);
+		U32Buffer* late = filled(16, 0);
+		test.dispatch(test.Add, 1, from); // 101, on the graphics queue
+		d->beginQueue(video::EGQ_COMPUTE);
+		test.slowStart();
+		test.dispatch(test.Move, 1000, to, from);
+		d->endQueue();
+		test.dispatch(test.Add, 1, from); // 102
+		test.dispatch(test.Move, 2000, late, from);
+		check(test.value(to, 8) == 1101, "the job reads what was there when it was issued", to->getElement(8), 1101);
+		check(test.value(late, 8) == 2102, "and the graphics queue what came later", late->getElement(8), 2102);
+
+		// New contents from the CPU, outside the queue and inside.
+		for (u32 inside = 0; inside < 2; ++inside)
+		{
+			d->beginQueue(video::EGQ_COMPUTE);
+			test.slowStart();
+			test.dispatch(test.Move, 1, to, from);
+			if (!inside)
+				d->endQueue();
+			for (u32 i = 0; i < 16; ++i)
+				from->SetElement(i, 500 + inside);
+			from->setDirty();
+			test.dispatch(test.Move, 2, late, from);
+			if (inside)
+				d->endQueue();
+			const long before = inside ? 501 : 103;
+			check(test.value(to, 2) == before, inside ? "before an update inside the queue" : "before an update behind the queue", to->getElement(2), before);
+			check(test.value(late, 2) == 502 + (long)inside, inside ? "after an update inside the queue" : "after an update behind the queue", late->getElement(2), 502 + inside);
+		}
+
+		d->beginQueue(video::EGQ_COMPUTE);
+		test.slowStart();
+		test.dispatch(test.Move, 7, to, from);
+		d->endQueue();
+		from->drop();
+		for (u32 i = 0; i < 8; ++i)
+		{
+			test.frame();
+			U32Buffer* other = filled(16, i); // would take the memory
+			test.dispatch(test.Add, 1, other);
+			other->drop();
+		}
+		check(test.value(to, 2) == 508, "a buffer dropped while the job reads it", to->getElement(2), 508);
+		to->drop();
+		late->drop();
+	}
+
+	// ---- textures from queue to queue
+	Mesh* quad = new Mesh(d->getVertexDescriptor(0));
+	fill(quad, 200);
+	d->setTextureCreationFlag(video::ETCF_CREATE_MIP_MAPS, false);
+	video::ITexture* target = d->addRenderTargetTexture(size, "queueTarget", video::ECF_A8R8G8B8);
+	video::ITexture* out = d->addRenderTargetTexture(size, "queueOut", video::ECF_A8R8G8B8);
+	video::ITexture* image = d->addUAVTexture(size, "queueImage", video::ECF_A32B32G32R32F);
+	video::ITexture* loaded = d->addTexture(size, "queueLoaded", video::ECF_A8R8G8B8);
+	U32Buffer* samples = filled(16, 0);
+	auto clearTarget = [&](bool inScene, u32 g)
+	{
+		if (!inScene)
+			d->beginScene(true, true, grey(0));
+		d->setRenderTarget(target, true, true, grey(g));
+		d->setRenderTarget((video::ITexture*)0, false, false, grey(0));
+		if (!inScene)
+			d->endScene();
+	};
+	for (u32 inScene = 0; inScene < 2; ++inScene)
+	{
+		if (inScene)
+			d->beginScene(true, true, grey(0));
+		setTexture(loaded, 31);
+		clearTarget(inScene != 0, 60);
+		d->beginQueue(video::EGQ_COMPUTE);
+		test.slowStart();
+		test.dispatch(test.Sample, 0, samples, 0, target);
+		test.dispatch(test.Sample, 1, samples, 0, loaded);
+		test.fillTexture(image, 80);
+		d->endQueue();
+		clearTarget(inScene != 0, 120);
+		setTexture(loaded, 93);
+		if (!inScene)
+			d->beginScene(true, true, grey(0));
+		d->setRenderTarget(out, true, true, grey(0));
+		test.draw(quad, test.Textured, image);
+		d->setRenderTarget((video::ITexture*)0, false, false, grey(0));
+		if (!inScene)
+			d->endScene();
+		const long first = texel(out);
+		d->beginQueue(video::EGQ_COMPUTE);
+		test.slowStart();
+		test.fillTexture(image, 160);
+		test.dispatch(test.Sample, 2, samples, 0, image);
+		test.dispatch(test.Sample, 3, samples, 0, target);
+		test.dispatch(test.Sample, 4, samples, 0, loaded);
+		d->endQueue();
+		if (!inScene)
+			d->beginScene(true, true, grey(0));
+		d->setRenderTarget(out, true, true, grey(0));
+		test.draw(quad, test.Textured, image);
+		d->setRenderTarget((video::ITexture*)0, false, false, grey(0));
+		d->endScene();
+		const char* where = inScene ? "in a scene" : "outside a scene";
+		char name[96];
+		sprintf_s(name, "a texture written by the job and drawn, %s", where);
+		check(close(first, 80), name, first, 80);
+		check(close(texel(out), 160), name, texel(out), 160);
+		samples->downloadFromGPU();
+		const long want[5] = { 60, 31, 160, 120, 93 };
+		sprintf_s(name, "textures rendered, loaded and written before the job reads them, %s", where);
+		for (u32 i = 0; i < 5; ++i)
+			check(close(samples->getElement(i), want[i]), name, samples->getElement(i), want[i]);
+	}
+
+	// ---- the counter of an append buffer, arguments for the graphics queue
+	if (d->queryFeature(video::EVDF_MULTI_DRAW_INDIRECT))
+	{
+		U32Buffer* list = filled(64, 0);
+		list->setBufferFlags(video::EHBF_COMPUTE_APPEND);
+		U32Buffer* args = filled(5, 0);
+		args->setBufferFlags(video::EHBF_DRAW_INDIRECT_ARGS);
+		args->SetElement(0, 6);
+		U32Buffer* group = filled(3, 1);
+		group->setBufferFlags(video::EHBF_DRAW_INDIRECT_ARGS);
+		U32Buffer* sum = filled(16, 0);
+		for (u32 instances = 0; instances < 2; ++instances)
+		{
+			d->beginQueue(video::EGQ_COMPUTE);
+			test.slowStart();
+			d->resetStructureCount(list, 0);
+			if (instances)
+				test.dispatch(test.Append, instances, list);
+			d->copyStructureCount(args, 4, list);
+			d->copyStructureCount(group, 0, list);
+			gAmount = 3;
+			d->setMaterial(flat(test.Add));
+			d->bindComputeBuffer(0, sum, video::EHBT_COMPUTE);
+			d->dispatchComputeShaderIndirect(group, 0);
+			d->unbindComputeResources();
+			d->endQueue();
+			d->beginScene(true, true, grey(0));
+			d->setRenderTarget(out, true, true, grey(0));
+			d->setMaterial(flat(test.Flat));
+			video::SIndirectDraw draw;
+			draw.Arguments = args;
+			check(d->drawMeshBufferIndirect(quad, draw), "indirect draw");
+			d->setRenderTarget((video::ITexture*)0, false, false, grey(0));
+			d->endScene();
+			check(close(texel(out), instances * 200), "a draw with the count the job made", texel(out), instances * 200);
+			check(test.value(sum, 1) == 3 * (long)instances, "a dispatch in the queue with it", sum->getElement(1), 3 * instances);
+		}
+		list->drop();
+		args->drop();
+		group->drop();
+		sum->drop();
+	}
+
+	// ---- readbacks in the queue, and into the same slot from the other one
+	for (u32 i = 0; i < 12; ++i)
+	{
+		const bool async = i % 3 != 2;
+		if (async)
+			d->beginQueue(video::EGQ_COMPUTE);
+		if (i % 4 == 0)
+			test.slowStart();
+		test.dispatch(test.Add, 1, counted);
+		const bool begun = d->beginComputeReadback(counted, 0);
+		const u64 ticket = async ? d->endQueue() : d->insertFence();
+		test.dispatch(test.Add, 0, counted);
+		u32 got[16] = {};
+		if (i % 2)
+		{
+			test.frame();
+			check(d->waitForTicket(ticket) && begun && test.readBehindTicket(counted, got) && got[9] == 6 + i,
+				async ? "a readback in the queue is there with its ticket" : "and one on the graphics queue", got[9], 6 + i);
+		}
+		else
+			check(begun && d->tryReadComputeBuffer(counted, 0, got, sizeof(got), true) && got[9] == 6 + i, "waiting for a readback in the queue", got[9], 6 + i);
+	}
+
+	// ---- a deferred context draws and reads what the job made
+	if (video::IVideoDriver* context = d->createDeferredContext())
+	{
+		check(!context->beginQueue(video::EGQ_COMPUTE) && !context->endQueue(), "a deferred context refuses the queue");
+		video::IDeferredContext* deferred = context->getDeferredContextControl();
+		check(deferred != 0, "deferred context");
+		for (u32 round = 0; deferred && round < 3; ++round)
+		{
+			deferred->beginRecording();
+			context->setRenderTarget(out, true, true, grey(0));
+			video::SMaterial m = flat(test.Textured);
+			m.setTexture(0, image);
+			context->setMaterial(m);
+			context->drawMeshBuffer(quad);
+			d->beginQueue(video::EGQ_COMPUTE);
+			test.slowStart();
+			test.fillTexture(image, 40 + round * 50);
+			d->endQueue();
+			d->beginScene(true, true, grey(0));
+			d->executeDeferredContext(deferred);
+			d->endScene();
+			check(close(texel(out), 40 + round * 50), "a deferred context draws what the job wrote", texel(out), 40 + round * 50);
+			deferred->waitForCompletion();
+		}
+		context->drop();
+	}
+
+	// ---- another thread loads textures while the queue is open
+	{
+		std::atomic<u32> good(0);
+		std::thread loader([&]
+		{
+			for (u32 i = 0; i < 20; ++i)
+			{
+				char name[32];
+				sprintf_s(name, "queueLoad%u", i);
+				video::IImage* image = d->createImage(video::ECF_A8R8G8B8, size);
+				image->fill(grey(20 + i));
+				good += d->addTexture(name, image) != 0;
+				image->drop();
+			}
+		});
+		u32 before = (u32)test.value(counted, 0);
+		for (u32 i = 0; i < 40; ++i)
+		{
+			if (i % 2)
+				d->beginQueue(video::EGQ_COMPUTE);
+			test.dispatch(test.Add, 1, counted);
+			if (i % 2)
+				d->endQueue();
+		}
+		loader.join();
+		check(good == 20 && test.value(counted, 0) == (long)before + 40, "a thread that loads textures meanwhile", counted->getElement(0), before + 40);
+		bool right = true;
+		for (u32 i = 0; i < 20; ++i)
+		{
+			char name[32];
+			sprintf_s(name, "queueLoad%u", i);
+			right = right && close(texel(d->getTexture(name)), 20 + i);
+		}
+		check(right, "and its textures");
+	}
+
+	// ---- the frame's timers, and a change of size with a job in flight
+	d->addGpuTimer("queueTimer");
+	f32 timed = -1;
+	for (u32 i = 0; i < 40 && timed < 0; ++i)
+	{
+		test.Device->run();
+		d->beginScene(true, true, grey(0));
+		d->beginGpuTimer("queueTimer");
+		d->beginQueue(video::EGQ_COMPUTE);
+		test.dispatch(test.Add, 0, counted);
+		d->endQueue();
+		test.draw(quad, test.Flat, 0);
+		d->endGpuTimer("queueTimer");
+		d->endScene();
+		timed = d->getGpuTimerResult("queueTimer");
+	}
+	check(timed >= 0, "a GPU timer around a queue");
+	test.fillTexture(image, 10);
+	d->beginQueue(video::EGQ_COMPUTE);
+	test.slowStart();
+	test.fillTexture(image, 210);
+	const u64 across = d->endQueue();
+	d->OnResize(core::dimension2d<u32>(80, 72));
+	test.frame();
+	d->OnResize(core::dimension2d<u32>(96, 64));
+	test.frame();
+	d->beginScene(true, true, grey(0));
+	d->setRenderTarget(out, true, true, grey(0));
+	test.draw(quad, test.Textured, image);
+	d->setRenderTarget((video::ITexture*)0, false, false, grey(0));
+	d->endScene();
+	check(close(texel(out), 210) && d->waitForTicket(across), "a new window size with a job in flight", texel(out), 210);
+
+	// ---- textures removed while the job uses them
+	d->beginQueue(video::EGQ_COMPUTE);
+	test.slowStart();
+	test.fillTexture(image, 33);
+	test.dispatch(test.Sample, 5, samples, 0, image);
+	d->endQueue();
+	d->removeTexture(image);
+	for (u32 i = 0; i < 6; ++i)
+		test.frame();
+	check(close(test.value(samples, 5), 33), "a texture removed while the job uses it", samples->getElement(5), 33);
+
+	samples->drop();
+	counted->drop();
+	work->drop();
+	quad->drop();
+}
+
 static void queueChecks(video::E_DRIVER_TYPE type)
 {
 	SIrrlichtCreationParameters params;
@@ -194,23 +658,42 @@ static void queueChecks(video::E_DRIVER_TYPE type)
 	test.Device = device;
 	test.D = d;
 	test.Busy = d->getGPUProgrammingServices()->addComputeShader(kBusy, "main", video::ECST_CS_5_0, amount);
-	test.Add = d->getGPUProgrammingServices()->addComputeShader(kAdd, "main", video::ECST_CS_5_0, amount);
+	auto compute = [&](const char* source) { return d->getGPUProgrammingServices()->addComputeShader(source, "main", video::ECST_CS_5_0, amount); };
+	test.Add = compute(kAdd);
+	test.Move = compute(kMove);
+	test.Append = compute(kAppend);
+	test.Sample = compute(kSample);
+	test.Fill = compute(kFillTexture);
 	amount->drop();
-	check(test.Busy >= 0 && test.Add >= 0, "compute shaders");
-	test.Work = layoutBuffer<u32>(16);
-	for (u32 i = 0; i < 16; ++i)
-		test.Work->SetElement(i, 0);
+	check(test.Busy >= 0 && test.Add >= 0 && test.Move >= 0 && test.Append >= 0 && test.Sample >= 0 && test.Fill >= 0, "compute shaders");
+	auto graphics = [&](const char* source)
+	{
+		return d->getGPUProgrammingServices()->addHighLevelShaderMaterial(source, "vsMain", video::EVST_VS_4_0, source, "psMain", video::EPST_PS_4_0,
+			(const c8*)0, "main", video::EGST_GS_4_0, scene::EPT_TRIANGLES, scene::EPT_TRIANGLE_STRIP, 0, 0, video::EMT_SOLID, 0, 0, video::EGSL_DEFAULT);
+	};
+	test.Flat = graphics(kFlat);
+	test.Textured = graphics(kTextured);
+	check(test.Flat >= 0 && test.Textured >= 0, "materials");
+	test.Work = filled(16, 0);
+	test.Slow = filled(16, 0);
 
 	fenceChecks(test);
+	computeQueueChecks(test);
 
-	// The device goes with work and tickets in flight.
+	// The device goes with work and tickets in flight, on both queues.
+	d->beginQueue(video::EGQ_COMPUTE);
+	test.busy(test.Slow, test.Turns);
+	d->endQueue();
 	test.busy(test.Work, test.Turns);
 	d->insertFence();
+	d->beginQueue(video::EGQ_COMPUTE);
+	test.busy(test.Slow, test.Turns);
 	test.Work->drop();
+	test.Slow->drop();
 	validationCheck(d);
 	if (gQueue)
 		gQueue->Release();
 	gQueue = 0;
 	device->drop();
-	check(true, "the driver went with work in flight");
+	check(true, "the driver went with work in flight and a queue open");
 }

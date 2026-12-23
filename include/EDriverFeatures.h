@@ -252,6 +252,9 @@ namespace video
 		//! insertFence(), isTicketDone() and waitForTicket().
 		EVDF_FENCES,
 
+		//! What beginQueue(EGQ_COMPUTE) encloses runs beside the graphics work, on a queue of its own.
+		EVDF_ASYNC_COMPUTE,
+
 		//! Only used for counting the elements of this enum
 		EVDF_COUNT
 	};

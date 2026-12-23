@@ -228,6 +228,8 @@ namespace irr
 
 			virtual bool drawMeshBufferIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw) override;
 
+			virtual bool beginQueue(E_GPU_QUEUE) override { return openQueue(true); }
+			virtual u64 endQueue() override { return openQueue(false) ? insertFence() : 0; }
 			virtual u64 insertFence() override;
 			virtual bool isTicketDone(u64 ticket) override { return reachTicket(ticket, false); }
 			virtual bool waitForTicket(u64 ticket) override { return reachTicket(ticket, true); }

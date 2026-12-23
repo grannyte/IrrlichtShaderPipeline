@@ -411,6 +411,8 @@ namespace irr
 			// Last: everything destroyed above may have retired something.
 			destroyUploads();
 
+			destroyComputeQueue();
+
 			if (UploadPool)
 				vk::DestroyCommandPool(Context.Device, UploadPool, nullptr);
 			if (Context.Device)
@@ -461,6 +463,7 @@ namespace irr
 			}
 
 			vk::GetDeviceQueue(Context.Device, Context.GraphicsQueueFamily, 0, &Context.GraphicsQueue);
+			createComputeQueue();
 			loadPipelineCache();
 
 			VkCommandPoolCreateInfo poolInfo = {};
@@ -1039,13 +1042,6 @@ namespace irr
 
 		bool CVulkanDriver::createLogicalDevice()
 		{
-			const float priority = 1.0f;
-			VkDeviceQueueCreateInfo queueInfo = {};
-			queueInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-			queueInfo.queueFamilyIndex = Context.GraphicsQueueFamily;
-			queueInfo.queueCount = 1;
-			queueInfo.pQueuePriorities = &priority;
-
 			VkPhysicalDeviceFeatures features = {};
 			VkPhysicalDeviceFeatures supported = {};
 			vk::GetPhysicalDeviceFeatures(Context.PhysicalDevice, &supported);
@@ -1333,6 +1329,9 @@ namespace irr
 			subgroupTypes.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES;
 			VkPhysicalDeviceShaderIntegerDotProductFeatures dotProduct = {};
 			dotProduct.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES;
+			// What orders the graphics and the compute queue.
+			VkPhysicalDeviceTimelineSemaphoreFeatures timeline = {};
+			timeline.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
 			if (apiVersion >= VK_API_VERSION_1_1 && vk::GetPhysicalDeviceFeatures2 && vk::GetPhysicalDeviceProperties2)
 			{
 				// A structure is only known to the device with the extension that brought it.
@@ -1355,6 +1354,8 @@ namespace irr
 					chain(&subgroupTypes, &subgroupTypes.pNext);
 				if (offered(VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME, VK_API_VERSION_1_3))
 					chain(&dotProduct, &dotProduct.pNext);
+				if (offered(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME, VK_API_VERSION_1_2))
+					chain(&timeline, &timeline.pNext);
 				// Fills in what is supported, and that is what gets enabled.
 				vk::GetPhysicalDeviceFeatures2(Context.PhysicalDevice, &features2);
 
@@ -1408,11 +1409,31 @@ namespace irr
 				os::Printer::log("CVulkanDriver: no scalarBlockLayout, HLSL buffers keep Vulkan's packing: "
 					"structs with float3 members or arrays may not match the C++ side", ELL_WARNING);
 
+			// The compute queue comes from a family without graphics. A second queue of the graphics
+			// family, where that is all there is, does not run beside the first (lavapipe).
+			const float priority = 1.0f;
+			VkDeviceQueueCreateInfo queueInfos[2] = {};
+			for (u32 i = 0; i < 2; ++i)
+			{
+				queueInfos[i].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+				queueInfos[i].queueFamilyIndex = Context.GraphicsQueueFamily;
+				queueInfos[i].queueCount = 1;
+				queueInfos[i].pQueuePriorities = &priority;
+			}
+			Context.QueueFamilies[0] = Context.GraphicsQueueFamily;
+			for (u32 i = 0; timeline.timelineSemaphore && Context.QueueFamilyCount == 1 && i < familyCount; ++i)
+				if ((families[i].queueFlags & (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT)) == VK_QUEUE_COMPUTE_BIT)
+				{
+					queueInfos[1].queueFamilyIndex = i;
+					Context.QueueFamilies[1] = i;
+					Context.QueueFamilyCount = 2;
+				}
+
 			VkDeviceCreateInfo info = {};
 			info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
 			info.pNext = &dynamicRendering;
-			info.queueCreateInfoCount = 1;
-			info.pQueueCreateInfos = &queueInfo;
+			info.queueCreateInfoCount = Context.QueueFamilyCount;
+			info.pQueueCreateInfos = queueInfos;
 			info.pEnabledFeatures = &features;
 			info.enabledExtensionCount = static_cast<u32>(extensions.size());
 			info.ppEnabledExtensionNames = extensions.data();
@@ -2083,6 +2104,7 @@ namespace irr
 				reclaimUploads(0);
 				UploadMutex.unlock();
 			}
+			reclaimCompute();
 
 			// A render target from the previous frame does not survive it; the swapchain image is
 			// what beginScene() clears and presents.
@@ -2126,6 +2148,7 @@ namespace irr
 		{
 			SVulkanFrameContext& frame = Frames[CurrentFrameIndex];
 			RenderingSuspended = false;
+			FrameTouched = true;
 
 			// Two instances on the same attachments are not ordered by themselves: this one may load
 			// what an earlier one wrote, and the depth buffers are shared by the frames in flight.
@@ -2295,11 +2318,12 @@ namespace irr
 			VkResult presented = VK_SUCCESS;
 			{
 				std::lock_guard<std::mutex> queueLock(ResourceOwner->QueueMutex);
-				if (vulkanFailed("CVulkanDriver: vkQueueSubmit",
-					vk::QueueSubmit(Context.GraphicsQueue, 1, &submit, frame.Fence)))
+				if (vulkanFailed("CVulkanDriver: vkQueueSubmit", submitGraphics(submit, FrameComputeWait, frame.Fence)))
 					return false;
 				presented = vk::QueuePresentKHR(Context.GraphicsQueue, &present);
 			}
+			FrameTouched = false;
+			FrameComputeWait = 0;
 			closeRecording(this);
 			HasLastFrame = LastFrameImage != VK_NULL_HANDLE;
 			if (presented == VK_ERROR_OUT_OF_DATE_KHR || presented == VK_SUBOPTIMAL_KHR)
@@ -2482,9 +2506,10 @@ namespace irr
 				submit.pCommandBuffers = &commandBuffer;
 				std::lock_guard<std::mutex> queueLock(QueueMutex);
 				submitted = !vulkanFailed("CVulkanDriver: submit upload",
-					vk::QueueSubmit(Context.GraphicsQueue, 1, &submit, upload.Fence));
+					submitGraphics(submit, upload.ComputeWait, upload.Fence));
 			}
 			closeRecording(commandBuffer);
+			upload.ComputeWait = 0;
 
 			if (submitted)
 			{
@@ -2574,7 +2599,8 @@ namespace irr
 		void CVulkanDriver::endOrdered(VkCommandBuffer commandBuffer, const SVulkanStaging* staging,
 			SVulkanTicket* ticket)
 		{
-			if (!canRecordIntoFrame() || commandBuffer != Frames[CurrentFrameIndex].CommandBuffer)
+			const bool batch = onComputeQueue() && commandBuffer == OpenBatch.CommandBuffer;
+			if (!batch && (!canRecordIntoFrame() || commandBuffer != Frames[CurrentFrameIndex].CommandBuffer))
 			{
 				endUpload(commandBuffer, staging, ticket);
 				return;
@@ -2583,9 +2609,14 @@ namespace irr
 				retireBuffer(staging->Buffer, staging->Memory);
 			if (ticket)
 			{
-				ticket->Upload = 0;
-				ticket->Record = RecordSerial;
-				ticket->Slice = Frames[CurrentFrameIndex].CurrentCommandBuffer;
+				*ticket = SVulkanTicket();
+				if (batch)
+					ticket->Compute = ComputeSerial + 1;
+				else
+				{
+					ticket->Record = RecordSerial;
+					ticket->Slice = Frames[CurrentFrameIndex].CurrentCommandBuffer;
+				}
 			}
 		}
 
@@ -2596,8 +2627,282 @@ namespace irr
 			isComplete(ticket, true);
 		}
 
+		// ============================ the compute queue ============================
+
+		void CVulkanDriver::createComputeQueue()
+		{
+			if (Context.QueueFamilyCount < 2 || !vk::GetSemaphoreCounterValue || !vk::WaitSemaphores)
+				return;
+			VkCommandPoolCreateInfo pool = {};
+			pool.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+			pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+			pool.queueFamilyIndex = Context.QueueFamilies[1];
+			VkSemaphoreTypeCreateInfo type = {};
+			type.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+			type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+			VkSemaphoreCreateInfo semaphore = {};
+			semaphore.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+			semaphore.pNext = &type;
+			if (vulkanFailed("CVulkanDriver: compute command pool", vk::CreateCommandPool(Context.Device, &pool, nullptr, &ComputePool)) ||
+				vulkanFailed("CVulkanDriver: compute semaphore", vk::CreateSemaphore(Context.Device, &semaphore, nullptr, &ComputeTimeline)) ||
+				vulkanFailed("CVulkanDriver: compute semaphore", vk::CreateSemaphore(Context.Device, &semaphore, nullptr, &OrderTimeline)))
+				return;
+			vk::GetDeviceQueue(Context.Device, Context.QueueFamilies[1], 0, &ComputeQueue);
+		}
+
+		void CVulkanDriver::destroyComputeQueue()
+		{
+			if (!Context.Device)
+				return;
+			FreeBatches.push_back(OpenBatch);
+			FreeBatches.insert(FreeBatches.end(), PendingBatches.begin(), PendingBatches.end());
+			for (size_t i = 0; i < FreeBatches.size(); ++i)
+				delete FreeBatches[i].Arena;
+			FreeBatches.clear();
+			PendingBatches.clear();
+			if (ComputeTimeline)
+				vk::DestroySemaphore(Context.Device, ComputeTimeline, nullptr);
+			if (OrderTimeline)
+				vk::DestroySemaphore(Context.Device, OrderTimeline, nullptr);
+			if (ComputePool)
+				vk::DestroyCommandPool(Context.Device, ComputePool, nullptr);
+		}
+
+		bool CVulkanDriver::beginQueue(E_GPU_QUEUE queue)
+		{
+			if (!openQueue(true))
+				return false;
+			if (queue == EGQ_COMPUTE && queryFeature(EVDF_ASYNC_COMPUTE))
+				ComputeThread = std::this_thread::get_id();
+			return true;
+		}
+
+		u64 CVulkanDriver::endQueue()
+		{
+			if (!openQueue(false))
+				return 0;
+			if (!onComputeQueue())
+				return insertFence();
+			// Also without a dispatch, or with one that had to go to the graphics queue: the batch runs
+			// behind that one, so its ticket stands for both.
+			const bool submitted = openBatch() && submitCompute();
+			ComputeThread = std::thread::id();
+			return submitted ? ComputeSerial << 1 | 1 : insertFence();
+		}
+
+		VkCommandBuffer CVulkanDriver::beginCompute()
+		{
+			return onComputeQueue() && openBatch() ? OpenBatch.CommandBuffer : beginOrdered();
+		}
+
+		bool CVulkanDriver::openBatch()
+		{
+			if (FrameTouched)
+			{
+				submitCompute();
+				if (canRecordIntoFrame() && !submitOpenFrame(VK_NULL_HANDLE))
+					return false;
+				FrameTouched = false;
+			}
+			if (OpenBatch.CommandBuffer)
+				return true;
+
+			if (PendingBatches.size() >= kMaxPendingUploads)
+				reachCompute(PendingBatches.front().Serial, true);
+			reclaimCompute();
+			SVulkanComputeBatch batch;
+			if (!FreeBatches.empty())
+			{
+				batch = FreeBatches.back();
+				FreeBatches.pop_back();
+			}
+			else
+			{
+				VkCommandBufferAllocateInfo info = {};
+				info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+				info.commandPool = ComputePool;
+				info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+				info.commandBufferCount = 1;
+				if (vulkanFailed("CVulkanDriver: compute command buffer",
+					vk::AllocateCommandBuffers(Context.Device, &info, &batch.CommandBuffer)))
+					return false;
+			}
+			VkCommandBufferBeginInfo begin = {};
+			begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+			begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+			if (vulkanFailed("CVulkanDriver: begin compute buffer", vk::BeginCommandBuffer(batch.CommandBuffer, &begin)))
+			{
+				FreeBatches.push_back(batch);
+				return false;
+			}
+			OpenBatch = batch;
+			// Until it has executed, so nothing it uses is destroyed behind the graphics queue's fences.
+			openRecording(batch.CommandBuffer);
+			return true;
+		}
+
+		bool CVulkanDriver::submitCompute()
+		{
+			if (!OpenBatch.CommandBuffer)
+				return true;
+			SVulkanComputeBatch batch = OpenBatch;
+			OpenBatch = SVulkanComputeBatch();
+
+			batch.Serial = ComputeSerial + 1;
+			bool submitted = !vulkanFailed("CVulkanDriver: end compute buffer", vk::EndCommandBuffer(batch.CommandBuffer));
+			if (submitted)
+			{
+				const u64 order = OrderSerial + 1;
+				VkTimelineSemaphoreSubmitInfo values = {};
+				values.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+				values.signalSemaphoreValueCount = 1;
+				values.pSignalSemaphoreValues = &order;
+				VkSubmitInfo submit = {};
+				submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+				submit.pNext = &values;
+				submit.signalSemaphoreCount = 1;
+				submit.pSignalSemaphores = &OrderTimeline;
+
+				std::lock_guard<std::mutex> queueLock(QueueMutex);
+				submitted = !vulkanFailed("CVulkanDriver: order the compute queue",
+					vk::QueueSubmit(Context.GraphicsQueue, 1, &submit, VK_NULL_HANDLE));
+				if (submitted)
+				{
+					OrderSerial = order;
+					const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+					values.waitSemaphoreValueCount = 1;
+					values.pWaitSemaphoreValues = &order;
+					values.pSignalSemaphoreValues = &batch.Serial;
+					submit.waitSemaphoreCount = 1;
+					submit.pWaitSemaphores = &OrderTimeline;
+					submit.pWaitDstStageMask = &stage;
+					submit.pSignalSemaphores = &ComputeTimeline;
+					submit.commandBufferCount = 1;
+					submit.pCommandBuffers = &batch.CommandBuffer;
+					submitted = !vulkanFailed("CVulkanDriver: submit to the compute queue",
+						vk::QueueSubmit(ComputeQueue, 1, &submit, VK_NULL_HANDLE));
+				}
+			}
+			if (submitted)
+			{
+				ComputeSerial = batch.Serial;
+				PendingBatches.push_back(batch);
+				return true;
+			}
+			closeRecording(batch.CommandBuffer);
+			if (batch.Arena)
+				batch.Arena->reset();
+			FreeBatches.push_back(batch);
+			return false;
+		}
+
+		bool CVulkanDriver::reachCompute(u64 serial, bool wait)
+		{
+			if (serial <= CompletedCompute)
+				return true;
+			if (serial > ComputeSerial && !(wait && onComputeQueue() && submitCompute() && serial <= ComputeSerial))
+				return false;
+			u64 value = serial;
+			VkResult result = VK_SUCCESS;
+			if (wait)
+			{
+				VkSemaphoreWaitInfo info = {};
+				info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+				info.semaphoreCount = 1;
+				info.pSemaphores = &ComputeTimeline;
+				info.pValues = &value;
+				result = vk::WaitSemaphores(Context.Device, &info, UINT64_MAX);
+			}
+			else
+				result = vk::GetSemaphoreCounterValue(Context.Device, ComputeTimeline, &value);
+			// A lost device executes nothing any more.
+			if (vulkanFailed("CVulkanDriver: compute semaphore", result))
+				value = ComputeSerial;
+			u64 completed = CompletedCompute;
+			while (completed < value && !CompletedCompute.compare_exchange_weak(completed, value));
+			return serial <= value;
+		}
+
+		void CVulkanDriver::reclaimCompute()
+		{
+			while (!PendingBatches.empty() && reachCompute(PendingBatches.front().Serial, false))
+			{
+				SVulkanComputeBatch& batch = PendingBatches.front();
+				closeRecording(batch.CommandBuffer);
+				if (batch.Arena)
+					batch.Arena->reset();
+				FreeBatches.push_back(batch);
+				PendingBatches.pop_front();
+			}
+		}
+
+		void CVulkanDriver::noteUse(VkCommandBuffer commandBuffer, SVulkanComputeUse& use, bool writes)
+		{
+			// A deferred context waits for all of the compute queue when it is executed.
+			if (!ComputeQueue || ResourceOwner != this)
+				return;
+			if (onComputeQueue() && commandBuffer == OpenBatch.CommandBuffer)
+			{
+				use.Used = ComputeSerial + 1;
+				if (writes)
+					use.Written = ComputeSerial + 1;
+				return;
+			}
+
+			const u64 value = writes ? use.Used : use.Written;
+			if (reachCompute(value, false))
+				return;
+			// What is not submitted yet can not be waited for on the GPU.
+			if (value > ComputeSerial && onComputeQueue())
+				submitCompute();
+			const u64 wait = core::min_(value, ComputeSerial.load());
+			if (canRecordIntoFrame() && commandBuffer == Frames[CurrentFrameIndex].CommandBuffer)
+			{
+				FrameComputeWait = core::max_(FrameComputeWait, wait);
+				return;
+			}
+			std::lock_guard<std::recursive_mutex> lock(UploadMutex);
+			for (size_t i = 0; i < OpenUploads.size(); ++i)
+				if (OpenUploads[i].CommandBuffer == commandBuffer)
+					OpenUploads[i].ComputeWait = core::max_(OpenUploads[i].ComputeWait, wait);
+		}
+
+		VkResult CVulkanDriver::submitGraphics(VkSubmitInfo submit, u64 computeWait, VkFence fence)
+		{
+			if (computeWait <= ResourceOwner->CompletedCompute)
+				return vk::QueueSubmit(Context.GraphicsQueue, 1, &submit, fence);
+
+			VkSemaphore semaphores[2] = {};
+			VkPipelineStageFlags stages[2] = {};
+			u64 waits[2] = {};
+			const u64 signals[1] = {}; // binary ones need no value
+			u32 count = 0;
+			if (submit.waitSemaphoreCount)
+			{
+				semaphores[count] = submit.pWaitSemaphores[0];
+				stages[count++] = submit.pWaitDstStageMask[0];
+			}
+			semaphores[count] = ResourceOwner->ComputeTimeline;
+			stages[count] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+			waits[count++] = computeWait;
+
+			VkTimelineSemaphoreSubmitInfo values = {};
+			values.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+			values.waitSemaphoreValueCount = count;
+			values.pWaitSemaphoreValues = waits;
+			values.signalSemaphoreValueCount = submit.signalSemaphoreCount;
+			values.pSignalSemaphoreValues = signals;
+			submit.pNext = &values;
+			submit.waitSemaphoreCount = count;
+			submit.pWaitSemaphores = semaphores;
+			submit.pWaitDstStageMask = stages;
+			return vk::QueueSubmit(Context.GraphicsQueue, 1, &submit, fence);
+		}
+
 		bool CVulkanDriver::isComplete(const SVulkanTicket& ticket, bool wait)
 		{
+			if (ticket.Compute)
+				return ResourceOwner->reachCompute(ticket.Compute, wait);
 			if (ticket.Upload)
 			{
 				CVulkanDriver& owner = *ResourceOwner;
@@ -2655,11 +2960,16 @@ namespace irr
 			else if (!(ticket.Upload = markSubmitted()))
 				return 0;
 			Tickets.push_back(ticket);
-			return ++LastTicket;
+			return ++LastTicket << 1;
 		}
 
+		// The lowest bit of a ticket tells the queues apart.
 		bool CVulkanDriver::reachTicket(u64 ticket, bool wait)
 		{
+			const bool compute = ticket & 1;
+			ticket >>= 1;
+			if (compute)
+				return reachCompute(ticket, wait);
 			if (ticket > LastTicket)
 				return false;
 			while (LastTicket - Tickets.size() < ticket)
@@ -2696,6 +3006,9 @@ namespace irr
 			// may be using the memory: the GPU is waited for on both sides.
 			if (canRecordIntoFrame() && !flushOpenFrame())
 				return false;
+			if (onComputeQueue())
+				submitCompute();
+			reachCompute(ComputeSerial, true);
 			{
 				std::lock_guard<std::mutex> queueLock(ResourceOwner->QueueMutex);
 				vk::QueueWaitIdle(Context.GraphicsQueue);
@@ -2763,7 +3076,9 @@ namespace irr
 		CVulkanComputeArena& CVulkanDriver::getComputeArena(VkCommandBuffer commandBuffer)
 		{
 			CVulkanComputeArena** arena = &Frames[CurrentFrameIndex].ComputeArena;
-			if (!canRecordIntoFrame() || commandBuffer != Frames[CurrentFrameIndex].CommandBuffer)
+			if (onComputeQueue() && commandBuffer == OpenBatch.CommandBuffer)
+				arena = &OpenBatch.Arena;
+			else if (!canRecordIntoFrame() || commandBuffer != Frames[CurrentFrameIndex].CommandBuffer)
 				arena = &ResourceOwner->OpenUploads.back().ComputeArena;
 			if (!*arena)
 				*arena = new CVulkanComputeArena(ResourceOwner->Context);
@@ -2823,9 +3138,11 @@ namespace irr
 			{
 				std::lock_guard<std::mutex> queueLock(ResourceOwner->QueueMutex);
 				submitted = !vulkanFailed("CVulkanDriver::submitOpenFrame: vkQueueSubmit",
-					vk::QueueSubmit(Context.GraphicsQueue, 1, &submit, fence));
+					submitGraphics(submit, FrameComputeWait, fence));
 			}
 			FrameImageWaited = FrameImageWaited || submitted;
+			FrameTouched = false;
+			FrameComputeWait = 0;
 
 			// Rings, descriptor pools and the frame's fence stay as they are.
 			frame.CommandBuffer = frame.CommandBuffers[++frame.CurrentCommandBuffer];
@@ -2911,6 +3228,8 @@ namespace irr
 			case EVDF_COMPUTING_SHADER_5_0:
 			case EVDF_BOUND_COMPUTE_PIPELINE:
 				return Compute && Compute->isReady();
+			case EVDF_ASYNC_COMPUTE:
+				return ResourceOwner->ComputeQueue && Compute && Compute->isReady();
 			// Only when the swapchain depth buffer actually got a stencil aspect (asked for through
 			// SIrrlichtCreationParameters::Stencilbuffer and offered by the device).
 			case EVDF_STENCIL_BUFFER:
@@ -3692,15 +4011,18 @@ namespace irr
 			// Buffers first: bringing one up to date may move on to another command buffer.
 			if (shader && shader->ReadsStorageBuffers)
 				for (u32 i = 0; i < EMCS_MAX_COMPUTE_SRV_SLOTS; ++i)
-					if (ComputeSRV[i].Buffer)
-						prepareComputeBuffer(ComputeSRV[i].Buffer);
+					if (CVulkanHardwareBuffer* buffer = prepareComputeBuffer(ComputeSRV[i].Buffer))
+						noteUse(frame.CommandBuffer, buffer->ComputeUse, false);
 			if (shader && shader->UsesUnorderedAccess)
 				for (u32 i = 0; i < MaxPixelUAVSlots; ++i)
 				{
-					if (PixelUAV[i].Buffer)
-						prepareComputeBuffer(PixelUAV[i].Buffer);
+					if (CVulkanHardwareBuffer* buffer = prepareComputeBuffer(PixelUAV[i].Buffer))
+						noteUse(frame.CommandBuffer, buffer->ComputeUse, true);
 					CVulkanTexture* texture = static_cast<CVulkanTexture*>(PixelUAV[i].Texture);
-					if (!texture || texture->getImageLayout() == VK_IMAGE_LAYOUT_GENERAL)
+					if (!texture)
+						continue;
+					noteUse(frame.CommandBuffer, texture->ComputeUse, true);
+					if (texture->getImageLayout() == VK_IMAGE_LAYOUT_GENERAL)
 						continue;
 					suspendRendering();
 					texture->transitionTo(frame.CommandBuffer, VK_IMAGE_LAYOUT_GENERAL);
@@ -3725,6 +4047,7 @@ namespace irr
 					WarnedSampledWhileBound = true;
 					continue;
 				}
+				noteUse(frame.CommandBuffer, texture->ComputeUse, false);
 				if (texture->getImageLayout() == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
 					continue;
 				suspendRendering();
@@ -4165,6 +4488,7 @@ namespace irr
 				counters[i] = getStreamOutputTarget(i)->getCounterBuffer(true);
 				if (buffers[i] == VK_NULL_HANDLE || counters[i] == VK_NULL_HANDLE)
 					return;
+				noteUse(Frames[CurrentFrameIndex].CommandBuffer, getStreamOutputTarget(i)->ComputeUse, true);
 			}
 
 			SVulkanFrameContext& frame = Frames[CurrentFrameIndex];
@@ -4299,6 +4623,7 @@ namespace irr
 			for (u32 i = 0; i < count; ++i)
 			{
 				CVulkanHardwareBuffer* native = getStreamOutputTarget(i);
+				noteUse(Frames[CurrentFrameIndex].CommandBuffer, native->ComputeUse, true);
 				native->setStreamOutputCaptured(false);
 				if (!SceneOpen)
 				{
@@ -4494,6 +4819,7 @@ namespace irr
 				vertexOffsets[i] = native->getOffset();
 				if (vertexBuffers[i] == VK_NULL_HANDLE)
 					return false;
+				noteUse(Frames[CurrentFrameIndex].CommandBuffer, native->ComputeUse, false);
 			}
 
 			CVulkanHardwareBuffer* nativeIb = nullptr;
@@ -4512,6 +4838,7 @@ namespace irr
 				nativeIb = static_cast<CVulkanHardwareBuffer*>(ibHardware.get());
 				if (!nativeIb || nativeIb->getBuffer() == VK_NULL_HANDLE)
 					return false;
+				noteUse(Frames[CurrentFrameIndex].CommandBuffer, nativeIb->ComputeUse, false);
 			}
 
 			// The descriptor's own layout, or the EVT_STANDARD fallback: resolved once and used both
@@ -5954,6 +6281,7 @@ namespace irr
 
 		void CVulkanDriver::suspendRendering()
 		{
+			FrameTouched = true; // whoever calls this is about to record something else
 			if (!SceneOpen || !RenderingActive)
 				return;
 			endRendering();
@@ -6669,6 +6997,8 @@ namespace irr
 			VkCommandBuffer cmd = beginOrdered();
 			if (cmd != VK_NULL_HANDLE)
 			{
+				noteUse(cmd, src->ComputeUse, false);
+				noteUse(cmd, dst->ComputeUse, true);
 				CVulkanCompute::barrierBeforeDispatch(cmd, src->getBuffer(), dst->getBuffer());
 				if (Compute->dispatch(cmd, getComputeArena(cmd), material, getConstants(*material),
 					src, dst, groupCount))
@@ -6719,6 +7049,8 @@ namespace irr
 			VkCommandBuffer cmd = beginOrdered();
 			if (cmd != VK_NULL_HANDLE)
 			{
+				noteUse(cmd, src->ComputeUse, false);
+				noteUse(cmd, dstTexture->ComputeUse, true);
 				CVulkanCompute::barrierBeforeDispatch(cmd, src->getBuffer(), VK_NULL_HANDLE);
 				Compute->dispatchToTexture(cmd, getComputeArena(cmd), material, getConstants(*material),
 					src, dstTexture, groupCount);
@@ -6825,6 +7157,7 @@ namespace irr
 			std::vector<CVulkanHardwareBuffer*> readBuffers;
 			std::vector<CVulkanHardwareBuffer*> writeBuffers;
 			std::vector<CVulkanTexture*> writeTextures;
+			std::vector<CVulkanTexture*> readTextures;
 
 			for (u32 s = 0; s < EMCS_MAX_COMPUTE_SRV_SLOTS; ++s)
 			{
@@ -6842,7 +7175,10 @@ namespace irr
 					readBuffers.push_back(buffer);
 				}
 				else if (slot.Texture)
-					resources.setTexture(VulkanComputeSrvBindingBase + s, static_cast<CVulkanTexture*>(slot.Texture));
+				{
+					readTextures.push_back(static_cast<CVulkanTexture*>(slot.Texture));
+					resources.setTexture(VulkanComputeSrvBindingBase + s, readTextures.back());
+				}
 			}
 
 			for (u32 u = 0; u < EMCS_MAX_COMPUTE_UAV_SLOTS; ++u)
@@ -6876,9 +7212,28 @@ namespace irr
 
 			runComputeCallback(material);
 
-			VkCommandBuffer cmd = beginOrdered();
+			bool sharedTextures = true;
+			for (size_t i = 0; i < readTextures.size(); ++i)
+				sharedTextures = sharedTextures && readTextures[i]->isForComputeQueue();
+			for (size_t i = 0; i < writeTextures.size(); ++i)
+				sharedTextures = sharedTextures && writeTextures[i]->isForComputeQueue();
+
+			VkCommandBuffer cmd = sharedTextures ? beginCompute() : beginOrdered();
 			if (cmd != VK_NULL_HANDLE)
 			{
+				// A change of layout is a write.
+				for (size_t i = 0; i < readTextures.size(); ++i)
+					noteUse(cmd, readTextures[i]->ComputeUse,
+						readTextures[i]->getImageLayout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+				for (size_t i = 0; i < writeTextures.size(); ++i)
+					noteUse(cmd, writeTextures[i]->ComputeUse, true);
+				for (size_t i = 0; i < readBuffers.size(); ++i)
+					noteUse(cmd, readBuffers[i]->ComputeUse, false);
+				for (size_t i = 0; i < writeBuffers.size(); ++i)
+					noteUse(cmd, writeBuffers[i]->ComputeUse, true);
+				if (indirectArgs)
+					noteUse(cmd, indirectArgs->ComputeUse, false);
+
 				// Whatever produced each buffer -- an upload, a previous dispatch, the host -- is made
 				// visible to this one; the argument buffer of an indirect dispatch as well.
 				for (size_t i = 0; i < readBuffers.size(); ++i)
@@ -6967,10 +7322,12 @@ namespace irr
 			if (counter == VK_NULL_HANDLE)
 				return;
 
-			VkCommandBuffer cmd = beginOrdered();
+			VkCommandBuffer cmd = beginCompute();
 			if (cmd == VK_NULL_HANDLE)
 				return;
 
+			noteUse(cmd, srcHardware->ComputeUse, false);
+			noteUse(cmd, dstHardware->ComputeUse, true);
 			CVulkanCompute::bufferBarrier(cmd, counter, 0, VK_WHOLE_SIZE,
 				VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
 				VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -7101,6 +7458,9 @@ namespace irr
 
 			// The arguments of D3D are VkDrawIndexedIndirectCommand and VkDrawIndirectCommand, in order.
 			const VkCommandBuffer commandBuffer = Frames[CurrentFrameIndex].CommandBuffer;
+			noteUse(commandBuffer, args->ComputeUse, false);
+			if (count)
+				noteUse(commandBuffer, count->ComputeUse, false);
 			if (count)
 				(isIndexed(mb) ? vk::CmdDrawIndexedIndirectCountKHR : vk::CmdDrawIndirectCountKHR)(commandBuffer, args->getBuffer(),
 					draw.ArgumentOffset, count->getBuffer(), draw.CountOffset, draw.MaxDrawCount, draw.ArgumentStride);

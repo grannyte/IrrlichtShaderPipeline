@@ -161,9 +161,10 @@ namespace irr
 			if (counter == VK_NULL_HANDLE || !vk::CmdFillBuffer)
 				return false;
 
-			VkCommandBuffer commandBuffer = Upload.beginOrdered();
+			VkCommandBuffer commandBuffer = Upload.beginCompute();
 			if (commandBuffer == VK_NULL_HANDLE)
 				return false;
+			Upload.noteUse(commandBuffer, ComputeUse, true);
 			recordBarrier(commandBuffer, counter,
 				VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 				VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -216,7 +217,7 @@ namespace irr
 				readback.Size = Size;
 			}
 
-			VkCommandBuffer commandBuffer = Upload.beginOrdered();
+			VkCommandBuffer commandBuffer = Upload.beginCompute();
 			if (commandBuffer == VK_NULL_HANDLE)
 				return false;
 
@@ -391,7 +392,8 @@ namespace irr
 
 			// A buffer just created has no recorded user, so its content may jump ahead of the frame
 			// and spare it a rendering-instance split. An existing one is overwritten in order.
-			VkCommandBuffer commandBuffer = fresh ? Upload.beginUpload() : Upload.beginOrdered();
+			VkCommandBuffer commandBuffer = fresh ? Upload.beginUpload() :
+				Type == EHBT_COMPUTE ? Upload.beginCompute() : Upload.beginOrdered();
 			if (commandBuffer == VK_NULL_HANDLE)
 			{
 				Upload.retireBuffer(staging.Buffer, staging.Memory);
@@ -409,6 +411,7 @@ namespace irr
 		void CVulkanHardwareBuffer::recordCopyFromStaging(VkCommandBuffer commandBuffer, VkBuffer staging,
 			VkDeviceSize size)
 		{
+			Upload.noteUse(commandBuffer, ComputeUse, true);
 			recordBarrier(commandBuffer, Buffer,
 				VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 				VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -422,6 +425,7 @@ namespace irr
 
 		void CVulkanHardwareBuffer::recordCopyToHost(VkCommandBuffer commandBuffer, VkBuffer destination)
 		{
+			Upload.noteUse(commandBuffer, ComputeUse, false);
 			recordBarrier(commandBuffer, Buffer,
 				VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 				VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);

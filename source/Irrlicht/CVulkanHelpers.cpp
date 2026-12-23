@@ -84,6 +84,8 @@ namespace irr
 			PFN_vkGetFenceStatus GetFenceStatus = nullptr;
 			PFN_vkCreateSemaphore CreateSemaphore = nullptr;
 			PFN_vkDestroySemaphore DestroySemaphore = nullptr;
+			PFN_vkGetSemaphoreCounterValue GetSemaphoreCounterValue = nullptr;
+			PFN_vkWaitSemaphores WaitSemaphores = nullptr;
 
 			// --- Device: memory and resources ---
 			PFN_vkAllocateMemory AllocateMemory = nullptr;
@@ -329,6 +331,8 @@ namespace irr
 			vk::GetFenceStatus = nullptr;
 			vk::CreateSemaphore = nullptr;
 			vk::DestroySemaphore = nullptr;
+			vk::GetSemaphoreCounterValue = nullptr;
+			vk::WaitSemaphores = nullptr;
 
 			vk::AllocateMemory = nullptr;
 			vk::FreeMemory = nullptr;
@@ -631,6 +635,14 @@ namespace irr
 
 			hasDynamicRendering = (vk::CmdBeginRendering != nullptr && vk::CmdEndRendering != nullptr);
 
+			// Likewise: core in 1.2, before that from VK_KHR_timeline_semaphore.
+			vk::GetSemaphoreCounterValue = (PFN_vkGetSemaphoreCounterValue)deviceProc("vkGetSemaphoreCounterValue");
+			if (!vk::GetSemaphoreCounterValue)
+				vk::GetSemaphoreCounterValue = (PFN_vkGetSemaphoreCounterValue)deviceProc("vkGetSemaphoreCounterValueKHR");
+			vk::WaitSemaphores = (PFN_vkWaitSemaphores)deviceProc("vkWaitSemaphores");
+			if (!vk::WaitSemaphores)
+				vk::WaitSemaphores = (PFN_vkWaitSemaphores)deviceProc("vkWaitSemaphoresKHR");
+
 			IRR_VK_DEVICE_PROC(CmdFillBuffer)
 
 			// VK_EXT_transform_feedback: only resolves when the extension was enabled on the device.
@@ -851,8 +863,8 @@ namespace irr
 			bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
 			bufferInfo.size = size;
 			bufferInfo.usage = usage;
-			// EXCLUSIVE: the driver only ever touches buffers from its single graphics queue.
 			bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+			context.shareWithComputeQueue(bufferInfo);
 
 			// Built into locals so the caller's handles stay untouched if any step fails. No
 			// allocation callbacks anywhere in the driver, the host allocator is fine.
