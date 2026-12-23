@@ -96,7 +96,7 @@ Partly exposed, or different from one driver to the next:
 | Mesh and amplification/task shaders | opt | opt | |
 | Ray tracing: pipelines and inline ray queries | opt | opt | |
 | Shading rate per primitive or from an image | opt | opt | `SMaterial::ShadingRate` sets it per draw |
-| Programmable sample positions | opt | opt | |
+| Sample positions that differ within 2x2 pixels | opt | opt | `setSamplePositions()` has one pattern for all pixels |
 | Rendering several views in one draw (view instancing, multiview) | opt | opt | Shadow cascades, cube maps, VR |
 | Memory budget and residency priority | yes | opt | |
 | Resource aliasing (transient targets sharing memory) | yes | yes | |

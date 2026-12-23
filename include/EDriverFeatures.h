@@ -258,6 +258,9 @@ namespace video
 		//! SMaterial::ShadingRate. The allowed rates are getDriverAttributes() "ShadingRates".
 		EVDF_VARIABLE_RATE_SHADING,
 
+		//! IVideoDriver::setSamplePositions(), for at least one sample count.
+		EVDF_SAMPLE_POSITIONS,
+
 		//! Only used for counting the elements of this enum
 		EVDF_COUNT
 	};

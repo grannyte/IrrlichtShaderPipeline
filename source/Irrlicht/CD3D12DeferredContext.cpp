@@ -241,15 +241,11 @@ namespace irr
 			CurrentRTVSampleCount = 1;
 			MrtBlend.reset();
 
-			D3D12_CPU_DESCRIPTOR_HANDLE* dsvPtr = nullptr;
 			if (HasDepthStencilBuffer)
-			{
-				CurrentDSVHandle = DSVHandle;
-				CurrentDSVFormat = DepthStencilFormat;
-				dsvPtr = &CurrentDSVHandle;
-			}
+				bindDepth(CommandList.Get(), DSVHandle, DepthStencilFormat, &DepthSamplePositions, clearDepth);
 			else
-				CurrentDSVHandle = {};
+				bindDepth(CommandList.Get(), {}, CurrentDSVFormat, nullptr, false);
+			D3D12_CPU_DESCRIPTOR_HANDLE* dsvPtr = CurrentDSVHandle.ptr ? &CurrentDSVHandle : nullptr;
 			CurrentSceneHasDepthStencil = (dsvPtr != nullptr);
 
 			D3D12_CPU_DESCRIPTOR_HANDLE rtv = target->getRenderTargetView();
@@ -259,9 +255,6 @@ namespace irr
 					color.getBlue() / 255.0f, color.getAlpha() / 255.0f };
 				CommandList->ClearRenderTargetView(rtv, clear, 0, nullptr);
 			}
-			if (dsvPtr && clearDepth)
-				CommandList->ClearDepthStencilView(*dsvPtr,
-					D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0.0f, 0, 0, nullptr); // reversed-Z: far = 0
 			CommandList->OMSetRenderTargets(1, &rtv, FALSE, dsvPtr);
 			CurrentRTVHandles[0] = rtv;
 			setOutputs({ target });
@@ -351,7 +344,7 @@ namespace irr
 			}
 			frame.CommandAllocator->Reset();
 			CommandList->Reset(frame.CommandAllocator.Get(), nullptr);
-			CurrentShadingRate = ESR_1X1;
+			forgetListState();
 			prepareRecordingState();
 		}
 

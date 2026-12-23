@@ -453,6 +453,18 @@ void CCommandBufferDriver::unbindGraphicsBuffers()
 		});
 }
 
+bool CCommandBufferDriver::setSamplePositions(const core::vector2df* positions, u32 count)
+{
+	if (count && (!positions || !Driver->queryFeature(EVDF_SAMPLE_POSITIONS)))
+		return Driver->setSamplePositions(positions, count); // logs once
+	const std::vector<core::vector2df> copy(positions, positions + count);
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([copy](IVideoDriver* driver) {
+		driver->setSamplePositions(copy.data(), (u32)copy.size());
+		});
+	return true;
+}
+
 const core::rect<s32>& CCommandBufferDriver::getViewPort() const
 {
 	return ViewPortCache;

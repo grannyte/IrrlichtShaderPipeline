@@ -123,6 +123,7 @@ namespace irr
 			virtual bool setScissorRects(const core::array<core::rect<s32> >& rects) override;
 			virtual bool bindGraphicsBuffer(u32 slot, scene::IComputeBuffer* buffer) override;
 			virtual void unbindGraphicsBuffers() override;
+			virtual bool setSamplePositions(const core::vector2df* positions, u32 count) override;
 			virtual bool queryTextureFormat(ECOLOR_FORMAT format, u32 usage = EFU_SAMPLE) const override;
 			virtual void draw2DVertexPrimitiveList(const void* vertices, u32 vertexCount, const void* indexList, u32 primCount, E_VERTEX_TYPE vType = EVT_STANDARD, scene::E_PRIMITIVE_TYPE pType = scene::EPT_TRIANGLES, E_INDEX_TYPE iType = EIT_16BIT) override;
 			virtual void draw3DLine(const core::vector3df& start, const core::vector3df& end, SColor color = SColor(255, 255, 255, 255)) override;

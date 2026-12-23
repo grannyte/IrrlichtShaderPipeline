@@ -1998,6 +1998,26 @@ namespace irr
 
 			//! Clears every slot of bindGraphicsBuffer().
 			virtual void unbindGraphicsBuffers() {}
+
+			//! Where the samples of a multisampled target lie within each pixel. EVDF_SAMPLE_POSITIONS.
+			/** For targets with exactly `count` samples; the others keep the standard pattern. Takes effect with
+			the next beginScene() or call that sets a render target, not on the one that is set, and lasts over
+			the frames until the next call.
+
+			A depth buffer is only valid with the positions it was cleared with. So a change needs a target that
+			is set with clearZBuffer. Without, the target goes on with the positions of its depth buffer, and the
+			driver says so once. That includes the depth buffer which targets of one size share, and a depth
+			texture; do not change the positions of one that a deferred context is using.
+
+			A shader does not learn of the positions: GetSamplePosition() and EvaluateAttributeAtSample() are
+			undefined with them, and what a shader reads from a multisampled depth texture may be the depth at the
+			standard positions on Direct3D 12. A deferred context has positions of its own.
+			\param positions Offset of each sample from the center of the pixel, in pixels: x to the right, y down,
+			from -0.5 to 0.4375. Rounded to 1/16.
+			\param count Number of positions: 2, 4, 8 or 16. 0 returns to the standard pattern.
+			\return false when nothing was changed: a position out of range, or a sample count for which the device
+			has only the standard pattern. */
+			virtual bool setSamplePositions(const core::vector2df* positions, u32 count) { return false; }
 		};
 
 	} // end namespace video

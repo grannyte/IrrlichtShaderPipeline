@@ -350,7 +350,11 @@ virtual bool bindAccelerationStructure(u32 slot, IAccelerationStructure* scene) 
   provides the declarations as an HLSL include.
 - **Shader models.** `getDriverAttributes()` gains `"ShaderModel"` (66 = 6.6), next to `EVDF_SHADER_MODEL_6`.
 - **Variable rate shading, multiview and depth bounds** need no call of their own: they are fields of the
-  material and the render pass. Sample positions get `setSamplePositions(positions, count)`.
+  material and the render pass.
+- **Sample positions** have `setSamplePositions(positions, count)`, on the driver: offsets from the center in pixels,
+  for the targets with `count` samples that are set from then on, until the next call. Both APIs tie the depth in a
+  buffer to the positions it was drawn with, so each depth buffer keeps those it was cleared with, and a target set
+  without a clear follows them.
 - **Full ray tracing pipelines** wait until inline queries prove insufficient.
 
 ## 8. Capabilities

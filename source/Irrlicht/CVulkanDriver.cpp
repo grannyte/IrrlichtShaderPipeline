@@ -1208,6 +1208,20 @@ namespace irr
 				extensions.push_back(VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME);
 				Context.HasConservativeRaster = true;
 			}
+			if (hasExtension(available, VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME) && vk::GetPhysicalDeviceProperties2 &&
+				Context.DeviceProperties.limits.standardSampleLocations)
+			{
+				extensions.push_back(VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME);
+				VkPhysicalDeviceSampleLocationsPropertiesEXT locations = {};
+				locations.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLE_LOCATIONS_PROPERTIES_EXT;
+				VkPhysicalDeviceProperties2 properties2 = {};
+				properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+				properties2.pNext = &locations;
+				vk::GetPhysicalDeviceProperties2(Context.PhysicalDevice, &properties2);
+				Context.SampleLocationCounts = locations.sampleLocationSampleCounts &
+					(VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT | VK_SAMPLE_COUNT_8_BIT | VK_SAMPLE_COUNT_16_BIT);
+				SamplePositionCounts = Context.SampleLocationCounts;
+			}
 			if (hasExtension(available, VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME))
 			{
 				extensions.push_back(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME);
@@ -1473,6 +1487,7 @@ namespace irr
 			info.mipLevels = 1;
 			info.arrayLayers = 1;
 			info.samples = samples;
+			info.flags = (aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? getSampleLocationFlag(Context, samples) : 0;
 			info.tiling = VK_IMAGE_TILING_OPTIMAL;
 			info.usage = usage;
 			info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -1599,6 +1614,7 @@ namespace irr
 			if (!createSwapchainSizedImage(DepthFormat, SwapchainSamples, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
 				depthAspectOf(DepthFormat), DepthImage, DepthMemory, &DepthImageView))
 				return false;
+			DepthSamplePositions = SSamplePositions();
 			if (SwapchainSamples > VK_SAMPLE_COUNT_1_BIT && !createSwapchainSizedImage(SwapchainFormat, SwapchainSamples,
 				VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT, SwapchainMsaaImage, SwapchainMsaaMemory,
 				&SwapchainMsaaView))
@@ -2104,6 +2120,10 @@ namespace irr
 		{
 			SVulkanFrameContext& frame = Frames[CurrentFrameIndex];
 			RenderingSuspended = false;
+			const bool ownTarget = RenderTargetActive && RenderTarget->isValid();
+			if (!resume)
+				CurrentSamplePositions = pickSamplePositions(ownTarget ? RenderTarget->getSampleCount() : SwapchainSamples,
+					ownTarget ? RenderTarget->getDepthSamplePositions() : &DepthSamplePositions, clearDepth);
 
 			// Two instances on the same attachments are not ordered by themselves: this one may load
 			// what an earlier one wrote, and the depth buffers are shared by the frames in flight.
@@ -2119,7 +2139,7 @@ namespace irr
 
 			// A bound render target describes its own attachments; the swapchain path below is only
 			// for the default target. Both end with the same viewport/scissor setup.
-			if (RenderTargetActive && RenderTarget->isValid())
+			if (ownTarget)
 			{
 				const VkRenderingInfo& targetInfo = RenderTarget->getRenderingInfo(clearColorMask, clearDepth, color);
 				vk::CmdBeginRendering(frame.CommandBuffer, &targetInfo);
@@ -2955,6 +2975,8 @@ namespace irr
 				return Context.HasFragmentShaderInterlock && queryFeature(EVDF_PIXEL_SHADER_UAV);
 			case EVDF_DEPTH_CLAMP:
 				return Context.HasDepthClamp;
+			case EVDF_SAMPLE_POSITIONS:
+				return SamplePositionCounts != 0;
 			case EVDF_VARIABLE_RATE_SHADING:
 				return Context.ShadingRates != 0;
 			case EVDF_DEPTH_BOUNDS:
@@ -3381,6 +3403,7 @@ namespace irr
 			key.DepthClamp = material.DepthClamp && Context.HasDepthClamp;
 			key.DepthBounds = hasDepth && usesDepthBounds(material);
 			key.ShadingRate = getShadingRate(material, Context.ShadingRates) != ESR_1X1;
+			key.SampleLocations = CurrentSamplePositions.Count != 0;
 
 			// A stencil state against a depth-only attachment is refused by the pipeline, so it is
 			// dropped rather than baked when the target carries none.
@@ -4101,6 +4124,11 @@ namespace irr
 			if (key.DepthBounds)
 				vk::CmdSetDepthBounds(Frames[CurrentFrameIndex].CommandBuffer, core::clamp(material.DepthBoundsMin, 0.f, 1.f),
 					core::clamp(material.DepthBoundsMax, 0.f, 1.f));
+			if (key.SampleLocations)
+			{
+				const SVulkanSampleLocations locations(CurrentSamplePositions, key.SampleCount);
+				vk::CmdSetSampleLocationsEXT(Frames[CurrentFrameIndex].CommandBuffer, &locations.Info);
+			}
 			if (key.ShadingRate)
 			{
 				const core::dimension2d<u32> rate = getShadingRateSize(getShadingRate(material, Context.ShadingRates));
@@ -7763,6 +7791,7 @@ namespace irr
 			}
 			vk::CmdCopyImage(cmd, s->getImage(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
 				d->getImage(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, levels, regions.data());
+			d->SamplePositions = s->SamplePositions; // a depth copy takes them along
 
 			// Both go back where they were; nothing may transition back to UNDEFINED, so a texture
 			// that was never written lands in the sampled layout instead.

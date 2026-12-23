@@ -1151,6 +1151,11 @@ namespace irr
 
 			//! Pixels covered by one texel of a shading rate image, 0 without such images.
 			u32 ShadingRateTileSize = 0;
+
+			//! In force in the open rendering instance.
+			SSamplePositions CurrentSamplePositions;
+			//! Those DepthImage was cleared with.
+			SSamplePositions DepthSamplePositions;
 			//! Whether occlusionQueryPrecise was enabled, i.e. whether a query counts samples exactly
 			//! rather than merely non-zero when anything was visible.
 			bool HasPreciseOcclusionQuery = false;

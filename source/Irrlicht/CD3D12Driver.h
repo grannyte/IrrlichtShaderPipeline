@@ -199,6 +199,8 @@ namespace irr
 			//! single-sample depth buffer already cached for a given size cannot be reused once an
 			//! MSAA RTT of the same size appears.
 			UINT SampleCount = 1;
+			//! It was cleared with these.
+			SSamplePositions SamplePositions;
 			ComPtr<ID3D12Resource> Buffer;
 			CD3DX12_CPU_DESCRIPTOR_HANDLE DSVHandle;
 			UINT DSVHeapIndex = 0;
@@ -1702,6 +1704,20 @@ namespace irr
 			u8 CurrentShadingRate = ESR_1X1;
 			//! For a draw that is about to be recorded.
 			void setShadingRate(u8 rate);
+			//! In force on CommandList, like the shading rate.
+			SSamplePositions CurrentSamplePositions;
+			//! Those DepthStencilBuffer was cleared with.
+			SSamplePositions DepthSamplePositions;
+			void useSamplePositions(const SSamplePositions& positions);
+			//! After a Reset() of CommandList.
+			void forgetListState();
+			//! Makes a depth buffer the current one, with the sample positions for it and the current sample count.
+			//! `cmd` may be another list than CommandList; it gets the standard positions back.
+			//! \param ofDepth The positions kept with the buffer, 0 without a buffer.
+			void bindDepth(ID3D12GraphicsCommandList* cmd, D3D12_CPU_DESCRIPTOR_HANDLE view, DXGI_FORMAT format,
+				SSamplePositions* ofDepth, bool clear);
+			//! The same with the buffer that targets of one size share.
+			void bindPooledDepth(ID3D12GraphicsCommandList* cmd, bool clear);
 
 			// The driver this CD3D12Driver shares resources with (Owned*Heap/OwnedTextureCache/
 			// Owned*Upload*) -- itself for an immediate driver (self-owning), the immediate driver for a

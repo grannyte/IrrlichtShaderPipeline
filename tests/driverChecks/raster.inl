@@ -1,5 +1,5 @@
-// The rasterizer state of SMaterial that only Direct3D 12 and Vulkan have: the depth bounds test and the shading
-// rate. On the driver, across a submission in the middle of a scene, and in a deferred context.
+// The rasterizer state of SMaterial that only Direct3D 12 and Vulkan have: the depth bounds test, the shading
+// rate and the sample positions. On the driver, across a submission in the middle of a scene, and in a deferred context.
 static const char* kRasterFirstSlice = VS_FLAT
 	"Texture2DArray slices : register(t0);\n"
 	"float4 psMain(VSOut i) : SV_Target { return slices.Load(int4(i.pos.xy, 0, 0)); }\n";
@@ -162,6 +162,264 @@ static void rasterDepthBounds(SStateTest& t, s32 flatMat, s32 sliceMat, video::I
 	});
 	check(bound, "a target without a depth buffer");
 	t.expect(t.P.at(L, 5), 200, "depth bounds: pass without a depth buffer");
+}
+
+// The same picture with x and y swapped, for an edge between two rows.
+static const char* kRasterSwapped =
+	"struct VSIn { float3 pos : POSITION; float3 n : NORMAL; float4 col : COLOR; float2 uv : TEXCOORD0; };\n"
+	"struct VSOut { float4 pos : SV_Position; float4 col : COLOR0; };\n"
+	"VSOut vsMain(VSIn i) { VSOut o; o.pos = float4(i.pos.yx, i.pos.z, 1.0); o.col = i.col; return o; }\n"
+	"float4 psMain(VSOut i) : SV_Target { return i.col; }\n";
+// Of a depth that grows by 1/32 per pixel: how far right in the pixel the sample is that the color names, 0 to 200.
+static const char* kRasterDepthOffset = VS_FLAT
+	"Texture2DMS<float> depths : register(t0);\n"
+	"float4 psMain(VSOut i) : SV_Target\n"
+	"{ float at = depths.Load(int2(i.pos.xy), int(i.col.g * 255 + 0.5)) * 32 - i.pos.x + 0.5; return at.xxxx * 200 / 255; }\n";
+
+//! The first `inside` samples in the lower left corner of the pixel, the others in the upper right one.
+static bool setCorners(video::IVideoDriver* driver, u32 count, u32 inside)
+{
+	core::vector2df at[16];
+	for (u32 i = 0; i < 16; ++i)
+		at[i] = i < inside ? core::vector2df(-.4375f, .4375f) : core::vector2df(.4375f, -.4375f);
+	return driver->setSamplePositions(at, count);
+}
+
+struct SRasterMaterials
+{
+	s32 Flat, Slice, Copy, Position, Swapped, DepthOffset;
+};
+
+static const char* kRasterKeeps = "until that is cleared";
+
+//! `saidBefore`: how often the log held kRasterKeeps before the first call with this driver.
+static void rasterSamplePositions(SStateTest& t, const SRasterMaterials& mats, u32 count, video::ITexture* other, SRasterLog& log, long saidBefore)
+{
+	using namespace video;
+	const core::dimension2d<u32> size(32, 32);
+	char name[64];
+	sprintf_s(name, "rasterSamples%u%u", count, t.Control ? 1 : 0);
+	ITexture* const samples = t.D->addRenderTargetTexture(size, name, ECF_A8R8G8B8, count, 0, 1);
+	if (!samples)
+	{
+		printf("SKIP: sample positions of %u samples, no such target\n", count);
+		return;
+	}
+	// Edges at 10.3 pixels from the left, and 10.7 from the top: of pixel 10 one sample in four of the standard pattern is
+	// inside, or one of two.
+	const f32 edgeX = 2 * 10.3f / 32 - 1, edgeY = 1 - 2 * 10.7f / 32;
+	const long standard = count == 2 ? 100 : 50;
+	bool swapped = false;
+	auto edge = [&](u32 grey) { t.rect(flat(swapped ? mats.Swapped : mats.Flat), grey, -1, swapped ? edgeY : edgeX); };
+	auto show = [&](ITexture* texture, s32 material, u32 grey)
+	{
+		t.On->setRenderTarget(t.Target, true, true, SColor(0));
+		SMaterial copy = flat(material);
+		copy.setTexture(0, texture);
+		t.rect(copy, grey);
+	};
+	auto coverage = [&](const auto& set, long want, const char* what)
+	{
+		for (u32 pass = 0; pass < 2; ++pass)
+		{
+			swapped = pass != 0;
+			t.frame(0, [&] { set(); show(samples, mats.Copy, 0); });
+			char text[128];
+			sprintf_s(text, "%u sample positions: %s (%s)", count, what, swapped ? "y" : "x");
+			t.expect(swapped ? t.P.at(5, 10) : t.P.at(10, 5), want, text);
+		}
+	};
+	auto bind = [&](bool clearDepth) { t.On->setRenderTarget(samples, true, clearDepth, SColor(0)); };
+
+	if (!setCorners(t.On, count, count))
+	{
+		// Such a device may not even have targets with that many samples.
+		printf("SKIP: %u sample positions, which this device refuses\n", count);
+		return;
+	}
+	t.On->setSamplePositions(0, 0);
+	coverage([&] { bind(true); edge(200); }, standard, "the standard pattern");
+	setCorners(t.On, count, count);
+	coverage([&] { bind(true); edge(200); }, 200, "all inside");
+	coverage([&] { bind(true); edge(200); }, 200, "still in the next frame");
+	setCorners(t.On, count, 0);
+	coverage([&] { bind(true); edge(200); }, 0, "all outside");
+	setCorners(t.On, count, count / 2);
+	coverage([&] { bind(true); edge(200); }, 100, "half of them inside");
+	coverage([&] { t.On->setRenderTargetSlice(samples, 0, true, SColor(0)); edge(200); }, 100, "without a depth buffer");
+	coverage([&]
+	{
+		core::array<IRenderTarget> targets;
+		targets.push_back(IRenderTarget(samples));
+		core::array<bool> clear;
+		clear.push_back(true);
+		t.On->setRenderTarget(targets, clear, true, SColor(0));
+		edge(200);
+	}, 100, "an array of targets");
+	coverage([&]
+	{
+		bind(true);
+		t.On->draw2DRectangle(SColor(255, 100, 100, 100), core::rect<s32>(0, 0, 32, 32));
+		SMaterial hidden = flat(mats.Flat);
+		hidden.ZBuffer = ECFN_ALWAYS;
+		hidden.ZWriteEnable = true;
+		t.rect(hidden, 0, -1, 1, .3f);
+		t.On->clearZBuffer();
+		SMaterial tested = flat(swapped ? mats.Swapped : mats.Flat);
+		tested.ZBuffer = ECFN_GREATER;
+		t.rect(tested, 200, -1, swapped ? edgeY : edgeX, .2f);
+	}, 100, "after a 2D draw and clearZBuffer()");
+	coverage([&]
+	{
+		setCorners(t.On, count, count);
+		bind(true);
+		setCorners(t.On, count, 0);
+		edge(200);
+	}, 200, "a change does not reach the target that is set");
+	if (!t.Control)
+		coverage([&]
+		{
+			setCorners(t.On, count, count);
+			bind(true);
+			texel(other); // submits what is recorded and goes on in another command list
+			edge(200);
+		}, 200, "after a submission in the middle of the scene");
+
+	// The depth buffer keeps the positions it was cleared with. The driver says so once.
+	coverage([&]
+	{
+		setCorners(t.On, count, count);
+		bind(true);
+		setCorners(t.On, count, 0);
+		t.On->setRenderTarget(other, false, false, SColor(0));
+		bind(false);
+		edge(200);
+	}, 200, "kept with a depth buffer that is not cleared");
+	const long says = log.count(kRasterKeeps) - saidBefore;
+	check(says == 1, "a depth buffer that keeps its positions: one warning", says, 1);
+
+	// A depth texture, read sample by sample, copied and drawn on.
+	sprintf_s(name, "rasterDepth%u%u", count, t.Control ? 1 : 0);
+	ITexture* const depth = t.D->addRenderTargetTexture(size, name, ECF_D32, count, 0, 1);
+	sprintf_s(name, "rasterDepthCopy%u%u", count, t.Control ? 1 : 0);
+	ITexture* const copy = t.D->addRenderTargetTexture(size, name, ECF_D32, count, 0, 1);
+	check(depth && copy, "multisampled depth textures");
+	if (depth && copy)
+	{
+		SMaterial slope = flat(mats.Flat);
+		slope.ZBuffer = ECFN_ALWAYS;
+		slope.ZWriteEnable = true;
+		for (u32 round = 0; round < 3; ++round) // the standard positions, others, and the standard ones again
+		{
+			if (round == 1)
+				setCorners(t.On, count, count / 2);
+			else
+				t.On->setSamplePositions(0, 0);
+			const u32 last = count - 1;
+			// Where the first and the last sample are within the pixel, 0 to 200 from left to right.
+			const long first = round == 1 ? 12 : count == 2 ? 150 : count == 4 ? 75 : 112;
+			const long final = round == 1 ? 187 : count == 2 ? 50 : count == 4 ? 125 : 187;
+			for (u32 copied = 0; copied < 2; ++copied)
+			{
+				for (u32 i = 0; i < 2; ++i)
+				{
+					t.frame(0, [&]
+					{
+						t.On->setRenderTarget(samples, true, true, SColor(0), depth);
+						t.rect(slope, 200, -1, 1, 0, 1);
+						if (copied)
+							check(t.On->copyTexture(copy, depth), "a copy of the depth");
+						show(copied ? copy : depth, mats.DepthOffset, i ? last : 0);
+					});
+					char text[128];
+					sprintf_s(text, "%u sample positions: the depth of sample %u%s, %s", count, i ? last : 0, copied ? " in a copy" : "",
+						round == 1 ? "moved" : "standard");
+					t.expect(t.P.at(10, 5), i ? final : first, text);
+				}
+			}
+			// Equal depths only where the samples are the same ones.
+			t.frame(0, [&]
+			{
+				t.On->setRenderTarget(samples, true, true, SColor(0), depth);
+				t.rect(slope, 100, -1, 1, 0, 1);
+				t.On->setRenderTarget(other, false, false, SColor(0));
+				t.On->setRenderTarget(samples, false, false, SColor(0), depth);
+				SMaterial equal = slope;
+				equal.ZBuffer = ECFN_EQUAL;
+				equal.ZWriteEnable = false;
+				t.rect(equal, 200, -1, 1, 0, 1);
+				show(samples, mats.Copy, 0);
+			});
+			t.expect(t.P.at(10, 5), 200, "sample positions: a second draw meets the same depth");
+		}
+	}
+
+	setCorners(t.On, count, count);
+	t.frame(0, [&] { edge(200); });
+	t.expect(t.P.at(10, 5), 0, "sample positions: not of a target without samples");
+	check(t.On->setSamplePositions(0, 0), "back to the standard pattern");
+	coverage([&] { bind(true); edge(200); }, standard, "the standard pattern again");
+}
+
+//! The refusals, and what a driver without the feature does.
+static void rasterSampleRefusals(video::IVideoDriver* driver)
+{
+	const core::vector2df fine[4] = {};
+	const core::vector2df outside[4] = { core::vector2df(0, .5f) };
+	const bool has = driver->queryFeature(video::EVDF_SAMPLE_POSITIONS);
+	check(driver->setSamplePositions(fine, 4) == has, "setSamplePositions() works when the flag says so");
+	check(!driver->setSamplePositions(outside, 4), "a position half a pixel away is refused");
+	check(!driver->setSamplePositions(0, 4), "no positions are refused");
+	check(!driver->setSamplePositions(fine, 3), "3 samples are refused");
+	check(!driver->setSamplePositions(fine, 1), "1 sample is refused");
+	check(driver->setSamplePositions(0, 0), "the standard pattern is not");
+}
+
+//! A multisampled back buffer.
+static void rasterBackBuffer(video::E_DRIVER_TYPE type)
+{
+	SIrrlichtCreationParameters params;
+	params.DriverType = type;
+	params.WindowSize = core::dimension2d<u32>(64, 64);
+	params.AntiAlias = 4;
+	IrrlichtDevice* device = createDeviceEx(params);
+	if (!device)
+		return;
+	video::IVideoDriver* d = device->getVideoDriver();
+	const s32 mat = d->getGPUProgrammingServices()->addHighLevelShaderMaterial(kState, "vsMain", video::EVST_VS_4_0, kState, "psMain",
+		video::EPST_PS_4_0, 0, "main", video::EGST_GS_4_0, scene::EPT_TRIANGLES, scene::EPT_TRIANGLE_STRIP, 0, 0, video::EMT_SOLID, 0, 0, video::EGSL_DEFAULT);
+	SStateTest t;
+	t.Device = device;
+	t.D = t.On = d;
+	auto picture = [&]
+	{
+		t.Used = 0;
+		device->run();
+		d->beginScene(true, true, video::SColor(255, 0, 0, 0));
+		t.rect(flat(mat), 200, -1, 2 * 10.3f / d->getScreenSize().Width - 1);
+		d->endScene();
+		video::IImage* shot = d->createScreenShot();
+		check(shot && shot->getDimension() == d->getScreenSize(), "the screen size is that of the back buffer");
+		const long green = shot ? (long)shot->getPixel(10, 5).getGreen() : -1;
+		if (shot)
+			shot->drop();
+		return green;
+	};
+	const long standard = picture();
+	check(close(standard, 50), "back buffer with 4 samples: the standard pattern", standard, 50);
+	for (u32 inside = 0; inside <= 4; inside += 2)
+	{
+		check(setCorners(d, 4, inside), "positions for the back buffer");
+		const long got = picture();
+		check(close(got, inside * 50), "back buffer with 4 samples: other positions", got, inside * 50);
+	}
+	d->setSamplePositions(0, 0);
+	const long again = picture();
+	check(close(again, 50), "back buffer with 4 samples: the standard pattern again", again, 50);
+	for (Mesh* mesh : t.Meshes)
+		mesh->drop();
+	validationCheck(d);
+	device->drop();
 }
 
 //! What E_SHADING_RATE n shades together.
@@ -375,6 +633,7 @@ static void rasterChecks(video::E_DRIVER_TYPE type)
 	};
 	const s32 flatMat = material(kState), sliceMat = material(kRasterFirstSlice), copyMat = material(kRasterCopy),
 		positionMat = material(kRasterPosition);
+	const SRasterMaterials mats = { flatMat, sliceMat, copyMat, positionMat, material(kRasterSwapped), material(kRasterDepthOffset) };
 	video::ITexture* slices = d->addRenderTargetTexture(size, "rasterSlices", video::ECF_A8R8G8B8, 1, 0, 2, video::ETT_2D_ARRAY);
 	video::ITexture* other = d->addRenderTargetTexture(size, "rasterOther", video::ECF_A8R8G8B8);
 	SStateTest test;
@@ -387,6 +646,7 @@ static void rasterChecks(video::E_DRIVER_TYPE type)
 	{
 		{ video::EVDF_DEPTH_BOUNDS, "EVDF_DEPTH_BOUNDS" },
 		{ video::EVDF_VARIABLE_RATE_SHADING, "EVDF_VARIABLE_RATE_SHADING" },
+		{ video::EVDF_SAMPLE_POSITIONS, "EVDF_SAMPLE_POSITIONS" },
 	};
 	for (const auto& flag : flags)
 	{
@@ -408,6 +668,11 @@ static void rasterChecks(video::E_DRIVER_TYPE type)
 		rasterShadingRate(test, flatMat, positionMat, copyMat, other, d->addRenderTargetTexture(size, "raster4x", video::ECF_A8R8G8B8, 4, 0, 1));
 		test.Prefix = "";
 	}
+	rasterSampleRefusals(d);
+	const bool hasPositions = d->queryFeature(video::EVDF_SAMPLE_POSITIONS);
+	long said = log.count(kRasterKeeps);
+	for (u32 count = 2; hasPositions && count <= 8; count *= 2)
+		rasterSamplePositions(test, mats, count, other, log, said);
 	for (const auto& flag : flags)
 	{
 		const std::string line = std::string(flag.Name) + " is absent";
@@ -422,6 +687,9 @@ static void rasterChecks(video::E_DRIVER_TYPE type)
 		test.Prefix = "deferred: ";
 		rasterDepthBounds(test, flatMat, sliceMat, slices, other);
 		rasterShadingRate(test, flatMat, positionMat, copyMat, other);
+		said = log.count(kRasterKeeps);
+		for (u32 count = 2; hasPositions && count <= 8; count *= 2)
+			rasterSamplePositions(test, mats, count, other, log, said);
 		ctx->drop();
 	}
 
@@ -432,6 +700,8 @@ static void rasterChecks(video::E_DRIVER_TYPE type)
 		gQueue->Release();
 	gQueue = 0;
 	device->drop();
+	if (hasPositions)
+		rasterBackBuffer(type);
 
 	if (type == video::EDT_DIRECT3D12)
 	{

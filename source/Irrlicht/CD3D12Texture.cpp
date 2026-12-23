@@ -865,7 +865,13 @@ namespace irr
 
 			CD3DX12_RESOURCE_BARRIER barrier = CD3DX12_RESOURCE_BARRIER::Transition(
 				Resource.Get(), before, newState);
-			cmdList->ResourceBarrier(1, &barrier);
+			if (IsDepth)
+			{
+				const SD3D12SamplePositionScope scope(cmdList, SamplePositions);
+				cmdList->ResourceBarrier(1, &barrier);
+			}
+			else
+				cmdList->ResourceBarrier(1, &barrier);
 			if (profile::on())
 				profile::add(profile::Counters.Barriers, 1);
 		}
