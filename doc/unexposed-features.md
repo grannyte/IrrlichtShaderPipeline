@@ -37,6 +37,8 @@ once, with a read-only depth buffer or without a target: `setRenderPass()`. And 
 `createTextureView()`, and textures whose samples a shader reads one by one, `addRenderTargetTexture()` with
 `multiSamples`.
 
+So have mesh and amplification shaders: `addMeshShaderMaterial()`, `dispatchMesh()` and `dispatchMeshIndirect()`.
+
 And so have the integer, packed, 16 bit normalized and sRGB texture formats, `queryTextureFormat()`, and the vertex
 attributes with half floats, 10:10:10:2, normalized 16 bit and integer 8 bit values.
 
@@ -89,7 +91,6 @@ Partly exposed, or different from one driver to the next:
 |---|---|---|---|
 | Copy queue for the uploads of D3D12 | yes | done | Vulkan uses it for the textures of loader threads. On D3D12 their uploads made no frame longer |
 | Bindless resources | opt | opt | Needs a new root signature / descriptor indexing |
-| Mesh and amplification/task shaders | opt | opt | |
 | Ray tracing: pipelines and inline ray queries | opt | opt | |
 | Shading rate per primitive or from an image | opt | opt | `SMaterial::ShadingRate` sets it per draw |
 | Sample positions that differ within 2x2 pixels | opt | opt | `setSamplePositions()` has one pattern for all pixels |
@@ -125,4 +126,4 @@ Video decode/encode and protected content exist in all three families and are no
 4. UINT/SINT and packed formats, starting with `R32_UINT`: done.
 5. Mip and slice targets, Vulkan layered rendering.
 6. Async compute, draw ranges and multi-draw indirect: done.
-7. Bindless, mesh shaders and ray tracing: large, and they need a use first.
+7. Bindless and ray tracing: large, and they need a use first. Mesh shaders: done.

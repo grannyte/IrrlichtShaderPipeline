@@ -381,7 +381,7 @@ virtual u64 receiveSharedTexture(ITexture* texture, u64 after) { return 0; }
 virtual u32 getBindlessIndex(ITexture* texture) { return ~0u; }
 virtual u32 getBindlessIndex(scene::IComputeBuffer* buffer) { return ~0u; }
 
-// Mesh shaders, in IGPUProgrammingServices
+// Mesh shaders (done), in IGPUProgrammingServices
 struct SShaderStage { const c8* Source = 0; const c8* EntryPoint = "main"; };
 struct SMeshShaderDesc
 {
@@ -412,6 +412,11 @@ virtual bool bindAccelerationStructure(u32 slot, IAccelerationStructure* scene) 
   space100)`), with the space mapped to its own descriptor set on Vulkan. `ResourceDescriptorHeap` would be
   shorter to write, but it needs shader model 6.6 and, on Vulkan, another descriptor extension. The engine
   provides the declarations as an HLSL include.
+- **Mesh shaders** (done, `EVDF_MESH_SHADER`). The callback sets the constants of the mesh stage with the calls for the vertex
+  shader and those of the amplification stage with the calls for the hull shader, whose places in the pipeline they take.
+  The pixel stage has to be there. `SIndirectDraw` works as for `drawMeshBufferIndirect()`, count buffer included, with
+  three group counts per record. They need `PreferShaderModel6`. Only their own materials are compiled as shader model 6.5 on
+  Vulkan, all others as before. Making meshlets is left to the application.
 - **Shader models** (done). `getDriverAttributes()` has `"ShaderModel"` (66 = 6.6), next to `EVDF_SHADER_MODEL_6`, and
   `EVDF_SHADER_16BIT_TYPES` tells about native 16-bit types. `PreferShaderModel6` turns all of it on, on Vulkan as on D3D12:
   without it user shaders compile exactly as before.
@@ -446,7 +451,7 @@ Appended before `EVDF_COUNT`:
 | 2 | Integer and packed formats (done), buffers in graphics shaders, draw ranges (done), texture updates and readback | 1 |
 | 3 (done) | Render passes, texture views, multisampled textures, layered rendering on Vulkan, read-only depth | 1 |
 | 4 | Vulkan shader model 6, tickets and async compute, multi-draw indirect (done), bindless | 2 |
-| 5 | Multiview, variable rate shading (per draw: done), mesh shaders, ray queries | 3 and 4 |
+| 5 | Multiview, variable rate shading (per draw: done), mesh shaders (done), ray queries | 3 and 4 |
 
 Vertex formats, adjacency, larger patches and stream output are done. Frame latency, HDR metadata, the memory budget
 and transient targets depend on little else and can fill gaps from phase 2 on.
