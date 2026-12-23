@@ -189,6 +189,9 @@ namespace irr
 			//! The pixel shader declares UAVs in space0: their table is at PixelUAVRootSlot.
 			bool UsesPixelUAVs = false;
 			UINT PixelUAVRootSlot = 0;
+			//! A stage reads the arrays of IrrBindless.hlsl: the first of their two tables is at BindlessRootSlot.
+			bool UsesBindless = false;
+			UINT BindlessRootSlot = 0;
 
 			//! The reflected cbuffers of one stage, so callers can walk all 5 in a loop.
 			std::vector<SD3D12UserShaderCBuffer>* getStageBuffers(E_D3D12_USER_CBV_STAGE stage);
@@ -228,13 +231,15 @@ namespace irr
 				E_HULL_SHADER_TYPE hsCompileTarget = EHST_COUNT,
 				const c8* domainShaderProgram = nullptr, const c8* domainShaderEntryPointName = nullptr,
 				E_DOMAIN_SHADER_TYPE dsCompileTarget = EDST_COUNT,
-				io::IFileSystem* fileSystem = nullptr, const SD3D12DxilSupport& dxil = SD3D12DxilSupport());
+				io::IFileSystem* fileSystem = nullptr, const SD3D12DxilSupport& dxil = SD3D12DxilSupport(),
+				bool bindless = false);
 
 			//! Compute renderer (addComputeShader()): compiles and reflects csProgram alone. Kept
 			//! separate from compileFromHLSL(), which requires a VS+PS a compute material lacks.
 			bool compileComputeFromHLSL(const c8* computeShaderProgram,
 				const c8* computeShaderEntryPointName, E_COMPUTE_SHADER_TYPE csCompileTarget,
-				io::IFileSystem* fileSystem = nullptr, const SD3D12DxilSupport& dxil = SD3D12DxilSupport());
+				io::IFileSystem* fileSystem = nullptr, const SD3D12DxilSupport& dxil = SD3D12DxilSupport(),
+				bool bindless = false);
 
 			//! Mirrors CD3D11MaterialRenderer::getConstantBufferID().
 			s32 getConstantBufferID(const c8* name, E_SHADER_TYPE stage) const;
@@ -248,7 +253,7 @@ namespace irr
 
 			/**
 			 * @brief Records into TextureDimensions (and UAVTextureDimensions) the dimension of every texture register of space0
-			 * that `code` declares; a register already recorded by an earlier stage keeps its value.
+			 * that `code` declares, and into UsesBindless whether it reads the arrays of IrrBindless.hlsl; a register already recorded by an earlier stage keeps its value.
 			 * @param code compiled stage blob, may be null.
 			 * @param declaresUAV true if `code` declares any kind of UAV in space0.
 			 * @return false, logged, when a register was recorded as another kind of resource.

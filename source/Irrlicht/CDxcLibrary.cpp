@@ -10,6 +10,7 @@
 #include "os.h"
 #include "IFileSystem.h"
 #include "IReadFile.h"
+#include "BindlessShaderInclude.h"
 
 namespace irr
 {
@@ -113,6 +114,15 @@ namespace irr
 			const s32 slash = name.findLast('/');
 			if (slash >= 0)
 				baseName = name.subString(slash + 1, (s32)name.size() - slash - 1);
+
+			if (baseName == BindlessIncludeName)
+			{
+				IDxcBlobEncoding* blob = 0;
+				if (FAILED(Utils->CreateBlob(BindlessInclude, sizeof(BindlessInclude) - 1, DXC_CP_UTF8, &blob)) || !blob)
+					return E_OUTOFMEMORY;
+				*ppIncludeSource = blob;
+				return S_OK;
+			}
 
 			// CD3D11's include handler looks in media/shaders/ only, so the full name is tried there too.
 			core::stringc candidates[5];

@@ -14,6 +14,7 @@
 #include "irrMap.h"
 #include "CD3D11Driver.h"
 #include "CD3D11CallBridge.h"
+#include "BindlessShaderInclude.h"
 
 #include <d3dcompiler.h>
 
@@ -35,7 +36,7 @@ public:
 	{
 		irr::c8* data = (irr::c8*)pData;
 
-		if (data)
+		if (data != irr::video::BindlessInclude)
 			delete[] data;
 
 		return S_OK;
@@ -43,6 +44,14 @@ public:
 
 	STDMETHOD(Open(D3D_INCLUDE_TYPE IncludeType, LPCSTR pFileName, LPCVOID pParentData, LPCVOID* ppData, UINT* pBytes))
 	{
+		if (!strcmp(pFileName, irr::video::BindlessIncludeName))
+		{
+			// Says that there is no such thing on this driver.
+			*ppData = irr::video::BindlessInclude;
+			*pBytes = sizeof(irr::video::BindlessInclude) - 1;
+			return S_OK;
+		}
+
 		irr::core::stringc lfilename = "media//shaders//";
 		lfilename.append(pFileName);
 		irr::io::IReadFile* file = FileSystem->createAndOpenFile(lfilename);

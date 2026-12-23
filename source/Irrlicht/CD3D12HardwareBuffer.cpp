@@ -159,6 +159,9 @@ namespace irr
 		{
 			DriverType = EDT_NULL;
 			Driver->forgetRecordedStates(this);
+			if (SceneUse.Bindless != ~0u)
+				Driver->forgetBindless(SceneUse.Bindless);
+			SceneUse.Bindless = ~0u;
 			for (SVersionBlock& block : Blocks)
 			{
 				if (block.Resource)
@@ -822,6 +825,8 @@ namespace irr
 			device->CreateShaderResourceView(Resources[0].Get(), &srvDesc, srvHandle);
 			SRVHandle = srvHandle;
 			HasSRV = true;
+			if (SceneUse.Bindless != ~0u)
+				Driver->replaceBindless(this, SceneUse.Bindless);
 
 			return true;
 		}
@@ -833,8 +838,12 @@ namespace irr
 			// A buffer may be read in several states, and has none between two lists.
 			Driver->noteUse(SceneUse, cmdList, newState, false);
 			D3D12_RESOURCE_STATES before = newState;
+			if (SceneUse.Bindless != ~0u)
+				Driver->openBindlessState(cmdList, this, nullptr);
 			if (!Driver->changeState(cmdList, this, nullptr, newState, CurrentState, before))
 				return;
+			if (SceneUse.Bindless != ~0u)
+				Driver->noteBindlessState(cmdList, SceneUse.Bindless, newState);
 
 			CD3DX12_RESOURCE_BARRIER barrier = CD3DX12_RESOURCE_BARRIER::Transition(
 				Resources[0].Get(), Driver->getBufferState(cmdList, before), newState);

@@ -123,6 +123,8 @@ namespace irr
 			virtual bool setScissorRects(const core::array<core::rect<s32> >& rects) override;
 			virtual bool bindGraphicsBuffer(u32 slot, scene::IComputeBuffer* buffer) override;
 			virtual void unbindGraphicsBuffers() override;
+			virtual u32 getBindlessIndex(ITexture* texture) override;
+			virtual u32 getBindlessIndex(scene::IComputeBuffer* buffer) override;
 			virtual bool setSamplePositions(const core::vector2df* positions, u32 count) override;
 			virtual bool queryTextureFormat(ECOLOR_FORMAT format, u32 usage = EFU_SAMPLE) const override;
 			virtual bool updateTextureRegion(ITexture* texture, const STextureRegion& region, const void* data,

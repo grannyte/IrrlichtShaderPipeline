@@ -196,6 +196,7 @@ namespace irr
 
 			frame.ConstantRingOffset = 0;
 			frame.ShaderVisibleSRVNext = 0;
+			BindlessTable.Heap = nullptr;
 			frame.VertexRingOffset = 0;
 			// Both heaps, same as CD3D12Driver's own SetDescriptorHeaps calls -- omitting the sampler
 			// heap here left it unbound on this command list, so any draw needing a sampler (i.e. any
@@ -384,6 +385,8 @@ namespace irr
 			// What the target recorded before this call runs before it, as on D3D11.
 			if (target->canSplitScene())
 			{
+				if (ResourceOwner->RecordedStates[RecorderSlot].BindlessSerial.load())
+					ResourceOwner->readyBindless(target->CommandList.Get(), true, true, false);
 				ResourceOwner->openRecordedStates(RecorderSlot, target->CommandList.Get());
 				target->flushCommandList(false);
 			}
@@ -391,6 +394,8 @@ namespace irr
 			{
 				{
 					PendingComputeScope pending(target);
+					if (ResourceOwner->RecordedStates[RecorderSlot].BindlessSerial.load())
+						ResourceOwner->readyBindless(pending.commandList(), true, true, false);
 					ResourceOwner->openRecordedStates(RecorderSlot, pending.commandList());
 				}
 				target->flushPendingCompute();

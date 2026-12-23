@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 #include "CDxcLibrary.h"
+#include "BindlessShaderInclude.h"
 
 namespace irr
 {
@@ -95,7 +96,7 @@ namespace irr
 
 		bool CD3D12DxilCompiler::compile(const SD3D12DxilSupport& support, const c8* source, const c8* entryPoint,
 			E_SHADER_TYPE stage, UINT fxcFlags, io::IFileSystem* fileSystem, ComPtr<ID3DBlob>& outCode,
-			core::stringc& outError)
+			core::stringc& outError, bool bindless)
 		{
 			outCode.Reset();
 #ifdef _IRR_COMPILE_WITH_D3D12_DXC_
@@ -145,6 +146,8 @@ namespace irr
 				arguments.push_back(L"-Gfa");
 				arguments.push_back(L"-all_resources_bound");
 			}
+			if (bindless)
+				arguments.push_back(L"-DIRR_BINDLESS=1");
 			if (fxcFlags & D3DCOMPILE_PREFER_FLOW_CONTROL)
 				arguments.push_back(L"-Gfp");
 			if (fxcFlags & D3DCOMPILE_IEEE_STRICTNESS)
@@ -187,7 +190,7 @@ namespace irr
 			}
 			return true;
 #else
-			(void)support; (void)source; (void)entryPoint; (void)stage; (void)fxcFlags; (void)fileSystem;
+			(void)support; (void)source; (void)entryPoint; (void)stage; (void)fxcFlags; (void)fileSystem; (void)bindless;
 			outError = "built without _IRR_COMPILE_WITH_D3D12_DXC_";
 			return false;
 #endif

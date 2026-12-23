@@ -311,6 +311,9 @@ namespace irr
 			DriverType = EDT_NULL;
 			Driver->forgetOutput(this);
 			Driver->forgetRecordedStates(this);
+			if (SceneUse.Bindless != ~0u)
+				Driver->forgetBindless(SceneUse.Bindless);
+			SceneUse.Bindless = ~0u;
 			if (HasRTV)
 				Driver->retireDescriptor(Driver->getRTVHeap(), RTVHeapIndex);
 			for (size_t i = 0; i < SliceRTVs.size(); ++i)
@@ -704,7 +707,8 @@ namespace irr
 			desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
 			desc.Flags = D3D12_RESOURCE_FLAG_NONE; // never an RTV/UAV, only a resolve target + SRV
 
-			ResolvedState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+			// The one between two lists as well, in whatever order they are recorded.
+			ResolvedState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 			HRESULT hr = device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc,
 				ResolvedState, nullptr, IID_PPV_ARGS(&ResolvedResource));
 			if (FAILED(hr))
@@ -865,8 +869,12 @@ namespace irr
 				return;
 			Driver->noteUse(SceneUse, cmdList, newState, CD3D12Driver::needsTransition(CurrentState, newState));
 			D3D12_RESOURCE_STATES before = newState;
+			if (SceneUse.Bindless != ~0u)
+				Driver->openBindlessState(cmdList, this, this);
 			if (!Driver->changeState(cmdList, this, this, newState, CurrentState, before))
 				return;
+			if (SceneUse.Bindless != ~0u)
+				Driver->noteBindlessState(cmdList, SceneUse.Bindless, newState);
 
 			CD3DX12_RESOURCE_BARRIER barrier = CD3DX12_RESOURCE_BARRIER::Transition(
 				Resource.Get(), before, newState);

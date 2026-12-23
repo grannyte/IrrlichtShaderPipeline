@@ -1,6 +1,6 @@
 // Command ordering check: every result has to be what an immediate context would give, i.e. each
 // upload, dispatch, copy and readback takes effect exactly where it was issued.
-//   driverChecks.exe [vulkan|d3d11|d3d12] [devices|materials|capabilities|state|formats|draws|buffers|transfers|presentation|sharing|window], see README.md
+//   driverChecks.exe [vulkan|d3d11|d3d12] [devices|materials|capabilities|state|formats|draws|buffers|bindless|transfers|presentation|sharing|window], see README.md
 #include <irrlicht.h>
 #include <IDeferredContext.h>
 #include <ComputeBuffer.h>
@@ -212,6 +212,7 @@ static bool close(long a, long b) { return a >= b - 1 && a <= b + 1; }
 #include "formats.inl"
 #include "draws.inl"
 #include "buffers.inl"
+#include "bindless.inl"
 #include "queues.inl"
 #include "transfers.inl"
 #include "presentation.inl"
@@ -276,6 +277,15 @@ int main(int argc, char** argv)
 		bufferChecks(params.DriverType, false);
 		bufferChecks(params.DriverType, true);
 		printf("%s BUFFER CHECK %s (%d failures)\n", name, failures ? "FAILED" : "PASSED", failures);
+		return failures ? 1 : 0;
+	}
+	if (argc > 2 && !strcmp(argv[2], "bindless"))
+	{
+		bindlessRefusals();
+		bindlessChecks(params.DriverType, false);
+		if (params.DriverType != video::EDT_DIRECT3D11)
+			bindlessChecks(params.DriverType, true);
+		printf("%s BINDLESS CHECK %s (%d failures)\n", name, failures ? "FAILED" : "PASSED", failures);
 		return failures ? 1 : 0;
 	}
 	if (argc > 2 && !strcmp(argv[2], "queues"))

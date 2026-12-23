@@ -132,6 +132,7 @@ namespace irr
 			//! open scene recorded with it when that has to run first (see CD3D12Driver::orderAfterScene()).
 			void orderAfterScene(D3D12_RESOURCE_STATES newState);
 			D3D12_RESOURCE_STATES getCurrentState() const { return CurrentState; }
+			SD3D12SceneUse& getSceneUse() { return SceneUse; }
 
 			//! Rewrites CurrentState WITHOUT emitting a barrier -- reserved for cases where the
 			//! caller knows, by construction, that the real GPU state is already trueState due to

@@ -1415,6 +1415,9 @@
     <ClInclude Include="CDxcLibrary.h">
       <Filter>Irrlicht\video</Filter>
     </ClInclude>
+    <ClInclude Include="BindlessShaderInclude.h">
+      <Filter>Irrlicht\video</Filter>
+    </ClInclude>
     <ClInclude Include="CD3D12PipelineLibrary.h">
       <Filter>Irrlicht\video\Direct3D12</Filter>
     </ClInclude>
@@ -2541,6 +2544,9 @@
     </ClCompile>
     <ClCompile Include="CDxcLibrary.cpp">
       <Filter>Irrlicht\video</Filter>
+    </ClCompile>
+    <ClCompile Include="CD3D12Bindless.cpp">
+      <Filter>Irrlicht\video\Direct3D12</Filter>
     </ClCompile>
     <ClCompile Include="CD3D12PipelineLibrary.cpp">
       <Filter>Irrlicht\video\Direct3D12</Filter>

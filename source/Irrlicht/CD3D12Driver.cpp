@@ -28,6 +28,7 @@
 #include "CDXGISwapchainColorSpace.h"
 #include "CDXGIVideoMemory.h"
 #include "HDROutput.h"
+#include "BindlessShaderInclude.h"
 
 namespace irr
 {
@@ -981,6 +982,28 @@ namespace irr
 			return true;
 		}
 
+		//! The tables of IrrBindless.hlsl. All kinds of textures share one: a shader reads a descriptor through
+		//! the array of its kind. Volatile, as only the descriptors that are read have to be there.
+		static void makeBindlessParameters(D3D12_DESCRIPTOR_RANGE1 (&ranges)[BindlessTextureKinds + 1], D3D12_ROOT_PARAMETER1 (&params)[2])
+		{
+			for (UINT i = 0; i <= BindlessTextureKinds; ++i)
+			{
+				ranges[i].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+				ranges[i].NumDescriptors = UINT_MAX;
+				ranges[i].BaseShaderRegister = 0;
+				ranges[i].RegisterSpace = BindlessFirstSpace + i;
+				ranges[i].Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+				ranges[i].OffsetInDescriptorsFromTableStart = 0;
+			}
+			for (UINT i = 0; i < 2; ++i)
+			{
+				params[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+				params[i].DescriptorTable.NumDescriptorRanges = i ? 1 : BindlessTextureKinds;
+				params[i].DescriptorTable.pDescriptorRanges = i ? &ranges[BindlessTextureKinds] : ranges;
+				params[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+			}
+		}
+
 		ID3D12RootSignature* CD3D12Driver::getOrCreateRootSignature(u32 layoutKey)
 		{
 			// Concurrent user-shader registrations share this cache; never called with the lock held.
@@ -1032,8 +1055,9 @@ namespace irr
 			//       CD3D12MaterialRenderer::UserCBVTables -- the two MUST stay in step, since that
 			//       vector is what bindDrawState() feeds to SetGraphicsRootDescriptorTable().
 			//       A built-in material sets none of these bits and stops at 7 parameters.
-			//   [last] With PixelUAVLayoutBit: descriptor table, UAV u0..u7 of space0, visible in PS (see
+			//   [next] With PixelUAVLayoutBit: descriptor table, UAV u0..u7 of space0, visible in PS (see
 			//       bindPixelShaderBuffer()/allocatePixelUAVTable()).
+			//   [last two] With BindlessLayoutBit: the tables of IrrBindless.hlsl, see CD3D12Bindless.cpp.
 			// b0/b1/b2/b3/b4 are root descriptors (no table): faster to update per draw, a single CBV
 			// each. [7..] are tables: multiple user cbuffers per (stage, space) are possible, and a
 			// table is the only way to expose several without blowing up the number of root parameters.
@@ -1188,6 +1212,15 @@ namespace irr
 				param.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 			}
 
+			D3D12_DESCRIPTOR_RANGE1 bindlessRanges[BindlessTextureKinds + 1] = {};
+			if (layoutKey & BindlessLayoutBit)
+			{
+				D3D12_ROOT_PARAMETER1 params[2] = {};
+				makeBindlessParameters(bindlessRanges, params);
+				rootParams[paramCount++] = params[0];
+				rootParams[paramCount++] = params[1];
+			}
+
 			// CBV b3, space4 (DriverConstantRegisterSpace) -- dynamic lighting, same pattern as
 			// rootParams[4] (ClipPlanes) above: single root descriptor visible on the VS side only
 			// (see bindLighting()/CD3D12DefaultShaders.h).
@@ -1288,7 +1321,7 @@ namespace irr
 				renderer->DS != nullptr, // ED3D12UCS_DOMAIN
 			};
 
-			u32 layoutKey = renderer->UsesPixelUAVs ? PixelUAVLayoutBit : 0;
+			u32 layoutKey = (renderer->UsesPixelUAVs ? PixelUAVLayoutBit : 0) | (renderer->UsesBindless ? BindlessLayoutBit : 0);
 			for (UINT stage = 0; stage < ED3D12UCS_COUNT; ++stage)
 			{
 				if (stagePresent[stage])
@@ -1340,6 +1373,7 @@ namespace irr
 				}
 			}
 			renderer->PixelUAVRootSlot = rootSlot; // only there with UsesPixelUAVs
+			renderer->BindlessRootSlot = rootSlot + (renderer->UsesPixelUAVs ? 1 : 0); // and UsesBindless
 
 			return true;
 		}
@@ -1488,7 +1522,13 @@ namespace irr
 			// The SRV/UAV ranges are DESCRIPTORS_VOLATILE as well: a slot the shader never declares
 			// need not hold a valid descriptor then, although dispatchBoundResources() fills every
 			// unbound slot with a null view anyway so an undeclared-but-read slot yields zeros.
-			D3D12_ROOT_PARAMETER1 rootParams[3] = {};
+			//   [3], [4] In ComputeBindlessRootSignature only: the tables of IrrBindless.hlsl.
+			D3D12_ROOT_PARAMETER1 rootParams[ComputeBindlessRootSlot + BindlessKinds] = {};
+			D3D12_DESCRIPTOR_RANGE1 bindlessRanges[BindlessTextureKinds + 1] = {};
+			D3D12_ROOT_PARAMETER1 bindlessParams[2] = {};
+			makeBindlessParameters(bindlessRanges, bindlessParams);
+			rootParams[ComputeBindlessRootSlot] = bindlessParams[0];
+			rootParams[ComputeBindlessRootSlot + 1] = bindlessParams[1];
 
 			D3D12_DESCRIPTOR_RANGE1 srvRange = {};
 			srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
@@ -1531,7 +1571,6 @@ namespace irr
 
 			D3D12_VERSIONED_ROOT_SIGNATURE_DESC desc = {};
 			desc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
-			desc.Desc_1_1.NumParameters = _countof(rootParams);
 			desc.Desc_1_1.pParameters = rootParams;
 			// s0..s15 sample as a default SMaterialLayer does (bilinear, repeat); without them no
 			// compute shader using a sampler could be created. The layers of the material are not looked at.
@@ -1549,35 +1588,42 @@ namespace irr
 			desc.Desc_1_1.pStaticSamplers = samplers;
 			desc.Desc_1_1.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE; // no input assembler/rasterizer for compute
 
-			ComPtr<ID3DBlob> serialized, errors;
-			HRESULT hr = D3D12SerializeVersionedRootSignature(&desc, &serialized, &errors);
-			if (FAILED(hr))
+			for (const bool bindless : { false, true })
 			{
-				if (errors)
-					os::Printer::log("CD3D12Driver: D3D12SerializeVersionedRootSignature (compute): ",
-						static_cast<const char*>(errors->GetBufferPointer()), ELL_ERROR);
-				else
-					os::Printer::log("CD3D12Driver: D3D12SerializeVersionedRootSignature (compute) a echoue", ELL_ERROR);
-				return false;
-			}
+				if (bindless && FeatureOptions.ResourceBindingTier < D3D12_RESOURCE_BINDING_TIER_2)
+					break;
+				desc.Desc_1_1.NumParameters = bindless ? _countof(rootParams) : ComputeBindlessRootSlot;
+				ComPtr<ID3DBlob> serialized, errors;
+				HRESULT hr = D3D12SerializeVersionedRootSignature(&desc, &serialized, &errors);
+				if (FAILED(hr))
+				{
+					if (errors)
+						os::Printer::log("CD3D12Driver: D3D12SerializeVersionedRootSignature (compute): ",
+							static_cast<const char*>(errors->GetBufferPointer()), ELL_ERROR);
+					else
+						os::Printer::log("CD3D12Driver: D3D12SerializeVersionedRootSignature (compute) a echoue", ELL_ERROR);
+					return false;
+				}
 
-			hr = Device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
-				IID_PPV_ARGS(&ComputeRootSignature));
-			if (FAILED(hr))
-			{
-				os::Printer::log("CD3D12Driver: CreateRootSignature (compute) a echoue", ELL_ERROR);
-				return false;
+				ComPtr<ID3D12RootSignature>& signature = bindless ? ComputeBindlessRootSignature : ComputeRootSignature;
+				hr = Device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+					IID_PPV_ARGS(&signature));
+				if (FAILED(hr))
+				{
+					os::Printer::log("CD3D12Driver: CreateRootSignature (compute) a echoue", ELL_ERROR);
+					return false;
+				}
+				CD3D12PipelineLibrary::identify(signature.Get(), serialized.Get());
 			}
-			CD3D12PipelineLibrary::identify(ComputeRootSignature.Get(), serialized.Get());
 
 			return true;
 		}
 
-		ID3D12PipelineState* CD3D12Driver::getOrCreateComputePSO(ID3DBlob* computeShader)
+		ID3D12PipelineState* CD3D12Driver::getOrCreateComputePSO(ID3DBlob* computeShader, bool bindless)
 		{
 			// The owner's for every context, which may ask from their own threads.
 			if (ResourceOwner != this)
-				return ResourceOwner->getOrCreateComputePSO(computeShader);
+				return ResourceOwner->getOrCreateComputePSO(computeShader, bindless);
 			if (!computeShader || !ComputeRootSignature)
 				return nullptr;
 			std::lock_guard<std::mutex> lock(ComputePSOMutex);
@@ -1587,7 +1633,8 @@ namespace irr
 			if (it != ComputePSOCache.end())
 				return it->second.Get();
 
-			ComPtr<ID3D12PipelineState> pso = PipelineLibrary.getCompute(ComputeRootSignature.Get(), computeShader);
+			ComPtr<ID3D12PipelineState> pso = PipelineLibrary.getCompute(
+				(bindless ? ComputeBindlessRootSignature : ComputeRootSignature).Get(), computeShader);
 			if (!pso)
 				return nullptr;
 
@@ -3848,6 +3895,11 @@ namespace irr
 				activeRenderer->CallBack->OnSetConstants(this, activeRenderer->UserData);
 			}
 
+			// Behind the callback, which may ask for an index, and ahead of the first table: the heap can grow.
+			const bool bindless = activeRenderer && activeRenderer->UsesBindless;
+			if (bindless && !prepareBindless(drawDescriptorCount))
+				return false;
+
 			// Registers t2..t8/s2..s8 -- beyond the 2 layers that used to be hardcoded, for
 			// user shaders with N textures (addHighLevelShaderMaterial*). No
 			// effect on built-in materials (whose shader never declares/reads beyond t1).
@@ -3911,6 +3963,8 @@ namespace irr
 				if (activeRenderer->UsesPixelUAVs)
 					CommandList->SetGraphicsRootDescriptorTable(activeRenderer->PixelUAVRootSlot,
 						allocatePixelUAVTable(*activeRenderer));
+				for (UINT kind = 0; bindless && kind < BindlessKinds; ++kind)
+					CommandList->SetGraphicsRootDescriptorTable(activeRenderer->BindlessRootSlot + kind, BindlessTable.GPU[kind]);
 			}
 
 			return true;
@@ -7133,11 +7187,19 @@ namespace irr
 		{
 			if (slot >= MaxRecorderSlots)
 				return;
+			std::lock_guard<std::recursive_mutex> bindless(BindlessMutex); // always the first of the two
 			std::lock_guard<std::mutex> lock(RecordedStates[slot].Mutex);
 			for (const auto& entry : RecordedStates[slot].Entries)
 				if (submitted && entry.second.Texture)
+				{
 					entry.second.Texture->setSubmittedState(entry.second.Last);
+					const UINT key = entry.second.Texture->getSceneUse().Bindless;
+					if (key != ~0u && !isBindlessReady(entry.second.Texture, entry.second.Last))
+						RecordedStates[0].Unready.insert(key);
+				}
 			RecordedStates[slot].Entries.clear();
+			RecordedStates[slot].Unready.clear();
+			RecordedStates[slot].BindlessSerial = 0;
 		}
 
 		void CD3D12Driver::forgetRecordedStates(const void* resource)
@@ -7300,6 +7362,7 @@ namespace irr
 			// dans drawMeshBuffer() puisse resoudre ses handles GPU.
 			frame.ConstantRingOffset = 0;
 			frame.ShaderVisibleSRVNext = 0;
+			BindlessTable.Heap = nullptr;
 			frame.VertexRingOffset = 0;
 			// le heap sampler shader-visible est persistant (pas remis a zero par
 			// frame, voir sa declaration dans CD3D12Driver.h) mais doit tout de meme etre lie a
@@ -7521,6 +7584,8 @@ namespace irr
 				return true;
 			case EVDF_SHARED_TEXTURES:
 				return ResourceOwner == this;
+			case EVDF_BINDLESS:
+				return FeatureOptions.ResourceBindingTier >= D3D12_RESOURCE_BINDING_TIER_2;
 			// Always there on a feature level 11 device: setRenderTarget(array) with per-target
 			// IRenderTarget blend/mask (IndependentBlendEnable), AlphaToCoverageEnable, multisampled
 			// render target textures with an explicit resolve, geometry shaders.
@@ -7973,6 +8038,9 @@ namespace irr
 		{
 			const CD3D12MaterialRenderer* const renderer = getNativeRenderer(material.MaterialType);
 			const u32 used = renderer ? renderer->BuffersUsed & GraphicsBufferMask : 0;
+			if (renderer && renderer->UsesBindless && buffer &&
+				static_cast<CD3D12HardwareBuffer*>(buffer->getHardwareBuffer().get())->getSceneUse().Bindless != ~0u)
+				return D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 			for (u32 slot = 0; used >> slot; ++slot)
 				if ((used & (1u << slot)) && GraphicsBuffers[slot] == buffer)
 					return D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -7990,7 +8058,7 @@ namespace irr
 			{
 				D3D12_DESCRIPTOR_HEAP_DESC desc = {};
 				desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-				desc.NumDescriptors = ComputeDescriptorsPerDispatch * ComputeDescriptorBlocks;
+				desc.NumDescriptors = ComputeDescriptorsPerDispatch * ComputeDescriptorBlocks + s.Bindless.Capacity[0] + s.Bindless.Capacity[1];
 				desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
 				HRESULT hr = Device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&s.Heap));
 				if (FAILED(hr))
@@ -8166,7 +8234,8 @@ namespace irr
 					"compute shader", ELL_ERROR);
 				return;
 			}
-			ID3D12PipelineState* pso = getOrCreateComputePSO(renderer->CS.Get());
+			const bool bindless = renderer->UsesBindless;
+			ID3D12PipelineState* pso = getOrCreateComputePSO(renderer->CS.Get(), bindless);
 			{
 				std::lock_guard<std::mutex> lock(UploadMutex);
 				if (!pso || !ResourceOwner->ensureComputeDescriptorHeap(ResourceOwner->Direct))
@@ -8246,6 +8315,8 @@ namespace irr
 						texture->orderAfterScene(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 				if (indirectArgs)
 					indirectArgs->orderAfterScene(D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+				if (bindless)
+					ResourceOwner->orderAfterScene(ResourceOwner->BindlessWrites, ResourceOwner->hasUnreadyBindless(false), false);
 			}
 
 			// The compute queue can not resolve, nor name the states that drawing leaves a texture in: the
@@ -8253,7 +8324,7 @@ namespace irr
 			bool async = !onOwnList && onComputeQueue();
 			if (async)
 			{
-				bool prepare = false;
+				bool prepare = bindless && ResourceOwner->hasUnreadyBindless(true);
 				for (CD3D12Texture* texture : srvTextures)
 				{
 					async = async && !(texture && texture->getSampleCount() > 1);
@@ -8266,6 +8337,8 @@ namespace irr
 					PendingComputeScope direct(this);
 					if (!direct.commandList())
 						return;
+					if (bindless)
+						ResourceOwner->readyBindless(direct.commandList(), true, false, true);
 					for (CD3D12Texture* texture : srvTextures)
 						if (texture)
 							texture->transitionTo(direct.commandList(), sampled);
@@ -8281,7 +8354,8 @@ namespace irr
 			D3D12_GPU_DESCRIPTOR_HANDLE srvTable = {};
 			if (onOwnList)
 			{
-				if (!reserveShaderVisibleSRVDescriptors(Frames[CurrentFrameIndex], ComputeDescriptorsPerDispatch))
+				if (!reserveShaderVisibleSRVDescriptors(Frames[CurrentFrameIndex], ComputeDescriptorsPerDispatch) ||
+					(bindless && !prepareBindless(ComputeDescriptorsPerDispatch)))
 					return;
 				SD3D12FrameContext& frame = Frames[CurrentFrameIndex];
 				destCPU = frame.ShaderVisibleSRVHeapStartCPU;
@@ -8294,9 +8368,14 @@ namespace irr
 			else
 			{
 				pending.reset(new PendingComputeScope(this, async));
-				if (!pending->allocateDescriptors(destCPU, srvTable))
+				if (!pending->allocateDescriptors(destCPU, srvTable, bindless))
 					return;
 				cmdList = pending->commandList();
+				if (bindless)
+				{
+					ResourceOwner->readyBindless(cmdList, !async, true, true);
+					ResourceOwner->noteBindlessRead(cmdList);
+				}
 			}
 
 			// States other recordings expect to find these in: restored below on a deferred context's
@@ -8373,7 +8452,7 @@ namespace irr
 			if (indirectArgs)
 				indirectArgs->transitionTo(cmdList, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
 
-			cmdList->SetComputeRootSignature(ResourceOwner->ComputeRootSignature.Get());
+			cmdList->SetComputeRootSignature((bindless ? ResourceOwner->ComputeBindlessRootSignature : ResourceOwner->ComputeRootSignature).Get());
 			cmdList->SetPipelineState(pso);
 
 			// Same convention as bindDrawState(): ActiveMaterialRendererIndex is set before the
@@ -8436,6 +8515,13 @@ namespace irr
 			cmdList->SetComputeRootDescriptorTable(0, srvTable);
 			cmdList->SetComputeRootDescriptorTable(1, uavTable);
 			cmdList->SetComputeRootDescriptorTable(2, cbvTable);
+			if (bindless)
+			{
+				const SD3D12BindlessTable& table = onOwnList ? BindlessTable :
+					(async ? ResourceOwner->Async : ResourceOwner->Direct).Bindless;
+				for (UINT kind = 0; kind < BindlessKinds; ++kind)
+					cmdList->SetComputeRootDescriptorTable(ComputeBindlessRootSlot + kind, table.GPU[kind]);
+			}
 
 			if (indirectArgs)
 				cmdList->ExecuteIndirect(DispatchIndirectSignature.Get(), 1, indirectArgs->getResource(),
@@ -8870,9 +8956,9 @@ namespace irr
 		}
 
 		bool CD3D12Driver::PendingComputeScope::allocateDescriptors(D3D12_CPU_DESCRIPTOR_HANDLE& cpu,
-			D3D12_GPU_DESCRIPTOR_HANDLE& gpu)
+			D3D12_GPU_DESCRIPTOR_HANDLE& gpu, bool bindless)
 		{
-			if (!CmdList || !Owner->allocatePendingDescriptorsLocked(*Owner->ScopeStream, cpu, gpu))
+			if (!CmdList || !Owner->allocatePendingDescriptorsLocked(*Owner->ScopeStream, cpu, gpu, bindless))
 				return false;
 			CmdList = Owner->beginPendingComputeLocked(*Owner->ScopeStream);
 			if (!CmdList)
@@ -8882,9 +8968,10 @@ namespace irr
 			return true;
 		}
 
-		bool CD3D12Driver::allocatePendingDescriptorsLocked(SD3D12ComputeStream& s, D3D12_CPU_DESCRIPTOR_HANDLE& cpu, D3D12_GPU_DESCRIPTOR_HANDLE& gpu)
+		bool CD3D12Driver::allocatePendingDescriptorsLocked(SD3D12ComputeStream& s, D3D12_CPU_DESCRIPTOR_HANDLE& cpu, D3D12_GPU_DESCRIPTOR_HANDLE& gpu,
+			bool bindless)
 		{
-			if (!ensureComputeDescriptorHeap(s))
+			if (!ensureComputeDescriptorHeap(s) || (bindless && !prepareStreamBindlessLocked(s)))
 				return false;
 			// A block of the dedicated heap, reused only once its last reader has completed.
 			if (s.NextDescriptor + ComputeDescriptorsPerDispatch > ComputeDescriptorsPerDispatch * ComputeDescriptorBlocks)
@@ -8951,6 +9038,8 @@ namespace irr
 				use.AsyncUsed = ComputeFenceValue + 1;
 				if (writes)
 					use.AsyncWritten = use.AsyncUsed;
+				if (writes && use.Bindless != ~0u)
+					BindlessWrites.AsyncUsed = BindlessWrites.AsyncWritten = use.AsyncUsed;
 				return;
 			}
 			const bool scene = SceneOpen && list == CommandList.Get();
@@ -8959,15 +9048,23 @@ namespace irr
 				use.Used = SceneSegment;
 				if (writes)
 					use.Written = SceneSegment;
+				if (writes && use.Bindless != ~0u)
+					BindlessWrites.Used = BindlessWrites.Written = SceneSegment;
 			}
 			// A deferred context's list waits for all of the compute queue when it is executed.
-			if (use.AsyncUsed && (scene || list == Direct.List.Get() || list == UploadCommandList.Get()))
+			if (!scene && list != Direct.List.Get() && list != UploadCommandList.Get())
+				return;
+			if (use.AsyncUsed)
 				wantAsync(writes ? use.AsyncUsed : use.AsyncWritten);
+			if (writes && use.Bindless != ~0u && BindlessReads.AsyncUsed)
+				wantAsync(BindlessReads.AsyncUsed);
 		}
 
 		void CD3D12Driver::orderAfterScene(const SD3D12SceneUse& use, bool changesState, bool writes)
 		{
-			if (use.Used != SceneSegment || !canSplitScene())
+			// A bindless draw may have read it.
+			const bool read = use.Bindless != ~0u && BindlessReads.Used == SceneSegment;
+			if ((use.Used != SceneSegment && !read) || !canSplitScene())
 				return;
 			if (writes || changesState || use.Written == SceneSegment)
 				flushCommandList(false);
@@ -9538,7 +9635,7 @@ namespace irr
 			NativeRenderers[index] = native;
 			// Its pipelines of the previous run, ahead of the first draw.
 			if (native && native->CS)
-				PipelineLibrary.prepareCompute(ComputeRootSignature.Get(), native->CS.Get());
+				PipelineLibrary.prepareCompute((native->UsesBindless ? ComputeBindlessRootSignature : ComputeRootSignature).Get(), native->CS.Get());
 			else if (native)
 			{
 				ID3DBlob* const hs = native->DS ? native->HS.Get() : nullptr;
@@ -9816,7 +9913,7 @@ namespace irr
 				geometryShaderProgram, geometryShaderEntryPointName, gsCompileTarget,
 				hullShaderProgram, hullShaderEntryPointName, hsCompileTarget,
 				domainShaderProgram, domainShaderEntryPointName, dsCompileTarget,
-				FileSystem, Dxil))
+				FileSystem, Dxil, queryFeature(EVDF_BINDLESS)))
 			{
 				renderer->drop();
 				return -1;
@@ -10035,7 +10132,7 @@ namespace irr
 			// compile+reflechit (CD3D12MaterialRenderer::compileComputeFromHLSL()), le driver
 			// orchestre juste callback/enregistrement.
 			CD3D12MaterialRenderer* renderer = new CD3D12MaterialRenderer();
-			if (!renderer->compileComputeFromHLSL(computeShaderProgram, computeShaderEntryPointName, csCompileTarget, FileSystem, Dxil))
+			if (!renderer->compileComputeFromHLSL(computeShaderProgram, computeShaderEntryPointName, csCompileTarget, FileSystem, Dxil, queryFeature(EVDF_BINDLESS)))
 			{
 				renderer->drop();
 				return -1;

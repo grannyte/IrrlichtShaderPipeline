@@ -455,6 +455,16 @@ void CCommandBufferDriver::unbindGraphicsBuffers()
 		});
 }
 
+u32 CCommandBufferDriver::getBindlessIndex(ITexture* texture)
+{
+	return Driver->getBindlessIndex(texture);
+}
+
+u32 CCommandBufferDriver::getBindlessIndex(scene::IComputeBuffer* buffer)
+{
+	return Driver->getBindlessIndex(buffer);
+}
+
 bool CCommandBufferDriver::updateTextureRegion(ITexture* texture, const STextureRegion& where, const void* data,
 	u32 rowPitch, u32 slicePitch)
 {

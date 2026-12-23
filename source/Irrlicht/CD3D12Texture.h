@@ -224,6 +224,7 @@ namespace irr
 			void orderAfterScene(D3D12_RESOURCE_STATES newState);
 
 			D3D12_RESOURCE_STATES getCurrentState() const { return CurrentState; }
+			SD3D12SceneUse& getSceneUse() { return SceneUse; }
 			//! The state a deferred recording leaves the texture in, once it is submitted.
 			void setSubmittedState(D3D12_RESOURCE_STATES state) { CurrentState = state; }
 

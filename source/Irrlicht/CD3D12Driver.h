@@ -20,6 +20,7 @@
 #include <cstring>
 #include <unordered_map>
 #include <map>
+#include <set>
 #include <utility>
 #include <memory>
 
@@ -366,6 +367,8 @@ namespace irr
 			//! queue's fence, times two; the lowest bit tells which.
 			virtual bool beginQueue(E_GPU_QUEUE queue) _IRR_OVERRIDE_;
 			virtual u64 endQueue() _IRR_OVERRIDE_;
+			virtual u32 getBindlessIndex(ITexture* texture) _IRR_OVERRIDE_;
+			virtual u32 getBindlessIndex(scene::IComputeBuffer* buffer) _IRR_OVERRIDE_;
 			virtual u64 insertFence() _IRR_OVERRIDE_;
 			virtual bool isTicketDone(u64 ticket) _IRR_OVERRIDE_ { return reachTicket(ticket, false); }
 			virtual bool waitForTicket(u64 ticket) _IRR_OVERRIDE_ { return reachTicket(ticket, true); }
@@ -867,7 +870,8 @@ namespace irr
 				void keep(ComPtr<ID3D12Resource> resource);
 				//! ComputeDescriptorsPerDispatch slots of a shader-visible CBV/SRV/UAV heap, valid for this
 				//! list, and binds that heap. May submit the list: call it first, then commandList().
-				bool allocateDescriptors(D3D12_CPU_DESCRIPTOR_HANDLE& cpu, D3D12_GPU_DESCRIPTOR_HANDLE& gpu);
+				//! With `bindless` SD3D12ComputeStream::Bindless is in the same heap.
+				bool allocateDescriptors(D3D12_CPU_DESCRIPTOR_HANDLE& cpu, D3D12_GPU_DESCRIPTOR_HANDLE& gpu, bool bindless = false);
 
 			private:
 				CD3D12Driver* Owner;
@@ -936,6 +940,15 @@ namespace irr
 			void forgetRecordedStates(const void* resource);
 			//! A texture being destroyed: it no longer counts as a bound output.
 			void forgetOutput(const CD3D12Texture* texture);
+
+			// Textures and buffers with a bindless index, see CD3D12Bindless.cpp.
+			//! Before and after changeState() for such a resource; `key` is SD3D12SceneUse::Bindless.
+			void openBindlessState(ID3D12GraphicsCommandList* list, const void* resource, CD3D12Texture* texture);
+			void noteBindlessState(ID3D12GraphicsCommandList* list, UINT key, D3D12_RESOURCE_STATES state);
+			//! The buffer has another ID3D12Resource than before.
+			void replaceBindless(CD3D12HardwareBuffer* buffer, UINT key);
+			//! It is being destroyed. The index comes back once the GPU is done with it.
+			void forgetBindless(UINT key);
 
 		private:
 			ID3D12GraphicsCommandList* beginUpload();
@@ -1264,6 +1277,8 @@ namespace irr
 			static const u32 UserCBVLayoutStageBit = ED3D12UCS_COUNT * MaxUserShaderRegisterSpaces;
 			//! Set for a pixel shader that declares UAVs: the u0..u7 table comes last.
 			static const u32 PixelUAVLayoutBit = 1u << (UserCBVLayoutStageBit + ED3D12UCS_COUNT);
+			//! Set for a shader that reads the arrays of IrrBindless.hlsl: their two tables come behind.
+			static const u32 BindlessLayoutBit = PixelUAVLayoutBit << 1;
 
 			//! Compiles the mipmap-generation HLSL shader (D3D12MipGenShaderHLSL,
 			//! CD3D12DefaultShaders.h -- full-screen triangle from SV_VertexID, bilinear sampling of the
@@ -1349,14 +1364,14 @@ namespace irr
 			//! Separate root signature for compute (no graphics state to share) -- SRV t0 table (Src
 			//! buffer), UAV u0 table (Dst buffer), CBV b0..b7/space0 table (user cbuffers, same
 			//! convention as MaxUserShaderCBVSlotsPerStage on the graphics side). Called once at init,
-			//! like createRootSignature().
+			//! like createRootSignature(). Kernels with IrrBindless.hlsl have one with two more tables.
 			bool createComputeRootSignature();
 
 			//! Compute PSO cache, keyed by a hash of the CS blob pointer (same scheme as VSHash/PSHash in
 			//! SPSOKey) -- no need for a key as rich as SPSOKey here, a compute shader has no
 			//! blend/depth/rasterizer/input layout to fix. Creates the PSO on the first call for a given
 			//! blob, reuses it afterward.
-			ID3D12PipelineState* getOrCreateComputePSO(ID3DBlob* computeShader);
+			ID3D12PipelineState* getOrCreateComputePSO(ID3DBlob* computeShader, bool bindless);
 
 			//! Brings a compute buffer's device copy up to date (creating it on first use) and returns
 			//! it; 0 (logged) when the buffer is empty or the allocation failed. Mirrors
@@ -1995,8 +2010,12 @@ namespace irr
 				std::atomic<ID3D12GraphicsCommandList*> List{ nullptr };
 				std::mutex Mutex;	//!< Recorded on one thread, resources may be destroyed on another.
 				std::unordered_map<const void*, SEntry> Entries;
+				//! Keys of the indexed resources that are in no state for a bindless read right now, and the
+				//! BindlessSerial up to which that is known, 0 when the recording reads none. BindlessMutex.
+				std::set<UINT> Unready;
+				std::atomic<UINT64> BindlessSerial{ 0 };
 			};
-			SRecordedStates RecordedStates[MaxRecorderSlots];
+			SRecordedStates RecordedStates[MaxRecorderSlots];	//!< [0]: only Unready, of the immediate driver
 			std::atomic<u32> RecordedListCount{ 0 };
 
 			//! Has every texture of the recording in `slot` moved to the state it starts from; recorded right
@@ -2004,6 +2023,54 @@ namespace irr
 			void openRecordedStates(UINT slot, ID3D12GraphicsCommandList* list);
 			//! The recording is submitted, or discarded (`submitted` false) (owner only).
 			void closeRecordedStates(UINT slot, bool submitted);
+
+			// --- Bindless, see CD3D12Bindless.cpp ---
+			//! Textures and buffers: each has indices, a descriptor for each index and a root table of its own.
+			static const UINT BindlessKinds = 2;
+			static const UINT MaxBindlessIndices = 16384;
+			struct SD3D12BindlessEntry
+			{
+				CD3D12Texture* Texture = nullptr;
+				CD3D12HardwareBuffer* Buffer = nullptr;
+				UINT64 Added = 0;		//!< BindlessSerial when the index was given out
+				UINT64 Replaced = 0;	//!< and when its descriptor last changed since
+			};
+			//! A copy of all descriptors in a shader-visible heap.
+			struct SD3D12BindlessTable
+			{
+				ID3D12DescriptorHeap* Heap = nullptr;
+				D3D12_CPU_DESCRIPTOR_HANDLE CPU[BindlessKinds] = {};
+				D3D12_GPU_DESCRIPTOR_HANDLE GPU[BindlessKinds] = {};
+				UINT Capacity[BindlessKinds] = {};
+				UINT64 Serial = 0;	//!< BindlessSerial it is up to date with
+			};
+			//! The owner's. BindlessMutex is taken after UploadMutex and before a SRecordedStates::Mutex.
+			std::recursive_mutex BindlessMutex;
+			CD3D12DescriptorHeapAllocator BindlessHeap[BindlessKinds];	//!< not shader-visible
+			std::vector<SD3D12BindlessEntry> BindlessEntries[BindlessKinds];
+			std::atomic<UINT64> BindlessSerial{ 1 };
+			//! What a bindless draw or dispatch may have read, and writes to anything indexed.
+			SD3D12SceneUse BindlessReads, BindlessWrites;
+			//! Of each recorder, in the shader-visible heap of its frame.
+			SD3D12BindlessTable BindlessTable;
+
+			static bool isBindlessReady(const CD3D12Texture* texture, D3D12_RESOURCE_STATES state);
+			u32 addBindless(CD3D12Texture* texture, CD3D12HardwareBuffer* buffer, SD3D12SceneUse& use, D3D12_RESOURCE_STATES state);
+			void describeBindless(const SD3D12BindlessEntry& entry, UINT index);
+			//! Adds new indices to a table of earlier commands; false when it has no room, or one of its descriptors changed.
+			bool updateBindlessTable(SD3D12BindlessTable& table);
+			//! Everything, at `descriptor` of `heap`. The capacities are set already.
+			void fillBindlessTable(SD3D12BindlessTable& table, ID3D12DescriptorHeap* heap, UINT descriptor);
+			//! Before a draw or dispatch on CommandList: its table, the states and the order with the compute
+			//! queue. `otherDescriptors` stay free behind the table.
+			bool prepareBindless(UINT otherDescriptors);
+			//! The same table for a compute stream. Replaces its heap if necessary.
+			bool prepareStreamBindlessLocked(SD3D12ComputeStream& stream);
+			bool isBindlessOutput(const SD3D12BindlessEntry& entry) const;
+			bool hasUnreadyBindless(bool texturesOnly);
+			//! Moves what is not ready to its state for a bindless read, except bound outputs with `skipOutputs`.
+			void readyBindless(ID3D12GraphicsCommandList* list, bool textures, bool buffers, bool skipOutputs);
+			void noteBindlessRead(ID3D12GraphicsCommandList* list);
 
 			bool TearingSupported = false;
 			core::dimension2d<u32> WindowSize;
@@ -2151,6 +2218,8 @@ namespace irr
 			// dispatchComputeShader()) -- root signature and PSO cache separate from the graphics
 			// pipeline's; a compute shader shares no state with a VS/PS.
 			ComPtr<ID3D12RootSignature> ComputeRootSignature;
+			ComPtr<ID3D12RootSignature> ComputeBindlessRootSignature;	//!< with two more tables
+			static const UINT ComputeBindlessRootSlot = 3;
 			std::unordered_map<size_t, ComPtr<ID3D12PipelineState>> ComputePSOCache;
 			std::mutex ComputePSOMutex;
 
@@ -2226,6 +2295,7 @@ namespace irr
 				D3D12_CPU_DESCRIPTOR_HANDLE HeapCPU = {};
 				D3D12_GPU_DESCRIPTOR_HANDLE HeapGPU = {};
 				UINT NextDescriptor = 0;
+				SD3D12BindlessTable Bindless;	//!< behind the blocks, once a dispatch needed it
 				//! The value each block's last reader was submitted with; PendingBlockFence while that
 				//! reader is still on the unsubmitted list.
 				UINT64 BlockFence[ComputeDescriptorBlocks] = {};
@@ -2258,7 +2328,8 @@ namespace irr
 			//! Releases what finished lists kept; waits for the oldest ones while more than PendingKeepMaxBytes stays.
 			void releasePendingKeepsLocked(SD3D12ComputeStream& stream);
 			//! Owner only, see PendingComputeScope::allocateDescriptors(). The list may be another one afterwards.
-			bool allocatePendingDescriptorsLocked(SD3D12ComputeStream& stream, D3D12_CPU_DESCRIPTOR_HANDLE& cpu, D3D12_GPU_DESCRIPTOR_HANDLE& gpu);
+			bool allocatePendingDescriptorsLocked(SD3D12ComputeStream& stream, D3D12_CPU_DESCRIPTOR_HANDLE& cpu, D3D12_GPU_DESCRIPTOR_HANDLE& gpu,
+				bool bindless);
 		public:
 			//! Staging for one copy on the open scope's list; UploadMutex held, list open. False on failure.
 			bool allocatePendingUploadLocked(UINT64 size, ID3D12Resource*& resource, UINT64& offset, u8*& mapped);
@@ -2328,7 +2399,7 @@ namespace irr
 			//! D3D12_ROOT_PARAMETER1 array in buildMaterialRootSignature(); real signatures are
 			//! almost always far smaller.
 			static const UINT MaxRootParameters =
-				FirstUserCBVRootSlot + ED3D12UCS_COUNT * MaxUserShaderRegisterSpaces + 1; // the pixel UAV table
+				FirstUserCBVRootSlot + ED3D12UCS_COUNT * MaxUserShaderRegisterSpaces + 1 + BindlessKinds; // the pixel UAV table
 			//! D3D12 counterpart of CNullDriver::MaterialRenderers, at the SAME index: NativeRenderers[i]
 			//! is the CD3D12MaterialRenderer* for MaterialRenderers[i].Renderer when that renderer was
 			//! actually built by this driver (compiled blobs + reflection needed by

@@ -34,6 +34,9 @@ namespace irr
 			//! The same on the compute queue, as values of its fence; 0 once the GPU is past them.
 			UINT64 AsyncUsed = 0;
 			UINT64 AsyncWritten = 0;
+			//! CD3D12Driver::getBindlessIndex(): the index, with BindlessBufferBit for a buffer. ~0u without.
+			UINT Bindless = ~0u;
+			static const UINT BindlessBufferBit = 0x80000000u;
 		};
 
 		struct CD3DX12_DEFAULT {};

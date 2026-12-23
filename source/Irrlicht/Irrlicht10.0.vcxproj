@@ -1567,6 +1567,7 @@
     </ClInclude>
     <ClInclude Include="CD3D12DxilCompiler.h" />
     <ClInclude Include="CDxcLibrary.h" />
+    <ClInclude Include="BindlessShaderInclude.h" />
     <ClInclude Include="CD3D12PipelineLibrary.h">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
     </ClInclude>
@@ -1944,6 +1945,7 @@
     <ClCompile Include="CDxcLibrary.cpp">
       <AdditionalIncludeDirectories>$(SolutionDir)dxc\inc;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
+    <ClCompile Include="CD3D12Bindless.cpp" />
     <ClCompile Include="CD3D12PipelineLibrary.cpp">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
     </ClCompile>

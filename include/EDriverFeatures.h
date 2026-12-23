@@ -286,6 +286,9 @@ namespace video
 		//! What beginQueue(EGQ_COMPUTE) encloses runs beside the graphics work, on a queue of its own.
 		EVDF_ASYNC_COMPUTE,
 
+		//! IVideoDriver::getBindlessIndex() and the shader include "IrrBindless.hlsl".
+		EVDF_BINDLESS,
+
 		//! Only used for counting the elements of this enum
 		EVDF_COUNT
 	};

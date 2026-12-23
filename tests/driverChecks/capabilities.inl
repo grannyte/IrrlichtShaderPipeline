@@ -90,6 +90,7 @@ static const char* const kFeatureNames[] =
 	"SHADER_16BIT_TYPES",
 	"FENCES",
 	"ASYNC_COMPUTE",
+	"BINDLESS",
 };
 static_assert(sizeof(kFeatureNames) / sizeof(kFeatureNames[0]) == video::EVDF_COUNT, "a name for every EVDF_* flag");
 
@@ -111,6 +112,10 @@ static const char* kThirdMip = VS_FLAT
 static const char* kTypedTexel = VS_FLAT
 	"Buffer<float4> texels : register(t2);\n"
 	"float4 psMain(VSOut i) : SV_Target { return texels[3]; }\n";
+
+static const char* kBindlessTexel = VS_FLAT
+	"#include \"IrrBindless.hlsl\"\n"
+	"float4 psMain(VSOut i) : SV_Target { return IrrTextures2D[(uint)(i.col.g * 255.0 + 0.5)].Load(int3(0, 0, 0)); }\n";
 
 // An override changes the fields of its flags and no other.
 static void overrideChecks()
@@ -326,6 +331,10 @@ static void capabilityChecks(video::E_DRIVER_TYPE type)
 	const u32 regionTexel = 0xFF6E6E6E;
 	works[video::EVDF_TEXTURE_REGIONS] = d->updateTextureRegion(odd, video::STextureRegion(0, 0, 1, 1), &regionTexel) &&
 		close(sampled(material(kFirstTexel, video::EVST_VS_4_0, video::EPST_PS_4_0), odd), 110);
+
+	const u32 oddIndex = d->getBindlessIndex(odd);
+	works[video::EVDF_BINDLESS] = oddIndex < 256 &&
+		close(drawn(flat(material(kBindlessTexel, video::EVST_VS_5_0, video::EPST_PS_5_0)), oddIndex, 0), 110);
 
 	// Blending by SMaterial::BlendOperation and BlendFactor.
 	video::SMaterial blend = flat(flatMat);
