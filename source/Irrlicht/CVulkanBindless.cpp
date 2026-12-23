@@ -188,6 +188,12 @@ namespace irr
 				refuse("getBindlessIndex", "not a texture of this driver that shaders can read");
 				return ~0u;
 			}
+			if (native->getTransientBlock())
+			{
+				// It must not be made readable while another one has the memory.
+				refuse("getBindlessIndex", "a target that shares its memory has none");
+				return ~0u;
+			}
 			return ResourceOwner->addBindless(native, nullptr, native->getComputeUse(), native->BindlessIndex, getBindlessRecorder());
 		}
 

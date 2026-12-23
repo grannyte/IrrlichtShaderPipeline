@@ -873,6 +873,15 @@ static void bindlessChecks(video::E_DRIVER_TYPE type, bool shaderModel6)
 		check(d->getBindlessIndex(d->addUAVTexture(size, "bindlessInteger", video::ECF_R32_UINT)) == ~0u, "refused: an integer format");
 	if (video::ITexture* const depth = d->addRenderTargetTexture(size, "bindlessDepthSamples", video::ECF_D32, 4, 0, 1))
 		check(d->getBindlessIndex(depth) == ~0u, "refused: a multisampled depth texture");
+	if (d->queryFeature(video::EVDF_TRANSIENT_TARGETS))
+	{
+		core::array<video::STransientTarget> wanted;
+		core::array<video::ITexture*> sharing;
+		wanted.push_back(video::STransientTarget());
+		wanted[0].Size = size;
+		wanted.push_back(wanted[0]);
+		check(d->addTransientTargets(wanted, sharing) && d->getBindlessIndex(sharing[0]) == ~0u, "refused: a target that shares its memory");
+	}
 	video::ITexture* const samples = d->addRenderTargetTexture(size, "bindlessSamplesApart", video::ECF_A8R8G8B8, 4u);
 	check(samples && samples->getNumMultiSamples() == 4, "a texture with samples");
 	check(samples && d->getBindlessIndex(samples) == ~0u, "refused: a texture whose samples are read one by one");
