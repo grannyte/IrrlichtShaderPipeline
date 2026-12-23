@@ -288,6 +288,12 @@ namespace irr
 				E_TEXTURE_TYPE type, u32 mipLevels) _IRR_OVERRIDE_;
 
 			//! Binds one slice of a render-target array as the current colour target.
+			virtual bool setRenderPass(const SRenderPassDesc& desc) _IRR_OVERRIDE_;
+			virtual ITexture* createTextureView(ITexture* texture, const STextureViewDesc& desc) _IRR_OVERRIDE_;
+
+			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
+				const io::path& name, const ECOLOR_FORMAT format, u32 multiSamples, bool mipmap = false) _IRR_OVERRIDE_;
+
 			virtual bool setRenderTargetSlice(video::ITexture* texture, u32 arraySlice,
 				bool clearTarget = true, SColor color = video::SColor(0, 0, 0, 0)) _IRR_OVERRIDE_;
 
@@ -866,10 +872,10 @@ namespace irr
 			//! One set from the current frame's pool, which beginScene() reset. VK_NULL_HANDLE
 			//! (warned once) when the pool is full for this frame.
 			VkDescriptorSet allocateDescriptorSet(VkDescriptorSetLayout layout);
-			//! Begins dynamic rendering on the bound render target, or on the current swapchain
-			//! image when none is set, with the clear values the caller asked for.
-			//! Bit i of `clearColorMask` clears colour attachment i; a bool addresses the first one.
-			void beginRendering(u32 clearColorMask, bool clearDepth, SColor color, bool resume = false);
+			//! Begins dynamic rendering on the bound render target, which knows what it clears, or on the
+			//! current swapchain image when none is set, with the clears asked for here. `resume` goes on
+			//! with a suspended pass: nothing is cleared and the viewports stay.
+			void beginRendering(bool clearColor, bool clearDepth, SColor color, bool resume = false);
 			void endRendering();
 			//! Puts the swapchain back in play after a render target pass, without clearing.
 			void unbindRenderTarget();
@@ -1045,7 +1051,10 @@ namespace irr
 			`declared` is what the shader expects: a missing or different kind of texture reads zero
 			there unless it is a missing 2D one. MAX_ENUM takes any. */
 			CVulkanTexture* getSampledTexture(ITexture* texture, VkImageViewType declared);
+			//! The layout a draw has to find it in: that of the attachment for a depth the pass has read only.
+			VkImageLayout getSampledLayout(const CVulkanTexture* texture) const;
 			//! Whether `texture` is an attachment of the current pass or a pixel-stage UAV.
+			//! Whether some of what `texture` shows is an attachment, or a pixel-stage UAV.
 			bool isBoundForOutput(const CVulkanTexture* texture) const;
 
 			//! Uploads `vertices` to the frame's immediate ring and draws them non-indexed.
@@ -1067,9 +1076,18 @@ namespace irr
 			void recordViewPorts();
 			void recordScissors(const core::rect<s32>* clip);
 
-			//! Common tail of both setRenderTarget() overloads: binds `RenderTarget`, updates the
-			//! current size/viewport and reopens dynamic rendering.
-			bool activateRenderTarget(u32 clearColorMask, bool clearDepth, SColor color);
+			//! One mip and some slices of a texture of this driver, in the layout tracking and as a view.
+			//! False, logged, when there is no such view.
+			static bool attachPart(SVulkanAttachment& attachment, ITexture* texture, u32 mip, u32 firstSlice, u32 sliceCount);
+			//! Mip 0 of the textures with their depth buffer, for the setRenderTarget() family. Cut off at the
+			//! first unusable texture; false, logged, when none is left.
+			bool describeTargets(SVulkanPass& pass, ITexture* const* textures, u32 count, ITexture* depthStencil);
+			//! Every setRenderTarget() form with a texture and setRenderPass() end here.
+			bool bindPass(const SVulkanPass& pass);
+			//! The swapchain image and its depth buffer.
+			bool bindBackBuffer(bool clearColor, bool clearDepth, SColor color);
+
+			virtual STextureInfo getTextureInfo(const ITexture* texture) const _IRR_OVERRIDE_;
 
 			core::stringw Name;
 			//! getVendorInfo(); filled from VkPhysicalDeviceProperties once the device is up.

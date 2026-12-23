@@ -32,6 +32,11 @@ instance step rates, patches of 1 to 32 control points, adjacency, and stream ou
 statistics: `drawMeshBufferRange()`, `drawMeshBufferIndirect()`, `setInstanceDataStepRate()`, `E_PRIMITIVE_TYPE`,
 `setStreamOutputBuffers()` and `getStreamOutputResult()`.
 
+So have render passes into any mip, slice, face or depth slice, with the depth of another one, into several slices at
+once, with a read-only depth buffer or without a target: `setRenderPass()`. And views of a range of mips and slices,
+`createTextureView()`, and textures whose samples a shader reads one by one, `addRenderTargetTexture()` with
+`multiSamples`.
+
 And so have the integer, packed, 16 bit normalized and sRGB texture formats, `queryTextureFormat()`, and the vertex
 attributes with half floats, 10:10:10:2, normalized 16 bit and integer 8 bit values.
 
@@ -47,9 +52,7 @@ Partly exposed, or different from one driver to the next:
 
 | Feature | State |
 |---|---|
-| Layered rendering (`SV_RenderTargetArrayIndex`) | D3D11 and D3D12 bind every slice. Vulkan renders with `layerCount = 1` |
 | Deferred context drawing into the current frame | D3D11 only |
-| Multisampled render target arrays | D3D12 and Vulkan warn and create a single-sample array. D3D11 creates a multisampled one that only a `Texture2DMSArray` can read |
 
 ## 2. Missing from the interface, available on all three APIs
 
@@ -57,23 +60,20 @@ Partly exposed, or different from one driver to the next:
 
 | Feature | D3D11 | D3D12 | Vulkan | Today |
 |---|---|---|---|---|
-| Read-only depth (test and sample the same buffer) | yes | yes | yes | Depth views are always writable |
 | Dual-source blend, logic op, sample mask, alpha to coverage | yes | yes | yes | Exposed |
 
 ### Rasterizer
 
 | Feature | D3D11 | D3D12 | Vulkan | Today |
 |---|---|---|---|---|
-| Rasterizing with more samples than the target has | yes | yes | opt | `ForcedSampleCount` is always 0 |
+| Rasterizing with more samples than the target has | yes | yes | opt | Only in a pass without a target, `SRenderPassDesc::SampleCount` |
 
 ### Textures, views and samplers
 
 | Feature | D3D11 | D3D12 | Vulkan | Today |
 |---|---|---|---|---|
-| Rendering into a chosen mip level | yes | yes | yes | Mip 0 only; slices through `setRenderTargetSlice()` |
-| Rendering into a 3D texture | yes | yes | yes | 3D textures are load or compute-write only |
-| Views of a mip or slice range, or in another format | yes | yes | yes | A texture has one view |
-| Reading single samples of a multisampled target (`Texture2DMS`) | yes | yes | yes | Only the resolved copy can be sampled |
+| Views in another format | yes | yes | yes | `createTextureView()` adds or takes away sRGB, nothing else |
+| Multisampled texture arrays (`Texture2DMSArray`) | yes | yes | yes | Created with one sample, and a line in the log |
 | 1D textures | yes | yes | yes | `ETT_1D` exists, no driver creates one |
 | More than 16 textures per material | yes | yes | yes | `_IRR_MATERIAL_MAX_TEXTURES_` |
 

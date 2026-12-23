@@ -50,6 +50,7 @@
 #include "irrString.h"
 #include "vector3d.h"
 #include "CVulkanHelpers.h"
+#include "CSubresourceStates.h"
 
 namespace irr
 {
@@ -167,11 +168,11 @@ namespace irr
 			core::stringc CounterOf;
 		};
 
-		//! A texture per kind of view, indexed by VkImageViewType, for descriptors nothing suitable is
+		//! A texture per kind of view, indexed by CVulkanTexture::getViewType(), for descriptors nothing suitable is
 		//! bound to: zeros to sample, a texel to write into. Null where the device has no such view.
 		struct SVulkanNullTextures
 		{
-			static const u32 Count = VK_IMAGE_VIEW_TYPE_CUBE_ARRAY + 1;
+			static const u32 Count = VulkanMultisampledView + 1;
 			CVulkanTexture* Sampled[Count] = {};
 			CVulkanTexture* Storage[Count] = {};
 
@@ -395,13 +396,14 @@ namespace irr
 
 			//! General image form, layout transition included, every mip and layer.
 			static void imageBarrier(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspect,
-				u32 mipLevels, u32 layerCount, VkImageLayout oldLayout, VkImageLayout newLayout,
+				const SSubresourceRange& range, VkImageLayout oldLayout, VkImageLayout newLayout,
 				VkAccessFlags srcAccess, VkAccessFlags dstAccess,
 				VkPipelineStageFlags srcStage, VkPipelineStageFlags dstStage);
 
 			//! Into VK_IMAGE_LAYOUT_GENERAL for storage-image writes, tracked layout updated. No-op
 			//! when already there; public so a driver batching dispatches can hoist it.
-			static void barrierImageToStorage(VkCommandBuffer cmd, CVulkanTexture* texture);
+			static void barrierImageToStorage(VkCommandBuffer cmd, CVulkanTexture* texture,
+				const SSubresourceRange& range = SSubresourceRange());
 
 			//! The other half: back to SHADER_READ_ONLY_OPTIMAL, so the next draw can sample it.
 			static void barrierImageToShaderRead(VkCommandBuffer cmd, CVulkanTexture* texture);

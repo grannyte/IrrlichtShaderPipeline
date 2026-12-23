@@ -418,6 +418,11 @@ namespace irr
 			//! choice CD3D11Driver and CVulkanDriver make. Restore with setRenderTarget(0).
 			virtual bool setRenderTargetSlice(video::ITexture* texture, u32 arraySlice,
 				bool clearTarget = true, SColor color = video::SColor(0, 0, 0, 0)) _IRR_OVERRIDE_;
+			virtual bool setRenderPass(const SRenderPassDesc& desc) _IRR_OVERRIDE_;
+			virtual ITexture* createTextureView(ITexture* texture, const STextureViewDesc& desc) _IRR_OVERRIDE_;
+
+			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
+				const io::path& name, const ECOLOR_FORMAT format, u32 multiSamples, bool mipmap = false) _IRR_OVERRIDE_;
 
 			// --- IVideoDriver: 2D drawing ---
 			// All of these funnel through drawImmediate2D() (see the private section): same pipeline
@@ -791,13 +796,6 @@ namespace irr
 			virtual IVideoDriver* createDeferredContext() _IRR_OVERRIDE_;
 			virtual void executeDeferredContext(IDeferredContext* context) _IRR_OVERRIDE_;
 
-			//! Issues a resource barrier if necessary (no-op if the state doesn't change) on the
-			//! current frame's command list, and updates CurrentState on the texture.
-			//! Will take an explicit command list once deferred contexts can record on multiple lists
-			//! in parallel -- for now only one list exists at a time (the current frame's), so there's
-			//! no ambiguity.
-			void transitionTexture(CD3D12Texture* texture, D3D12_RESOURCE_STATES newState);
-
 			//! Synchronous upload context: for resources created OUTSIDE a beginScene()/endScene() pair
 			//! (texture loading at startup, streaming...), CommandList (owned by the current frame)
 			//! cannot be reused. A dedicated allocator + command list, executed immediately and waited
@@ -932,23 +930,48 @@ namespace irr
 			//! waiting, when it already used the resource and this work writes it, needs it in another
 			//! state (`changesState`), or reads what the scene wrote.
 			void orderAfterScene(const SD3D12SceneUse& use, bool changesState, bool writes);
-			//! Whether the use of `resource` in `state` on `list` needs a barrier, from `before`. Receives and
-			//! updates `current`, the resource's own state, unless a deferred context records `list`.
-			bool changeState(ID3D12GraphicsCommandList* list, const void* resource, CD3D12Texture* texture,
-				D3D12_RESOURCE_STATES state, D3D12_RESOURCE_STATES& current, D3D12_RESOURCE_STATES& before);
+			//! Whether the use of `buffer` in `state` on `list` needs a barrier, from `before`. Receives and
+			//! updates `current`, the buffer's own state, unless a deferred context records `list`.
+			bool changeState(ID3D12GraphicsCommandList* list, const void* buffer, D3D12_RESOURCE_STATES state,
+				D3D12_RESOURCE_STATES& current, D3D12_RESOURCE_STATES& before);
+
+			//! Resource states of one deferred recording, by slot. A resource's own state follows the
+			//! order of submission and cannot describe a list that runs at some later execute().
+			struct SRecordedStates
+			{
+				//! Of a subresource the recording has not used.
+				static const D3D12_RESOURCE_STATES Untouched = static_cast<D3D12_RESOURCE_STATES>(-1);
+				struct STexture
+				{
+					CSubresourceStates<D3D12_RESOURCE_STATES> First{ Untouched };	//!< What the recording expects when it starts.
+					CSubresourceStates<D3D12_RESOURCE_STATES> Last{ Untouched };
+					SSamplePositions SamplePositions;	//!< Of the depth when the recording starts, which may clear it with others.
+				};
+				std::atomic<ID3D12GraphicsCommandList*> List{ nullptr };
+				std::mutex Mutex;	//!< Recorded on one thread, resources may be destroyed on another.
+				std::unordered_map<CD3D12Texture*, STexture> Textures;
+				std::unordered_map<const void*, D3D12_RESOURCE_STATES> Buffers;	//!< Every list finds a buffer in COMMON.
+				//! The resources with a bindless index that are in no state to be read by it right now, and the
+				//! BindlessSerial up to which that is known, 0 when the recording reads none. BindlessMutex.
+				std::set<CD3D12Texture*> UnreadyTextures;
+				std::set<CD3D12HardwareBuffer*> UnreadyBuffers;
+				std::atomic<UINT64> BindlessSerial{ 0 };
+			};
+			//! Those of the deferred context recording `list`, null for any other list.
+			SRecordedStates* findRecordedStates(ID3D12GraphicsCommandList* list) const;
 			//! A texture or buffer being destroyed.
 			void forgetRecordedStates(const void* resource);
-			//! A texture being destroyed: it no longer counts as a bound output.
-			void forgetOutput(const CD3D12Texture* texture);
 
 			// Textures and buffers with a bindless index, see CD3D12Bindless.cpp.
-			//! Before and after changeState() for such a resource; `key` is SD3D12SceneUse::Bindless.
-			void openBindlessState(ID3D12GraphicsCommandList* list, const void* resource, CD3D12Texture* texture);
-			void noteBindlessState(ID3D12GraphicsCommandList* list, UINT key, D3D12_RESOURCE_STATES state);
+			//! Before changeState() for such a buffer.
+			void openBindlessState(ID3D12GraphicsCommandList* list, CD3D12HardwareBuffer* buffer);
+			//! After its state on `list` has changed. The texture is no view.
+			void noteBindlessState(ID3D12GraphicsCommandList* list, CD3D12HardwareBuffer* buffer, D3D12_RESOURCE_STATES state);
+			void noteBindlessState(ID3D12GraphicsCommandList* list, CD3D12Texture* texture, bool ready);
 			//! The buffer has another ID3D12Resource than before.
-			void replaceBindless(CD3D12HardwareBuffer* buffer, UINT key);
-			//! It is being destroyed. The index comes back once the GPU is done with it.
-			void forgetBindless(UINT key);
+			void replaceBindless(CD3D12HardwareBuffer* buffer);
+			//! One of the two is being destroyed. Its index, if any, comes back once the GPU is done with it.
+			void forgetBindless(CD3D12Texture* texture, CD3D12HardwareBuffer* buffer, UINT& index);
 
 		private:
 			ID3D12GraphicsCommandList* beginUpload();
@@ -1767,6 +1790,7 @@ namespace irr
 			D3D12_FEATURE_DATA_D3D12_OPTIONS2 FeatureOptions2 = {};
 			//! Bit n: SMaterial::ShadingRate may be E_SHADING_RATE n. 0 without variable rate shading.
 			u32 ShadingRates = 0;
+			D3D12_FEATURE_DATA_D3D12_OPTIONS3 FeatureOptions3 = {};
 			//! How user shaders compile, see SIrrlichtCreationParameters::PreferShaderModel6.
 			SD3D12DxilSupport Dxil;
 			//! One-time warnings for a material asking for what the device lacks (const key builder).
@@ -1805,9 +1829,7 @@ namespace irr
 			//! `cmd` may be another list than CommandList; it gets the standard positions back.
 			//! \param ofDepth The positions kept with the buffer, 0 without a buffer.
 			void bindDepth(ID3D12GraphicsCommandList* cmd, D3D12_CPU_DESCRIPTOR_HANDLE view, DXGI_FORMAT format,
-				SSamplePositions* ofDepth, bool clear);
-			//! The same with the buffer that targets of one size share.
-			void bindPooledDepth(ID3D12GraphicsCommandList* cmd, bool clear);
+				SSamplePositions* ofDepth, D3D12_CLEAR_FLAGS clear);
 
 			// The driver this CD3D12Driver shares resources with (Owned*Heap/OwnedTextureCache/
 			// Owned*Upload*) -- itself for an immediate driver (self-owning), the immediate driver for a
@@ -1997,25 +2019,7 @@ namespace irr
 			bool acquireRecorderSlot(UINT& slot, ComPtr<ID3D12Fence>& fence, UINT64& value);
 			void releaseRecorderSlot(UINT slot, UINT64 value);
 
-			//! Resource states of one deferred recording, by slot. A resource's own CurrentState follows the
-			//! order of submission and cannot describe a list that runs at some later execute().
-			struct SRecordedStates
-			{
-				struct SEntry
-				{
-					CD3D12Texture* Texture;			//!< Null for a buffer, which every list finds in COMMON.
-					D3D12_RESOURCE_STATES First;	//!< What the recording expects when it starts.
-					D3D12_RESOURCE_STATES Last;
-				};
-				std::atomic<ID3D12GraphicsCommandList*> List{ nullptr };
-				std::mutex Mutex;	//!< Recorded on one thread, resources may be destroyed on another.
-				std::unordered_map<const void*, SEntry> Entries;
-				//! Keys of the indexed resources that are in no state for a bindless read right now, and the
-				//! BindlessSerial up to which that is known, 0 when the recording reads none. BindlessMutex.
-				std::set<UINT> Unready;
-				std::atomic<UINT64> BindlessSerial{ 0 };
-			};
-			SRecordedStates RecordedStates[MaxRecorderSlots];	//!< [0]: only Unready, of the immediate driver
+			SRecordedStates RecordedStates[MaxRecorderSlots];	//!< [0]: only what is unready, of the immediate driver
 			std::atomic<u32> RecordedListCount{ 0 };
 
 			//! Has every texture of the recording in `slot` moved to the state it starts from; recorded right
@@ -2054,8 +2058,7 @@ namespace irr
 			//! Of each recorder, in the shader-visible heap of its frame.
 			SD3D12BindlessTable BindlessTable;
 
-			static bool isBindlessReady(const CD3D12Texture* texture, D3D12_RESOURCE_STATES state);
-			u32 addBindless(CD3D12Texture* texture, CD3D12HardwareBuffer* buffer, SD3D12SceneUse& use, D3D12_RESOURCE_STATES state);
+			u32 addBindless(CD3D12Texture* texture, CD3D12HardwareBuffer* buffer, SD3D12SceneUse& use, UINT& index);
 			void describeBindless(const SD3D12BindlessEntry& entry, UINT index);
 			//! Adds new indices to a table of earlier commands; false when it has no room, or one of its descriptors changed.
 			bool updateBindlessTable(SD3D12BindlessTable& table);
@@ -2066,9 +2069,9 @@ namespace irr
 			bool prepareBindless(UINT otherDescriptors);
 			//! The same table for a compute stream. Replaces its heap if necessary.
 			bool prepareStreamBindlessLocked(SD3D12ComputeStream& stream);
-			bool isBindlessOutput(const SD3D12BindlessEntry& entry) const;
+			bool isBoundForOutput(const CD3D12HardwareBuffer* buffer) const;
 			bool hasUnreadyBindless(bool texturesOnly);
-			//! Moves what is not ready to its state for a bindless read, except bound outputs with `skipOutputs`.
+			//! Moves what is not ready to its state for a bindless read, except the bound outputs with `skipOutputs`.
 			void readyBindless(ID3D12GraphicsCommandList* list, bool textures, bool buffers, bool skipOutputs);
 			void noteBindlessRead(ID3D12GraphicsCommandList* list);
 
@@ -2129,13 +2132,24 @@ namespace irr
 			};
 			bool canSplitScene() const { return SceneOpen && !SceneSplitLocks && SceneThread == ::GetCurrentThreadId(); }
 
-			//! Textures behind the bound render targets, and behind the depth buffer when it is an explicit one.
-			std::array<CD3D12Texture*, 9> Outputs = {};
+			//! The parts of textures behind the bound render targets and depth buffer, and the state a draw needs
+			//! them in. Grabbed, so what the application drops meanwhile stays until another pass is bound.
+			struct SOutput
+			{
+				CD3D12Texture* Texture;
+				SSubresourceRange Range;
+				D3D12_RESOURCE_STATES State;
+			};
+			std::array<SOutput, 10> Outputs = {};
 			u32 OutputCount = 0;
-			void setOutputs(std::initializer_list<CD3D12Texture*> textures);
-			bool isBoundForOutput(const CD3D12Texture* texture) const;
+			void addOutput(CD3D12Texture* texture, const SSubresourceRange& range, D3D12_RESOURCE_STATES state);
+			void clearOutputs();
+			//! Whether some of what `texture` shows is written by a draw. The depth of a pass that has it read only is not.
+			bool isBoundForOutput(const CD3D12Texture* texture, const SSubresourceRange& range = SSubresourceRange()) const;
 			//! Before a draw: outputs back in their write state, whatever a dispatch or copy left them in.
 			void prepareOutputs();
+			//! Of the bound depth buffer, to 0.
+			void clearDepthPlanes(ID3D12GraphicsCommandList* cmd, D3D12_CLEAR_FLAGS planes);
 			//! Sampled once per beginScene(): is a PIX or RenderDoc capturer loaded.
 			bool DebugEventsActive = false;
 
@@ -2460,8 +2474,8 @@ namespace irr
 			//! allocateSRVTableSlot().
 			UINT CBVSRVUAVDescriptorSize = 0;
 
-			// --- Current render target (setRenderTarget()) ---
-			// nullptr = back buffer. setRenderTarget(0) / setRenderTarget(ERT_FRAME_BUFFER) ALWAYS
+			// --- Current render target (setRenderTarget(), setRenderPass()) ---
+			// setRenderTarget(0) / setRenderTarget(ERT_FRAME_BUFFER) ALWAYS
 			// reverts to the back buffer -- same as CD3D11Driver::setRenderTarget()
 			// (CurrentBackBuffer = DefaultBackBuffer when tex == NULL), and what the engine relies on.
 			// This driver used to "restore" a remembered PreviousRenderTarget instead, under a
@@ -2470,7 +2484,7 @@ namespace irr
 			// the last bound render-target-texture instead of the back buffer, which stayed at the color
 			// it was cleared to in beginScene(). That was the cause of a black screen even though the
 			// whole pipeline ran without a single D3D12 error.
-			ITexture* CurrentRenderTarget = nullptr;
+			bool BackBufferBound = true;
 			core::dimension2d<u32> CurrentRenderTargetSize;
 
 			//! Number of targets/formats actually bound by the last setRenderTarget() call (1 for the
@@ -2509,6 +2523,56 @@ namespace irr
 				void reset() { Mask = 0; Constant = false; }
 			};
 			SD3D12MrtBlend MrtBlend;
+
+			//! CNullDriver::packColorMasks() of the bound targets, for SPSOKey::PassColorMask.
+			u32 PassColorMask = 0xffffffff;
+
+			//! What bindPass() binds: every setRenderTarget() form and setRenderPass() fills one.
+			struct SD3D12Attachment
+			{
+				CD3D12Texture* Texture = nullptr;	//!< Null for the back buffer and a pooled depth buffer.
+				SSubresourceRange Range;
+				D3D12_CPU_DESCRIPTOR_HANDLE View = {};
+				DXGI_FORMAT Format = DXGI_FORMAT_UNKNOWN;
+				SSamplePositions* SamplePositions = nullptr;	//!< Those kept with a depth buffer.
+				bool Clear = false;
+				FLOAT ClearColor[4] = {};
+				void clear(const SColorf& color)
+				{
+					Clear = true;
+					ClearColor[0] = color.r;
+					ClearColor[1] = color.g;
+					ClearColor[2] = color.b;
+					ClearColor[3] = color.a;
+				}
+			};
+			struct SD3D12Pass
+			{
+				SD3D12Attachment Color[8];
+				u32 ColorCount = 0;
+				SD3D12Attachment Depth;		//!< No View: no depth buffer.
+				D3D12_CLEAR_FLAGS ClearDepth = {};
+				core::dimension2d<u32> Size;
+				u32 SampleCount = 1;
+				u32 ColorMask = 0xffffffff;
+				bool BackBuffer = false;
+				bool ReadOnlyDepth = false;
+				bool ReadOnlyStencil = false;
+			};
+			bool bindPass(const SD3D12Pass& pass);
+			static void attachPart(SD3D12Attachment& attachment, CD3D12Texture* texture, u32 mip, u32 firstSlice, u32 sliceCount, u32 readOnly = 0);
+			void attachDepth(SD3D12Pass& pass, video::ITexture* depthStencil, u32 slices);
+			virtual STextureInfo getTextureInfo(const ITexture* texture) const _IRR_OVERRIDE_;
+
+			//! The formats and sample count a pipeline has to declare: those of the bound targets.
+			void setTargetFormats(SPSOKey& key) const
+			{
+				key.NumRenderTargets = CurrentRTVCount;
+				for (UINT i = 0; i < 8; ++i)
+					key.RTVFormats[i] = i < CurrentRTVCount ? CurrentRTVFormats[i] : DXGI_FORMAT_UNKNOWN;
+				key.SampleCount = CurrentRTVSampleCount;
+				key.PassColorMask = PassColorMask;
+			}
 
 			// --- Occlusion queries ---
 			// Blocks of one ID3D12QueryHeap + one READBACK buffer mapped for good, added as nodes are

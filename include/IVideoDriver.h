@@ -395,6 +395,80 @@ namespace irr
 			E_BLEND_OPERATION BlendOp : 8;
 		};
 
+		//! One texture of a render pass, see IVideoDriver::setRenderPass()
+		struct SRenderPassTarget
+		{
+			ITexture* Texture = 0;
+
+			//! The mip to draw to. All targets of a pass have the same size there.
+			u32 MipLevel = 0;
+
+			//! Slice of an array, face of a cube, depth slice of a volume
+			u32 FirstSlice = 0;
+
+			//! Slices bound at once: a geometry shader selects one with SV_RenderTargetArrayIndex, counted from FirstSlice.
+			/** More than 1 needs EVDF_LAYERED_RENDERING, and all targets of the pass have as many. 0: all from FirstSlice. */
+			u32 SliceCount = 1;
+
+			//! Fill the bound part with ClearColor, otherwise it keeps what it has. Color targets only.
+			bool Clear = false;
+
+			//! What a pixel shader would write, so whole numbers for an integer format
+			SColorf ClearColor;
+
+			//! E_COLOR_PLANE bits that draws may write, on top of SMaterial::ColorMask
+			u8 ColorMask = ECP_ALL;
+		};
+
+		//! The targets of a render pass, see IVideoDriver::setRenderPass()
+		struct SRenderPassDesc
+		{
+			//! Up to 8, SV_Target0 first. Empty: depth only, or without DepthStencil no target at all.
+			core::array<SRenderPassTarget> Color;
+
+			//! A texture with a depth format, or none: then the pass has no depth buffer.
+			SRenderPassTarget DepthStencil;
+
+			//! Clear the depth to 0, which is far away, and the stencil to 0. Otherwise they keep what they have.
+			bool ClearDepth = false;
+			bool ClearStencil = false;
+
+			//! Test against the depth only, which lets a material sample the same texture meanwhile. EVDF_READ_ONLY_DEPTH.
+			/** A draw with a material that writes depth is left out, with one line in the log. */
+			bool ReadOnlyDepth = false;
+
+			//! The same for the stencil plane. Without ReadOnlyDepth the texture can not be sampled.
+			bool ReadOnlyStencil = false;
+
+			//! Not implemented: any other value is refused.
+			u32 ViewMask = 0;
+			ITexture* ShadingRateImage = 0;
+
+			//! Pixels and samples of a pass without any target, whose pixel shaders write to UAVs. Ignored otherwise.
+			/** 1, 2, 4 or 8 samples. SV_Coverage tells which ones a pixel covers. */
+			core::dimension2d<u32> Size;
+			u32 SampleCount = 1;
+		};
+
+		//! The part of a texture that a view shows, see IVideoDriver::createTextureView()
+		struct STextureViewDesc
+		{
+			//! What a shader declares for it.
+			/** ETT_2D (one slice), ETT_2D_ARRAY, ETT_CUBE (6 slices) and ETT_CUBE_ARRAY (a multiple of 6), these two of a
+			cube texture only. ETT_3D for a volume, which has no other views. */
+			E_TEXTURE_TYPE Type = ETT_2D;
+
+			//! ECF_UNKNOWN: that of the texture. Otherwise the same format with or without sRGB, as ECF_A8R8G8B8 and ECF_A8R8G8B8_SRGB.
+			ECOLOR_FORMAT Format = ECF_UNKNOWN;
+
+			u32 FirstMip = 0;
+			u32 MipCount = 0;	//!< 0: all the rest
+
+			//! Slices of an array, faces of a cube. All depth slices for a volume.
+			u32 FirstSlice = 0;
+			u32 SliceCount = 0;	//!< 0: one for ETT_2D, 6 for ETT_CUBE, otherwise all the rest
+		};
+
 		//! Forward declaration of the deferred context interface
 		class IDeferredContext;
 
@@ -633,8 +707,9 @@ namespace irr
 			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
 				const io::path& name = "rt", const ECOLOR_FORMAT format = ECF_UNKNOWN) = 0;
 
-			//! \param arraySlices Number of array slices; ETT_CUBE requires exactly 6.
-			//! \param type ETT_2D/ETT_2D_ARRAY/ETT_CUBE/ETT_CUBE_ARRAY; selects how the RTT is viewed.
+			//! \param arraySlices Number of array slices; ETT_CUBE requires exactly 6. The depth for ETT_3D.
+			//! \param type ETT_2D/ETT_2D_ARRAY/ETT_CUBE/ETT_CUBE_ARRAY/ETT_3D; selects how the RTT is viewed.
+			//! \param sampleCount Samples per texel, averaged when a shader reads the texture. An array has one.
 			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
 				const io::path& name, const ECOLOR_FORMAT format,
 				u32 sampleCount, u32 sampleQuality, u32 arraySlices, E_TEXTURE_TYPE type = ETT_2D) {
@@ -642,6 +717,8 @@ namespace irr
 			};
 
 			//! \param mipLevels Mip chain length, 0 for the full chain; ignored where a driver cannot generate mips for the target.
+			/** A depth format or ETT_3D gets a chain only when mipLevels is above 1, and no driver generates its
+			mips: fill them with setRenderPass(). */
 			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
 				const io::path& name, const ECOLOR_FORMAT format,
 				u32 sampleCount, u32 sampleQuality, u32 arraySlices, E_TEXTURE_TYPE type, u32 mipLevels) {
@@ -2128,9 +2205,10 @@ namespace irr
 			the frames until the next call.
 
 			A depth buffer is only valid with the positions it was cleared with. So a change needs a target that
-			is set with clearZBuffer. Without, the target goes on with the positions of its depth buffer, and the
-			driver says so once. That includes the depth buffer which targets of one size share, and a depth
-			texture; do not change the positions of one that a deferred context is using.
+			is set with clearZBuffer, or a render pass that clears depth and stencil. Without, the target goes on
+			with the positions of its depth buffer, and the driver says so once. That includes the depth buffer
+			which targets of one size share, and a depth texture; do not change the positions of one that a
+			deferred context is using.
 
 			A shader does not learn of the positions: GetSamplePosition() and EvaluateAttributeAtSample() are
 			undefined with them, and what a shader reads from a multisampled depth texture may be the depth at the
@@ -2183,8 +2261,47 @@ namespace irr
 			/** \return a ticket for the end of it, 0 when no queue was open. */
 			virtual u64 endQueue() { return 0; }
 
-			//! Number of a texture in the arrays that shaders index freely, beside the 16 slots of a material. EVDF_BINDLESS.
-			/** Direct3D 12 and Vulkan. A shader names the arrays with #include "IrrBindless.hlsl", in the source
+			//! Draw into the given mips and slices of textures from now on. EVDF_RENDER_PASS: D3D11, D3D12, Vulkan.
+			/** The pass lasts until the next setRenderPass() or setRenderTarget(); setRenderTarget(0) goes back to the
+			frame buffer. It starts with a viewport that covers the targets, without a scissor. Blending follows the
+			material for every target. Inside a scene.
+
+			A material may sample any mip and slice that is not drawn to. A texture that has some of those reads zero, all
+			of it: to draw to one mip and read another, sample a view of the latter, see createTextureView().
+
+			The textures come from addRenderTargetTexture(). A target whose samples are averaged (sampleCount above
+			1) has one mip and one slice.
+			\return false when the pass can not be bound, the reason is in the log. The targets are then the ones
+			from before. */
+			virtual bool setRenderPass(const SRenderPassDesc& desc) { return false; }
+
+			//! Another ITexture on the memory of a texture, that shows some of its mips and slices or reads it as sRGB.
+			/** For materials, bindComputeTexture() as input, setRenderPass() and lock(), where mips and slices count from
+			those of the view. Its size is that of its first mip. EVDF_TEXTURE_VIEWS: D3D11, D3D12, Vulkan.
+
+			The other calls want the texture itself: regenerateMipMapLevels(), copyTexture(), those for a STextureRegion,
+			writing from a compute shader.
+			\return The view, which keeps the texture alive. The caller drops it, it is in no list of the driver. 0 when
+			it can not be made, the reason is in the log. */
+			virtual ITexture* createTextureView(ITexture* texture, const STextureViewDesc& desc) { return 0; }
+
+			//! Adds a render target whose samples a shader reads one by one, declared as Texture2DMS and read with Load().
+			/** It is never averaged, which is what the overload with a sampleCount does. In a shader that declares another
+			kind of texture it reads zero, and so does any other texture where the shader declares Texture2DMS; the first
+			time is logged. lock() returns 0, and there are no views of it. EVDF_MULTISAMPLE_TEXTURES: D3D11, D3D12, Vulkan.
+			\param format A color or depth format.
+			\param multiSamples 2, 4, 8 and so on. Every device has 4 for the usual formats. 0 and 1 give an ordinary render target.
+			\param mipmap Whether an ordinary render target gets mips. One with samples has none.
+			\return Pointer to the texture, not to be dropped, or 0 when the device does not have this number of samples
+			for the format. */
+			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
+				const io::path& name, const ECOLOR_FORMAT format, u32 multiSamples, bool mipmap = false)
+			{
+				return multiSamples > 1 ? 0 : addRenderTargetTexture(size, name, format);
+			}
+
+			//! Number of a texture in the arrays that shaders index freely, beside the 16 slots of a material.
+			/** EVDF_BINDLESS: D3D12, Vulkan. A shader names the arrays with #include "IrrBindless.hlsl", in the source
 			itself and not only in a file it includes. That needs no file; it declares, for every stage:
 			\code
 			Texture2D       IrrTextures2D[];       // also depth textures and render targets
@@ -2205,15 +2322,18 @@ namespace irr
 
 			What has an index is brought into a readable state by the driver before each draw and dispatch whose
 			shader reads the arrays, whatever was done with it before: drawn to, written by a dispatch,
-			copied to. A multisampled target is averaged then. The exception is what the draw itself writes:
+			copied to. A target whose samples are averaged is averaged then. The exception is what the draw itself writes:
 			the bound render targets, depth texture, stream output and pixel shader UAVs must not be read by index in it, nor
 			a UAV of a dispatch in that dispatch. The driver does not know which of them a shader reads, so all of
 			them count as read: on the compute queue such a dispatch orders itself with everything that has an index.
 
 			Materials whose shaders do not name the arrays cost what they did. Deferred contexts have the same
 			indices, and what they record sees the resources as they are when it is executed.
-			\return ~0u for a cube array, a multisampled depth texture, an integer format, a texture of another
-			driver or when none is left (16384 textures, 16384 buffers), and on a driver without EVDF_BINDLESS. */
+			A view, see createTextureView(), has an index of its own, that shows what the view does. So a pass may draw to
+			one mip while its shader reads another one through the index of a view.
+			\return ~0u for a cube array, a texture whose samples are read one by one (getNumMultiSamples()), an
+			integer format, a texture of another driver or when none is left (16384 textures, 16384 buffers),
+			and on a driver without EVDF_BINDLESS. */
 			virtual u32 getBindlessIndex(ITexture* texture) { return ~0u; }
 
 			//! Number of a compute buffer in IrrBuffers[] of "IrrBindless.hlsl". EVDF_BINDLESS.

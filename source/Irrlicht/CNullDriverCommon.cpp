@@ -202,6 +202,8 @@ bool CNullDriverCommon::canBeBindless(const ITexture* texture) const
 {
 	if (!texture)
 		return refuse("getBindlessIndex", "no texture");
+	if (texture->getNumMultiSamples())
+		return refuse("getBindlessIndex", "there is no array for textures whose samples are read one by one");
 	if (texture->getTextureType() == ETT_CUBE_ARRAY)
 		return refuse("getBindlessIndex", "there is no array for cube arrays");
 	if (IImage::isIntegerFormat(texture->getColorFormat()))

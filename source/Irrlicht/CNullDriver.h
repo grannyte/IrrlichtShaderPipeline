@@ -53,6 +53,19 @@ namespace irr
 			out[3] = static_cast<T>(core::min_(color.getAlpha(), highest));
 		}
 
+		//! What a setRenderTarget() form clears `target` to, 0 for the back buffer. Numbers for an integer format.
+		inline SColorf getTargetClearColor(const ITexture* target, SColor color, bool swapRedBlue)
+		{
+			if (target && IImage::isIntegerFormat(target->getColorFormat()))
+			{
+				f32 numbers[4];
+				getIntegerClearColor(target->getColorFormat(), color, numbers);
+				return SColorf(numbers[0], numbers[1], numbers[2], numbers[3]);
+			}
+			const SColorf result(color);
+			return swapRedBlue ? SColorf(result.b, result.g, result.r, result.a) : result;
+		}
+
 		class CNullDriver : public CNullDriverCommon
 		{
 		public:
@@ -873,6 +886,59 @@ namespace irr
 
 			//! For getPrimitiveCountDrawn(), with the counts resolveDrawRange() filled in.
 			void countPrimitives(const scene::IMeshBuffer* mb, const SDrawRange& range);
+
+			//! What checkRenderPass() and checkTextureView() ask the driver about a texture.
+			struct STextureInfo
+			{
+				bool IsTarget = false;	//!< a pass can draw to it
+				u32 MipLevels = 0;	//!< 0: creating it failed
+				u32 Slices = 1;		//!< of mip 0, for a volume
+				u32 Samples = 1;
+				//! The texture whose memory it is, and what the first mip and slice are there: a texture view shows a part.
+				const ITexture* Owner = 0;
+				u32 FirstMip = 0;
+				u32 FirstSlice = 0;
+			};
+			virtual STextureInfo getTextureInfo(const ITexture* texture) const { return STextureInfo(); }
+
+			//! Whether setRenderPass() can bind this, logged when not.
+			/** Replaces a SliceCount of 0, and gives the size, samples and slices all targets share. */
+			bool checkRenderPass(SRenderPassDesc& desc, core::dimension2d<u32>& size, u32& samples, u32& slices) const;
+
+			//! Whether a draw or clear has to be left out: it writes what the pass has read only. Logged once.
+			bool writesReadOnly(bool depth, bool stencil);
+			//! SRenderPassDesc::ReadOnlyDepth and ReadOnlyStencil of the bound pass, set by the drivers that have them.
+			bool ReadOnlyDepth;
+			bool ReadOnlyStencil;
+			bool WarnedReadOnlyDepth;
+
+			//! Logs, once, that a shader reads zero from the texture `name`: only one of them is multisampled.
+			void warnMultisampleMismatch(const io::path& name);
+			bool WarnedMultisampleMismatch = false;
+
+			//! Whether addRenderTargetTexture() can make a texture with samples, logged when not. `levels`: queryMultisampleLevels().
+			bool checkMultisampleTexture(ECOLOR_FORMAT format, u32 levels, const io::path& name) const;
+
+			//! An array has no samples: takes them away, logged.
+			static void checkMultisampleArray(u32& sampleCount, u32 arraySlices, const io::path& name);
+
+			//! Whether createTextureView() can make this, logged when not. Replaces what is left to the defaults.
+			bool checkTextureView(const ITexture* texture, STextureViewDesc& desc) const;
+
+			//! The SRenderPassTarget::ColorMask of up to 8 targets, 4 bits each: red 1, green 2, blue 4, alpha 8.
+			/** Those bits mean the same in D3D11, D3D12 and Vulkan. */
+			static u32 packColorMasks(const core::array<SRenderPassTarget>& targets)
+			{
+				u32 packed = 0xffffffff;
+				for (u32 i = 0; i < 8 && !targets.empty(); ++i)
+				{
+					// Past the end the last one again: equal masks need no state per target.
+					const u32 mask = targets[core::min_(i, targets.size() - 1)].ColorMask;
+					const u32 bits = (mask & ECP_RED ? 1 : 0) | (mask & ECP_GREEN ? 2 : 0) | (mask & ECP_BLUE ? 4 : 0) | (mask & ECP_ALPHA ? 8 : 0);
+					packed &= ~((~bits & 15u) << (4 * i));
+				}
+				return packed;
+			}
 
 			//! The scissor of one viewport as IVideoDriver::setScissorRects() defines it, within `bounds`.
 			static core::rect<s32> getScissor(const core::array<core::rect<s32> >& rects, u32 viewport,

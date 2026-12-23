@@ -81,6 +81,8 @@ namespace irr
 		{
 			//! SMaterial::ConservativeRaster, through ID3D11Device3::CreateRasterizerState2.
 			BOOL ConservativeRaster;
+			//! Samples of a pass without a target, through the same call; 0 for those of the targets.
+			UINT ForcedSampleCount;
 
 			SD3D11_RASTERIZER_DESC()
 			{
@@ -105,6 +107,7 @@ namespace irr
 			inline void reset()
 			{
 				ConservativeRaster = FALSE;
+				ForcedSampleCount = 0;
 				FillMode = D3D11_FILL_SOLID;
 				CullMode = D3D11_CULL_BACK;
 				FrontCounterClockwise = false;
@@ -229,7 +232,11 @@ namespace irr
 
 			void setShaderResources(SD3D11_SAMPLER_DESC SamplerDesc[MATERIAL_MAX_TEXTURES], ITexture* shaderViews[MATERIAL_MAX_TEXTURES]);
 			//! Forget a cached texture binding, so the next material set rebinds it.
+			//! Of the texture and all its views: the context no longer has what the cache says.
 			void invalidateTextureBinding(ITexture* texture);
+
+			//! Takes the texture and all its views out of every shader slot, before it becomes an output.
+			void unbindTexture(ITexture* texture);
 			//! Same, on every live bridge (immediate and deferred). Call before destroying a texture:
 			//! the cache holds raw pointers, so a freed one is dereferenced on the next draw.
 			static void invalidateTextureBindingEverywhere(ITexture* texture);
@@ -239,6 +246,18 @@ namespace irr
 			//! True if a vertex shader is currently bound. Diagnostic seam: a draw with none is what
 			//! the debug layer reports as DEVICE_DRAW_VERTEX_SHADER_NOT_SET, a call too late to trace.
 			bool hasVertexShader() const { return shaders[EST_VERTEX_SHADER] != 0; }
+
+			//! The slots of `multisampled`, one bit each, where the shader of a stage declares the other kind of texture.
+			u32 getMultisampleMismatch(E_SHADER_TYPE stage, u32 multisampled) const
+			{
+				return shaders[stage] ? (shaders[stage]->multisampledUsed ^ multisampled) & shaders[stage]->texturesUsed : 0;
+			}
+
+			//! True for a material whose primitives go to stream output buffers and nowhere else.
+			bool hasStreamOutputShader() const
+			{
+				return shaders[EST_GEOMETRY_SHADER] != 0 && shaders[EST_GEOMETRY_SHADER]->StreamOutput;
+			}
 
 			//! True if both tessellation stages are bound. D3D11 then requires a patch topology.
 			bool hasTessellationStages() const
@@ -302,6 +321,7 @@ namespace irr
 			core::map<SD3D11_BLEND_DESC, ID3D11BlendState*> BlendMap;
 
 			ITexture* CurrentTextures[MATERIAL_MAX_TEXTURES];
+			u32 CurrentMultisampled;	//!< One bit per CurrentTextures with getNumMultiSamples().
 			ID3D11SamplerState* SamplerStates[MATERIAL_MAX_TEXTURES];
 			SD3D11_SAMPLER_DESC SamplerDesc[MATERIAL_MAX_TEXTURES];
 			core::map<SD3D11_SAMPLER_DESC, ID3D11SamplerState*> SamplerMap;

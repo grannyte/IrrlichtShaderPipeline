@@ -134,6 +134,11 @@ namespace irr
 			{
 				return ImmediateDriver->addRenderTargetTexture(size, name, format, sampleCount, sampleQuality, arraySlices, type, mipLevels);
 			}
+			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
+				const io::path& name, const ECOLOR_FORMAT format, u32 multiSamples, bool mipmap = false) override
+			{
+				return ImmediateDriver->addRenderTargetTexture(size, name, format, multiSamples, mipmap);
+			}
 			virtual ITexture* addUAVTexture(const core::dimension2d<u32>& size,
 				const io::path& name = "uav", const ECOLOR_FORMAT format = ECF_A32B32G32R32F) _IRR_OVERRIDE_
 			{

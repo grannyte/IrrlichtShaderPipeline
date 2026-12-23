@@ -10,8 +10,9 @@
 // because a buffer got bigger, needs a new copy.
 //
 // States. A resource with an index is sampled state for every draw and dispatch that reads the arrays,
-// unless that draw writes it. To keep that cheap each recorder has the set of the indexed resources that are
-// not (SRecordedStates::Unready), fed by every change of state, and only walks this one.
+// unless that draw writes it. To keep that cheap each recorder has the sets of the indexed resources that are
+// not (SRecordedStates::UnreadyTextures), fed by every change of state, and only walks these. A view has an
+// index of its own; states and uses are those of the texture it is of.
 //
 // Order. What such a draw or dispatch reads is not known, so all of them together are one use, and so are
 // the writes to anything with an index (BindlessReads, BindlessWrites).
@@ -29,15 +30,6 @@ namespace irr
 		{
 			const D3D12_RESOURCE_STATES Sampled =
 				D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-			const UINT BufferBit = SD3D12SceneUse::BindlessBufferBit;
-		}
-
-		bool CD3D12Driver::isBindlessReady(const CD3D12Texture* texture, D3D12_RESOURCE_STATES state)
-		{
-			// A shader reads the averaged copy of a multisampled target; the samples stay behind in this state.
-			if (texture && texture->getSampleCount() > 1)
-				return state == D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
-			return !needsTransition(state, Sampled);
 		}
 
 		u32 CD3D12Driver::getBindlessIndex(ITexture* texture)
@@ -48,15 +40,13 @@ namespace irr
 				return CNullDriver::getBindlessIndex(texture);
 			if (!canBeBindless(texture))
 				return ~0u;
-			CD3D12Texture* const native = checkRegionTexture(texture, "getBindlessIndex");
-			if (!native)
-				return ~0u;
-			if (!native->hasShaderResourceView() || (native->isDepthTexture() && native->getSampleCount() > 1))
+			CD3D12Texture* const native = texture->getDriverType() == EDT_DIRECT3D12 ? static_cast<CD3D12Texture*>(texture) : nullptr;
+			if (!native || !native->hasShaderResourceView())
 			{
-				refuse("getBindlessIndex", "a multisampled depth texture has no array");
+				refuse("getBindlessIndex", "not a texture of this driver that shaders can read");
 				return ~0u;
 			}
-			return addBindless(native, nullptr, native->getSceneUse(), native->getCurrentState());
+			return addBindless(native, nullptr, native->getSceneUse(), native->BindlessIndex);
 		}
 
 		u32 CD3D12Driver::getBindlessIndex(scene::IComputeBuffer* buffer)
@@ -71,27 +61,28 @@ namespace irr
 				refuse("getBindlessIndex", "no buffer, or an empty one");
 				return ~0u;
 			}
-			return addBindless(nullptr, native, native->getSceneUse(), native->getCurrentState()) & ~BufferBit;
+			return addBindless(nullptr, native, native->getSceneUse(), native->BindlessIndex);
 		}
 
 		u32 CD3D12Driver::addBindless(CD3D12Texture* texture, CD3D12HardwareBuffer* buffer, SD3D12SceneUse& use,
-			D3D12_RESOURCE_STATES state)
+			UINT& index)
 		{
 			std::lock_guard<std::recursive_mutex> lock(BindlessMutex);
-			if (use.Bindless != ~0u)
-				return use.Bindless;
+			if (index != ~0u)
+				return index;
 
 			const UINT kind = texture ? 0 : 1;
 			CD3D12DescriptorHeapAllocator& heap = BindlessHeap[kind];
 			if (!heap.getHeap())
 				heap.init(Device.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, MaxBindlessIndices);
-			UINT index = 0;
+			UINT free = 0;
 			CD3DX12_CPU_DESCRIPTOR_HANDLE handle;
-			if (!heap.getHeap() || !heap.allocate(index, handle))
+			if (!heap.getHeap() || !heap.allocate(free, handle))
 			{
 				refuse("getBindlessIndex", "no index is left");
 				return ~0u;
 			}
+			index = free;
 			if (index >= BindlessEntries[kind].size())
 				BindlessEntries[kind].resize(index + 1);
 			SD3D12BindlessEntry& entry = BindlessEntries[kind][index];
@@ -101,15 +92,18 @@ namespace irr
 			entry.Added = ++BindlessSerial;
 			entry.Replaced = 0;
 
-			use.Bindless = index | (kind ? BufferBit : 0);
+			use.Indexed = true;
 			// What was done with it so far concerns all that read by index from now on.
 			BindlessWrites.Used = core::max_(BindlessWrites.Used, use.Used);
 			BindlessWrites.Written = core::max_(BindlessWrites.Written, use.Used);
 			BindlessWrites.AsyncUsed = core::max_(BindlessWrites.AsyncUsed, use.AsyncUsed);
 			BindlessWrites.AsyncWritten = core::max_(BindlessWrites.AsyncWritten, use.AsyncUsed);
-			if (!isBindlessReady(texture, state))
-				RecordedStates[0].Unready.insert(use.Bindless);
-			return use.Bindless;
+			CD3D12Texture* const states = texture ? const_cast<CD3D12Texture*>(texture->getOwner()) : nullptr;
+			if (buffer && needsTransition(buffer->getCurrentState(), Sampled))
+				RecordedStates[0].UnreadyBuffers.insert(buffer);
+			else if (states && !states->isBindlessReady(states->getStates()))
+				RecordedStates[0].UnreadyTextures.insert(states);
+			return index;
 		}
 
 		void CD3D12Driver::describeBindless(const SD3D12BindlessEntry& entry, UINT index)
@@ -129,24 +123,28 @@ namespace irr
 			Device->CreateShaderResourceView(entry.Buffer->getResource(), &desc, BindlessHeap[1].cpuHandle(index));
 		}
 
-		void CD3D12Driver::replaceBindless(CD3D12HardwareBuffer* buffer, UINT key)
+		void CD3D12Driver::replaceBindless(CD3D12HardwareBuffer* buffer)
 		{
 			std::lock_guard<std::recursive_mutex> lock(BindlessMutex);
-			SD3D12BindlessEntry& entry = BindlessEntries[1][key & ~BufferBit];
-			describeBindless(entry, key & ~BufferBit);
+			SD3D12BindlessEntry& entry = BindlessEntries[1][buffer->BindlessIndex];
+			describeBindless(entry, buffer->BindlessIndex);
 			entry.Replaced = ++BindlessSerial;
-			if (!isBindlessReady(nullptr, buffer->getCurrentState()))
-				RecordedStates[0].Unready.insert(key);
+			if (needsTransition(buffer->getCurrentState(), Sampled))
+				RecordedStates[0].UnreadyBuffers.insert(buffer);
 		}
 
-		void CD3D12Driver::forgetBindless(UINT key)
+		void CD3D12Driver::forgetBindless(CD3D12Texture* texture, CD3D12HardwareBuffer* buffer, UINT& index)
 		{
 			std::lock_guard<std::recursive_mutex> lock(BindlessMutex);
-			const UINT kind = key & BufferBit ? 1 : 0;
-			const UINT index = key & ~BufferBit;
-			BindlessEntries[kind][index] = SD3D12BindlessEntry();
 			for (SRecordedStates& recorded : RecordedStates)
-				recorded.Unready.erase(key);
+			{
+				recorded.UnreadyTextures.erase(texture);
+				recorded.UnreadyBuffers.erase(buffer);
+			}
+			if (index == ~0u) // only views had one
+				return;
+			const UINT kind = texture ? 0 : 1;
+			BindlessEntries[kind][index] = SD3D12BindlessEntry();
 
 			// The next copies must not name a resource that is gone.
 			D3D12_SHADER_RESOURCE_VIEW_DESC desc = {};
@@ -156,37 +154,39 @@ namespace irr
 			desc.Texture2D.MipLevels = 1;
 			Device->CreateShaderResourceView(nullptr, &desc, BindlessHeap[kind].cpuHandle(index));
 			retireDescriptor(BindlessHeap[kind], index);
+			index = ~0u;
 		}
 
-		void CD3D12Driver::openBindlessState(ID3D12GraphicsCommandList* list, const void* resource, CD3D12Texture* texture)
+		void CD3D12Driver::openBindlessState(ID3D12GraphicsCommandList* list, CD3D12HardwareBuffer* buffer)
 		{
-			for (UINT slot = 1; RecordedListCount.load() && slot < MaxRecorderSlots; ++slot)
-			{
-				SRecordedStates& recorded = RecordedStates[slot];
-				if (recorded.List.load() != list)
-					continue;
-				if (!recorded.BindlessSerial.load())
-					return;
-				// The recording may have read it by index: it starts in the state for that, not in its next one.
-				const D3D12_RESOURCE_STATES ready = texture && texture->getSampleCount() > 1 ? D3D12_RESOURCE_STATE_RESOLVE_SOURCE : Sampled;
-				std::lock_guard<std::mutex> lock(recorded.Mutex);
-				recorded.Entries.emplace(resource, SRecordedStates::SEntry{ texture, ready, ready });
+			SRecordedStates* const recorded = findRecordedStates(list);
+			if (!recorded || !recorded->BindlessSerial.load())
 				return;
-			}
+			// The recording may have read it by index: that is its first state, not the next one.
+			std::lock_guard<std::mutex> lock(recorded->Mutex);
+			recorded->Buffers.emplace(buffer, Sampled);
 		}
 
-		void CD3D12Driver::noteBindlessState(ID3D12GraphicsCommandList* list, UINT key, D3D12_RESOURCE_STATES state)
+		void CD3D12Driver::noteBindlessState(ID3D12GraphicsCommandList* list, CD3D12HardwareBuffer* buffer, D3D12_RESOURCE_STATES state)
 		{
-			UINT slot = 0;
-			for (UINT i = 1; RecordedListCount.load() && i < MaxRecorderSlots; ++i)
-				if (RecordedStates[i].List.load() == list)
-					slot = i;
+			SRecordedStates* const recorded = findRecordedStates(list);
 			std::lock_guard<std::recursive_mutex> lock(BindlessMutex);
-			const CD3D12Texture* const texture = key & BufferBit ? nullptr : BindlessEntries[0][key].Texture;
-			if (isBindlessReady(texture, state))
-				RecordedStates[slot].Unready.erase(key);
+			std::set<CD3D12HardwareBuffer*>& unready = (recorded ? *recorded : RecordedStates[0]).UnreadyBuffers;
+			if (needsTransition(state, Sampled))
+				unready.insert(buffer);
 			else
-				RecordedStates[slot].Unready.insert(key);
+				unready.erase(buffer);
+		}
+
+		void CD3D12Driver::noteBindlessState(ID3D12GraphicsCommandList* list, CD3D12Texture* texture, bool ready)
+		{
+			SRecordedStates* const recorded = findRecordedStates(list);
+			std::lock_guard<std::recursive_mutex> lock(BindlessMutex);
+			std::set<CD3D12Texture*>& unready = (recorded ? *recorded : RecordedStates[0]).UnreadyTextures;
+			if (ready)
+				unready.erase(texture);
+			else
+				unready.insert(texture);
 		}
 
 		bool CD3D12Driver::updateBindlessTable(SD3D12BindlessTable& table)
@@ -257,12 +257,14 @@ namespace irr
 			{
 				// The state of what has got its index, or its first reader, since it was used here.
 				std::lock_guard<std::mutex> entries(recorded.Mutex);
-				for (const auto& entry : recorded.Entries)
+				for (const auto& entry : recorded.Textures)
+					if (entry.first->getSceneUse().Indexed && !entry.first->isBindlessReady(entry.second.Last))
+						recorded.UnreadyTextures.insert(entry.first);
+				for (const auto& entry : recorded.Buffers)
 				{
-					const UINT key = entry.second.Texture ? entry.second.Texture->getSceneUse().Bindless :
-						const_cast<CD3D12HardwareBuffer*>(static_cast<const CD3D12HardwareBuffer*>(entry.first))->getSceneUse().Bindless;
-					if (key != ~0u && !isBindlessReady(entry.second.Texture, entry.second.Last))
-						recorded.Unready.insert(key);
+					CD3D12HardwareBuffer* const buffer = const_cast<CD3D12HardwareBuffer*>(static_cast<const CD3D12HardwareBuffer*>(entry.first));
+					if (buffer->getSceneUse().Indexed && needsTransition(entry.second, Sampled))
+						recorded.UnreadyBuffers.insert(buffer);
 				}
 				recorded.BindlessSerial = serial;
 			}
@@ -294,15 +296,13 @@ namespace irr
 			return true;
 		}
 
-		bool CD3D12Driver::isBindlessOutput(const SD3D12BindlessEntry& entry) const
+		bool CD3D12Driver::isBoundForOutput(const CD3D12HardwareBuffer* buffer) const
 		{
-			if (entry.Texture)
-				return isBoundForOutput(entry.Texture);
 			for (u32 i = 0; i < StreamOutputCount; ++i)
-				if (StreamOutputBuffers[i] == entry.Buffer)
+				if (StreamOutputBuffers[i] == buffer)
 					return true;
 			for (u32 i = CurrentRTVCount; i < MaxPixelUAVSlots; ++i)
-				if (PixelUAV[i].Buffer && PixelUAV[i].Buffer->getHardwareBuffer().get() == entry.Buffer)
+				if (PixelUAV[i].Buffer && PixelUAV[i].Buffer->getHardwareBuffer().get() == buffer)
 					return true;
 			return false;
 		}
@@ -310,33 +310,53 @@ namespace irr
 		bool CD3D12Driver::hasUnreadyBindless(bool texturesOnly)
 		{
 			std::lock_guard<std::recursive_mutex> lock(ResourceOwner->BindlessMutex);
-			const std::set<UINT>& unready = ResourceOwner->RecordedStates[RecorderSlot].Unready;
-			return !unready.empty() && (!texturesOnly || !(*unready.begin() & BufferBit)); // textures come first
+			const SRecordedStates& recorded = ResourceOwner->RecordedStates[RecorderSlot];
+			return !recorded.UnreadyTextures.empty() || (!texturesOnly && !recorded.UnreadyBuffers.empty());
 		}
 
 		void CD3D12Driver::readyBindless(ID3D12GraphicsCommandList* list, bool textures, bool buffers, bool skipOutputs)
 		{
 			CD3D12Driver& owner = *ResourceOwner;
 			std::lock_guard<std::recursive_mutex> lock(owner.BindlessMutex);
-			std::set<UINT>& unready = owner.RecordedStates[RecorderSlot].Unready;
-			if (unready.empty())
-				return;
-			const bool async = owner.Async.List && list == owner.Async.List.Get();
-			const std::set<UINT> keys(unready); // the loop changes the set
-			for (const UINT key : keys)
+			SRecordedStates& recorded = owner.RecordedStates[RecorderSlot];
+			if (textures && !recorded.UnreadyTextures.empty())
 			{
-				const SD3D12BindlessEntry& entry = owner.BindlessEntries[key & BufferBit ? 1 : 0][key & ~BufferBit];
-				if (!(entry.Texture ? textures : buffers) || (skipOutputs && isBindlessOutput(entry)))
-					continue;
-				if (entry.Texture)
+				const std::set<CD3D12Texture*> unready(recorded.UnreadyTextures); // each transition changes the set
+				for (CD3D12Texture* const texture : unready)
 				{
-					entry.Texture->resolveIfNeeded(list);
-					entry.Texture->transitionTo(list, entry.Texture->getSampleCount() > 1 ? D3D12_RESOURCE_STATE_RESOLVE_SOURCE : Sampled);
+					if (skipOutputs && isBoundForOutput(texture))
+					{
+						// One mip or slice may be drawn to while a view of another is read.
+						const SSubresourceRange whole = texture->getStates().whole();
+						if (whole.MipCount * whole.SliceCount == 1)
+							continue;
+						for (u32 slice = 0; slice < whole.SliceCount; ++slice)
+							for (u32 mip = 0; mip < whole.MipCount; ++mip)
+							{
+								const SSubresourceRange part(mip, 1, slice, 1, 0, texture->getSampledRange().PlaneCount);
+								if (!isBoundForOutput(texture, part))
+									texture->transitionTo(list, texture->getSampledState(), part);
+							}
+						continue;
+					}
+					texture->resolveIfNeeded(list);
+					texture->transitionTo(list, texture->getBindlessState(), texture->getSampledRange());
+					recorded.UnreadyTextures.erase(texture);
 				}
-				else // the compute queue does not know the pixel shader: the next draw does the rest
-					entry.Buffer->transitionTo(list, async ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : Sampled);
-				if (entry.Texture || !async)
-					unready.erase(key);
+			}
+			if (buffers && !recorded.UnreadyBuffers.empty())
+			{
+				const bool async = owner.Async.List && list == owner.Async.List.Get();
+				const std::set<CD3D12HardwareBuffer*> unready(recorded.UnreadyBuffers);
+				for (CD3D12HardwareBuffer* const buffer : unready)
+				{
+					if (skipOutputs && isBoundForOutput(buffer))
+						continue;
+					// The compute queue does not know the pixel shader: the next draw does the rest.
+					buffer->transitionTo(list, async ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : Sampled);
+					if (!async)
+						recorded.UnreadyBuffers.erase(buffer);
+				}
 			}
 		}
 

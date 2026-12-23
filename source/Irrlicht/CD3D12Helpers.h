@@ -34,9 +34,8 @@ namespace irr
 			//! The same on the compute queue, as values of its fence; 0 once the GPU is past them.
 			UINT64 AsyncUsed = 0;
 			UINT64 AsyncWritten = 0;
-			//! CD3D12Driver::getBindlessIndex(): the index, with BindlessBufferBit for a buffer. ~0u without.
-			UINT Bindless = ~0u;
-			static const UINT BindlessBufferBit = 0x80000000u;
+			//! It has a bindless index, or a view of it: shaders may read it unknown to the driver.
+			bool Indexed = false;
 		};
 
 		struct CD3DX12_DEFAULT {};
@@ -211,6 +210,12 @@ namespace irr
 
 			// E_INVALIDARG: the HRESULT alone doesn't say WHAT is invalid -- the debug layer does.
 			drainD3D12DebugMessages(device);
+		}
+
+		//! Whether a depth format has a stencil plane.
+		inline bool hasStencil(DXGI_FORMAT format)
+		{
+			return format == DXGI_FORMAT_D24_UNORM_S8_UINT || format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
 		}
 
 		//! {1B5C7E0D-6E3B-4C0B-9A55-3C1D0F6F2A41}

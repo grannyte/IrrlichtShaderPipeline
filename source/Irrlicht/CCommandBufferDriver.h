@@ -96,6 +96,7 @@ namespace irr
 			virtual ITexture* addTexture(const io::path& name, IImage* image, void* mipmapData = 0) override;
 			virtual ITexture* addTextureArray(const core::array<IImage*>& images, E_TEXTURE_TYPE type, const io::path& name) override;
 			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size, const io::path& name = "rt", const ECOLOR_FORMAT format = ECF_UNKNOWN) override;
+			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size, const io::path& name, const ECOLOR_FORMAT format, u32 multiSamples, bool mipmap = false) override;
 			virtual void removeTexture(ITexture* texture) override;
 			virtual void removeAllTextures() override;
 			virtual std::shared_ptr<video::IHardwareBuffer> createHardwareBuffer(scene::IIndexBuffer* indexBuffer) override;
@@ -114,6 +115,8 @@ namespace irr
 			virtual bool setRenderTarget(video::ITexture* texture, bool clearBackBuffer = true, bool clearZBuffer = true, SColor color = video::SColor(0, 0, 0, 0), video::ITexture* depthStencil = 0) override;
 			virtual bool setRenderTarget(const core::array<video::IRenderTarget>& texture, const core::array<bool>& clearBackBuffer, bool clearZBuffer = true, SColor color = video::SColor(0, 0, 0, 0), video::ITexture* depthStencil = 0) override;
 			virtual bool setRenderTarget(E_RENDER_TARGET target, bool clearTarget = true, bool clearZBuffer = true, SColor color = video::SColor(0, 0, 0, 0)) override;
+			virtual bool setRenderPass(const SRenderPassDesc& desc) override;
+			virtual ITexture* createTextureView(ITexture* texture, const STextureViewDesc& desc) override;
 			virtual bool setStreamOutputBuffer(scene::IVertexBuffer* buffer) override;
 			virtual bool setStreamOutputBuffers(const core::array<scene::IVertexBuffer*>& buffers) override;
 			virtual bool getStreamOutputResult(SStreamOutputResult& out, u32 stream = 0, bool wait = false) override;
@@ -455,6 +458,8 @@ namespace irr
 
 		protected:
 			irr::video::ITexture* CurrentRenderTarget;
+			//! Of the setRenderPass() recorded last, empty after a setRenderTarget().
+			core::dimension2d<u32> CurrentPassSize;
 			core::matrix4 Matrices[ETS_COUNT];
 			core::rect<s32> ViewPortCache;
 		};

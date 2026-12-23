@@ -6,6 +6,7 @@
 #ifdef _IRR_COMPILE_WITH_VULKAN_
 #include "CImage.h" // CompressedSize, the raw .dds byte count the DDS loader leaves on the image
 #include "CVulkanSamplerCache.h" // getVulkanAddressMode
+#include "IVideoDriver.h" // STextureViewDesc
 #include "os.h"
 #include <string.h>
 
@@ -128,6 +129,21 @@ namespace irr
 			}
 		}
 
+		//! The same format with sRGB when it is without, and the reverse; VK_FORMAT_UNDEFINED when there is
+		//! none. For the pairs of IImage::getOtherEncoding().
+		static VkFormat getOtherEncoding(VkFormat format)
+		{
+			static const VkFormat pairs[][2] = {
+				{ VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB }, { VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB },
+				{ VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_FORMAT_BC1_RGBA_SRGB_BLOCK }, { VK_FORMAT_BC2_UNORM_BLOCK, VK_FORMAT_BC2_SRGB_BLOCK },
+				{ VK_FORMAT_BC3_UNORM_BLOCK, VK_FORMAT_BC3_SRGB_BLOCK }, { VK_FORMAT_BC7_UNORM_BLOCK, VK_FORMAT_BC7_SRGB_BLOCK } };
+			for (u32 i = 0; i < sizeof(pairs) / sizeof(pairs[0]); ++i)
+				for (u32 j = 0; j < 2; ++j)
+					if (pairs[i][j] == format)
+						return pairs[i][1 - j];
+			return VK_FORMAT_UNDEFINED;
+		}
+
 		VkFormat CVulkanTexture::getCreatedFormat(const SVulkanContext& context, ECOLOR_FORMAT format, bool written)
 		{
 			const VkFormat result = getVulkanFormat(format, written);
@@ -244,13 +260,19 @@ namespace irr
 		CVulkanTexture::CVulkanTexture(const SVulkanContext& context, IVulkanUploadContext& upload,
 			const core::dimension2d<u32>& size, ECOLOR_FORMAT format, bool renderTarget,
 			const io::path& name, u32 arrayLayers, bool storage, u32 sampleCount, E_TEXTURE_TYPE type,
-			u32 mipLevels)
+			u32 mipLevels, bool readSamples)
 			: ITexture(name), Context(context), Upload(upload)
 		{
 			DriverType = EDT_VULKAN;
 			LayerCount = arrayLayers ? arrayLayers : 1;
 			TextureType = (LayerCount > 1) ? ETT_2D_ARRAY : ETT_2D;
-			if (type == ETT_CUBE && LayerCount == 6)
+			if (type == ETT_3D)
+			{
+				TextureType = ETT_3D;
+				Depth = LayerCount;
+				LayerCount = 1;
+			}
+			else if (type == ETT_CUBE && LayerCount == 6)
 				TextureType = ETT_CUBE;
 			else if (type == ETT_CUBE_ARRAY && LayerCount % 6 == 0)
 				TextureType = ETT_CUBE_ARRAY;
@@ -304,27 +326,60 @@ namespace irr
 				SampleCount = static_cast<VkSampleCountFlagBits>(sampleCount);
 				// A depth target is sampled as a multisampled image (no averaging makes sense for
 				// depth), a colour target keeps a single-sample image to resolve into.
-				if (IsDepthStencil)
+				if (IsDepthStencil || readSamples)
 					ImageSamples = SampleCount;
 			}
 
-			// As on the D3D drivers, only a target whose chain can be regenerated gets one.
-			if (renderTarget && mipLevels != 1 && SampleCount == VK_SAMPLE_COUNT_1_BIT && !IsDepthStencil &&
-				supportsLinearBlit())
+			// As on the D3D drivers, a depth texture or volume gets a chain only when one is asked for.
+			if (renderTarget && mipLevels != 1 && SampleCount == VK_SAMPLE_COUNT_1_BIT &&
+				((IsDepthStencil || TextureType == ETT_3D) ? mipLevels > 1 : supportsLinearBlit()))
 			{
-				const u32 fullChain = computeMipLevels(Size.Width, Size.Height);
+				const u32 fullChain = computeMipLevels(Size.Width, Size.Height, Depth);
 				MipLevelCount = (mipLevels && mipLevels < fullChain) ? mipLevels : fullChain;
 				MipMaps = MipLevelCount > 1;
 			}
 
-			if (!createImage(usage) || !createImageView() || (renderTarget && !createTargetViews()))
+			// The slices of a volume are attached as layers.
+			if (!createImage(usage, (TextureType == ETT_3D) ? VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT : 0) || !createImageView())
 				return;
-			if (SampleCount > VK_SAMPLE_COUNT_1_BIT && !IsDepthStencil &&
+			if (SampleCount > ImageSamples &&
 				!createMultisampleImage(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
 				return;
 
 			clearNewImage();
 			createSampler(true, MipLevelCount > 1, 0, ETC_CLAMP_TO_EDGE);
+		}
+
+		CVulkanTexture::CVulkanTexture(CVulkanTexture* texture, const STextureViewDesc& desc)
+			: ITexture(texture->getName().getPath()), Context(texture->Context), Upload(texture->Upload),
+			Owner(const_cast<CVulkanTexture*>(texture->getOwner()))
+		{
+			Owner->grab();
+			const bool volume = desc.Type == ETT_3D;
+			Part = SSubresourceRange(desc.FirstMip, desc.MipCount, volume ? 0 : desc.FirstSlice, volume ? 1 : desc.SliceCount);
+			Part = texture->getOwnerRange(Part);
+
+			DriverType = EDT_VULKAN;
+			TextureType = desc.Type;
+			Source = ETS_UNKNOWN;
+			OriginalSize = Size = core::dimension2d<u32>(core::max_(texture->Size.Width >> desc.FirstMip, 1u),
+				core::max_(texture->Size.Height >> desc.FirstMip, 1u));
+			Depth = core::max_(texture->Depth >> desc.FirstMip, 1u);
+			LayerCount = Part.SliceCount;
+			MipLevelCount = desc.MipCount;
+			MipMaps = MipLevelCount > 1;
+			ColorFormat = desc.Format;
+			Format = texture->Format;
+			if (ColorFormat != texture->ColorFormat)
+				Format = getOtherEncoding(Format);
+			Aspect = texture->Aspect;
+			HasAlpha = texture->HasAlpha;
+			IsRenderTarget = texture->IsRenderTarget;
+			IsDepthStencil = texture->IsDepthStencil;
+			Pitch = texture->Pitch >> desc.FirstMip;
+			Image = Owner->Image;
+			if (createImageView())
+				createSampler(true, MipLevelCount > 1, 0, ETC_CLAMP_TO_EDGE);
 		}
 
 		CVulkanTexture::CVulkanTexture(const SVulkanContext& context, IVulkanUploadContext& upload,
@@ -460,7 +515,6 @@ namespace irr
 			for (u32 layer = 0; layer < count; ++layer)
 			{
 				CVulkanTexture* slice = static_cast<CVulkanTexture*>(slices[layer]);
-				const VkImageLayout previous = slice->getImageLayout();
 				slice->transitionTo(commandBuffer, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 
 				for (u32 level = 0; level < MipLevelCount; ++level)
@@ -486,15 +540,12 @@ namespace irr
 				vk::CmdCopyImage(commandBuffer, slice->getImage(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
 					Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, MipLevelCount, regions.data());
 
-				// The slice goes back to where it was; a never-written one lands in the sampled
-				// layout, nothing may transition back to UNDEFINED.
-				slice->transitionTo(commandBuffer, (previous == VK_IMAGE_LAYOUT_UNDEFINED) ?
-					VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : previous);
+				slice->transitionTo(commandBuffer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 			}
 
 			transitionImageLayout(commandBuffer, Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, Aspect, MipLevelCount, LayerCount);
-			CurrentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+			Layouts.reset(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, MipLevelCount, LayerCount);
 			Upload.endOrdered(commandBuffer);
 
 			createSampler(true, MipLevelCount > 1, 0, (type == ETT_2D_ARRAY) ? ETC_REPEAT : ETC_CLAMP_TO_EDGE);
@@ -525,8 +576,7 @@ namespace irr
 				VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 			if (renderTarget)
 				usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-			if (!createImage(usage, tiledFlags) || !queryTileShape() || !createImageView() ||
-				(renderTarget && !createTargetViews()))
+			if (!createImage(usage, tiledFlags) || !queryTileShape() || !createImageView())
 				return;
 
 			// Into the layout every texture is in between two uses; there is no texel to clear yet.
@@ -634,6 +684,8 @@ namespace irr
 			// Not above: this may delete a pool, which the driver could still be about to empty.
 			if (Tiled)
 				Tiled->release();
+			if (Owner)
+				Owner->drop();
 		}
 
 		void CVulkanTexture::releaseDeviceObjects()
@@ -669,11 +721,10 @@ namespace irr
 			// A draw recorded this frame or still in flight may reference any of these, so nothing is
 			// destroyed here. Views are retired before the image they were created over.
 			std::vector<VkImageView> views;
-			views.swap(LayerViews);
-			views.insert(views.end(), StorageViews.begin(), StorageViews.end());
-			views.push_back(TargetView);
-			StorageViews.clear();
-			TargetView = VK_NULL_HANDLE;
+			views.swap(StorageViews);
+			for (size_t i = 0; i < TargetViews.size(); ++i)
+				views.push_back(TargetViews[i].View);
+			TargetViews.clear();
 			for (size_t i = 0; i < views.size(); ++i)
 				if (views[i] != VK_NULL_HANDLE)
 				{
@@ -694,7 +745,7 @@ namespace irr
 			SVulkanRetired self;
 			self.View = View;
 			self.Sampler = Sampler;
-			self.Image = Image;
+			self.Image = Owner ? VK_NULL_HANDLE : Image;
 			self.Memory = Memory;
 			Upload.retire(self);
 
@@ -776,6 +827,18 @@ namespace irr
 			// A cube view can only be created over an image that was declared cube compatible.
 			if (cube)
 				imageInfo.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+			// For a view with or without sRGB. The list says that no other format will come.
+			const VkFormat formats[] = { Format, getOtherEncoding(Format) };
+			VkImageFormatListCreateInfo formatList = {};
+			formatList.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
+			formatList.viewFormatCount = 2;
+			formatList.pViewFormats = formats;
+			if (formats[1] != VK_FORMAT_UNDEFINED)
+			{
+				imageInfo.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+				if (Context.DeviceProperties.apiVersion >= VK_API_VERSION_1_2)
+					imageInfo.pNext = &formatList;
+			}
 
 			if (Tiled)
 			{
@@ -795,7 +858,7 @@ namespace irr
 				Image = VK_NULL_HANDLE;
 				return false;
 			}
-			CurrentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+			Layouts.reset(VK_IMAGE_LAYOUT_UNDEFINED, MipLevelCount, LayerCount);
 			if (Tiled)
 				return true;
 
@@ -841,6 +904,12 @@ namespace irr
 			viewInfo.subresourceRange.levelCount = mipCount;
 			viewInfo.subresourceRange.baseArrayLayer = firstLayer;
 			viewInfo.subresourceRange.layerCount = layerCount;
+			// Not every usage of the image goes with sRGB.
+			VkImageViewUsageCreateInfo usage = {};
+			usage.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
+			usage.usage = VK_IMAGE_USAGE_SAMPLED_BIT | (IsRenderTarget ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0);
+			if (Owner && Format != Owner->Format)
+				viewInfo.pNext = &usage;
 			if (vulkanFailed("vkCreateImageView", vk::CreateImageView(Context.Device, &viewInfo, nullptr, &view)))
 			{
 				view = VK_NULL_HANDLE;
@@ -864,27 +933,34 @@ namespace irr
 			// exposes depth only - the shader reads a single channel.
 			const VkImageAspectFlags aspect = (Aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ?
 				VK_IMAGE_ASPECT_DEPTH_BIT : Aspect;
-			ViewType = type;
-			return createView(Image, type, aspect, 0, MipLevelCount, 0, LayerCount, View);
+			ViewType = ImageSamples > VK_SAMPLE_COUNT_1_BIT ? VulkanMultisampledView : type;
+			return createView(Image, type, aspect, Part.FirstMip, MipLevelCount, Part.FirstSlice, LayerCount, View);
 		}
 
-		bool CVulkanTexture::createTargetViews()
+		VkImageView CVulkanTexture::getTargetView(u32 mip, u32 firstLayer, u32 layerCount)
 		{
+			const u32 layers = (TextureType == ETT_3D) ? core::max_(Depth >> core::min_(mip, 31u), 1u) : LayerCount;
+			if (mip >= MipLevelCount || !layerCount || firstLayer >= layers || layerCount > layers - firstLayer)
+				return VK_NULL_HANDLE;
+
+			std::lock_guard<std::mutex> lock(TargetViewMutex);
+			for (size_t i = 0; i < TargetViews.size(); ++i)
+				if (TargetViews[i].Mip == mip && TargetViews[i].FirstLayer == firstLayer && TargetViews[i].LayerCount == layerCount)
+					return TargetViews[i].View;
+
 			// The depth-only aspect rule of createImageView() applies to a sampled view; an attachment
 			// view over a combined format names both aspects.
-			const bool cube = TextureType == ETT_CUBE || TextureType == ETT_CUBE_ARRAY;
-			if ((MipLevelCount > 1 || cube) &&
-				!createView(Image, (LayerCount > 1) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D,
-					Aspect, 0, 1, 0, LayerCount, TargetView))
-				return false;
-			if (LayerCount > 1)
-			{
-				LayerViews.resize(LayerCount, VK_NULL_HANDLE);
-				for (u32 layer = 0; layer < LayerCount; ++layer)
-					if (!createView(Image, VK_IMAGE_VIEW_TYPE_2D, Aspect, 0, 1, layer, 1, LayerViews[layer]))
-						return false;
-			}
-			return true;
+			STargetView view = { mip, firstLayer, layerCount, VK_NULL_HANDLE };
+			if (createView(Image, (layerCount > 1) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D,
+				Aspect, Part.FirstMip + mip, 1, Part.FirstSlice + firstLayer, layerCount, view.View))
+				TargetViews.push_back(view);
+			return view.View;
+		}
+
+		SSubresourceRange CVulkanTexture::getTargetRange(u32 mip, u32 firstLayer, u32 layerCount) const
+		{
+			// A volume has one layout per mip.
+			return (TextureType == ETT_3D) ? SSubresourceRange(mip, 1, 0, 1) : SSubresourceRange(mip, 1, firstLayer, layerCount);
 		}
 
 		bool CVulkanTexture::createMultisampleImage(VkImageUsageFlags usage)
@@ -941,13 +1017,6 @@ namespace irr
 				return;
 			transitionImageLayout(commandBuffer, MsaaImage, MsaaLayout, newLayout, Aspect, 1, LayerCount);
 			MsaaLayout = newLayout;
-		}
-
-		VkImageView CVulkanTexture::getLayerView(u32 layer) const
-		{
-			if (LayerCount == 1 && layer == 0)
-				return getSingleSampleView();
-			return layer < LayerViews.size() ? LayerViews[layer] : VK_NULL_HANDLE;
 		}
 
 		VkImageView CVulkanTexture::getStorageView(u32 mip) const
@@ -1085,7 +1154,7 @@ namespace irr
 			}
 			transitionImageLayout(commandBuffer, Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, Aspect, MipLevelCount, LayerCount);
-			CurrentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+			Layouts.reset(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, MipLevelCount, LayerCount);
 			Upload.endUpload(commandBuffer, &staging);
 			return true;
 		}
@@ -1266,20 +1335,38 @@ namespace irr
 			return fillNewImage(staging, regions.data(), static_cast<u32>(regions.size()));
 		}
 
-		void CVulkanTexture::transitionTo(VkCommandBuffer commandBuffer, VkImageLayout newLayout)
+		void CVulkanTexture::transitionTo(VkCommandBuffer commandBuffer, VkImageLayout newLayout,
+			const SSubresourceRange& range)
 		{
-			if (Image == VK_NULL_HANDLE || newLayout == CurrentLayout)
+			if (Image == VK_NULL_HANDLE)
 				return;
-
-			Upload.noteUse(commandBuffer, ComputeUse, true);
-			if (IsDepthStencil && getSampleLocationFlag(Context, ImageSamples))
+			if ((Owner ? Owner : this)->Layouts.is(newLayout, getOwnerRange(range)))
+				return;
+			Upload.noteUse(commandBuffer, getComputeUse(), true);
+			// A multisampled depth image needs the positions it was drawn with.
+			const bool located = IsDepthStencil && getSampleLocationFlag(Context, ImageSamples);
+			changeLayout(newLayout, range, [&](VkImageLayout before, const SSubresourceRange& part)
 			{
-				const SVulkanSampleLocations locations(SamplePositions, ImageSamples);
-				transitionImageLayout(commandBuffer, Image, CurrentLayout, newLayout, Aspect, MipLevelCount, LayerCount, &locations.Info);
-			}
-			else
-				transitionImageLayout(commandBuffer, Image, CurrentLayout, newLayout, Aspect, MipLevelCount, LayerCount);
-			CurrentLayout = newLayout;
+				if (located)
+				{
+					const SVulkanSampleLocations locations(getSamplePositions(), ImageSamples);
+					transitionImageLayout(commandBuffer, Image, before, newLayout, Aspect, part.MipCount, part.SliceCount,
+						part.FirstMip, part.FirstSlice, &locations.Info);
+				}
+				else
+					transitionImageLayout(commandBuffer, Image, before, newLayout, Aspect, part.MipCount, part.SliceCount,
+						part.FirstMip, part.FirstSlice);
+			});
+		}
+
+		bool CVulkanTexture::isForComputeQueue() const
+		{
+			const CVulkanTexture& owner = *getOwner();
+			bool usable = !owner.IsRenderTarget && !owner.IsDepthStencil;
+			// The layouts that queue may change from.
+			owner.Layouts.forEach(getOwnerRange(), [&](VkImageLayout layout, const SSubresourceRange&)
+				{ usable = usable && (layout == VK_IMAGE_LAYOUT_GENERAL || layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL); });
+			return usable;
 		}
 
 		u32 CVulkanTexture::getBytesPerPixel() const
@@ -1378,7 +1465,7 @@ namespace irr
 			}
 			if (ImageSamples > VK_SAMPLE_COUNT_1_BIT)
 			{
-				os::Printer::log("CVulkanTexture::lock: a multisampled depth texture cannot be read",
+				os::Printer::log("CVulkanTexture::lock: a multisampled texture cannot be read",
 					getName().getPath(), ELL_WARNING);
 				return nullptr;
 			}
@@ -1392,6 +1479,13 @@ namespace irr
 			{
 				os::Printer::log("CVulkanTexture::lock: no such level or slice", getName().getPath(), ELL_WARNING);
 				return nullptr;
+			}
+
+			if (Owner)
+			{
+				void* const data = Owner->lock(mode, Part.FirstMip + mipmapLevel, Part.FirstSlice + layer + slice);
+				Pitch = Owner->Pitch;
+				return data;
 			}
 
 			// Block-compressed levels hand out raw 4x4 blocks, one pitch per block row, as CD3D11Texture does.
@@ -1452,15 +1546,12 @@ namespace irr
 					return nullptr;
 				}
 
-				const VkImageLayout previousLayout = CurrentLayout;
-				transitionTo(commandBuffer, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+				const SSubresourceRange level(mipmapLevel, 1, layer, 1);
+				transitionTo(commandBuffer, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, level);
 				vk::CmdCopyImageToBuffer(commandBuffer, Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
 					Staging.Buffer, Lock.RegionCount, Lock.Regions);
 
-				// Nothing may transition back to UNDEFINED, so an image that was never
-				// written lands in the sampled layout instead.
-				transitionTo(commandBuffer, (previousLayout == VK_IMAGE_LAYOUT_UNDEFINED) ?
-					VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : previousLayout);
+				transitionTo(commandBuffer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, level);
 
 				VkBufferMemoryBarrier toHost = {};
 				toHost.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
@@ -1492,6 +1583,8 @@ namespace irr
 
 		void CVulkanTexture::unlock()
 		{
+			if (Owner)
+				Owner->unlock();
 			if (!MappedData)
 				return;
 			MappedData = nullptr;
@@ -1514,10 +1607,12 @@ namespace irr
 				VkCommandBuffer commandBuffer = Upload.beginOrdered();
 				if (commandBuffer != VK_NULL_HANDLE)
 				{
-					transitionTo(commandBuffer, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+					const VkImageSubresourceLayers& target = Lock.Regions[0].imageSubresource;
+					const SSubresourceRange level(target.mipLevel, 1, target.baseArrayLayer, 1);
+					transitionTo(commandBuffer, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, level);
 					vk::CmdCopyBufferToImage(commandBuffer, Staging.Buffer, Image,
 						VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, Lock.RegionCount, Lock.Regions);
-					transitionTo(commandBuffer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+					transitionTo(commandBuffer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, level);
 					Upload.endOrdered(commandBuffer, nullptr, &Staging.LastUse);
 				}
 			}
@@ -1547,6 +1642,11 @@ namespace irr
 
 		void CVulkanTexture::regenerateMipMapLevels(void* mipmapData)
 		{
+			if (Owner)
+			{
+				os::Printer::log("CVulkanTexture::regenerateMipMapLevels: not for a view, only for the texture it shows", ELL_ERROR);
+				return;
+			}
 			// mipmapData is ignored: the chain is always rebuilt from the image's own
 			// level 0, never from CPU data.
 			if (Tiled)
@@ -1562,7 +1662,9 @@ namespace irr
 
 		void CVulkanTexture::regenerateMipMapLevels(u32 firstSlice, u32 sliceCount)
 		{
-			if (MipLevelCount <= 1 || Tiled)
+			if (Owner)
+				regenerateMipMapLevels(); // refuses
+			if (Owner || MipLevelCount <= 1 || Tiled)
 				return;
 			if (sliceCount == 0 || firstSlice >= LayerCount || sliceCount > LayerCount - firstSlice)
 			{
@@ -1578,7 +1680,7 @@ namespace irr
 			if (MipLevelCount <= 1 || Image == VK_NULL_HANDLE)
 				return;
 
-			if (!supportsLinearBlit())
+			if (IsDepthStencil || !supportsLinearBlit())
 			{
 				os::Printer::log("CVulkanTexture: format cannot be linearly filtered, "
 					"mip levels left undefined", ELL_WARNING);

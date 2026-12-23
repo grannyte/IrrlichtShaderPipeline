@@ -20,6 +20,7 @@ driverChecks.exe <driver> transfers           parts of textures updated, copied 
 driverChecks.exe <driver> presentation        frame latency and HDR metadata
 driverChecks.exe <driver> sharing             video memory in use, textures shared between two devices
 driverChecks.exe <driver> raster              depth bounds, shading rate, sample positions
+driverChecks.exe <driver> renderpass          render passes, texture views, multisampled textures
 driverChecks.exe <driver> window              window modes; takes the whole screen, run one at a time
 ```
 
@@ -55,6 +56,8 @@ All but the last may run side by side, and so may the three drivers.
   each of the three drivers pass to each other, and what happens when the one that made them goes away
 - `raster.inl`: rasterizer state only Direct3D 12 and Vulkan have, on the driver, across a submission in the middle of a
   scene and in a deferred context
+- `renderpass.inl`: `setRenderPass()` with mips, slices, layers, integer targets, read-only depth and no target,
+  `createTextureView()`, and textures read as `Texture2DMS`, on the driver and in a deferred context
 - `windowmode.inl`: `IrrlichtDevice::setWindowMode()` and the size of everything after it
 - `crash.cpp`: prints a stack on a crash, or after 60 seconds without a finished check
 

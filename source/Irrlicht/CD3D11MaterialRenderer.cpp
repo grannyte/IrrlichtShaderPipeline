@@ -366,6 +366,7 @@ namespace irr
 					strides.push_back(StreamOutputFormat->getVertexSize(i));
 				//flags |= D3DCOMPILE_ENABLE_BACKWARDS_COMPATIBILITY;
 				hr = Device->CreateGeometryShaderWithStreamOutput(shaderBuffer->GetBufferPointer(), shaderBuffer->GetBufferSize(), &soDecl[0], soDecl.size(), &strides[0], stridecount, D3D11_SO_NO_RASTERIZED_STREAM, 0, (ID3D11GeometryShader**)(&shaders[type]->shader));
+				shaders[type]->StreamOutput = true;
 				break;
 			}
 			}
@@ -1106,7 +1107,11 @@ namespace irr
 						break;
 					}
 					for (u32 j = resourceDesc.BindPoint; j < resourceDesc.BindPoint + resourceDesc.BindCount; ++j)
+					{
 						sh->texturesUsed |= 1 << j;
+						if (resourceDesc.Dimension == D3D_SRV_DIMENSION_TEXTURE2DMS || resourceDesc.Dimension == D3D_SRV_DIMENSION_TEXTURE2DMSARRAY)
+							sh->multisampledUsed |= 1 << j;
+					}
 					//irr::core::stringc BindingTexture = "Texture bind count : ";
 					//BindingTexture += resourceDesc.BindCount;
 					//BindingTexture += " Texture Bind Point : ";

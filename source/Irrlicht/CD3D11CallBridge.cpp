@@ -62,6 +62,7 @@ namespace irr
 				shaders[i] = NULL;
 
 			ZeroMemory(CurrentTextures, sizeof(CurrentTextures[0]) * MATERIAL_MAX_TEXTURES);
+			CurrentMultisampled = 0;
 			ZeroMemory(SamplerStates, sizeof(SamplerStates[0]) * MATERIAL_MAX_TEXTURES);
 			ZeroMemory(StageTextures, sizeof(StageTextures));
 			ZeroMemory(StageSamplers, sizeof(StageSamplers));
@@ -185,6 +186,8 @@ namespace irr
 			if (Device)
 				Device->Release();
 		}
+
+		//! By E_SHADER_TYPE.
 		typedef void (STDMETHODCALLTYPE ID3D11DeviceContext::*SetTextures)(UINT, UINT, ID3D11ShaderResourceView* const*);
 		static const SetTextures setTextures[] = { &ID3D11DeviceContext::VSSetShaderResources,
 			&ID3D11DeviceContext::GSSetShaderResources, &ID3D11DeviceContext::PSSetShaderResources,
@@ -240,15 +243,27 @@ namespace irr
 				&ID3D11DeviceContext::HSSetSamplers, &ID3D11DeviceContext::DSSetSamplers,
 				&ID3D11DeviceContext::CSSetSamplers };
 
+			// The runtime does not compare the kind of a texture with its declaration, and what is read then is anybody's guess.
+			const u32 wrong = (CurrentMultisampled ^ shader->multisampledUsed) & textures;
+			ITexture* current[MATERIAL_MAX_TEXTURES];
+			for (u32 i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
+			{
+				current[i] = CurrentTextures[i];
+				if (current[i] && (wrong & (1u << i)))
+				{
+					Driver->warnMultisampleMismatch(current[i]->getName().getPath());
+					current[i] = NULL;
+				}
+			}
 			ID3D11ShaderResourceView* views[MATERIAL_MAX_TEXTURES];
 			for (u32 i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
 			{
 				// One call for each run of slots that differ.
 				const u32 first = i;
-				for (; i < MATERIAL_MAX_TEXTURES && (textures & (1u << i)) && StageTextures[stage][i] != CurrentTextures[i]; ++i)
+				for (; i < MATERIAL_MAX_TEXTURES && (textures & (1u << i)) && StageTextures[stage][i] != current[i]; ++i)
 				{
-					views[i] = CurrentTextures[i] ? static_cast<CD3D11Texture*>(CurrentTextures[i])->getShaderResourceView(Context) : NULL;
-					StageTextures[stage][i] = CurrentTextures[i];
+					views[i] = current[i] ? static_cast<CD3D11Texture*>(current[i])->getShaderResourceView(Context) : NULL;
+					StageTextures[stage][i] = current[i];
 				}
 				if (i > first)
 					(Context->*setTextures[stage])(first, i - first, &views[first]);
@@ -488,9 +503,9 @@ namespace irr
 				else	// if not found, create and insert into map
 				{
 					HRESULT hr;
-					if (RasterizerDesc.ConservativeRaster && Device3)
+					if ((RasterizerDesc.ConservativeRaster || RasterizerDesc.ForcedSampleCount) && Device3)
 					{
-						// The 11.3 description carries the flag; an ID3D11RasterizerState2 is an
+						// The 11.3 description carries both; an ID3D11RasterizerState2 is an
 						// ID3D11RasterizerState, so the map stores it like any other.
 						D3D11_RASTERIZER_DESC2 desc2 = {};
 						desc2.FillMode = RasterizerDesc.FillMode;
@@ -503,8 +518,9 @@ namespace irr
 						desc2.ScissorEnable = RasterizerDesc.ScissorEnable;
 						desc2.MultisampleEnable = RasterizerDesc.MultisampleEnable;
 						desc2.AntialiasedLineEnable = RasterizerDesc.AntialiasedLineEnable;
-						desc2.ForcedSampleCount = 0;
-						desc2.ConservativeRaster = D3D11_CONSERVATIVE_RASTERIZATION_MODE_ON;
+						desc2.ForcedSampleCount = RasterizerDesc.ForcedSampleCount;
+						desc2.ConservativeRaster = RasterizerDesc.ConservativeRaster ?
+							D3D11_CONSERVATIVE_RASTERIZATION_MODE_ON : D3D11_CONSERVATIVE_RASTERIZATION_MODE_OFF;
 						ID3D11RasterizerState2* state2 = NULL;
 						hr = Device3->CreateRasterizerState2(&desc2, &state2);
 						state = state2;
@@ -618,6 +634,33 @@ namespace irr
 				}
 
 				CurrentTextures[i] = currentTextures[i];
+				CurrentMultisampled &= ~(1u << i);
+				if (CurrentTextures[i] && CurrentTextures[i]->getNumMultiSamples())
+					CurrentMultisampled |= 1u << i;
+			}
+		}
+
+		//! Whether what a slot has is `texture`, or both are views of one texture.
+		static bool sharesMemory(ITexture* bound, ITexture* texture)
+		{
+			return bound && bound != UnknownTexture &&
+				static_cast<CD3D11Texture*>(bound)->getOwner() == static_cast<CD3D11Texture*>(texture)->getOwner();
+		}
+
+		void CD3D11CallBridge::unbindTexture(ITexture* texture)
+		{
+			ID3D11ShaderResourceView* const none = NULL;
+			for (u32 i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
+			{
+				if (sharesMemory(CurrentTextures[i], texture))
+					CurrentTextures[i] = NULL;
+				for (u32 stage = 0; stage < EST_COUNT; ++stage)
+				{
+					if (!sharesMemory(StageTextures[stage][i], texture))
+						continue;
+					(Context->*setTextures[stage])(i, 1, &none);
+					StageTextures[stage][i] = NULL;
+				}
 			}
 		}
 
@@ -630,11 +673,11 @@ namespace irr
 			// binding here no longer matches the context and would suppress the next rebind.
 			for (u32 i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
 			{
-				if (CurrentTextures[i] == texture)
+				if (sharesMemory(CurrentTextures[i], texture))
 					CurrentTextures[i] = NULL;
 				for (u32 stage = 0; stage < EST_COUNT; ++stage)
 				{
-					if (StageTextures[stage][i] == texture)
+					if (sharesMemory(StageTextures[stage][i], texture))
 						StageTextures[stage][i] = UnknownTexture;
 				}
 			}
@@ -765,6 +808,7 @@ namespace irr
 			memset(&SamplerDesc, 0xFF, sizeof(SamplerDesc));
 
 			ZeroMemory(CurrentTextures, sizeof(CurrentTextures[0]) * MATERIAL_MAX_TEXTURES);
+			CurrentMultisampled = 0;
 			ZeroMemory(SamplerStates, sizeof(SamplerStates[0]) * MATERIAL_MAX_TEXTURES);
 			ZeroMemory(StageTextures, sizeof(StageTextures));
 			ZeroMemory(StageSamplers, sizeof(StageSamplers));

@@ -347,6 +347,7 @@ namespace irr
 			bool HasConservativeRaster = false;	//!< VK_EXT_conservative_rasterization
 			bool HasFragmentShaderInterlock = false;	//!< VK_EXT_fragment_shader_interlock (ROV capability)
 			bool HasStencilExport = false;		//!< VK_EXT_shader_stencil_export (SV_StencilRef capability)
+			bool HasLayerFromVertexShader = false;	//!< VK_EXT_shader_viewport_index_layer
 			bool HasMultiViewport = false;		//!< multiViewport feature: setViewPorts()
 			bool HasDepthClamp = false;			//!< depthClamp feature: SMaterial::DepthClamp
 			bool HasDepthBounds = false;		//!< depthBounds feature: SMaterial::DepthBoundsMin
@@ -482,6 +483,9 @@ namespace irr
 			std::shared_ptr<CLiveDeviceObjects> LiveObjects = std::make_shared<CLiveDeviceObjects>();
 		};
 
+		//! What Texture2DMS declares and a multisampled texture says it has: Vulkan has no view type of its own for it.
+		const VkImageViewType VulkanMultisampledView = static_cast<VkImageViewType>(VK_IMAGE_VIEW_TYPE_CUBE_ARRAY + 1);
+
 		//! What a SPIR-V OpTypeImage declares: its operands by the numbers of the SPIR-V specification.
 		struct SVulkanSpirvImage
 		{
@@ -503,8 +507,7 @@ namespace irr
 			bool isTexelBuffer() const { return Dim == DimBuffer; }
 			//! Sampled or storage image, uniform or storage texel buffer.
 			VkDescriptorType getDescriptorType() const;
-			//! The view a descriptor of this declaration needs; MAX_ENUM for a multisampled one,
-			//! which has no type of its own.
+			//! The view a descriptor of this declaration needs, or VulkanMultisampledView.
 			VkImageViewType getViewType() const;
 			//! The declared texel format, `fallback` when it names none.
 			VkFormat getFormat(VkFormat fallback) const;
@@ -556,12 +559,13 @@ namespace irr
 				VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT : 0;
 		}
 
-		//! Records an image layout transition covering every mip and array layer, picking
+		//! Records an image layout transition of a range of mips and array layers, picking
 		//! conservative stage masks from the two layouts.
 		//! \param next For the pNext of the barrier.
 		void transitionImageLayout(VkCommandBuffer commandBuffer, VkImage image,
 			VkImageLayout oldLayout, VkImageLayout newLayout,
-			VkImageAspectFlags aspect, u32 mipLevels = 1, u32 layerCount = 1, const void* next = nullptr);
+			VkImageAspectFlags aspect, u32 mipLevels = 1, u32 layerCount = 1, u32 firstMip = 0, u32 firstLayer = 0,
+			const void* next = nullptr);
 
 	} // end namespace video
 } // end namespace irr

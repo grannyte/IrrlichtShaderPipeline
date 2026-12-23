@@ -736,6 +736,34 @@ static void drawStreams(SDrawTest& t)
 	counted(2, 6, 6, "four streams: the third");
 	counted(3, 2, 2, "four streams: the fourth");
 
+	// ---- a capture goes on over render passes, and may begin in one and end in another
+	static video::ITexture* pass;
+	if (!t.Control)
+		pass = t.D->addRenderTargetTexture(core::dimension2d<u32>(16, 16), "drawsPass", video::ECF_A8R8G8B8);
+	t.frame(20, [&]
+	{
+		video::SRenderPassDesc desc;
+		desc.Color.push_back(video::SRenderPassTarget());
+		desc.Color[0].Texture = pass;
+		desc.Color[0].Clear = true;
+		t.On->setRenderPass(desc);
+		t.On->setStreamOutputBuffers(all);
+		t.On->setMaterial(flat(t.FourStreams));
+		t.On->drawMeshBuffer(points);
+		t.On->setRenderTarget(t.Target, false, false, video::SColor(0));
+		t.On->drawMeshBuffer(points);
+		t.On->setRenderPass(desc);
+		t.On->drawMeshBuffer(points);
+		t.On->setStreamOutputBuffers(none);
+		t.On->setRenderTarget(t.Target, false, false, video::SColor(0));
+		t.On->setMaterial(flat(t.Value));
+		t.On->drawMeshBuffer(points);
+	});
+	counted(0, 12, 30, "a capture over three passes: the first stream");
+	counted(1, 12, 15, "a capture over three passes: the second");
+	counted(2, 9, 9, "a capture over three passes: the third");
+	t.expect(t.P.at(4, 8), 1, "a draw after a capture over three passes");
+
 	// ---- the classic call, which replaces a capture
 	t.frame(20, [&]
 	{

@@ -829,7 +829,7 @@ namespace irr
 		VkImageViewType SVulkanSpirvImage::getViewType() const
 		{
 			if (Multisampled)
-				return VK_IMAGE_VIEW_TYPE_MAX_ENUM;
+				return VulkanMultisampledView;
 			switch (Dim)
 			{
 			case 0: return Arrayed ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D;
@@ -1122,7 +1122,7 @@ namespace irr
 
 		void transitionImageLayout(VkCommandBuffer commandBuffer, VkImage image,
 			VkImageLayout oldLayout, VkImageLayout newLayout,
-			VkImageAspectFlags aspect, u32 mipLevels, u32 layerCount, const void* next)
+			VkImageAspectFlags aspect, u32 mipLevels, u32 layerCount, u32 firstMip, u32 firstLayer, const void* next)
 		{
 			// A same-layout barrier is legal but still costs a stall, and callers hit this often.
 			if (oldLayout == newLayout)
@@ -1136,11 +1136,11 @@ namespace irr
 			barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 			barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 			barrier.image = image;
-			// Whole image in one barrier; aspect is the caller's because depth/stencil needs both bits.
+			// The caller's, because depth/stencil needs both bits.
 			barrier.subresourceRange.aspectMask = aspect;
-			barrier.subresourceRange.baseMipLevel = 0;
+			barrier.subresourceRange.baseMipLevel = firstMip;
 			barrier.subresourceRange.levelCount = mipLevels;
-			barrier.subresourceRange.baseArrayLayer = 0;
+			barrier.subresourceRange.baseArrayLayer = firstLayer;
 			barrier.subresourceRange.layerCount = layerCount;
 
 			// Seeded with the widest stages, so only the default access-mask case below is left

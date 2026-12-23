@@ -64,7 +64,7 @@ and Vulkan (lavapipe):
   `MipMaps` flag was never set on that path); fixed. Running the parity test on D3D12 also showed
   `disableFeature()` being ignored by `CD3D12Driver::queryFeature()` (fixed, one line) and
   `setRenderTargetSlice()` having no D3D12 override at all. The override now exists:
-  `CD3D12Texture::getRenderTargetView(slice)` creates a one-slice `TEXTURE2DARRAY` RTV on first
+  `CD3D12Texture::getTargetView()` creates a one-slice `TEXTURE2DARRAY` RTV on first
   use, and the driver binds it with no depth buffer, the same choice D3D11 and Vulkan make. The
   parity test passes on all three drivers.
 
@@ -80,6 +80,9 @@ into one of the new format and create the texture from that:
 video::IImage* linear = driver->createImage(video::ECF_A8R8G8B8_SRGB, loaded->getDimension());
 loaded->copyTo(linear);	// the bytes as they are
 ```
+
+Or sample the texture through a view with that format, `createTextureView()`. Its mips are then those that were
+averaged as stored.
 
 Filtering, blending, mip chains and the averaging of samples are done in linear, alpha is never encoded. A clear
 color counts as linear. No format of this kind is a compute-write (UAV) texture. The swapchain has

@@ -438,6 +438,10 @@ namespace irr
 					blendAttachments[other].blendEnable = VK_FALSE;
 			}
 
+			// The mask of the pass on top. Without independentBlend that of the first target serves for all.
+			for (u32 i = 0; i < colorCount; ++i)
+				blendAttachments[i].colorWriteMask &= (key.PassColorMask >> (context.HasIndependentBlend ? 4 * i : 0)) & 15;
+
 			VkPipelineColorBlendStateCreateInfo colorBlend = {};
 			colorBlend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
 			// SMaterial::LogicOp: the op applies to every attachment and blending is ignored, as in
