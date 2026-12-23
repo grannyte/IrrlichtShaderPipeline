@@ -755,6 +755,8 @@ namespace irr
 			//! falling back to the first suitable device.
 			bool pickPhysicalDevice();
 			bool createLogicalDevice();
+			//! Fills Context.ShadingRates and ShadingRateTileSize.
+			void readShadingRates();
 			//! Swapchain, depth buffer and, with Params.AntiAlias, the multisampled colour buffer.
 			//! Tries `space`, then the space in use, then the 8-bit default.
 			bool createSwapchain(const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space);
@@ -1178,6 +1180,14 @@ namespace irr
 			//! Whether createLogicalDevice() could enable the geometry stage, which is what
 			//! queryFeature(EVDF_GEOMETRY_SHADER) reports: a user material may well declare one.
 			bool HasGeometryShader = false;
+
+			//! Pixels covered by one texel of a shading rate image, 0 without such images.
+			u32 ShadingRateTileSize = 0;
+
+			//! In force in the open rendering instance.
+			SSamplePositions CurrentSamplePositions;
+			//! Those DepthImage was cleared with.
+			SSamplePositions DepthSamplePositions;
 			//! Whether occlusionQueryPrecise was enabled, i.e. whether a query counts samples exactly
 			//! rather than merely non-zero when anything was visible.
 			bool HasPreciseOcclusionQuery = false;

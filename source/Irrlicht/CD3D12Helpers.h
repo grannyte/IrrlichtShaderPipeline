@@ -9,6 +9,7 @@
 #include "IrrCompileConfig.h"
 #ifdef _IRR_COMPILE_WITH_DIRECT3D_12_
 #include <d3d12.h>
+#include "SSamplePositions.h"
 #include <d3d12sdklayers.h>
 #include <dxgi.h>
 #include <stdio.h>
@@ -205,6 +206,51 @@ namespace irr
 			// E_INVALIDARG: the HRESULT alone doesn't say WHAT is invalid -- the debug layer does.
 			drainD3D12DebugMessages(device);
 		}
+
+		//! {1B5C7E0D-6E3B-4C0B-9A55-3C1D0F6F2A41}
+		static const GUID D3D12SamplePositionsKey = { 0x1b5c7e0d, 0x6e3b, 0x4c0b, { 0x9a, 0x55, 0x3c, 0x1d, 0x0f, 0x6f, 0x2a, 0x41 } };
+
+		//! Sets the sample positions of a command list, and leaves a copy with the list for SD3D12SamplePositionScope.
+		inline void recordSamplePositions(ID3D12GraphicsCommandList* list, const SSamplePositions& positions)
+		{
+			ID3D12GraphicsCommandList1* list1 = nullptr;
+			if (FAILED(list->QueryInterface(IID_PPV_ARGS(&list1))))
+				return;
+			D3D12_SAMPLE_POSITION samples[16];
+			for (u32 i = 0; i < positions.Count; ++i)
+				samples[i] = { positions.At[i][0], positions.At[i][1] };
+			list1->SetSamplePositions(positions.Count, positions.Count ? 1 : 0, positions.Count ? samples : nullptr);
+			list1->Release();
+			list->SetPrivateData(D3D12SamplePositionsKey, sizeof(positions), &positions);
+		}
+
+		//! Clears, barriers and copies of a depth buffer need the sample positions it was drawn with.
+		class SD3D12SamplePositionScope
+		{
+		public:
+			SD3D12SamplePositionScope(ID3D12GraphicsCommandList* list, const SSamplePositions& positions) : List(list)
+			{
+				UINT size = sizeof(Before);
+				if (FAILED(list->GetPrivateData(D3D12SamplePositionsKey, &size, &Before)))
+					Before = SSamplePositions();
+				if (Before == positions)
+					List = nullptr;
+				else
+					recordSamplePositions(list, positions);
+			}
+			~SD3D12SamplePositionScope()
+			{
+				if (List)
+					recordSamplePositions(List, Before);
+			}
+			SD3D12SamplePositionScope(const SD3D12SamplePositionScope&) = delete;
+			SD3D12SamplePositionScope& operator=(const SD3D12SamplePositionScope&) = delete;
+
+		private:
+			ID3D12GraphicsCommandList* List;
+			SSamplePositions Before;
+		};
+
 	} // end namespace video
 } // end namespace irr
 

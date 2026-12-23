@@ -32,6 +32,8 @@ namespace irr
 			u32 Width = 0;
 			u32 Height = 0;
 			VkSampleCountFlagBits SampleCount = VK_SAMPLE_COUNT_1_BIT;
+			//! It was cleared with these.
+			SSamplePositions SamplePositions;
 
 			VkFormat Format = VK_FORMAT_UNDEFINED;
 			VkImage Image = VK_NULL_HANDLE;
@@ -139,6 +141,8 @@ namespace irr
 			VkSampleCountFlagBits getSampleCount() const { return SampleCount; }
 
 			bool hasDepth() const { return DepthView != VK_NULL_HANDLE; }
+			//! The positions the depth buffer was cleared with, 0 without one.
+			SSamplePositions* getDepthSamplePositions() const;
 
 			const core::dimension2d<u32>& getSize() const { return Size; }
 

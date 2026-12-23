@@ -142,6 +142,9 @@ namespace irr
 			//! Samples a pass rendering into this texture rasterizes at; 1 for everything but a
 			//! multisampled render target.
 			VkSampleCountFlagBits getSampleCount() const { return SampleCount; }
+
+			//! A multisampled depth texture was cleared with these.
+			SSamplePositions SamplePositions;
 			//! Layout barrier on the multisampled companion image, a no-op when there is none.
 			void transitionMultisampleTo(VkCommandBuffer commandBuffer, VkImageLayout newLayout);
 			//! A 2D view over mip 0 of one layer of a render target, for binding a slice as an attachment.

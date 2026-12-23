@@ -515,6 +515,10 @@ namespace irr
 				break;
 			}
 
+			// Only a depth texture, the others are sampled from ResolvedResource.
+			if (SampleCount > 1)
+				srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+
 			device->CreateShaderResourceView(Resource.Get(), &srvDesc, handle);
 			SRVHandle = handle;
 			HasSRV = true;
@@ -866,7 +870,13 @@ namespace irr
 
 			CD3DX12_RESOURCE_BARRIER barrier = CD3DX12_RESOURCE_BARRIER::Transition(
 				Resource.Get(), before, newState);
-			cmdList->ResourceBarrier(1, &barrier);
+			if (IsDepth)
+			{
+				const SD3D12SamplePositionScope scope(cmdList, SamplePositions);
+				cmdList->ResourceBarrier(1, &barrier);
+			}
+			else
+				cmdList->ResourceBarrier(1, &barrier);
 			if (profile::on())
 				profile::add(profile::Counters.Barriers, 1);
 		}

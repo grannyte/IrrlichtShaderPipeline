@@ -268,6 +268,9 @@ namespace irr
 			//! checkRTTDepthBuffer() to match the depth buffer.
 			UINT getSampleCount() const { return SampleCount; }
 
+			//! A depth texture was cleared with these. What reads or moves its depth needs them on the command list.
+			SSamplePositions SamplePositions;
+
 			//! If SampleCount > 1, resolves Resource (multisampled, never directly
 			//! sampleable by a PSMain that only reads Texture2D) into ResolvedResource
 			//! (single-sample, carries the SRV returned by getShaderResourceView()) via

@@ -204,6 +204,8 @@ namespace irr
 			//! single-sample depth buffer already cached for a given size cannot be reused once an
 			//! MSAA RTT of the same size appears.
 			UINT SampleCount = 1;
+			//! It was cleared with these.
+			SSamplePositions SamplePositions;
 			ComPtr<ID3D12Resource> Buffer;
 			CD3DX12_CPU_DESCRIPTOR_HANDLE DSVHandle;
 			UINT DSVHeapIndex = 0;
@@ -1705,6 +1707,10 @@ namespace irr
 			//! D3D12_FEATURE_D3D12_OPTIONS of Device, queried once in initDriver(): logic ops,
 			//! conservative rasterization tier, ROVs, pixel-shader stencil ref, tiled resources tier.
 			D3D12_FEATURE_DATA_D3D12_OPTIONS FeatureOptions = {};
+			//! D3D12_FEATURE_D3D12_OPTIONS2: the depth bounds test.
+			D3D12_FEATURE_DATA_D3D12_OPTIONS2 FeatureOptions2 = {};
+			//! Bit n: SMaterial::ShadingRate may be E_SHADING_RATE n. 0 without variable rate shading.
+			u32 ShadingRates = 0;
 			//! How user shaders compile, see SIrrlichtCreationParameters::PreferShaderModel6.
 			SD3D12DxilSupport Dxil;
 			//! One-time warnings for a material asking for what the device lacks (const key builder).
@@ -1726,6 +1732,26 @@ namespace irr
 			//! Resizes the swapchain and updates SwapchainColorSpace, while no reference to a buffer is held.
 			void resizeBackBuffers(const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space);
 			ComPtr<ID3D12GraphicsCommandList> CommandList;
+			//! The same list, for the depth bounds and the shading rate. Null before Windows 10 1903.
+			ComPtr<ID3D12GraphicsCommandList5> CommandList5;
+			//! E_SHADING_RATE in force on CommandList, which forgets it when it is reset.
+			u8 CurrentShadingRate = ESR_1X1;
+			//! For a draw that is about to be recorded.
+			void setShadingRate(u8 rate);
+			//! In force on CommandList, like the shading rate.
+			SSamplePositions CurrentSamplePositions;
+			//! Those DepthStencilBuffer was cleared with.
+			SSamplePositions DepthSamplePositions;
+			void useSamplePositions(const SSamplePositions& positions);
+			//! After a Reset() of CommandList.
+			void forgetListState();
+			//! Makes a depth buffer the current one, with the sample positions for it and the current sample count.
+			//! `cmd` may be another list than CommandList; it gets the standard positions back.
+			//! \param ofDepth The positions kept with the buffer, 0 without a buffer.
+			void bindDepth(ID3D12GraphicsCommandList* cmd, D3D12_CPU_DESCRIPTOR_HANDLE view, DXGI_FORMAT format,
+				SSamplePositions* ofDepth, bool clear);
+			//! The same with the buffer that targets of one size share.
+			void bindPooledDepth(ID3D12GraphicsCommandList* cmd, bool clear);
 
 			// The driver this CD3D12Driver shares resources with (Owned*Heap/OwnedTextureCache/
 			// Owned*Upload*) -- itself for an immediate driver (self-owning), the immediate driver for a

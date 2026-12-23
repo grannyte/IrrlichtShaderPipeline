@@ -17,6 +17,7 @@ driverChecks.exe <driver> buffers             buffers read by graphics shaders, 
 driverChecks.exe <driver> transfers           parts of textures updated, copied and read back, slices through lock()
 driverChecks.exe <driver> presentation        frame latency and HDR metadata
 driverChecks.exe <driver> sharing             video memory in use, textures shared between two devices
+driverChecks.exe <driver> raster              depth bounds, shading rate, sample positions
 driverChecks.exe <driver> window              window modes; takes the whole screen, run one at a time
 ```
 
@@ -43,6 +44,8 @@ All but the last may run side by side, and so may the three drivers.
   `setHDRMetadata()` takes
 - `sharing.inl`: the video memory reported, before and after a large texture; textures that the driver of the run and
   each of the three drivers pass to each other, and what happens when the one that made them goes away
+- `raster.inl`: rasterizer state only Direct3D 12 and Vulkan have, on the driver, across a submission in the middle of a
+  scene and in a deferred context
 - `windowmode.inl`: `IrrlichtDevice::setWindowMode()` and the size of everything after it
 - `crash.cpp`: prints a stack on a crash, or after 60 seconds without a finished check
 

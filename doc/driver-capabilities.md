@@ -93,6 +93,9 @@ marked "probed", fails when the answer differs from what the driver does.
 | `SHARED_TEXTURES` | immediate driver, Windows 10 | immediate driver | immediate driver, device | by the `sharing` run |
 | `HDR_METADATA` | immediate driver | immediate driver | immediate driver, device | by the `presentation` run |
 | `FRAME_LATENCY` | immediate driver | immediate driver | immediate driver | by the `presentation` run |
+| `DEPTH_BOUNDS` | no | device | device | yes, and by the `raster` run |
+| `VARIABLE_RATE_SHADING` | no | device | device | by the `raster` run |
+| `SAMPLE_POSITIONS` | no | device | device | by the `raster` run |
 
 ## Why a flag is "no"
 
@@ -100,6 +103,7 @@ marked "probed", fails when the answer differs from what the driver does.
 - `ARB_GLSL`: the D3D drivers have no GLSL compiler.
 - `TEXTURE_MATRIX`: none of the built-in shaders applies the texture matrix of a material.
 - `INDIRECT_COUNT` on D3D11: the API has no draw that reads its count from a buffer.
+- `DEPTH_BOUNDS`, `VARIABLE_RATE_SHADING`, `SAMPLE_POSITIONS` on D3D11: only through vendor extensions.
 - `SHADER_MODEL_6` on D3D11: the API stops at 5.0. On Vulkan, HLSL is compiled for `vulkan1.0`, which has no
   wave intrinsics.
 
@@ -155,6 +159,15 @@ marked "probed", fails when the answer differs from what the driver does.
 - `FRAME_LATENCY`: `setMaxFrameLatency()` and `waitForNextFrame()`. The D3D drivers replace the swapchain with a waitable
   one, which counts a frame until it is shown. Vulkan waits for the GPU to finish the frame; frames that wait for the display
   after that are not counted, as neither driver at hand has `VK_KHR_present_wait`. It never has more than two frames under way.
+- `DEPTH_BOUNDS`: `SMaterial::DepthBoundsMin` and `DepthBoundsMax`, compared with the depth in the buffer, which is
+  reversed: 0 is far and cleared.
+- `VARIABLE_RATE_SHADING`: `SMaterial::ShadingRate`, a rate per draw. 1x1, 1x2, 2x1 and 2x2 are common; the
+  attribute `ShadingRates` tells which ones the device has, and another one becomes the largest allowed rate that
+  is neither wider nor taller. There is no rate image yet; `ShadingRateTileSize` is the size of its texels.
+- `SAMPLE_POSITIONS`: `setSamplePositions()`, one pattern for all pixels of the targets with that many samples. A
+  Vulkan device may refuse some sample counts. The depth buffer has to be cleared for a change, and a target set
+  without that goes on with the positions of its depth buffer. The drivers keep them with each depth buffer and
+  depth texture, for copies and for reading in a shader.
 
 ## Formats
 

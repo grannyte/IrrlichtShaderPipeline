@@ -35,6 +35,7 @@ namespace irr
 			OwnsDevice = false;
 			ResourceOwner = immediate;
 			Context = immediate->Context;
+			SamplePositionCounts = immediate->SamplePositionCounts;
 			DepthFormat = immediate->DepthFormat;
 			SwapchainFormat = immediate->SwapchainFormat;
 			HasGeometryShader = immediate->HasGeometryShader;

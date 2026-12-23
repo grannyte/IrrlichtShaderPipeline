@@ -100,6 +100,7 @@ namespace irr
 			imageInfo.mipLevels = 1;
 			imageInfo.arrayLayers = 1;
 			imageInfo.samples = depth.SampleCount;
+			imageInfo.flags = getSampleLocationFlag(Context, depth.SampleCount);
 			imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
 			// Never sampled: a caller that wants to read its depth back passes an explicit
 			// CVulkanTexture instead, which carries VK_IMAGE_USAGE_SAMPLED_BIT.
@@ -236,7 +237,8 @@ namespace irr
 			if (!setTargets(&colorTexture, 1, depthTexture, depthPool))
 				return false;
 
-			if (layer != WholeImage)
+			// The only slice of a texture is the whole of it, with its samples.
+			if (layer != WholeImage && (layer > 0 || colorTexture->getLayerCount() > 1))
 			{
 				if (layer >= colorTexture->getLayerCount() || colorTexture->getLayerView(layer) == VK_NULL_HANDLE)
 				{
@@ -360,6 +362,11 @@ namespace irr
 				DepthFormat = PooledDepth->Format;
 				DepthAspect = PooledDepth->Aspect;
 			}
+		}
+
+		SSamplePositions* CVulkanRenderTarget::getDepthSamplePositions() const
+		{
+			return DepthTexture ? &DepthTexture->SamplePositions : PooledDepth ? &PooledDepth->SamplePositions : nullptr;
 		}
 
 		void CVulkanRenderTarget::bind(VkCommandBuffer commandBuffer)

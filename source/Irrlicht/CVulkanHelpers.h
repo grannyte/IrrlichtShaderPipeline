@@ -31,6 +31,7 @@
 #endif
 #include <vulkan/vulkan.h>
 #include "CLiveDeviceObjects.h"
+#include "SSamplePositions.h"
 
 namespace irr
 {
@@ -63,6 +64,7 @@ namespace irr
 			extern PFN_vkGetPhysicalDeviceProperties2 GetPhysicalDeviceProperties2;
 			extern PFN_vkGetPhysicalDeviceMemoryProperties2 GetPhysicalDeviceMemoryProperties2;
 			extern PFN_vkGetPhysicalDeviceImageFormatProperties2 GetPhysicalDeviceImageFormatProperties2;
+			extern PFN_vkGetPhysicalDeviceFragmentShadingRatesKHR GetPhysicalDeviceFragmentShadingRatesKHR;	// null without the extension
 			extern PFN_vkGetPhysicalDeviceSparseImageFormatProperties GetPhysicalDeviceSparseImageFormatProperties;
 			extern PFN_vkCreateDevice CreateDevice;
 			extern PFN_vkGetDeviceProcAddr GetDeviceProcAddr;
@@ -183,6 +185,9 @@ namespace irr
 			extern PFN_vkCmdSetScissor CmdSetScissor;
 			extern PFN_vkCmdSetStencilReference CmdSetStencilReference;
 			extern PFN_vkCmdSetBlendConstants CmdSetBlendConstants;
+			extern PFN_vkCmdSetDepthBounds CmdSetDepthBounds;
+			extern PFN_vkCmdSetFragmentShadingRateKHR CmdSetFragmentShadingRateKHR;	// null without VK_KHR_fragment_shading_rate
+			extern PFN_vkCmdSetSampleLocationsEXT CmdSetSampleLocationsEXT;	// null without VK_EXT_sample_locations
 			extern PFN_vkCmdPushConstants CmdPushConstants;
 			extern PFN_vkCmdPipelineBarrier CmdPipelineBarrier;
 			extern PFN_vkCmdCopyBuffer CmdCopyBuffer;
@@ -315,6 +320,11 @@ namespace irr
 			bool HasStencilExport = false;		//!< VK_EXT_shader_stencil_export (SV_StencilRef capability)
 			bool HasMultiViewport = false;		//!< multiViewport feature: setViewPorts()
 			bool HasDepthClamp = false;			//!< depthClamp feature: SMaterial::DepthClamp
+			bool HasDepthBounds = false;		//!< depthBounds feature: SMaterial::DepthBoundsMin
+			//! VK_KHR_fragment_shading_rate. Bit n: SMaterial::ShadingRate may be E_SHADING_RATE n.
+			u32 ShadingRates = 0;
+			//! VK_EXT_sample_locations: the sample counts that take other positions than the standard ones.
+			VkSampleCountFlags SampleLocationCounts = 0;
 			bool HasDepthBiasClamp = false;		//!< depthBiasClamp feature: SMaterial::PolygonOffsetClamp
 			bool HasSamplerFilterMinmax = false;	//!< samplerFilterMinmax (1.2 core feature / EXT)
 			bool HasConditionalRendering = false;	//!< VK_EXT_conditional_rendering: predication
@@ -474,11 +484,31 @@ namespace irr
 		bool createVulkanStaging(const SVulkanContext& context, VkDeviceSize size,
 			SVulkanStaging& outStaging, void*& outMapped);
 
+		//! SSamplePositions the way Vulkan takes them; the standard pattern is written out.
+		struct SVulkanSampleLocations
+		{
+			SVulkanSampleLocations(const SSamplePositions& positions, VkSampleCountFlagBits samples);
+			SVulkanSampleLocations(const SVulkanSampleLocations&) = delete;
+			SVulkanSampleLocations& operator=(const SVulkanSampleLocations&) = delete;
+
+			VkSampleLocationsInfoEXT Info = {};
+			VkSampleLocationEXT At[16] = {};
+		};
+
+		//! The creation flag of a depth image that may be drawn with sample positions of its own. Such an
+		//! image needs them again in every layout transition that keeps its contents.
+		inline VkImageCreateFlags getSampleLocationFlag(const SVulkanContext& context, VkSampleCountFlagBits samples)
+		{
+			return (samples > VK_SAMPLE_COUNT_1_BIT && (context.SampleLocationCounts & samples)) ?
+				VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT : 0;
+		}
+
 		//! Records an image layout transition covering every mip and array layer, picking
 		//! conservative stage masks from the two layouts.
+		//! \param next For the pNext of the barrier.
 		void transitionImageLayout(VkCommandBuffer commandBuffer, VkImage image,
 			VkImageLayout oldLayout, VkImageLayout newLayout,
-			VkImageAspectFlags aspect, u32 mipLevels = 1, u32 layerCount = 1);
+			VkImageAspectFlags aspect, u32 mipLevels = 1, u32 layerCount = 1, const void* next = nullptr);
 
 	} // end namespace video
 } // end namespace irr

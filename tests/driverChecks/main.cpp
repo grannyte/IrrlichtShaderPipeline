@@ -215,6 +215,7 @@ static bool close(long a, long b) { return a >= b - 1 && a <= b + 1; }
 #include "transfers.inl"
 #include "presentation.inl"
 #include "sharing.inl"
+#include "raster.inl"
 
 int main(int argc, char** argv)
 {
@@ -293,6 +294,12 @@ int main(int argc, char** argv)
 	{
 		sharingChecks(params.DriverType);
 		printf("%s SHARING CHECK %s (%d failures)\n", name, failures ? "FAILED" : "PASSED", failures);
+		return failures ? 1 : 0;
+	}
+	if (argc > 2 && !strcmp(argv[2], "raster"))
+	{
+		rasterChecks(params.DriverType);
+		printf("%s RASTER CHECK %s (%d failures)\n", name, failures ? "FAILED" : "PASSED", failures);
 		return failures ? 1 : 0;
 	}
 	if (argc > 2) // the checks that create devices of their own, as a process beside the others

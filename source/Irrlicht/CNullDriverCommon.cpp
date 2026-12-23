@@ -17,7 +17,7 @@ namespace irr
 namespace video
 {
 
-bool CNullDriverCommon::refuse(const c8* call, const c8* reason)
+bool CNullDriverCommon::refuse(const c8* call, const c8* reason) const
 {
 	if (std::find(LoggedRefusals.begin(), LoggedRefusals.end(), reason) == LoggedRefusals.end())
 	{
@@ -25,6 +25,43 @@ bool CNullDriverCommon::refuse(const c8* call, const c8* reason)
 		os::Printer::log(call, reason, ELL_WARNING);
 	}
 	return false;
+}
+
+bool CNullDriverCommon::setSamplePositions(const core::vector2df* positions, u32 count)
+{
+	const c8* const call = "setSamplePositions";
+	if (!count)
+	{
+		SamplePositions = SSamplePositions();
+		return true;
+	}
+	if (!SamplePositionCounts)
+		return refuse(call, "EVDF_SAMPLE_POSITIONS is absent");
+	if (count < 2 || (count & (count - 1)) || !(SamplePositionCounts & count))
+		return refuse(call, "the device has no such positions for this number of samples");
+	SSamplePositions wanted;
+	wanted.Count = count;
+	for (u32 i = 0; i < count; ++i)
+	{
+		const s32 x = positions ? core::round32(positions[i].X * 16.f) : 8, y = positions ? core::round32(positions[i].Y * 16.f) : 8;
+		if (x < -8 || x > 7 || y < -8 || y > 7)
+			return refuse(call, "a position is missing or not within -0.5 to 0.4375");
+		wanted.At[i][0] = (s8)x;
+		wanted.At[i][1] = (s8)y;
+	}
+	SamplePositions = wanted;
+	return true;
+}
+
+SSamplePositions CNullDriverCommon::pickSamplePositions(u32 samples, SSamplePositions* ofDepth, bool clearDepth) const
+{
+	const SSamplePositions picked = SamplePositions.Count == samples ? SamplePositions : SSamplePositions();
+	if (ofDepth && clearDepth)
+		*ofDepth = picked;
+	if (!ofDepth || *ofDepth == picked)
+		return picked;
+	refuse("setSamplePositions", "a target keeps the positions of its depth buffer until that is cleared");
+	return *ofDepth;
 }
 
 bool CNullDriverCommon::resolveDrawRange(const scene::IMeshBuffer* mb, SDrawRange& range)

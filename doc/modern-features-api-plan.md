@@ -1,7 +1,6 @@
 # API plan for the features the engine does not expose
 
-Proposal of 2026-12-22. Phases 0 and 1 are implemented, with two fields nobody honors yet: the depth bounds and the
-shading rate. So are the draws of section 4 (`SDrawRange`, `SIndirectDraw`, step rates, primitives and stream output)
+Proposal of 2026-12-22. Phases 0 and 1 are implemented. So are the draws of section 4 (`SDrawRange`, `SIndirectDraw`, step rates, primitives and stream output)
 and its buffers (`bindGraphicsBuffer()` and `setElementFormat()`). The rest is not. It says how the public headers
 would grow to cover the gaps listed in `unexposed-features.md`. The conventions of `d3d11-feature-api.md` stay in
 force; the signatures below are drafts to be settled when each phase starts.
@@ -81,7 +80,7 @@ f32 PolygonOffsetDepthBias = 0.f;	// upstream names; both 0: PolygonOffsetFactor
 f32 PolygonOffsetSlopeScale = 0.f;
 f32 PolygonOffsetClamp = 0.f;
 bool DepthClamp = false;
-f32 DepthBoundsMin = 0.f, DepthBoundsMax = 1.f;	// 0..1 = off
+f32 DepthBoundsMin = 0.f, DepthBoundsMax = 1.f;	// 0..1 = off, of the depth in the buffer (reversed)
 u8 ShadingRate = ESR_1X1;		// E_SHADING_RATE
 
 // SMaterialLayer
@@ -99,6 +98,11 @@ f32 MaxLod;				// no limit, as today
   APIs add it to the stored depth, so the driver negates it when depth is reversed. It tells from the
   material's depth test: `ECFN_GREATER` and `ECFN_GREATEREQUAL` are reversed, `ECFN_LESS` and
   `ECFN_LESSEQUAL` are not, anything else follows the engine's default, reversed.
+- The depth bounds are dynamic state; whether the test is on belongs to the pipeline. A draw whose minimum is above
+  its maximum is skipped, since D3D12 refuses such limits. Without a depth buffer the test passes.
+- Of a shading rate the device lacks, the largest allowed one that is neither wider nor taller is used, so a picture
+  never gets coarser than asked for. The attribute `ShadingRates` holds a bit per allowed `E_SHADING_RATE`, and
+  `ShadingRateTileSize` what a texel of `SRenderPassDesc::ShadingRateImage` will cover.
 - New override flags start at `0x800000`: `EMF_STENCIL`, `EMF_DEPTH_CLAMP`.
   `EMF_BLEND_OPERATION` and `EMF_BLEND_FACTOR` cover all render targets.
 - To extend with the fields: assignment, comparison, attribute reading and writing, and the pipeline and
@@ -383,7 +387,11 @@ virtual bool bindAccelerationStructure(u32 slot, IAccelerationStructure* scene) 
   provides the declarations as an HLSL include.
 - **Shader models.** `getDriverAttributes()` gains `"ShaderModel"` (66 = 6.6), next to `EVDF_SHADER_MODEL_6`.
 - **Variable rate shading, multiview and depth bounds** need no call of their own: they are fields of the
-  material and the render pass. Sample positions get `setSamplePositions(positions, count)`.
+  material and the render pass.
+- **Sample positions** have `setSamplePositions(positions, count)`, on the driver: offsets from the center in pixels,
+  for the targets with `count` samples that are set from then on, until the next call. Both APIs tie the depth in a
+  buffer to the positions it was drawn with, so each depth buffer keeps those it was cleared with, and a target set
+  without a clear follows them.
 - **Full ray tracing pipelines** wait until inline queries prove insufficient.
 
 ## 8. Capabilities
@@ -409,7 +417,7 @@ Appended before `EVDF_COUNT`:
 | 2 | Integer and packed formats (done), buffers in graphics shaders, draw ranges (done), texture updates and readback | 1 |
 | 3 | Render passes, texture views, multisampled textures, layered rendering on Vulkan, read-only depth | 1 |
 | 4 | Vulkan shader model 6, tickets and async compute, multi-draw indirect (done), bindless | 2 |
-| 5 | Multiview, variable rate shading, mesh shaders, ray queries | 3 and 4 |
+| 5 | Multiview, variable rate shading (per draw: done), mesh shaders, ray queries | 3 and 4 |
 
 Vertex formats, adjacency, larger patches and stream output are done. Frame latency, HDR metadata, the memory budget
 and transient targets depend on little else and can fill gaps from phase 2 on.
