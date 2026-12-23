@@ -498,7 +498,51 @@ virtual bool bindAccelerationStructure(u32 slot, IAccelerationStructure* scene) 
     left out.
   - On Vulkan every vertex, index and compute buffer gets the usage bits for it: they cannot be added later, and the
     specification names no price. D3D12 needs none.
-- **Full ray tracing pipelines** wait until inline queries prove insufficient.
+- **Ray tracing pipelines** (proposed, `EVDF_RAY_TRACING_PIPELINE`), for scenes whose hits need many different shaders:
+
+```cpp
+// IGPUProgrammingServices.h
+struct SRayHitGroup
+{
+	SShaderStage ClosestHit;	// optional
+	SShaderStage AnyHit;		// optional, for instances with Opaque = false
+};
+struct SRayTracingDesc
+{
+	SShaderStage RayGeneration;
+	core::array<SShaderStage> Miss;			// MissShaderIndex of TraceRay()
+	core::array<SRayHitGroup> HitGroups;	// see SRayInstance::HitGroup
+	u32 MaxPayloadSize = 32;	// bytes, of the largest payload
+	u32 MaxRecursion = 1;		// 1: only the ray generation shader traces
+	IShaderConstantSetCallBack* Callback = 0;
+	s32 UserData = 0;
+};
+virtual s32 addRayTracingMaterial(const SRayTracingDesc& desc) { return -1; }
+
+// IAccelerationStructure.h, a new last member
+struct SRayInstance { /* ... */ u32 HitGroup = 0; };
+
+// IVideoDriver.h, with the material of setMaterial()
+virtual bool dispatchRays(const core::vector3d<u32>& size) { return false; }
+```
+
+  - The acceleration structures are those of ray queries, unchanged. A shader of a pipeline may use ray queries too.
+  - `dispatchRays()` takes the place of a dispatch: the same slots (`bindComputeBuffer()`, `bindComputeTexture()`,
+    `bindAccelerationStructure()`), the bindless arrays, the callback with the calls for the compute shader, the same
+    order with draws and dispatches, and deferred contexts. All shaders of a pipeline see the same slots and constants.
+  - The driver makes the shader tables, the application never sees one. The hit group is `HitGroup` of the instance +
+    `RayContributionToHitGroupIndex` + `MultiplierForGeometryContributionToHitGroupIndex` * the part of the mesh, the last
+    two from `TraceRay()`. That is the rule of both APIs. An index past the end is undefined, so `dispatchRays()` can only
+    check what the instances give.
+  - No data of its own per hit group. A hit reads what it needs from a buffer by `InstanceID()` and `GeometryIndex()`, and its
+    textures by bindless index. Tables with data have different rules on each API.
+  - Several stages may come from one source with different entry points, which is then compiled once.
+  - Driver attribute `"MaxRayRecursion"`: Vulkan only promises 1, D3D12 has 31. A loop in the ray generation shader is
+    the portable way to follow a ray over several bounces.
+  - D3D12 has it with the ray queries (tier 1.1), as a state object. Vulkan needs `VK_KHR_ray_tracing_pipeline`. D3D11
+    refuses.
+  - Left out at first: intersection shaders, which need acceleration structures of boxes; callable shaders; indirect
+    `dispatchRays()`; adding shaders to a pipeline that exists; reordering of hits.
 
 ## 8. Capabilities
 
