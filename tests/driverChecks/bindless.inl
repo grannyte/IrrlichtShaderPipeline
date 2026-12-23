@@ -308,10 +308,12 @@ static void bindlessDrawing(SStateTest& t, const SBindlessScene& s)
 		t.frame(0, [&]
 		{
 			t.On->setRenderPass(readOnly);
-			kind(4, depthIndex, -1, 1);
+			kind(0, copiedIndex, -1, 0);
 			t.On->setRenderTarget(t.Target, false, false, SColor(0));
+			kind(4, depthIndex, 0, 1);
 		});
-		t.expect(t.P.at(L, 5), 128, "a depth texture the pass has read only");
+		t.expect(t.P.at(L, 5), 0x98, "a bindless draw while a depth texture with an index is bound read only");
+		t.expect(t.P.at(R, 5), 128, "which is read behind the pass");
 	}
 	d->removeTexture(depth);
 

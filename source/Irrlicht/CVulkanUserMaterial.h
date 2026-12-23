@@ -149,6 +149,7 @@ namespace irr
 			//! u# range: only then does a draw have to look at the buffers bound to those slots.
 			bool ReadsStorageBuffers = false;
 			bool UsesUnorderedAccess = false;
+			bool UsesBindless = false; //!< A stage reads the arrays of IrrBindless.hlsl.
 
 			IShaderConstantSetCallBack* CallBack = nullptr; //!< grab()'d by the driver, drop()'d here.
 			s32 UserData = 0;

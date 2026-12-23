@@ -101,6 +101,12 @@ namespace irr
 				// A recording that was never executed: close the buffer so the pool reset is legal.
 				discardRecording();
 			}
+			if (Context.Device)
+			{
+				std::lock_guard<std::mutex> lock(ResourceOwner->BindlessMutex);
+				for (u32 i = 0; i < FrameCount; ++i)
+					ResourceOwner->BindlessRecorders.erase(Frames[i].CommandBuffer);
+			}
 			if (NextTarget)
 				ImmediateDriver->removeTexture(NextTarget);
 			for (size_t i = 0; i < OldTargets.size(); ++i)
@@ -142,6 +148,8 @@ namespace irr
 			endPredicatedDraws();
 			endRendering();
 			unbindRenderTarget();
+			// As every texture: what is recorded next, wherever, finds it in the sampled layout.
+			readyBindless(Frames[CurrentFrameIndex].CommandBuffer, false);
 			endDebugEvents();
 		}
 
@@ -244,6 +252,11 @@ namespace irr
 			if (vulkanFailed("CVulkanDeferredContext: vkBeginCommandBuffer",
 				vk::BeginCommandBuffer(frame.CommandBuffer, &begin)))
 				return;
+			{
+				std::lock_guard<std::mutex> lock(ResourceOwner->BindlessMutex);
+				ResourceOwner->BindlessRecorders.insert(frame.CommandBuffer);
+			}
+			BindlessRead = false;
 
 			SceneOpen = true;
 			Recording = std::make_shared<std::atomic<u64>>(0);
@@ -284,6 +297,12 @@ namespace irr
 
 			// The recording executes here, after everything the immediate driver was told before this
 			// call: what its open frame has so far goes first.
+			if (BindlessRead)
+				if (const VkCommandBuffer before = ImmediateDriver->beginOrdered())
+				{
+					ImmediateDriver->readyBindless(before, false);
+					ImmediateDriver->endOrdered(before);
+				}
 			ImmediateDriver->submitOpenFrame(VK_NULL_HANDLE);
 			// What the recording uses is not known here, so it waits for all of the compute queue.
 			ImmediateDriver->submitCompute();

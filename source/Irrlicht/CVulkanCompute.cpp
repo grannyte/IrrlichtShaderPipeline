@@ -8,6 +8,7 @@
 #include "CVulkanHardwareBuffer.h"
 #include "CVulkanTexture.h"
 #include "CVulkanPipelineCache.h" // vulkanHandleHash()
+#include "BindlessShaderInclude.h"
 #include "matrix4.h"
 #include "os.h"
 #include <string.h>
@@ -308,6 +309,7 @@ namespace irr
 			SVulkanHlslStageOptions options;
 			options.FormatlessStorage = context.HasFormatlessStorage;
 			options.DirectXLayout = context.HasScalarBlockLayout;
+			options.Bindless = context.HasBindless;
 			options.Target = context.HlslTarget;
 
 			if (!CVulkanShaderCompiler::compileToSpirv(source, sourceLength, name,
@@ -527,6 +529,11 @@ namespace irr
 				// GLSL without an explicit "set = N" emits no DescriptorSet decoration and means 0.
 				const u32 set = (self.Set == SpirvNoValue) ? 0 : self.Set;
 				const u32 binding = self.Binding;
+				if (type.Op == SpvOpTypeRuntimeArray && (set == BindlessTextureSet || set == BindlessBufferSet))
+				{
+					UsesBindless = true;
+					continue;
+				}
 				// Written by the same setters as any other block, it only travels differently.
 				const bool pushConstant = variable.StorageClass == SpvStorageClassPushConstant;
 
@@ -1108,6 +1115,16 @@ namespace irr
 				pipelineLayoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
 				pipelineLayoutInfo.setLayoutCount = material->SetCount;
 				pipelineLayoutInfo.pSetLayouts = material->SetLayouts;
+				VkDescriptorSetLayout bindlessLayouts[BindlessBufferSet + 1];
+				if (material->UsesBindless)
+				{
+					for (u32 set = 0; set < BindlessTextureSet; ++set)
+						bindlessLayouts[set] = set < material->SetCount ? material->SetLayouts[set] : Context.BindlessLayouts[0];
+					bindlessLayouts[BindlessTextureSet] = Context.BindlessLayouts[1];
+					bindlessLayouts[BindlessBufferSet] = Context.BindlessLayouts[2];
+					pipelineLayoutInfo.setLayoutCount = BindlessBufferSet + 1;
+					pipelineLayoutInfo.pSetLayouts = bindlessLayouts;
+				}
 				pipelineLayoutInfo.pushConstantRangeCount = pushConstants.size ? 1 : 0;
 				pipelineLayoutInfo.pPushConstantRanges = &pushConstants;
 
@@ -1223,8 +1240,8 @@ namespace irr
 
 		bool CVulkanCompute::dispatchBound(VkCommandBuffer cmd, CVulkanComputeArena& arena,
 			CVulkanComputeMaterial* material, const SVulkanComputeConstants& constants,
-			const SVulkanComputeResources& resources,
-			const core::vector3d<u32>& groupCount, VkBuffer indirectBuffer, VkDeviceSize indirectOffset)
+			const SVulkanComputeResources& resources, const core::vector3d<u32>& groupCount,
+			const VkDescriptorSet* bindless, VkBuffer indirectBuffer, VkDeviceSize indirectOffset)
 		{
 			if (!Ready)
 			{
@@ -1236,6 +1253,8 @@ namespace irr
 				logCompute("dispatch: no command buffer or no compute material", nullptr, ELL_ERROR);
 				return false;
 			}
+			if (material->UsesBindless && !bindless)
+				return false; // logged where they failed to be made
 
 			if (indirectBuffer == VK_NULL_HANDLE)
 			{
@@ -1468,6 +1487,18 @@ namespace irr
 				if (sets[set] != VK_NULL_HANDLE)
 					vk::CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, material->PipelineLayout,
 						set, 1, &sets[set], 0, nullptr);
+			if (material->UsesBindless)
+			{
+				// As barrierBeforeDispatch(), for all the buffers it may read.
+				VkMemoryBarrier barrier = {};
+				barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+				barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+				barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+				vk::CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+					1, &barrier, 0, nullptr, 0, nullptr);
+				vk::CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, material->PipelineLayout,
+					BindlessTextureSet, 2, bindless, 0, nullptr);
+			}
 			for (size_t b = 0; b < material->Blocks.size(); ++b)
 				if (material->Blocks[b].PushConstant)
 					vk::CmdPushConstants(cmd, material->PipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
@@ -1489,7 +1520,7 @@ namespace irr
 		bool CVulkanCompute::dispatch(VkCommandBuffer cmd, CVulkanComputeArena& arena,
 			CVulkanComputeMaterial* material, const SVulkanComputeConstants& constants,
 			CVulkanHardwareBuffer* src, CVulkanHardwareBuffer* dst,
-			const core::vector3d<u32>& groupCount)
+			const core::vector3d<u32>& groupCount, const VkDescriptorSet* bindless)
 		{
 			if (!material || !src || !dst)
 			{
@@ -1512,13 +1543,13 @@ namespace irr
 			resources.setDeclared(srcBinding, entry);
 			entry.Buffer = dst;
 			resources.setDeclared(dstBinding, entry);
-			return dispatchBound(cmd, arena, material, constants, resources, groupCount);
+			return dispatchBound(cmd, arena, material, constants, resources, groupCount, bindless);
 		}
 
 		bool CVulkanCompute::dispatchToTexture(VkCommandBuffer cmd, CVulkanComputeArena& arena,
 			CVulkanComputeMaterial* material, const SVulkanComputeConstants& constants,
 			CVulkanHardwareBuffer* src, CVulkanTexture* dst,
-			const core::vector3d<u32>& groupCount)
+			const core::vector3d<u32>& groupCount, const VkDescriptorSet* bindless)
 		{
 			if (!material || !src || !dst)
 			{
@@ -1542,7 +1573,7 @@ namespace irr
 			target.Texture = dst;
 			resources.setDeclared(srcBinding, source);
 			resources.setDeclared(imageBinding, target);
-			return dispatchBound(cmd, arena, material, constants, resources, groupCount);
+			return dispatchBound(cmd, arena, material, constants, resources, groupCount, bindless);
 		}
 
 		// ==================================== Barriers ====================================
@@ -1629,7 +1660,7 @@ namespace irr
 			if (!texture || !texture->hasDeviceResource())
 				return;
 
-			texture->changeLayout(VK_IMAGE_LAYOUT_GENERAL, range, [&](VkImageLayout current, const SSubresourceRange& part)
+			texture->changeLayout(cmd, VK_IMAGE_LAYOUT_GENERAL, range, [&](VkImageLayout current, const SSubresourceRange& part)
 			{
 				imageBarrier(cmd, texture->getImage(), texture->getAspectMask(), part, current, VK_IMAGE_LAYOUT_GENERAL,
 					VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
@@ -1645,7 +1676,7 @@ namespace irr
 			if (!texture || !texture->hasDeviceResource())
 				return;
 
-			texture->changeLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, SSubresourceRange(), [&](VkImageLayout current, const SSubresourceRange& part)
+			texture->changeLayout(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, SSubresourceRange(), [&](VkImageLayout current, const SSubresourceRange& part)
 			{
 				imageBarrier(cmd, texture->getImage(), texture->getAspectMask(), part, current,
 					VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,

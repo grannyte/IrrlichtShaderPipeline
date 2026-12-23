@@ -65,6 +65,8 @@ namespace irr
 			//! -fvk-support-nonzero-base-vertex/-instance: SV_VertexID and SV_InstanceID leave the first
 			//! values of the draw out, as on D3D (SVulkanContext::HasDrawParameters).
 			bool DrawParameters = false;
+			//! IrrBindless.hlsl may be included (SVulkanContext::HasBindless).
+			bool Bindless = false;
 			//! SVulkanContext::HlslTarget.
 			SVulkanHlslTarget Target;
 			//! Diagnostics name of an in-memory source; 0 for none.

@@ -216,12 +216,17 @@ namespace irr
 			Pass = SVulkanPass();
 		}
 
-		bool CVulkanRenderTarget::uses(const CVulkanTexture* texture) const
+		bool CVulkanRenderTarget::uses(const CVulkanTexture* texture, const SSubresourceRange& range) const
 		{
+			const auto shows = [&](const SVulkanAttachment& attachment)
+			{
+				return texture->getOwner() == attachment.Texture->getOwner() &&
+					texture->getOwnerRange(range).overlaps(attachment.Texture->getOwnerRange(attachment.Range));
+			};
 			for (u32 i = 0; i < Pass.ColorCount; ++i)
-				if (texture->overlaps(Pass.Color[i].Texture, Pass.Color[i].Range))
+				if (shows(Pass.Color[i]))
 					return true;
-			return Pass.Depth.Texture && !Pass.ReadOnlyDepth && texture->overlaps(Pass.Depth.Texture, Pass.Depth.Range);
+			return Pass.Depth.Texture && !Pass.ReadOnlyDepth && shows(Pass.Depth);
 		}
 
 		VkImageLayout CVulkanRenderTarget::getSampledLayout(const CVulkanTexture* texture) const

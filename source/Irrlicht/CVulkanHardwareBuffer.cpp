@@ -106,6 +106,8 @@ namespace irr
 		{
 			// No longer any driver's: a mesh drawn by a later one gets a new buffer.
 			DriverType = EDT_NULL;
+			if (ComputeUse.Indexed)
+				Upload.forgetBindless(nullptr, this, BindlessIndex);
 			releaseStagingBuffer();
 			releaseReadbackSlots();
 			releaseCounterBuffer();
@@ -302,6 +304,8 @@ namespace irr
 			ArenaCapacity = Size;
 			ArenaNext = (static_cast<VkDeviceSize>(Size) + RegionAlignment - 1) & ~(RegionAlignment - 1);
 			RegionOffset = 0;
+			if (ComputeUse.Indexed)
+				Upload.replaceBindless();
 
 			RequiredUpdate = false;
 			return true;

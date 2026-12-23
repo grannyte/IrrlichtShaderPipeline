@@ -2566,6 +2566,9 @@
     <ClCompile Include="CVulkanDriver.cpp">
       <Filter>Irrlicht\video\Vulkan</Filter>
     </ClCompile>
+    <ClCompile Include="CVulkanBindless.cpp">
+      <Filter>Irrlicht\video\Vulkan</Filter>
+    </ClCompile>
     <ClCompile Include="CVulkanHelpers.cpp">
       <Filter>Irrlicht\video\Vulkan</Filter>
     </ClCompile>

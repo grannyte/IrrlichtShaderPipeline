@@ -92,6 +92,7 @@ namespace irr
 			bool isDeviceLocal() const { return DeviceLocal; }
 
 			SVulkanComputeUse ComputeUse; //!< Of the content and of the counter.
+			u32 BindlessIndex = ~0u; //!< See CVulkanDriver::getBindlessIndex().
 
 		private:
 			void releaseDeviceObjects() _IRR_OVERRIDE_;

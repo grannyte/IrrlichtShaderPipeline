@@ -173,7 +173,7 @@ namespace irr
 			SSamplePositions* getDepthSamplePositions() const;
 
 			//! Whether `texture` shows some of an attachment, colour or explicit depth, that draws may write.
-			bool uses(const CVulkanTexture* texture) const;
+			bool uses(const CVulkanTexture* texture, const SSubresourceRange& range = SSubresourceRange()) const;
 
 			//! What a texture that is not in use is sampled in: the layout of the read-only depth for all of
 			//! that texture, so that every view of it agrees.

@@ -177,7 +177,10 @@ namespace irr
 			VkFormat getVkFormat() const { return Format; }
 			//! Whether every mip and layer is in one layout. In the order of recording: a deferred context finds
 			//! and leaves textures in the sampled layout.
-			bool isInLayout(VkImageLayout layout) const { return getOwner()->Layouts.is(layout, getOwnerRange()); }
+			bool isInLayout(VkImageLayout layout, const SSubresourceRange& range = SSubresourceRange()) const
+			{
+				return getOwner()->Layouts.is(layout, getOwnerRange(range));
+			}
 			VkImageAspectFlags getAspectMask() const { return Aspect; }
 			u32 getMipLevelCount() const { return MipLevelCount; }
 			u32 getLayerCount() const { return LayerCount; }
@@ -195,14 +198,20 @@ namespace irr
 			//! False for what is rendered to: such an image belongs to the family of the graphics queue, for
 			//! sharing one costs its compression.
 			bool isForComputeQueue() const;
+			bool isOutput() const { return getOwner()->IsRenderTarget || getOwner()->IsDepthStencil; }
+			//! See CVulkanDriver::getBindlessIndex(). A view has its own.
+			u32 BindlessIndex = ~0u;
 			SVulkanComputeUse& getComputeUse() { return (Owner ? Owner : this)->ComputeUse; }
 
 			//! For a layout change recorded elsewhere: calls barrier(old layout, part) for the parts that need one,
 			//! counted in the image.
 			template <class F>
-			void changeLayout(VkImageLayout layout, const SSubresourceRange& range, F barrier)
+			void changeLayout(VkCommandBuffer commandBuffer, VkImageLayout layout, const SSubresourceRange& range, F barrier)
 			{
-				(Owner ? Owner : this)->Layouts.set(getOwnerRange(range), layout, barrier);
+				CVulkanTexture* const owner = Owner ? Owner : this;
+				owner->Layouts.set(getOwnerRange(range), layout, barrier);
+				if (owner->ComputeUse.Indexed)
+					Upload.noteBindlessLayout(commandBuffer, owner, owner->isInLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
 			}
 			//! What getStorageView() of that mip writes to.
 			SSubresourceRange getStorageRange(u32 mip) const { return SSubresourceRange(mip, 1, 0, SSubresourceRange::Rest); }

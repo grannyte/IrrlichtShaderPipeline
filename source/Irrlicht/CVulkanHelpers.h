@@ -374,6 +374,9 @@ namespace irr
 			bool HasSparseResidency = false;	//!< sparse 2D images with aliasing, on the graphics queue: tiled textures
 			bool HasSparseResidencyStrict = false;	//!< residencyNonResidentStrict: unmapped tiles read zero
 			bool HasShaderResourceResidency = false;	//!< shaderResourceResidency: sparse feedback in the shader
+			bool HasBindless = false;		//!< descriptor indexing with the limits of CVulkanBindless.cpp
+			//! With HasBindless: a set without bindings, the one of the textures and the one of the buffers.
+			VkDescriptorSetLayout BindlessLayouts[3] = {};
 		};
 
 		//! Handles whose destruction has to wait for the GPU, see IVulkanUploadContext::retire().
@@ -387,6 +390,9 @@ namespace irr
 			VkSampler Sampler = VK_NULL_HANDLE;
 			VkDeviceMemory Memory = VK_NULL_HANDLE;
 			VkSemaphore Semaphore = VK_NULL_HANDLE;
+			VkDescriptorPool DescriptorPool = VK_NULL_HANDLE;
+			//! A bindless index of a texture or a buffer, for CVulkanDriver::destroyRetired().
+			u32 BindlessTexture = ~0u, BindlessBuffer = ~0u;
 		};
 
 		//! Destroys what `retired` holds; the caller has proved the GPU is done with it.
@@ -415,7 +421,12 @@ namespace irr
 		{
 			std::atomic<u64> Used{ 0 };
 			std::atomic<u64> Written{ 0 };
+			//! It has a bindless index, or a view of it: shaders may read it unknown to the driver.
+			std::atomic<bool> Indexed{ false };
 		};
+
+		class CVulkanTexture;
+		class CVulkanHardwareBuffer;
 
 		//! Command recording for the resource classes. Two kinds of scope:
 		//!  - beginUpload() is a one-shot buffer submitted at once, so it executes BEFORE whatever the
@@ -468,6 +479,15 @@ namespace irr
 			//! Changes the memory behind sparse images, after everything the caller issued so far and
 			//! ahead of what follows. Waits for the GPU. False (logged) if nothing was changed.
 			virtual bool bindSparse(const VkBindSparseInfo& bindInfo) = 0;
+
+			//! For what is SVulkanComputeUse::Indexed. The layouts of a texture, which is no view, have changed;
+			//! `ready` when all of it is in the sampled one.
+			virtual void noteBindlessLayout(VkCommandBuffer commandBuffer, CVulkanTexture* texture, bool ready) = 0;
+			//! A buffer has another VkBuffer than before.
+			virtual void replaceBindless() = 0;
+			//! One of the two is being destroyed. Its index, if any, comes back when the GPU is past every
+			//! command recorded so far.
+			virtual void forgetBindless(CVulkanTexture* texture, CVulkanHardwareBuffer* buffer, u32& index) = 0;
 			void retireBuffer(VkBuffer buffer, VkDeviceMemory memory)
 			{
 				SVulkanRetired retired;

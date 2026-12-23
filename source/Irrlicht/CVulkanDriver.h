@@ -42,7 +42,9 @@
 #include "CDisplayHDRInfo.h"
 #include <atomic>
 #include <deque>
+#include <map>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <vector>
 
@@ -290,6 +292,8 @@ namespace irr
 			//! Binds one slice of a render-target array as the current colour target.
 			virtual bool setRenderPass(const SRenderPassDesc& desc) _IRR_OVERRIDE_;
 			virtual ITexture* createTextureView(ITexture* texture, const STextureViewDesc& desc) _IRR_OVERRIDE_;
+			virtual u32 getBindlessIndex(ITexture* texture) _IRR_OVERRIDE_;
+			virtual u32 getBindlessIndex(scene::IComputeBuffer* buffer) _IRR_OVERRIDE_;
 
 			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
 				const io::path& name, const ECOLOR_FORMAT format, u32 multiSamples, bool mipmap = false) _IRR_OVERRIDE_;
@@ -685,6 +689,9 @@ namespace irr
 			virtual bool isComplete(const SVulkanTicket& ticket, bool wait) _IRR_OVERRIDE_;
 			virtual void retire(const SVulkanRetired& retired) _IRR_OVERRIDE_;
 			virtual bool bindSparse(const VkBindSparseInfo& bindInfo) _IRR_OVERRIDE_;
+			virtual void noteBindlessLayout(VkCommandBuffer commandBuffer, CVulkanTexture* texture, bool ready) _IRR_OVERRIDE_;
+			virtual void replaceBindless() _IRR_OVERRIDE_;
+			virtual void forgetBindless(CVulkanTexture* texture, CVulkanHardwareBuffer* buffer, u32& index) _IRR_OVERRIDE_;
 
 			//! Shared device state handed to textures, buffers and the pipeline cache instead of a
 			//! back-pointer to this class.
@@ -751,6 +758,54 @@ namespace irr
 			void closeRecording(const void* key);
 			//! Moves out what the submission about to be made by `key` is the last possible user of.
 			void drainRetired(const void* key, std::vector<SVulkanRetired>& out);
+
+			//! destroyVulkanRetired(), and the bindless index may be given to another resource.
+			void destroyRetired(const SVulkanRetired& retired);
+
+			// --- bindless, see CVulkanBindless.cpp; the ResourceOwner's only, guarded by its BindlessMutex ---
+			//! Textures and buffers: each has indices and a descriptor set of its own.
+			static const u32 BindlessKinds = 2;
+			static const u32 MaxBindlessIndices = 16384;
+			struct SVulkanBindlessEntry
+			{
+				CVulkanTexture* Texture = nullptr;
+				CVulkanHardwareBuffer* Buffer = nullptr;
+			};
+			std::mutex BindlessMutex;	//!< No other lock is taken while it is held.
+			std::vector<SVulkanBindlessEntry> BindlessEntries[BindlessKinds];
+			std::vector<u32> BindlessFree[BindlessKinds];
+			VkDescriptorPool BindlessPools[BindlessKinds] = {};
+			VkDescriptorSet BindlessSets[BindlessKinds] = {};
+			std::atomic<bool> BindlessBuffersMoved{ false };	//!< Some of BindlessSets[1] is out of date.
+			std::atomic<u32> BindlessOutputs{ 0 };	//!< Indexed textures that belong to the graphics queue.
+			//! Indexed textures that are not in the sampled layout, and the deferred context, by its command
+			//! buffer, that left them so. Null for the driver itself.
+			std::map<CVulkanTexture*, VkCommandBuffer> BindlessUnready;
+			std::set<VkCommandBuffer> BindlessRecorders;	//!< Those of the deferred contexts.
+			//! What a bindless draw or dispatch may have read, and writes to anything indexed.
+			SVulkanComputeUse BindlessUse;
+			static bool hasBindlessLimits(const VkPhysicalDeviceDescriptorIndexingFeatures& features,
+				const VkPhysicalDeviceDescriptorIndexingProperties& limits, u32 boundSets);
+			bool createBindlessLayouts();
+			bool createBindlessSet(u32 kind);
+			void destroyBindless();
+			void describeBindless(u32 kind, u32 index);
+			u32 addBindless(CVulkanTexture* texture, CVulkanHardwareBuffer* buffer, SVulkanComputeUse& use,
+				u32& index, VkCommandBuffer recorder);
+
+			// Of each driver object.
+			bool BindlessRead = false;	//!< The open recording has a draw or dispatch that reads by index.
+			VkDescriptorSet CurrentBindlessSets[BindlessKinds] = {};
+			//! For BindlessUnready.
+			VkCommandBuffer getBindlessRecorder() const;
+			//! Brings what this recorder left in other layouts back to the sampled one, except the bound
+			//! outputs with `skipOutputs`. Outside of a rendering instance, or the pass is suspended.
+			void readyBindless(VkCommandBuffer commandBuffer, bool skipOutputs);
+			//! For a draw or dispatch that reads by index: layouts, order with the compute queue, and the sets to
+			//! bind; null when they can not be made.
+			const VkDescriptorSet* prepareBindless(VkCommandBuffer commandBuffer);
+			//! Whether a bindless dispatch may run on the compute queue.
+			bool isBindlessForComputeQueue();
 
 			//! A texture of this driver, or null (logged).
 			static CVulkanTexture* checkRegionTexture(ITexture* texture, const c8* caller);
@@ -1043,8 +1098,8 @@ namespace irr
 
 			//! Brings everything the draw reads or writes into the state its descriptors promise:
 			//! image layouts, and buffers with a pending CPU update. Suspends the pass only when
-			//! something has to move, so it comes before the ensureRendering() of the draw.
-			void prepareDrawResources(const SMaterial& material, const CVulkanUserMaterial* shader);
+			//! something has to move, so it comes before the ensureRendering() of the draw. False: no draw.
+			bool prepareDrawResources(const SMaterial& material, const CVulkanUserMaterial* shader);
 			//! What a sampled descriptor of the draw names for a material layer.
 			/** The layer's texture, NullTexture when there is none, and a transparent black texel when
 			it is bound for output at the same time: D3D11 unbinds such a view, and it reads zero.
@@ -1053,9 +1108,8 @@ namespace irr
 			CVulkanTexture* getSampledTexture(ITexture* texture, VkImageViewType declared);
 			//! The layout a draw has to find it in: that of the attachment for a depth the pass has read only.
 			VkImageLayout getSampledLayout(const CVulkanTexture* texture) const;
-			//! Whether `texture` is an attachment of the current pass or a pixel-stage UAV.
 			//! Whether some of what `texture` shows is an attachment, or a pixel-stage UAV.
-			bool isBoundForOutput(const CVulkanTexture* texture) const;
+			bool isBoundForOutput(const CVulkanTexture* texture, const SSubresourceRange& range = SSubresourceRange()) const;
 
 			//! Uploads `vertices` to the frame's immediate ring and draws them non-indexed.
 			void drawImmediate(const S3DVertex* vertices, u32 vertexCount, VkPrimitiveTopology topology,
