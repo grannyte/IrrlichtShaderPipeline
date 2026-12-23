@@ -22,6 +22,7 @@ driverChecks.exe <driver> raster              depth bounds, shading rate, sample
 driverChecks.exe <driver> renderpass          render passes, texture views, multisampled textures
 driverChecks.exe <driver> transient           render targets that share their memory
 driverChecks.exe <driver> mesh                mesh and amplification shaders
+driverChecks.exe <driver> views               several slices in one draw, shading rate images
 driverChecks.exe <driver> ray                 acceleration structures and ray queries
 driverChecks.exe <driver> threads             a scene that several threads take turns in, loading beside it
 driverChecks.exe <driver> window              window modes; takes the whole screen, run one at a time
@@ -64,6 +65,9 @@ All but the last may run side by side, and so may the three drivers.
 - `mesh.inl`: `addMeshShaderMaterial()`, `dispatchMesh()` and `dispatchMeshIndirect()` with the state of the material, the
   render target and every kind of resource; meshlets of a mesh beside its indexed draw, all of them and those that a
   compute shader chooses; refusals; on the driver and in a deferred context, and the pipeline cache
+- `views.inl`: `SRenderPassDesc::ViewMask`: four shadow cascades in one pass against four passes, bit for bit, slices
+  left out of the mask, every shader stage, and what is refused; `ShadingRateImage`: the rate of each tile, with the
+  rate of the material and after the pass, and the pixel shader runs, on the driver and in a deferred context
 - `ray.inl`: acceleration structures and `RayQuery` in compute, pixel, vertex and mesh shaders against rays traced on
   the CPU: transformations, masks, ids, culling, formats of the positions, shadows of a light, meshes moved by the CPU, a
   compute shader and stream output, compaction, the memory that comes back, refusals; on the driver and in a deferred

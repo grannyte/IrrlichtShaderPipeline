@@ -313,6 +313,13 @@ namespace video
 		/** With an amplification shader as well. Needs EVDF_SHADER_MODEL_6. */
 		EVDF_MESH_SHADER,
 
+		//! SRenderPassDesc::ViewMask, with SV_ViewID in user shaders. Needs EVDF_SHADER_MODEL_6.
+		EVDF_MULTIVIEW,
+
+		//! SRenderPassDesc::ShadingRateImage. The size of a tile is getDriverAttributes() "ShadingRateTileSize".
+		/** EVDF_VARIABLE_RATE_SHADING is about SMaterial::ShadingRate, which more devices have. */
+		EVDF_SHADING_RATE_IMAGE,
+
 		//! RayQuery in shaders and the acceleration structures for it, IVideoDriver::createMeshAccelerationStructure().
 		/** Needs EVDF_SHADER_MODEL_6. */
 		EVDF_RAY_QUERY,

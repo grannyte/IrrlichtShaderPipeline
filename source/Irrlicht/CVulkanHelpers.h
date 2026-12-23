@@ -370,6 +370,7 @@ namespace irr
 			bool HasDepthBounds = false;		//!< depthBounds feature: SMaterial::DepthBoundsMin
 			//! VK_KHR_fragment_shading_rate. Bit n: SMaterial::ShadingRate may be E_SHADING_RATE n.
 			u32 ShadingRates = 0;
+			bool HasShadingRateImages = false;	//!< of its attachments: SRenderPassDesc::ShadingRateImage
 			//! VK_EXT_sample_locations: the sample counts that take other positions than the standard ones.
 			VkSampleCountFlags SampleLocationCounts = 0;
 			bool HasDepthBiasClamp = false;		//!< depthBiasClamp feature: SMaterial::PolygonOffsetClamp

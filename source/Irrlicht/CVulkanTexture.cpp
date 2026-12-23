@@ -824,6 +824,10 @@ namespace irr
 			imageInfo.samples = ImageSamples;
 			imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
 			imageInfo.usage = usage;
+			// Whatever SRenderPassDesc::ShadingRateImage takes.
+			if (Context.HasShadingRateImages && Format == VK_FORMAT_R8_UINT && TextureType == ETT_2D && LayerCount == 1 &&
+				MipLevelCount == 1 && !IsRenderTarget && !Tiled)
+				imageInfo.usage |= VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
 			imageInfo.flags = flags | (IsDepthStencil ? getSampleLocationFlag(Context, ImageSamples) : 0);
 			imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 			if (!IsRenderTarget && !IsDepthStencil)

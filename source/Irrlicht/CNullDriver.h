@@ -900,6 +900,7 @@ namespace irr
 			{
 				bool IsTarget = false;	//!< a pass can draw to it
 				u32 MipLevels = 0;	//!< 0: creating it failed
+				bool IsTiled = false;
 				u32 Slices = 1;		//!< of mip 0, for a volume
 				u32 Samples = 1;
 				//! The texture whose memory it is, and what the first mip and slice are there: a texture view shows a part.
@@ -919,6 +920,24 @@ namespace irr
 			bool ReadOnlyDepth;
 			bool ReadOnlyStencil;
 			bool WarnedReadOnlyDepth;
+
+			//! SRenderPassDesc::ViewMask of the bound pass, set by the drivers with EVDF_MULTIVIEW.
+			u32 ViewMask = 0;
+			//! What the driver attributes say about such a pass. MaxViews is 0 without EVDF_MULTIVIEW.
+			struct SViewSupport
+			{
+				u32 MaxViews = 0;
+				bool Geometry = false;
+				bool Tessellation = false;
+			};
+			SViewSupport ViewSupport;
+			//! The driver attribute, 0 without EVDF_SHADING_RATE_IMAGE.
+			u32 ShadingRateTileSize = 0;
+			void setViewSupport(const SViewSupport& support);
+			//! The slices a mask reaches to: its highest bit + 1.
+			static u32 getViewCount(u32 viewMask);
+			//! Whether the ViewMask rules out a draw with these shaders. Logged once.
+			bool refusesViews(bool namesSlice, bool geometry, bool tessellation, bool streamOutput, bool mesh) const;
 
 			//! Logs, once, that a shader reads zero from the texture `name`: only one of them is multisampled.
 			void warnMultisampleMismatch(const io::path& name);

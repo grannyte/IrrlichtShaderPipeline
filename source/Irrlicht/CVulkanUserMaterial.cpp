@@ -43,7 +43,7 @@ namespace irr
 			{
 				SpvDecorationBlock = 2, SpvDecorationBufferBlock = 3, SpvDecorationRowMajor = 4,
 				SpvDecorationColMajor = 5, SpvDecorationArrayStride = 6, SpvDecorationMatrixStride = 7,
-				SpvDecorationBuiltIn = 11, SpvDecorationLocation = 30,
+				SpvDecorationBuiltIn = 11, SpvBuiltInLayer = 9, SpvDecorationLocation = 30,
 				SpvDecorationBinding = 33, SpvDecorationDescriptorSet = 34, SpvDecorationOffset = 35,
 				SpvDecorationPerPrimitive = 5271
 			};
@@ -589,7 +589,10 @@ namespace irr
 						case SpvDecorationBinding: if (wordCount >= 4) id.Binding = words[3]; break;
 						case SpvDecorationDescriptorSet: if (wordCount >= 4) id.Set = words[3]; break;
 						case SpvDecorationLocation: if (wordCount >= 4) id.Location = words[3]; break;
-						case SpvDecorationBuiltIn: id.BuiltIn = true; break;
+						case SpvDecorationBuiltIn:
+							id.BuiltIn = true;
+							NamesSlice = NamesSlice || (wordCount >= 4 && words[3] == SpvBuiltInLayer);
+							break;
 						default: break;
 						}
 					}
