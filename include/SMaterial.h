@@ -382,7 +382,7 @@ namespace video
 			EmissiveColor(0,0,0,0), SpecularColor(255,255,255,255),
 			Shininess(0.0f), MaterialTypeParam(0.0f), MaterialTypeParam2(0.0f), EntityId(-1), Thickness(1.0f),
 			ZBuffer(ECFN_GREATER), AntiAliasing(EAAM_SIMPLE), ColorMask(ECP_ALL),
-			ColorMaterial(ECM_DIFFUSE), BlendOperation(EBO_NONE), BlendFactor(0.0f), TargetBlendOperation(0),
+			ColorMaterial(ECM_DIFFUSE), BlendOperation(EBO_NONE), BlendFactor(0.0f), TargetBlendOperation(0), TargetColorMask(~0u),
 			PolygonOffsetFactor(0), PolygonOffsetDirection(EPO_FRONT),
 			Wireframe(false), PointCloud(false), GouraudShading(true),
 			Lighting(true), ZWriteEnable(true), BackfaceCulling(true), FrontfaceCulling(false),
@@ -453,6 +453,7 @@ namespace video
 			Stencil = other.Stencil;
 			BlendConstant = other.BlendConstant;
 			TargetBlendOperation = other.TargetBlendOperation;
+			TargetColorMask = other.TargetColorMask;
 			for (u32 i=0; i<MATERIAL_MAX_BLEND_TARGETS-1; ++i)
 				TargetBlendFactor[i] = other.TargetBlendFactor[i];
 			PolygonOffsetDepthBias = other.PolygonOffsetDepthBias;
@@ -650,6 +651,9 @@ namespace video
 		//! BlendFactor of the render targets 1 to 7, as bits. Use setTargetBlend().
 		u32 TargetBlendFactor[MATERIAL_MAX_BLEND_TARGETS - 1];
 
+		//! E_COLOR_PLANE bits of the render targets 0 to 7, 4 each. Use setTargetColorMask().
+		u32 TargetColorMask;
+
 		//! Blend one of several render targets in its own way
 		/** Materials drawn into the same targets can each blend differently. A target not set here blends like
 		target 0, or by its IRenderTarget entry after IVideoDriver::setPerTargetBlend(). To write a target without
@@ -692,6 +696,24 @@ namespace video
 		bool hasTargetBlend(u32 target) const
 		{
 			return getTargetBlendOperation(target) != EBO_NONE && IR(getTargetBlendFactor(target)) != 0;
+		}
+
+		//! Choose the channels written to one of several render targets
+		/** On top of ColorMask, which counts for all targets: a channel is written when both have it, and the mask of
+		the render pass too. Without independent blending a Vulkan device takes the mask of target 0 for all. D3D11 and
+		D3D12 ignore LogicOp when the masks of the bound targets differ. EVDF_MRT_COLOR_MASK; D3D11, D3D12 and Vulkan.
+		\param target 0 to 7
+		\param mask E_COLOR_PLANE bits, ECP_ALL to take the setting back */
+		void setTargetColorMask(u32 target, u32 mask)
+		{
+			if (target < MATERIAL_MAX_BLEND_TARGETS)
+				TargetColorMask = (TargetColorMask & ~(0xfu << (4 * target))) | ((mask & 0xfu) << (4 * target));
+		}
+
+		//! The channels setTargetColorMask() leaves, ECP_ALL without a setting
+		E_COLOR_PLANE getTargetColorMask(u32 target) const
+		{
+			return target < MATERIAL_MAX_BLEND_TARGETS ? E_COLOR_PLANE((TargetColorMask >> (4 * target)) & 0xf) : ECP_ALL;
 		}
 
 		//! Constant depth offset, in the smallest steps of the depth buffer: positive is away from the viewer
@@ -839,7 +861,10 @@ namespace video
 				case EMF_ANTI_ALIASING:
 					AntiAliasing = value?EAAM_SIMPLE:EAAM_OFF; break;
 				case EMF_COLOR_MASK:
-					ColorMask = value?ECP_ALL:ECP_NONE; break;
+					ColorMask = value?ECP_ALL:ECP_NONE;
+					if (value)
+						TargetColorMask = ~0u;
+					break;
 				case EMF_COLOR_MATERIAL:
 					ColorMaterial = value?ECM_DIFFUSE:ECM_NONE; break;
 				case EMF_USE_MIP_MAPS:
@@ -978,6 +1003,7 @@ namespace video
 				SampleMask != b.SampleMask ||
 				Stencil != b.Stencil ||
 				TargetBlendOperation != b.TargetBlendOperation ||
+				TargetColorMask != b.TargetColorMask ||
 				!(BlendConstant == b.BlendConstant) ||
 				PolygonOffsetDepthBias != b.PolygonOffsetDepthBias ||
 				PolygonOffsetSlopeScale != b.PolygonOffsetSlopeScale ||

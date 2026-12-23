@@ -795,7 +795,7 @@ namespace irr
 			//! on a format without it is undefined, so setBasicRenderStates() drops it (warned once).
 			std::map<DXGI_FORMAT, bool> LogicOpFormatSupport;
 			bool formatSupportsLogicOp(DXGI_FORMAT format);
-			//! Every render target view currently bound.
+			//! False as well when they need a blend state each, which excludes a logic op.
 			bool targetsSupportLogicOp();
 
 			// Back and depth buffers
@@ -809,6 +809,8 @@ namespace irr
 			ID3D11DepthStencilView* CurrentDepthView = 0;
 			//! packColorMasks() of the bound targets.
 			u32 PassColorMask = 0xffffffff;
+			//! With the mask of the material, for the blend state.
+			u32 TargetColorMask = 0xffffffff;
 			//! Sample count of a pass without a target, 0 for one sample or a pass with targets.
 			UINT PassForcedSamples = 0;
 

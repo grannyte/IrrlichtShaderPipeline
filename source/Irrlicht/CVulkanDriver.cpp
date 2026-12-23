@@ -4046,6 +4046,9 @@ namespace irr
 				key.DepthFormat = DepthFormat;
 				key.SampleCount = SwapchainSamples;
 			}
+			key.PassColorMask = combineColorMasks(key.PassColorMask, material.TargetColorMask, key.ColorAttachmentCount);
+			if (!Context.HasIndependentBlend && !sameColorMasks(key.PassColorMask))
+				warnNoIndependentBlend();
 
 			// No depth attachment means no depth test at all, not just a missing format.
 			const bool hasDepth = key.DepthFormat != VK_FORMAT_UNDEFINED;

@@ -326,7 +326,9 @@ namespace irr
 								material.TextureLayer[0].TextureWrapW = Material.TextureLayer[0].TextureWrapW;
 								break;
 							case EMF_ANTI_ALIASING: material.AntiAliasing = Material.AntiAliasing; break;
-							case EMF_COLOR_MASK: material.ColorMask = Material.ColorMask; break;
+							case EMF_COLOR_MASK:
+								material.ColorMask = Material.ColorMask;
+								material.TargetColorMask = Material.TargetColorMask; break;
 							case EMF_COLOR_MATERIAL: material.ColorMaterial = Material.ColorMaterial; break;
 							case EMF_USE_MIP_MAPS: material.UseMipMaps = Material.UseMipMaps; break;
 							case EMF_BLEND_OPERATION:
@@ -1905,7 +1907,8 @@ namespace irr
 			were lost at the next material change). When on, slot 0 still follows the material and
 			slots 1..7 use their IRenderTarget entry, on every driver that reports EVDF_MRT_BLEND /
 			EVDF_MRT_COLOR_MASK. Takes effect at the next setRenderTarget(array).
-			SMaterial::setTargetBlend() needs no call to this and wins over the blend of the entry. */
+			SMaterial::setTargetBlend() needs no call to this and wins over the blend of the entry, and
+			SMaterial::setTargetColorMask() counts on top of its mask. */
 			virtual void setPerTargetBlend(bool enable) {}
 			virtual bool getPerTargetBlend() const { return false; }
 
