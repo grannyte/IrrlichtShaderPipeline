@@ -28,7 +28,7 @@ namespace irr
 			// shader declares. No external reflection library.
 			enum
 			{
-				SpvOpName = 5, SpvOpMemberName = 6,
+				SpvOpName = 5, SpvOpMemberName = 6, SpvOpEntryPoint = 15,
 				SpvOpTypeBool = 20, SpvOpTypeInt = 21, SpvOpTypeFloat = 22, SpvOpTypeVector = 23,
 				SpvOpTypeMatrix = 24, SpvOpTypeImage = 25, SpvOpTypeSampler = 26,
 				SpvOpTypeSampledImage = 27, SpvOpTypeArray = 28, SpvOpTypeRuntimeArray = 29,
@@ -207,6 +207,24 @@ namespace irr
 				os::Printer::log(message.c_str(), level);
 			}
 
+			//! Whether a library has this shader, with a line in the log when not.
+			bool hasRayShader(const std::vector<u32>& spirv, const SRayShaders::SShader& shader)
+			{
+				static const u32 models[] = { 5313, 5317, 5316, 5315 }; // RayGenerationKHR, MissKHR, ClosestHitKHR, AnyHitKHR
+				for (size_t i = SpirvHeaderSize / sizeof(u32); i < spirv.size() && spirv[i] >> 16; i += spirv[i] >> 16)
+				{
+					const u32 words = spirv[i] >> 16;
+					if ((spirv[i] & 0xffff) == SpvOpEntryPoint && words >= 4 && i + words <= spirv.size() && spirv[i + 1] == models[shader.Stage] &&
+						decodeSpirvString(&spirv[i + 3], words - 3) == shader.EntryPoint)
+						return true;
+				}
+				core::stringc message = "the source has no function with [shader(\"";
+				message += SRayShaders::getStageName(shader.Stage);
+				message += "\")] and this name: ";
+				logCompute(message.c_str(), shader.EntryPoint.c_str(), ELL_ERROR);
+				return false;
+			}
+
 			bool bindingLess(const SVulkanComputeBinding& a, const SVulkanComputeBinding& b)
 			{
 				return a.Set != b.Set ? a.Set < b.Set : a.Binding < b.Binding;
@@ -230,6 +248,13 @@ namespace irr
 						vk::DestroyDescriptorSetLayout(Device, SetLayouts[set], nullptr);
 				if (Module != VK_NULL_HANDLE && vk::DestroyShaderModule)
 					vk::DestroyShaderModule(Device, Module, nullptr);
+				if (Rays)
+				{
+					for (const VkShaderModule module : Rays->Modules)
+						vk::DestroyShaderModule(Device, module, nullptr);
+					vk::DestroyBuffer(Device, Rays->Table, nullptr);
+					vk::FreeMemory(Device, Rays->TableMemory, nullptr);
+				}
 			}
 			Pipeline = VK_NULL_HANDLE;
 			PipelineLayout = VK_NULL_HANDLE;
@@ -280,31 +305,69 @@ namespace irr
 			E_GPU_SHADING_LANGUAGE lang, const c8* source, u32 sourceLength, const c8* entryPoint,
 			io::IFileSystem* includeFileSystem, const c8* includeDirectory)
 		{
+			std::vector<u32> spirv;
+			const c8* const name = (entryPoint && entryPoint[0]) ? entryPoint : "main";
+			Module = compileModule(context, lang, source, sourceLength, name, EST_COMPUTE_SHADER, includeFileSystem, includeDirectory, spirv);
+			EntryPoint = name;
+			return Module != VK_NULL_HANDLE;
+		}
+
+		bool CVulkanComputeMaterial::compileRayTracing(const SVulkanContext& context, const SRayTracingDesc& desc,
+			io::IFileSystem* includeFileSystem)
+		{
+			Rays.reset(new SVulkanRayPipeline());
+			Rays->Shaders.set(desc);
+			for (u32 i = 0; i < Rays->Shaders.Sources.size(); ++i)
+			{
+				std::vector<u32> spirv;
+				const VkShaderModule module = compileModule(context, EGSL_DEFAULT, Rays->Shaders.Sources[i], 0, "",
+					EST_RAY_TRACING_SHADER, includeFileSystem, nullptr, spirv);
+				if (module == VK_NULL_HANDLE)
+					return false;
+				Rays->Modules.push_back(module);
+				for (const SRayShaders::SShader& shader : Rays->Shaders.Shaders)
+					if (shader.Source == i && !hasRayShader(spirv, shader))
+						return false;
+			}
+			return true;
+		}
+
+		u32 CVulkanComputeMaterial::getSceneSlots() const
+		{
+			u32 slots = 0;
+			for (const SVulkanComputeBinding& binding : Bindings)
+				for (u32 slot = binding.Binding; binding.Type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR &&
+					slot < binding.Binding + binding.Count && slot < VulkanComputeUavBindingBase; ++slot)
+					slots |= 1u << slot;
+			return slots;
+		}
+
+		VkShaderModule CVulkanComputeMaterial::compileModule(const SVulkanContext& context,
+			E_GPU_SHADING_LANGUAGE lang, const c8* source, u32 sourceLength, const c8* name, E_SHADER_TYPE stage,
+			io::IFileSystem* includeFileSystem, const c8* includeDirectory, std::vector<u32>& spirv)
+		{
 			if (!source || (sourceLength == 0 && source[0] == 0))
 			{
 				logCompute("compileFromSource: a compute shader source is required", nullptr, ELL_ERROR);
-				return false;
+				return VK_NULL_HANDLE;
 			}
 
 			if (!context.Device || !vk::CreateShaderModule)
 			{
 				logCompute("compileFromSource: no device, or vkCreateShaderModule was never resolved",
 					nullptr, ELL_ERROR);
-				return false;
+				return VK_NULL_HANDLE;
 			}
 
 			if (!CVulkanShaderCompiler::isLanguageSupported(lang))
 			{
 				logCompute("this build cannot compile shaders written in ",
 					CVulkanShaderCompiler::getLanguageName(lang), ELL_ERROR);
-				return false;
+				return VK_NULL_HANDLE;
 			}
 
 			// Captured up front so the destructor can release the module even if a later step fails.
 			Device = context.Device;
-			const c8* name = (entryPoint && entryPoint[0]) ? entryPoint : "main";
-
-			std::vector<u32> spirv;
 			core::stringc compileError;
 			SVulkanHlslStageOptions options;
 			options.FormatlessStorage = context.HasFormatlessStorage;
@@ -313,14 +376,15 @@ namespace irr
 			options.Target = context.HlslTarget;
 
 			if (!CVulkanShaderCompiler::compileToSpirv(source, sourceLength, name,
-				EST_COMPUTE_SHADER, lang, spirv, compileError, includeFileSystem, includeDirectory, false, &options))
+				stage, lang, spirv, compileError, includeFileSystem, includeDirectory, false, &options))
 			{
-				core::stringc message = "compute shader compilation failed (";
+				core::stringc message = stage == EST_RAY_TRACING_SHADER ? "ray tracing shader compilation failed (" :
+					"compute shader compilation failed (";
 				message += CVulkanShaderCompiler::getLanguageName(lang);
 				message += "): ";
 				message += compileError;
 				logCompute(message.c_str(), nullptr, ELL_ERROR);
-				return false;
+				return VK_NULL_HANDLE;
 			}
 
 			// Reflect first: a module whose declarations no layout can express is worth rejecting
@@ -328,7 +392,7 @@ namespace irr
 			std::set<u32> anyFormat;
 			const std::vector<u32> relaxed = relaxTexelBufferFormats(spirv, context.HasFormatlessStorage, anyFormat);
 			if (!reflectSpirv(spirv, anyFormat))
-				return false;
+				return VK_NULL_HANDLE;
 
 			VkShaderModuleCreateInfo createInfo = {};
 			createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
@@ -338,11 +402,8 @@ namespace irr
 			VkShaderModule module = VK_NULL_HANDLE;
 			if (vulkanFailed("CVulkanCompute: vkCreateShaderModule",
 				vk::CreateShaderModule(context.Device, &createInfo, nullptr, &module)))
-				return false;
-
-			Module = module;
-			EntryPoint = name;
-			return true;
+				return VK_NULL_HANDLE;
+			return module;
 		}
 
 		bool CVulkanComputeMaterial::reflectSpirv(const std::vector<u32>& spirv, const std::set<u32>& anyFormat)
@@ -508,6 +569,15 @@ namespace irr
 				offset += wordCount;
 			}
 
+			// What other modules of the material have declared.
+			const size_t otherBindings = Bindings.size(), otherBlocks = Blocks.size();
+			const auto differs = [](const core::stringc& name)
+			{
+				logCompute("the shaders of the material declare different things at one register, or one with another type: ",
+					name.c_str(), ELL_ERROR);
+				return false;
+			};
+
 			// Pass two: every variable is complete now, whatever order its parts appeared in. Each
 			// descriptor becomes one SVulkanComputeBinding; a uniform block additionally gets its
 			// scratch mirror and member table.
@@ -611,7 +681,10 @@ namespace irr
 					return false;
 				}
 
-				if (const SVulkanComputeBinding* existing = pushConstant ? nullptr : findBinding(set, binding))
+				const SVulkanComputeBinding* const existing = pushConstant ? nullptr : findBinding(set, binding);
+				SVulkanComputeBinding* const shared = existing && size_t(existing - Bindings.data()) < otherBindings ?
+					&Bindings[existing - Bindings.data()] : nullptr;
+				if (existing && !shared)
 				{
 					core::stringc message = "two resources share binding ";
 					message += core::stringc(binding);
@@ -654,6 +727,14 @@ namespace irr
 					entry.CounterOf = entry.Name.subString(counterPrefixLength,
 						(s32)entry.Name.size() - counterPrefixLength);
 				}
+				if (shared && (shared->Type != entry.Type || shared->Count != entry.Count || shared->ViewType != entry.ViewType ||
+					shared->TexelKind != entry.TexelKind || shared->TexelFormat != entry.TexelFormat || shared->CounterOf != entry.CounterOf))
+					return differs(entry.Name);
+				if (shared && !isUniformBlock)
+				{
+					shared->AnyTexelFormat = shared->AnyTexelFormat && entry.AnyTexelFormat;
+					continue;
+				}
 				if (!isUniformBlock)
 				{
 					Bindings.push_back(entry);
@@ -686,7 +767,18 @@ namespace irr
 					continue;
 				}
 
-				if (pushConstant)
+				// When another module has it already, the members have to be the same.
+				s32 known = shared ? findBlock(*shared, 0) : -1;
+				for (size_t b = 0; pushConstant && b < otherBlocks; ++b)
+					if (Blocks[b].PushConstant)
+						known = (s32)b;
+				if (known >= 0 ? Blocks[known].Size != block.Size || (Blocks[known].Name != blockName && Blocks[known].Name != blockName + "[0]") :
+					shared != nullptr)
+					return differs(blockName);
+
+				if (known >= 0)
+					;
+				else if (pushConstant)
 					PushConstantSize = block.Size;
 				else
 				{
@@ -694,8 +786,10 @@ namespace irr
 					SetCount = core::max_(SetCount, set + 1);
 				}
 
-				const s32 blockIndex = (s32)Blocks.size();
-				for (u32 element = 0; element < descriptorCount; ++element)
+				const s32 blockIndex = known >= 0 ? known : (s32)Blocks.size();
+				const auto inBlock = [&](const SVulkanComputeVariable& v) { return v.Block == blockIndex && v.Name.findFirst('.') < 0; };
+				size_t others = known >= 0 ? std::count_if(Variables.begin(), Variables.end(), inBlock) : 0;
+				for (u32 element = 0; known < 0 && element < descriptorCount; ++element)
 				{
 					block.Element = element;
 					if (descriptorCount != 1)
@@ -725,6 +819,13 @@ namespace irr
 					member.Offset = memberOffset;
 					member.Size = spirvTypeSize(ids, type.MemberTypes[m], memberStride, memberMajor, 1);
 					member.TransposeFloats = spirvTransposeFloats(ids, type.MemberTypes[m], memberMajor);
+					if (known >= 0)
+					{
+						if (std::find(Variables.begin(), Variables.end(), member) == Variables.end())
+							return differs(blockName);
+						--others;
+						continue;
+					}
 					Variables.push_back(member);
 
 					// In an array of blocks the plain name is element 0's; every element has
@@ -739,6 +840,8 @@ namespace irr
 						Variables.push_back(member);
 					}
 				}
+				if (others)
+					return differs(blockName);
 			}
 
 			std::sort(Bindings.begin(), Bindings.end(), bindingLess);
@@ -1078,7 +1181,7 @@ namespace irr
 
 		bool CVulkanCompute::ensurePipeline(CVulkanComputeMaterial* material)
 		{
-			if (!material || material->getModule() == VK_NULL_HANDLE)
+			if (!material || !material->isCompiled())
 				return false;
 			std::lock_guard<std::mutex> lock(PipelineMutex);
 			if (material->Pipeline != VK_NULL_HANDLE)
@@ -1091,7 +1194,7 @@ namespace irr
 				if (material->SetLayouts[set] != VK_NULL_HANDLE)
 					continue;
 
-				// Compute visibility only: there is no other stage in this layout. A set nothing is
+				// Visible to compute, or to ray tracing, only: there is no other stage in this layout. A set nothing is
 				// declared in still needs one, a pipeline layout has no holes.
 				std::vector<VkDescriptorSetLayoutBinding> bindings;
 				for (size_t i = 0; i < material->Bindings.size(); ++i)
@@ -1102,7 +1205,7 @@ namespace irr
 					binding.binding = material->Bindings[i].Binding;
 					binding.descriptorType = material->Bindings[i].Type;
 					binding.descriptorCount = material->Bindings[i].Count;
-					binding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+					binding.stageFlags = material->getShaderStages();
 					bindings.push_back(binding);
 				}
 
@@ -1122,7 +1225,7 @@ namespace irr
 			if (material->PipelineLayout == VK_NULL_HANDLE)
 			{
 				VkPushConstantRange pushConstants = {};
-				pushConstants.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+				pushConstants.stageFlags = material->getShaderStages();
 				pushConstants.size = material->PushConstantSize;
 				if (pushConstants.size > Context.DeviceProperties.limits.maxPushConstantsSize)
 				{
@@ -1156,6 +1259,59 @@ namespace irr
 				}
 			}
 
+			VkPipeline pipeline = VK_NULL_HANDLE;
+			if (material->Rays)
+			{
+				const SRayShaders& shaders = material->Rays->Shaders;
+				static const VkShaderStageFlagBits stages[] = { VK_SHADER_STAGE_RAYGEN_BIT_KHR, VK_SHADER_STAGE_MISS_BIT_KHR,
+					VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR, VK_SHADER_STAGE_ANY_HIT_BIT_KHR };
+				std::vector<VkPipelineShaderStageCreateInfo> parts;
+				for (const SRayShaders::SShader& shader : shaders.Shaders)
+				{
+					VkPipelineShaderStageCreateInfo part = {};
+					part.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+					part.stage = stages[shader.Stage];
+					part.module = material->Rays->Modules[shader.Source];
+					part.pName = shader.EntryPoint.c_str();
+					parts.push_back(part);
+				}
+				// In the order getRayTables() counts them, without those that have no shader.
+				std::vector<VkRayTracingShaderGroupCreateInfoKHR> groups;
+				const auto add = [&](VkRayTracingShaderGroupTypeKHR type, s32 general, s32 closestHit, s32 anyHit)
+				{
+					VkRayTracingShaderGroupCreateInfoKHR group = {};
+					group.sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR;
+					group.type = type;
+					group.generalShader = (u32)general; // -1 is VK_SHADER_UNUSED_KHR
+					group.closestHitShader = (u32)closestHit;
+					group.anyHitShader = (u32)anyHit;
+					group.intersectionShader = VK_SHADER_UNUSED_KHR;
+					groups.push_back(group);
+				};
+				add(VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR, shaders.RayGeneration, -1, -1);
+				for (const s32 miss : shaders.Miss)
+					if (miss >= 0)
+						add(VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR, miss, -1, -1);
+				for (const SRayShaders::SHitGroup& group : shaders.HitGroups)
+					if (group.isUsed())
+						add(VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR, -1, group.ClosestHit, group.AnyHit);
+
+				VkRayTracingPipelineCreateInfoKHR info = {};
+				info.sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR;
+				info.stageCount = (u32)parts.size();
+				info.pStages = parts.data();
+				info.groupCount = (u32)groups.size();
+				info.pGroups = groups.data();
+				info.maxPipelineRayRecursionDepth = shaders.MaxRecursion;
+				info.layout = material->PipelineLayout;
+				info.basePipelineIndex = -1;
+				if (vulkanFailed("CVulkanCompute: vkCreateRayTracingPipelinesKHR",
+					vk::CreateRayTracingPipelinesKHR(Context.Device, VK_NULL_HANDLE, Context.PipelineCache, 1, &info, nullptr, &pipeline)))
+					return false;
+				material->Pipeline = pipeline;
+				return true;
+			}
+
 			VkComputePipelineCreateInfo info = {};
 			info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
 			info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -1165,12 +1321,35 @@ namespace irr
 			info.layout = material->PipelineLayout;
 			info.basePipelineIndex = -1;
 
-			VkPipeline pipeline = VK_NULL_HANDLE;
 			if (vulkanFailed("CVulkanCompute: vkCreateComputePipelines",
 				vk::CreateComputePipelines(Context.Device, Context.PipelineCache, 1, &info, nullptr, &pipeline)))
 				return false;
 
 			material->Pipeline = pipeline;
+			return true;
+		}
+
+		bool CVulkanCompute::getRayTables(const CVulkanComputeMaterial& material, SRayTables& tables) const
+		{
+			const SRayShaders& shaders = material.Rays->Shaders;
+			u32 count = 1;
+			for (const s32 miss : shaders.Miss)
+				count += miss >= 0;
+			for (const SRayShaders::SHitGroup& group : shaders.HitGroups)
+				count += group.isUsed();
+			std::vector<u8> identifiers(count * SRayTables::RecordSize);
+			if (vulkanFailed("CVulkanCompute: vkGetRayTracingShaderGroupHandlesKHR", vk::GetRayTracingShaderGroupHandlesKHR(
+				Context.Device, material.Pipeline, 0, count, identifiers.size(), identifiers.data())))
+				return false;
+			const u8* next = identifiers.data();
+			const auto take = [&] { const u8* const it = next; next += SRayTables::RecordSize; return it; };
+			tables.set(0, take());
+			for (size_t i = 0; i < shaders.Miss.size(); ++i)
+				if (shaders.Miss[i] >= 0)
+					tables.setMiss(i, take());
+			for (size_t i = 0; i < shaders.HitGroups.size(); ++i)
+				if (shaders.HitGroups[i].isUsed())
+					tables.setHitGroup(i, take());
 			return true;
 		}
 
@@ -1268,7 +1447,7 @@ namespace irr
 				logCompute("dispatch: compute was never initialised", nullptr, ELL_ERROR);
 				return false;
 			}
-			if (!cmd || !material || material->getModule() == VK_NULL_HANDLE)
+			if (!cmd || !material || !material->isCompiled())
 			{
 				logCompute("dispatch: no command buffer or no compute material", nullptr, ELL_ERROR);
 				return false;
@@ -1284,7 +1463,16 @@ namespace irr
 				// Over the limit the dispatch is a validation error and the device may be lost, so
 				// it is worth one check here rather than a driver crash later.
 				const u32* limit = Context.DeviceProperties.limits.maxComputeWorkGroupCount;
-				if (groupCount.X > limit[0] || groupCount.Y > limit[1] || groupCount.Z > limit[2])
+				const u32* const size = Context.DeviceProperties.limits.maxComputeWorkGroupSize;
+				if (material->Rays)
+				{
+					if (groupCount.X > (u64)limit[0] * size[0] || groupCount.Y > (u64)limit[1] * size[1] || groupCount.Z > (u64)limit[2] * size[2])
+					{
+						logCompute("dispatchRays: more rays in one direction than this device allows", nullptr, ELL_ERROR);
+						return false;
+					}
+				}
+				else if (groupCount.X > limit[0] || groupCount.Y > limit[1] || groupCount.Z > limit[2])
 				{
 					logCompute("dispatch: group count exceeds maxComputeWorkGroupCount", nullptr, ELL_ERROR);
 					return false;
@@ -1298,6 +1486,8 @@ namespace irr
 
 			if (!ensurePipeline(material))
 				return false;
+			const VkPipelineStageFlags stage = material->getPipelineStage();
+			const VkPipelineBindPoint bindPoint = material->getBindPoint();
 
 			VkBuffer uniformBuffer = VK_NULL_HANDLE;
 			std::vector<VkDeviceSize> uniformOffsets;
@@ -1435,7 +1625,7 @@ namespace irr
 							return false;
 
 						// A storage image descriptor is only valid in GENERAL.
-						barrierImageToStorage(cmd, texture, texture->getStorageRange(mip));
+						barrierImageToStorage(cmd, texture, texture->getStorageRange(mip), stage);
 						VkDescriptorImageInfo info = {};
 						info.imageView = texture->getStorageView(mip);
 						info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -1515,15 +1705,14 @@ namespace irr
 				bufferBarrier(cmd, counters[i], 0, VK_WHOLE_SIZE,
 					VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
 					VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-					VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-					VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+					VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, stage);
 
 			// COMPUTE bind point, so none of this disturbs the graphics state the driver has bound --
 			// but the command buffer must still be outside a rendering instance, see the header.
-			vk::CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, material->Pipeline);
+			vk::CmdBindPipeline(cmd, bindPoint, material->Pipeline);
 			for (u32 set = 0; set < material->SetCount; ++set)
 				if (sets[set] != VK_NULL_HANDLE)
-					vk::CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, material->PipelineLayout,
+					vk::CmdBindDescriptorSets(cmd, bindPoint, material->PipelineLayout,
 						set, 1, &sets[set], 0, nullptr);
 			if (material->UsesBindless)
 			{
@@ -1532,17 +1721,23 @@ namespace irr
 				barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
 				barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
 				barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-				vk::CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+				vk::CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, stage, 0,
 					1, &barrier, 0, nullptr, 0, nullptr);
-				vk::CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, material->PipelineLayout,
+				vk::CmdBindDescriptorSets(cmd, bindPoint, material->PipelineLayout,
 					BindlessTextureSet, 2, bindless, 0, nullptr);
 			}
 			for (size_t b = 0; b < material->Blocks.size(); ++b)
 				if (material->Blocks[b].PushConstant)
-					vk::CmdPushConstants(cmd, material->PipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+					vk::CmdPushConstants(cmd, material->PipelineLayout, material->getShaderStages(), 0,
 						material->Blocks[b].Size, constants.Blocks[b].data());
 			if (indirectBuffer != VK_NULL_HANDLE)
 				vk::CmdDispatchIndirect(cmd, indirectBuffer, indirectOffset);
+			else if (material->Rays)
+			{
+				const VkStridedDeviceAddressRegionKHR none = {};
+				vk::CmdTraceRaysKHR(cmd, &material->Rays->RayGeneration, &material->Rays->Miss, &material->Rays->HitGroups, &none,
+					groupCount.X, groupCount.Y, groupCount.Z);
+			}
 			else
 				vk::CmdDispatch(cmd, groupCount.X, groupCount.Y, groupCount.Z);
 
@@ -1550,8 +1745,7 @@ namespace irr
 				bufferBarrier(cmd, counters[i], 0, VK_WHOLE_SIZE,
 					VK_ACCESS_SHADER_WRITE_BIT,
 					VK_ACCESS_HOST_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-					VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-					VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+					stage, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
 			return true;
 		}
 
@@ -1639,21 +1833,21 @@ namespace irr
 
 		// The D3D12 side gets this ordering from transitionTo(NON_PIXEL_SHADER_RESOURCE) and
 		// transitionTo(UNORDERED_ACCESS); Vulkan has to be told.
-		void CVulkanCompute::barrierBeforeDispatch(VkCommandBuffer cmd, VkBuffer src, VkBuffer dst)
+		void CVulkanCompute::barrierBeforeDispatch(VkCommandBuffer cmd, VkBuffer src, VkBuffer dst, VkPipelineStageFlags stage)
 		{
 			// ALL_COMMANDS: whatever produced the input (a copy, a dispatch, a pixel shader, transform
 			// feedback), and for the output also every earlier draw still reading the old content.
 			const VkPipelineStageFlags srcStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 
 			bufferBarrier(cmd, src, 0, VK_WHOLE_SIZE, VK_ACCESS_MEMORY_WRITE_BIT,
-				VK_ACCESS_SHADER_READ_BIT, srcStage, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+				VK_ACCESS_SHADER_READ_BIT, srcStage, stage);
 
 			bufferBarrier(cmd, dst, 0, VK_WHOLE_SIZE, VK_ACCESS_MEMORY_WRITE_BIT,
 				VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-				srcStage, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+				srcStage, stage);
 		}
 
-		void CVulkanCompute::barrierAfterDispatch(VkCommandBuffer cmd, VkBuffer dst)
+		void CVulkanCompute::barrierAfterDispatch(VkCommandBuffer cmd, VkBuffer dst, VkPipelineStageFlags stage)
 		{
 			// Every consumer at once: another dispatch or a draw reading (or, as a pixel-stage UAV,
 			// writing) the result, an indirect draw/dispatch reading its arguments from it, a vertex
@@ -1661,8 +1855,7 @@ namespace irr
 			// does not know them all.
 			bufferBarrier(cmd, dst, 0, VK_WHOLE_SIZE,
 				VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-				VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT);
+				stage, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT);
 		}
 
 		void CVulkanCompute::imageBarrier(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspect,
@@ -1693,7 +1886,8 @@ namespace irr
 
 		// The source side is deliberately broad: the texture may have been sampled by a draw, written
 		// by a previous dispatch, filled by a copy, or never touched (UNDEFINED).
-		void CVulkanCompute::barrierImageToStorage(VkCommandBuffer cmd, CVulkanTexture* texture, const SSubresourceRange& range)
+		void CVulkanCompute::barrierImageToStorage(VkCommandBuffer cmd, CVulkanTexture* texture, const SSubresourceRange& range,
+			VkPipelineStageFlags stage)
 		{
 			if (!texture || !texture->hasDeviceResource())
 				return;
@@ -1703,7 +1897,7 @@ namespace irr
 				imageBarrier(cmd, texture->getImage(), texture->getAspectMask(), part, current, VK_IMAGE_LAYOUT_GENERAL,
 					VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
 					VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-					VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+					VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, stage);
 			});
 		}
 

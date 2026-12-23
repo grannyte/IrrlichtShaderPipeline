@@ -37,6 +37,7 @@
 #ifdef _IRR_COMPILE_WITH_VULKAN_
 
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <utility>
 #include <vector>
@@ -51,6 +52,7 @@
 #include "vector3d.h"
 #include "CVulkanHelpers.h"
 #include "CSubresourceStates.h"
+#include "CAccelerationStructure.h"
 
 namespace irr
 {
@@ -127,6 +129,12 @@ namespace irr
 			//! Only a 32-bit float 4x4 or 4x3 decorated RowMajor, what DXC emits for HLSL's default
 			//! column_major and core::matrix4 wants transposed. A GLSL mat4 must NOT be.
 			u8 TransposeFloats = 0; // 16 for a float4x4, 12 for a float4x3
+
+			bool operator==(const SVulkanComputeVariable& other) const
+			{
+				return Name == other.Name && Block == other.Block && Offset == other.Offset && Size == other.Size &&
+					TransposeFloats == other.TransposeFloats;
+			}
 		};
 
 		//! A reflected uniform block; its values are in the SVulkanComputeConstants of the driver that
@@ -250,6 +258,18 @@ namespace irr
 			std::vector<std::pair<const SVulkanComputeBinding*, SEntry> > Declared;
 		};
 
+		//! What dispatchRays() runs, see CVulkanComputeMaterial::compileRayTracing().
+		struct SVulkanRayPipeline
+		{
+			SRayShaders Shaders;
+			std::vector<VkShaderModule> Modules; //!< one for each source
+
+			//! CVulkanDriver::createRayTables() makes these.
+			VkBuffer Table = VK_NULL_HANDLE;
+			VkDeviceMemory TableMemory = VK_NULL_HANDLE;
+			VkStridedDeviceAddressRegionKHR RayGeneration = {}, Miss = {}, HitGroups = {};
+		};
+
 		//! A compute material: one VkShaderModule, its reflected uniform blocks and descriptor
 		//! bindings, and the layout/pipeline built from them. An IMaterialRenderer so
 		//! addMaterialRenderer() can hand back an E_MATERIAL_TYPE, the shape addComputeShader()
@@ -259,6 +279,18 @@ namespace irr
 		public:
 			//! Owned: the driver must drop() its compute materials before the device goes.
 			VkShaderModule Module = VK_NULL_HANDLE;
+			//! Of a ray tracing material, which has no Module and is in all else like one with a compute shader.
+			std::unique_ptr<SVulkanRayPipeline> Rays;
+			VkPipelineStageFlags getPipelineStage() const
+			{
+				return Rays ? VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+			}
+			VkPipelineBindPoint getBindPoint() const { return Rays ? VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR : VK_PIPELINE_BIND_POINT_COMPUTE; }
+			VkShaderStageFlags getShaderStages() const
+			{
+				return Rays ? VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_MISS_BIT_KHR | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR |
+					VK_SHADER_STAGE_ANY_HIT_BIT_KHR : VK_SHADER_STAGE_COMPUTE_BIT;
+			}
 
 			//! Every uniform block the shader declares, read-only once registered.
 			std::vector<SVulkanComputeUniformBlock> Blocks;
@@ -292,6 +324,13 @@ namespace irr
 				const c8* source, u32 sourceLength = 0, const c8* entryPoint = 0,
 				io::IFileSystem* includeFileSystem = 0, const c8* includeDirectory = 0);
 
+			//! The same for addRayTracingMaterial(), whose description is checked already.
+			bool compileRayTracing(const SVulkanContext& context, const SRayTracingDesc& desc, io::IFileSystem* includeFileSystem);
+
+			//! A bit for each slot t# with a scene.
+			u32 getSceneSlots() const;
+
+			bool isCompiled() const { return Module != VK_NULL_HANDLE || Rays; }
 			VkShaderModule getModule() const { return Module; }
 
 			const c8* getEntryPointName() const;
@@ -323,8 +362,14 @@ namespace irr
 			bool setVariableRaw(SVulkanComputeConstants& constants, s32 id, const void* data, u32 byteCount) const;
 
 		private:
+			//! Compiles, reflects and makes the module. Null (logged) on failure.
+			VkShaderModule compileModule(const SVulkanContext& context, E_GPU_SHADING_LANGUAGE lang, const c8* source,
+				u32 sourceLength, const c8* entryPoint, E_SHADER_TYPE stage, io::IFileSystem* includeFileSystem,
+				const c8* includeDirectory, std::vector<u32>& spirv);
+
 			//! Appends the module's descriptors, uniform blocks and members; false (logged) on a bad
-			//! module, a set past VulkanComputeMaxSets, or two resources on one binding.
+			//! module, a set past VulkanComputeMaxSets, or two resources on one binding. What another module of
+			//! the material has declared may be there again.
 			//! `anyFormat`: see relaxTexelBufferFormats().
 			bool reflectSpirv(const std::vector<u32>& spirv, const std::set<u32>& anyFormat);
 
@@ -360,10 +405,12 @@ namespace irr
 			//! The material's set layouts, pipeline layout and pipeline, created on the first ask
 			//! (blocking). False (logged) when the device refuses one.
 			bool ensurePipeline(CVulkanComputeMaterial* material);
+			//! The identifiers of a ray tracing material, whose pipeline is there.
+			bool getRayTables(const CVulkanComputeMaterial& material, SRayTables& tables) const;
 
 			//! Records one dispatch with every declared binding filled from `resources`: pipeline,
 			//! descriptor set, the image layout transitions the bound textures need, then
-			//! vkCmdDispatch -- or vkCmdDispatchIndirect when `indirectBuffer` is given, the group
+			//! vkCmdDispatch, vkCmdTraceRaysKHR for a ray tracing material, or vkCmdDispatchIndirect when `indirectBuffer` is given, the group
 			//! count being read from it at `indirectOffset`. `cmd` must be recording and NOT inside a
 			//! rendering instance; the buffer barriers around it are the caller's. `bindless` are the two sets
 			//! for a material that UsesBindless.
@@ -398,11 +445,14 @@ namespace irr
 
 			//! Makes an upload or an earlier dispatch visible to the one about to be recorded.
 			//! Either handle may be VK_NULL_HANDLE.
-			static void barrierBeforeDispatch(VkCommandBuffer cmd, VkBuffer src, VkBuffer dst);
+			//! `stage` here and below: CVulkanComputeMaterial::getPipelineStage() of what is dispatched.
+			static void barrierBeforeDispatch(VkCommandBuffer cmd, VkBuffer src, VkBuffer dst,
+				VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
 			//! SHADER_WRITE -> every later consumer: a dispatch or draw reading it, an indirect
 			//! command reading it, and a read-back copy.
-			static void barrierAfterDispatch(VkCommandBuffer cmd, VkBuffer dst);
+			static void barrierAfterDispatch(VkCommandBuffer cmd, VkBuffer dst,
+				VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
 			//! General image form, layout transition included, every mip and layer.
 			static void imageBarrier(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspect,
@@ -413,7 +463,7 @@ namespace irr
 			//! Into VK_IMAGE_LAYOUT_GENERAL for storage-image writes, tracked layout updated. No-op
 			//! when already there; public so a driver batching dispatches can hoist it.
 			static void barrierImageToStorage(VkCommandBuffer cmd, CVulkanTexture* texture,
-				const SSubresourceRange& range = SSubresourceRange());
+				const SSubresourceRange& range = SSubresourceRange(), VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
 			//! The other half: back to SHADER_READ_ONLY_OPTIMAL, so the next draw can sample it.
 			static void barrierImageToShaderRead(VkCommandBuffer cmd, CVulkanTexture* texture);

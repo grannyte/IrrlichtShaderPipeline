@@ -493,6 +493,37 @@ void CVulkanDriver::prepareRayScenes(VkCommandBuffer commandBuffer, const CVulka
 	getRayScenes(getConstants(material).RayScenes);
 }
 
+bool CVulkanDriver::createRayTables(CVulkanComputeMaterial& material)
+{
+	SVulkanRayPipeline& rays = *material.Rays;
+	SRayTables tables(rays.Shaders);
+	SVulkanStaging staging;
+	void* mapped = nullptr;
+	const VkDeviceSize bytes = tables.Data.size();
+	// The buffer may start anywhere: room to move up to the alignment.
+	if (!Compute->getRayTables(material, tables) || !createVulkanBuffer(Context, bytes + SRayTables::Alignment - 1,
+		VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, rays.Table, rays.TableMemory) || !createVulkanStaging(Context, bytes, staging, mapped))
+		return false;
+	memcpy(mapped, tables.Data.data(), tables.Data.size());
+	vk::UnmapMemory(Context.Device, staging.Memory);
+	const VkDeviceAddress buffer = getAddress(Context.Device, rays.Table), start = alignUp(buffer, SRayTables::Alignment);
+	const VkCommandBuffer cmd = beginUpload();
+	if (cmd != VK_NULL_HANDLE)
+	{
+		const VkBufferCopy region = { 0, start - buffer, bytes };
+		vk::CmdCopyBuffer(cmd, staging.Buffer, rays.Table, 1, &region);
+		CVulkanCompute::bufferBarrier(cmd, rays.Table, 0, VK_WHOLE_SIZE, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+			VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR);
+		endUploadAndWait(cmd);
+	}
+	retireBuffer(staging.Buffer, staging.Memory);
+	rays.RayGeneration = { start, SRayTables::RecordSize, SRayTables::RecordSize };
+	rays.Miss = { start + tables.MissStart, SRayTables::RecordSize, tables.MissSize };
+	rays.HitGroups = { start + tables.HitGroupStart, SRayTables::RecordSize, tables.HitGroupSize };
+	return cmd != VK_NULL_HANDLE;
+}
+
 } // end namespace video
 } // end namespace irr
 

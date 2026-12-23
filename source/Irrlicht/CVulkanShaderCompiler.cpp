@@ -205,6 +205,7 @@ namespace irr
 				case EST_COMPUTE_SHADER: return L"cs_6_";
 				case EST_MESH_SHADER: return L"ms_6_";
 				case EST_AMPLIFICATION_SHADER: return L"as_6_";
+				case EST_RAY_TRACING_SHADER: return L"lib_6_";
 				default: return 0;
 				}
 			}
@@ -397,7 +398,8 @@ namespace irr
 				if (FAILED(DxcCreateInstanceFn(CLSID_DxcUtils, IID_PPV_ARGS(&utils))))
 					utils = 0;
 
-				const bool graphics = stage != EST_COMPUTE_SHADER;
+				const bool rays = stage == EST_RAY_TRACING_SHADER;
+				const bool graphics = stage != EST_COMPUTE_SHADER && !rays;
 				const bool legacy = graphics && stage != EST_MESH_SHADER && stage != EST_AMPLIFICATION_SHADER;
 				std::string text(source, length);
 				CVulkanHlslLegacyRewriter rewriter(stage, entryPoint);
@@ -415,11 +417,16 @@ namespace irr
 				// -HV 2018: FXC's language rules (non-short-circuit vector logic) rather than HLSL 2021's.
 				std::vector<const wchar_t*> arguments =
 				{
-					L"-E", entry.c_str(), L"-T", profile.c_str(), L"-spirv", environment.c_str(), L"-HV", L"2018",
+					L"-T", profile.c_str(), L"-spirv", environment.c_str(), L"-HV", L"2018",
 					L"-D", L"IRR_VULKAN=1", L"-D", maxTextures.c_str(),
 					L"-fvk-t-shift", L"0", L"all", L"-fvk-u-shift", L"16", L"all",
 					L"-fvk-b-shift", cbvShift.c_str(), L"all", L"-fvk-s-shift", L"48", L"all",
 				};
+				if (!rays) // whose functions tell their stage
+				{
+					arguments.push_back(L"-E");
+					arguments.push_back(entry.c_str());
+				}
 				if (graphics)
 					arguments.push_back(L"-fvk-auto-shift-bindings");
 				if (stage == EST_PIXEL_SHADER)
@@ -505,7 +512,8 @@ namespace irr
 					return false;
 				}
 #ifndef _DEBUG
-				if (compiled)
+				// A branch around TraceRay() can not be flattened.
+				if (compiled && (!rays || preferFlowControl))
 					hintSelections(outSpirv, preferFlowControl);
 #endif
 				return compiled;

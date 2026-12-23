@@ -190,6 +190,9 @@ namespace irr
 			extern PFN_vkCmdBuildAccelerationStructuresKHR CmdBuildAccelerationStructuresKHR;
 			extern PFN_vkCmdCopyAccelerationStructureKHR CmdCopyAccelerationStructureKHR;
 			extern PFN_vkCmdWriteAccelerationStructuresPropertiesKHR CmdWriteAccelerationStructuresPropertiesKHR;
+			extern PFN_vkCreateRayTracingPipelinesKHR CreateRayTracingPipelinesKHR;	// null without VK_KHR_ray_tracing_pipeline
+			extern PFN_vkGetRayTracingShaderGroupHandlesKHR GetRayTracingShaderGroupHandlesKHR;
+			extern PFN_vkCmdTraceRaysKHR CmdTraceRaysKHR;
 			extern PFN_vkCmdDrawMeshTasksEXT CmdDrawMeshTasksEXT;	// null without VK_EXT_mesh_shader
 			extern PFN_vkCmdDrawMeshTasksIndirectEXT CmdDrawMeshTasksIndirectEXT;
 			extern PFN_vkCmdDrawMeshTasksIndirectCountEXT CmdDrawMeshTasksIndirectCountEXT;	// needs VK_KHR_draw_indirect_count too
@@ -363,6 +366,8 @@ namespace irr
 			//! compute data then all have the usage a build wants, see CVulkanHardwareBuffer::bufferUsageFlags().
 			bool HasRayQuery = false;
 			VkDeviceSize RayScratchAlignment = 1;	//!< of the scratch memory for a build
+			//! VK_KHR_ray_tracing_pipeline, next to HasRayQuery: how deep its shaders may trace, 0 without it.
+			u32 MaxRayRecursion = 0;
 			bool HasStencilExport = false;		//!< VK_EXT_shader_stencil_export (SV_StencilRef capability)
 			bool HasLayerFromVertexShader = false;	//!< VK_EXT_shader_viewport_index_layer
 			bool HasMultiViewport = false;		//!< multiViewport feature: setViewPorts()

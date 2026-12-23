@@ -578,6 +578,9 @@ namespace irr
 			}
 			if (Context.HlslTarget.RayQuery && !initRayQuery())
 				Context.HlslTarget.RayQuery = false;
+			if (!Context.HlslTarget.RayQuery)
+				Context.MaxRayRecursion = 0;
+			DriverAttributes->setAttribute("MaxRayRecursion", (s32)Context.MaxRayRecursion);
 
 			VendorInfo = "Vulkan (native) - ";
 			VendorInfo += Context.DeviceProperties.deviceName;
@@ -850,6 +853,12 @@ namespace irr
 			if (index < 0 || static_cast<size_t>(index) >= table.size())
 				return nullptr;
 			return table[index];
+		}
+
+		CVulkanComputeMaterial* CVulkanDriver::getDispatchMaterial() const
+		{
+			CVulkanComputeMaterial* const material = getComputeMaterial(Material.MaterialType);
+			return material && !material->Rays ? material : nullptr;
 		}
 
 		CVulkanMaterialRenderer* CVulkanDriver::getNativeRenderer(s32 index) const
@@ -1415,6 +1424,8 @@ namespace irr
 			accelerationStructure.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
 			VkPhysicalDeviceRayQueryFeaturesKHR rayQuery = {};
 			rayQuery.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+			VkPhysicalDeviceRayTracingPipelineFeaturesKHR rayPipeline = {};
+			rayPipeline.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR;
 			VkPhysicalDeviceMaintenance5FeaturesKHR maintenance5 = {};
 			maintenance5.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR;
 			VkPhysicalDeviceBufferDeviceAddressFeatures bufferAddress = {};
@@ -1554,6 +1565,27 @@ namespace irr
 						Context.RayScratchAlignment = limits.minAccelerationStructureScratchOffsetAlignment;
 						Context.HasRayQuery = target.RayQuery = true;
 						target.Model = 5;
+						if (hasExtension(available, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME))
+						{
+							VkPhysicalDeviceRayTracingPipelineFeaturesKHR query = {};
+							query.sType = rayPipeline.sType;
+							features2.pNext = &query;
+							vk::GetPhysicalDeviceFeatures2(Context.PhysicalDevice, &features2);
+							VkPhysicalDeviceRayTracingPipelinePropertiesKHR pipelineLimits = {};
+							pipelineLimits.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR;
+							properties2.pNext = &pipelineLimits;
+							vk::GetPhysicalDeviceProperties2(Context.PhysicalDevice, &properties2);
+							// SRayTables counts on what the specification promises of these two.
+							if (query.rayTracingPipeline && pipelineLimits.shaderGroupHandleSize == SRayTables::RecordSize &&
+								pipelineLimits.shaderGroupBaseAlignment <= SRayTables::Alignment)
+							{
+								rayPipeline.rayTracingPipeline = VK_TRUE;
+								rayPipeline.rayTraversalPrimitiveCulling = query.rayTraversalPrimitiveCulling;
+								extensions.push_back(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
+								chain(&rayPipeline, &rayPipeline.pNext);
+								Context.MaxRayRecursion = pipelineLimits.maxRayRecursionDepth;
+							}
+						}
 					}
 				}
 			}
@@ -3796,6 +3828,9 @@ namespace irr
 				return Context.HasMeshShader && Context.HlslTarget.Waves && vk::CmdDrawMeshTasksEXT && vk::CmdDrawMeshTasksIndirectEXT;
 			case EVDF_RAY_QUERY:
 				return ResourceOwner->Context.HlslTarget.RayQuery && Compute && Compute->isReady();
+			case EVDF_RAY_TRACING_PIPELINE:
+				return ResourceOwner->Context.MaxRayRecursion && Compute && Compute->isReady() && vk::CreateRayTracingPipelinesKHR &&
+					vk::GetRayTracingShaderGroupHandlesKHR && vk::CmdTraceRaysKHR;
 			case EVDF_SHADER_16BIT_TYPES:
 				return Context.HlslTarget.Native16Bit;
 			case EVDF_MULTIVIEW:
@@ -7895,7 +7930,7 @@ namespace irr
 			if (!Src || !Dst || Src->getStructureCount() == 0 || Dst->getStructureCount() == 0)
 				return;
 
-			CVulkanComputeMaterial* material = getComputeMaterial(Material.MaterialType);
+			CVulkanComputeMaterial* material = getDispatchMaterial();
 			if (!material)
 			{
 				os::Printer::log("CVulkanDriver::dispatchComputeShader: the active material has no "
@@ -7947,7 +7982,7 @@ namespace irr
 				return;
 			}
 
-			CVulkanComputeMaterial* material = getComputeMaterial(Material.MaterialType);
+			CVulkanComputeMaterial* material = getDispatchMaterial();
 			if (!material)
 			{
 				os::Printer::log("CVulkanDriver::dispatchComputeShaderToTexture: the active material has "
@@ -8026,7 +8061,19 @@ namespace irr
 
 		void CVulkanDriver::dispatchComputeShaderBound(const core::vector3d<u32>& groupCount)
 		{
-			dispatchBoundResources(groupCount, nullptr, 0);
+			dispatchBoundResources(getDispatchMaterial(), groupCount, nullptr, 0);
+		}
+
+		bool CVulkanDriver::dispatchRays(const core::vector3d<u32>& size)
+		{
+			const c8* const call = "dispatchRays";
+			if (!resolveRayDispatch(size))
+				return false;
+			CVulkanComputeMaterial* const material = getComputeMaterial(Material.MaterialType);
+			if (!material || !material->Rays)
+				return refuse(call, "the material is not one of addRayTracingMaterial()");
+			return areHitGroupsInside(material->getSceneSlots(), (u32)material->Rays->Shaders.HitGroups.size()) &&
+				dispatchBoundResources(material, size, nullptr, 0);
 		}
 
 		void CVulkanDriver::dispatchComputeShaderIndirect(scene::IComputeBuffer* argBuffer, u32 byteOffset)
@@ -8054,24 +8101,23 @@ namespace irr
 				return;
 			}
 
-			dispatchBoundResources(core::vector3d<u32>(1, 1, 1), args, byteOffset);
+			dispatchBoundResources(getDispatchMaterial(), core::vector3d<u32>(1, 1, 1), args, byteOffset);
 		}
 
-		void CVulkanDriver::dispatchBoundResources(const core::vector3d<u32>& groupCount,
+		bool CVulkanDriver::dispatchBoundResources(CVulkanComputeMaterial* material, const core::vector3d<u32>& groupCount,
 			CVulkanHardwareBuffer* indirectArgs, u32 indirectOffset)
 		{
 			followScene();
-			CVulkanComputeMaterial* material = getComputeMaterial(Material.MaterialType);
 			if (!material)
 			{
 				os::Printer::log("CVulkanDriver::dispatchComputeShaderBound: the active material has no "
 					"compute shader", ELL_ERROR);
-				return;
+				return false;
 			}
 			if (!Compute || !Compute->isReady())
 			{
 				os::Printer::log("CVulkanDriver::dispatchComputeShaderBound: compute is unavailable", ELL_ERROR);
-				return;
+				return false;
 			}
 
 			// Slots -> binding numbers, per the convention in CVulkanCompute.h. Every bound buffer is
@@ -8092,7 +8138,7 @@ namespace irr
 					{
 						os::Printer::log("CVulkanDriver::dispatchComputeShaderBound: an SRV buffer has no "
 							"device buffer", ELL_ERROR);
-						return;
+						return false;
 					}
 					resources.setBuffer(VulkanComputeSrvBindingBase + s, buffer);
 					readBuffers.push_back(buffer);
@@ -8114,7 +8160,7 @@ namespace irr
 					{
 						os::Printer::log("CVulkanDriver::dispatchComputeShaderBound: a UAV buffer has no "
 							"device buffer", ELL_ERROR);
-						return;
+						return false;
 					}
 					resources.setBuffer(VulkanComputeUavBindingBase + u, buffer);
 					writeBuffers.push_back(buffer);
@@ -8142,6 +8188,7 @@ namespace irr
 				sharedTextures = sharedTextures && writeTextures[i]->isForComputeQueue();
 
 			VkCommandBuffer cmd = sharedTextures ? beginCompute() : beginOrdered();
+			bool dispatched = false;
 			if (cmd != VK_NULL_HANDLE)
 			{
 				// A change of layout is a write.
@@ -8160,22 +8207,22 @@ namespace irr
 				// Whatever produced each buffer -- an upload, a previous dispatch, the host -- is made
 				// visible to this one; the argument buffer of an indirect dispatch as well.
 				for (size_t i = 0; i < readBuffers.size(); ++i)
-					CVulkanCompute::barrierBeforeDispatch(cmd, readBuffers[i]->getBuffer(), VK_NULL_HANDLE);
+					CVulkanCompute::barrierBeforeDispatch(cmd, readBuffers[i]->getBuffer(), VK_NULL_HANDLE, material->getPipelineStage());
 				for (size_t i = 0; i < writeBuffers.size(); ++i)
-					CVulkanCompute::barrierBeforeDispatch(cmd, VK_NULL_HANDLE, writeBuffers[i]->getBuffer());
+					CVulkanCompute::barrierBeforeDispatch(cmd, VK_NULL_HANDLE, writeBuffers[i]->getBuffer(), material->getPipelineStage());
 				if (indirectArgs)
 					CVulkanCompute::bufferBarrier(cmd, indirectArgs->getBuffer(), 0, VK_WHOLE_SIZE,
 						VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
 						VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
 
-				const bool dispatched = Compute->dispatchBound(cmd, getComputeArena(cmd), material, getConstants(*material),
+				dispatched = Compute->dispatchBound(cmd, getComputeArena(cmd), material, getConstants(*material),
 					resources, groupCount, material->UsesBindless ? prepareBindless(cmd) : nullptr,
 					indirectArgs ? indirectArgs->getBuffer() : VK_NULL_HANDLE, indirectOffset);
 
 				if (dispatched)
 				{
 					for (size_t i = 0; i < writeBuffers.size(); ++i)
-						CVulkanCompute::barrierAfterDispatch(cmd, writeBuffers[i]->getBuffer());
+						CVulkanCompute::barrierAfterDispatch(cmd, writeBuffers[i]->getBuffer(), material->getPipelineStage());
 					// Back to the sampled layout so a draw can read the result; the next dispatch
 					// that binds one as a UAV moves it to GENERAL again by itself.
 					for (size_t i = 0; i < writeTextures.size(); ++i)
@@ -8184,6 +8231,7 @@ namespace irr
 				endOrdered(cmd);
 			}
 			ActiveMaterialRendererIndex = -1;
+			return dispatched;
 		}
 
 		void CVulkanDriver::unbindComputeResources()
@@ -8461,6 +8509,27 @@ namespace irr
 
 			const s32 materialType = addMaterialRenderer(material, nullptr);
 			material->drop(); // addMaterialRenderer() grabbed it
+			return materialType;
+		}
+
+		s32 CVulkanDriver::addRayTracingMaterial(const SRayTracingDesc& desc)
+		{
+			if (!resolveRayTracing(desc))
+				return -1;
+			CVulkanComputeMaterial* const material = new CVulkanComputeMaterial();
+			material->Name = "ray tracing shaders";
+			s32 materialType = -1;
+			if (material->compileRayTracing(Context, desc, FileSystem) &&
+				(!material->UsesBindless || queryFeature(EVDF_BINDLESS) || refuse("addRayTracingMaterial", "a shader needs EVDF_BINDLESS")) &&
+				Compute->ensurePipeline(material) && createRayTables(*material))
+			{
+				if (desc.Callback)
+					desc.Callback->grab();
+				material->CallBack = desc.Callback;
+				material->UserData = desc.UserData;
+				materialType = addMaterialRenderer(material, nullptr);
+			}
+			material->drop(); // the driver has its own reference
 			return materialType;
 		}
 

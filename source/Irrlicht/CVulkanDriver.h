@@ -439,6 +439,7 @@ namespace irr
 			virtual bool drawMeshBufferRange(const scene::IMeshBuffer* mb, const SDrawRange& range) _IRR_OVERRIDE_;
 			virtual bool drawMeshBufferIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw) _IRR_OVERRIDE_;
 			virtual s32 addMeshShaderMaterial(const SMeshShaderDesc& desc) _IRR_OVERRIDE_;
+			virtual s32 addRayTracingMaterial(const SRayTracingDesc& desc) _IRR_OVERRIDE_;
 			virtual bool dispatchMesh(const core::vector3d<u32>& groupCount) _IRR_OVERRIDE_;
 			virtual bool dispatchMeshIndirect(const SIndirectDraw& draw) _IRR_OVERRIDE_;
 
@@ -446,6 +447,7 @@ namespace irr
 			virtual IAccelerationStructure* createMeshAccelerationStructure(const core::array<SRayGeometry>& parts, bool allowUpdate = false) _IRR_OVERRIDE_;
 			virtual IAccelerationStructure* createSceneAccelerationStructure(u32 maxInstances) _IRR_OVERRIDE_;
 			virtual bool updateAccelerationStructure(IAccelerationStructure* mesh, bool rebuild = false) _IRR_OVERRIDE_;
+			virtual bool dispatchRays(const core::vector3d<u32>& size) _IRR_OVERRIDE_;
 			virtual bool buildSceneAccelerationStructure(IAccelerationStructure* scene, const SRayInstance* instances, u32 count) _IRR_OVERRIDE_;
 			virtual bool beginQueue(E_GPU_QUEUE queue) _IRR_OVERRIDE_;
 			virtual u64 endQueue() _IRR_OVERRIDE_;
@@ -992,6 +994,8 @@ namespace irr
 
 			//! The registered compute material for a type, or 0 for anything else.
 			CVulkanComputeMaterial* getComputeMaterial(s32 index) const;
+			//! That of the current material, for a dispatch: 0 as well when it is one for dispatchRays().
+			CVulkanComputeMaterial* getDispatchMaterial() const;
 
 			//! What this driver has set on the uniform blocks of a material, zeros the first time.
 			SVulkanUserConstants& getConstants(const CVulkanUserMaterial& material);
@@ -1031,6 +1035,8 @@ namespace irr
 			void getRayScenes(VkAccelerationStructureKHR* scenes) const;
 			//! The same for the dispatch of a material that asks for it.
 			void prepareRayScenes(VkCommandBuffer commandBuffer, const CVulkanComputeMaterial& material);
+			//! The shader tables of a material with a pipeline. False (logged) on failure.
+			bool createRayTables(CVulkanComputeMaterial& material);
 			//! The ResourceOwner's only.
 			CVulkanAccelerationStructure* EmptyRayScene = nullptr;
 			std::shared_ptr<SVulkanRaySizes> RaySizes;
@@ -1046,8 +1052,8 @@ namespace irr
 			//! The shared tail of dispatchComputeShaderBound() and dispatchComputeShaderIndirect():
 			//! translates the SRV/UAV slots into a binding table, brings every bound buffer up to
 			//! date, then records one dispatch. `indirectArgs` null means a direct
-			//! dispatch of `groupCount`.
-			void dispatchBoundResources(const core::vector3d<u32>& groupCount,
+			//! dispatch of `groupCount`. dispatchRays() is one too, of so many rays. False if nothing ran.
+			bool dispatchBoundResources(CVulkanComputeMaterial* material, const core::vector3d<u32>& groupCount,
 				CVulkanHardwareBuffer* indirectArgs, u32 indirectOffset);
 
 			//! The stencil half of a pipeline key that SMaterial cannot express, for the two shadow

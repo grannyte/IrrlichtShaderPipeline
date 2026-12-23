@@ -158,6 +158,9 @@ namespace irr
 			PFN_vkGetAccelerationStructureBuildSizesKHR GetAccelerationStructureBuildSizesKHR = nullptr;
 			PFN_vkGetAccelerationStructureDeviceAddressKHR GetAccelerationStructureDeviceAddressKHR = nullptr;
 			PFN_vkCmdBuildAccelerationStructuresKHR CmdBuildAccelerationStructuresKHR = nullptr;
+			PFN_vkCreateRayTracingPipelinesKHR CreateRayTracingPipelinesKHR = nullptr;
+			PFN_vkGetRayTracingShaderGroupHandlesKHR GetRayTracingShaderGroupHandlesKHR = nullptr;
+			PFN_vkCmdTraceRaysKHR CmdTraceRaysKHR = nullptr;
 			PFN_vkCmdCopyAccelerationStructureKHR CmdCopyAccelerationStructureKHR = nullptr;
 			PFN_vkCmdWriteAccelerationStructuresPropertiesKHR CmdWriteAccelerationStructuresPropertiesKHR = nullptr;
 			PFN_vkCmdDrawMeshTasksEXT CmdDrawMeshTasksEXT = nullptr;
@@ -424,6 +427,9 @@ namespace irr
 			vk::GetAccelerationStructureBuildSizesKHR = nullptr;
 			vk::GetAccelerationStructureDeviceAddressKHR = nullptr;
 			vk::CmdBuildAccelerationStructuresKHR = nullptr;
+			vk::CreateRayTracingPipelinesKHR = nullptr;
+			vk::GetRayTracingShaderGroupHandlesKHR = nullptr;
+			vk::CmdTraceRaysKHR = nullptr;
 			vk::CmdCopyAccelerationStructureKHR = nullptr;
 			vk::CmdWriteAccelerationStructuresPropertiesKHR = nullptr;
 			vk::CmdDrawMeshTasksEXT = nullptr;
@@ -735,6 +741,10 @@ namespace irr
 			IRR_VK_OPTIONAL_DEVICE_PROC(CmdBuildAccelerationStructuresKHR)
 			IRR_VK_OPTIONAL_DEVICE_PROC(CmdCopyAccelerationStructureKHR)
 			IRR_VK_OPTIONAL_DEVICE_PROC(CmdWriteAccelerationStructuresPropertiesKHR)
+			// VK_KHR_ray_tracing_pipeline: the same.
+			IRR_VK_OPTIONAL_DEVICE_PROC(CreateRayTracingPipelinesKHR)
+			IRR_VK_OPTIONAL_DEVICE_PROC(GetRayTracingShaderGroupHandlesKHR)
+			IRR_VK_OPTIONAL_DEVICE_PROC(CmdTraceRaysKHR)
 
 			// VK_KHR_fragment_shading_rate: null without the extension.
 			IRR_VK_OPTIONAL_DEVICE_PROC(CmdSetFragmentShadingRateKHR)
@@ -1137,10 +1147,9 @@ namespace irr
 
 		namespace
 		{
-			//! Every stage that can sample an image. ALL_GRAPHICS rather than a list: the geometry and
-			//! tessellation bits are only legal with their features enabled.
-			const VkPipelineStageFlags ShaderReadStages =
-				VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+			//! Every stage that can sample an image. Not a list: the bits of geometry, tessellation and ray tracing
+			//! are only legal with their features enabled.
+			const VkPipelineStageFlags ShaderReadStages = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 		}
 
 		SVulkanSampleLocations::SVulkanSampleLocations(const SSamplePositions& positions, VkSampleCountFlagBits samples)
