@@ -43,6 +43,8 @@ namespace irr
 
 			//! Copies data in, growing (destroy + recreate) past the current allocation.
 			bool update(const scene::E_HARDWARE_MAPPING mapping, const u32 size, const void* data) _IRR_OVERRIDE_;
+			//! The pending range alone of a compute buffer, everything of any other.
+			bool updateRange(const scene::E_HARDWARE_MAPPING mapping, const u32 size, const void* data) _IRR_OVERRIDE_;
 
 			//! The persistent pointer, or a staging buffer (read back first when readOnly).
 			void* lock(bool readOnly = false) _IRR_OVERRIDE_;
@@ -100,14 +102,14 @@ namespace irr
 
 			//! Device-local path: pushes size bytes through a throwaway staging buffer. `fresh`: the
 			//! buffer was just created, nothing recorded can use it yet.
-			bool uploadThroughStaging(const void* data, u32 size, bool fresh);
+			bool uploadThroughStaging(const void* data, u32 size, bool fresh, u32 offset = 0);
 			void releaseStagingBuffer();
 
 			void recordBarrier(VkCommandBuffer commandBuffer, VkBuffer buffer,
 				VkAccessFlags srcAccess, VkPipelineStageFlags srcStage,
 				VkAccessFlags dstAccess, VkPipelineStageFlags dstStage);
 			//! Both copies come with the barriers against whatever used Buffer before and uses it next.
-			void recordCopyFromStaging(VkCommandBuffer commandBuffer, VkBuffer staging, VkDeviceSize size);
+			void recordCopyFromStaging(VkCommandBuffer commandBuffer, VkBuffer staging, VkDeviceSize size, VkDeviceSize offset = 0);
 			void recordCopyToHost(VkCommandBuffer commandBuffer, VkBuffer destination);
 
 			//! Bind points implied by Type plus the extras asked for through Flags. The transfer

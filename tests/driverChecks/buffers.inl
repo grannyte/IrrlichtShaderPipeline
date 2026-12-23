@@ -300,6 +300,19 @@ static void bufferDrawing(SStateTest& t, const SBufferMaterials& m)
 		});
 		grown->downloadFromGPU();
 		check(grown->getElement(3) == 43, "changed by the CPU between two dispatches", grown->getElement(3), 43);
+		t.frame(0, [&]
+		{
+			compute(m.Add, { grown });
+			for (const u32 i : { 3u, 4u })
+				grown->SetElement(i, 60);
+			grown->getHardwareBuffer()->requestUpdateRange(3 * sizeof(u32), sizeof(u32));
+			compute(m.Add, { grown });
+		});
+		const u32 untouched = grown->getElement(5) + 6;
+		grown->downloadFromGPU();
+		check(grown->getElement(3) == 63, "one element of a buffer uploaded between two dispatches", grown->getElement(3), 63);
+		check(grown->getElement(4) == untouched && grown->getElement(5) == untouched, "and not its neighbours",
+			grown->getElement(4) * 100 + grown->getElement(5), untouched * 101);
 	}
 	check(grown->getReferenceCount() == 1, "unbindComputeResources() releases it", grown->getReferenceCount(), 1);
 	const s32 before = m.Image->getReferenceCount();

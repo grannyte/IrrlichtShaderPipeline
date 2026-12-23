@@ -7263,6 +7263,9 @@ namespace irr
 			auto hardware = buffer->getHardwareBuffer();
 			if (!hardware || hardware->getDriverType() != EDT_VULKAN)
 				hardware = createHardwareBuffer(buffer);
+			else if (hardware->isRangedUpdate())
+				hardware->updateRange(buffer->getHardwareMappingHint(),
+					buffer->getStructureCount() * buffer->getStructureStride(), buffer->getBufferPointer());
 			else if (hardware->isRequiredUpdate())
 				hardware->update(buffer->getHardwareMappingHint(),
 					buffer->getStructureCount() * buffer->getStructureStride(), buffer->getBufferPointer());

@@ -378,7 +378,7 @@ namespace irr
 			Memory = VK_NULL_HANDLE;
 		}
 
-		bool CVulkanHardwareBuffer::uploadThroughStaging(const void* data, u32 size, bool fresh)
+		bool CVulkanHardwareBuffer::uploadThroughStaging(const void* data, u32 size, bool fresh, u32 offset)
 		{
 			if (Buffer == VK_NULL_HANDLE || !data || size == 0)
 				return false;
@@ -401,7 +401,7 @@ namespace irr
 				return false;
 			}
 
-			recordCopyFromStaging(commandBuffer, staging.Buffer, size);
+			recordCopyFromStaging(commandBuffer, staging.Buffer, size, offset);
 			if (fresh)
 				Upload.endUpload(commandBuffer, &staging);
 			else
@@ -410,13 +410,14 @@ namespace irr
 		}
 
 		void CVulkanHardwareBuffer::recordCopyFromStaging(VkCommandBuffer commandBuffer, VkBuffer staging,
-			VkDeviceSize size)
+			VkDeviceSize size, VkDeviceSize offset)
 		{
 			Upload.noteUse(commandBuffer, ComputeUse, true);
 			recordBarrier(commandBuffer, Buffer,
 				VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 				VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
 			VkBufferCopy region = {};
+			region.dstOffset = offset;
 			region.size = size;
 			vk::CmdCopyBuffer(commandBuffer, staging, Buffer, 1, &region);
 			recordBarrier(commandBuffer, Buffer,
@@ -582,6 +583,20 @@ namespace irr
 			}
 
 			RequiredUpdate = false;
+			return true;
+		}
+
+		bool CVulkanHardwareBuffer::updateRange(const scene::E_HARDWARE_MAPPING mapping, const u32 size, const void* data)
+		{
+			const u32 begin = RangeBegin;
+			const u32 end = core::min_(RangeEnd, size);
+			if (!DeviceLocal || Type != EHBT_COMPUTE || !RangedUpdate || !data || size != Size || begin >= end ||
+				!uploadThroughStaging(static_cast<const u8*>(data) + begin, end - begin, false, begin))
+				return update(mapping, size, data);
+
+			Mapping = mapping;
+			RequiredUpdate = false;
+			RangedUpdate = false;
 			return true;
 		}
 
