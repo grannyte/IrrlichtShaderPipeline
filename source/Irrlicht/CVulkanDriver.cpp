@@ -1769,6 +1769,7 @@ namespace irr
 			vk::GetSwapchainImagesKHR(Context.Device, Swapchain, &count, SwapchainImages.data());
 
 			SwapchainImageViews.resize(count);
+			RenderFinished.resize(count);
 			for (u32 i = 0; i < count; ++i)
 			{
 				VkImageViewCreateInfo viewInfo = {};
@@ -1781,6 +1782,11 @@ namespace irr
 				viewInfo.subresourceRange.layerCount = 1;
 				if (vulkanFailed("CVulkanDriver: swapchain image view",
 					vk::CreateImageView(Context.Device, &viewInfo, nullptr, &SwapchainImageViews[i])))
+					return false;
+				VkSemaphoreCreateInfo semInfo = {};
+				semInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+				if (vulkanFailed("CVulkanDriver: render semaphore",
+					vk::CreateSemaphore(Context.Device, &semInfo, nullptr, &RenderFinished[i])))
 					return false;
 			}
 
@@ -1868,6 +1874,10 @@ namespace irr
 			if (Swapchain)
 				vk::DestroySwapchainKHR(Context.Device, Swapchain, nullptr);
 			Swapchain = VK_NULL_HANDLE;
+			for (size_t i = 0; i < RenderFinished.size(); ++i)
+				if (RenderFinished[i])
+					vk::DestroySemaphore(Context.Device, RenderFinished[i], nullptr);
+			RenderFinished.clear();
 		}
 
 		bool CVulkanDriver::setSwapchainColorSpace(E_SWAPCHAIN_COLOR_SPACE space)
@@ -2028,9 +2038,7 @@ namespace irr
 				VkSemaphoreCreateInfo semInfo = {};
 				semInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
 				if (vulkanFailed("CVulkanDriver: image semaphore",
-					vk::CreateSemaphore(Context.Device, &semInfo, nullptr, &frame.ImageAvailable)) ||
-					vulkanFailed("CVulkanDriver: render semaphore",
-						vk::CreateSemaphore(Context.Device, &semInfo, nullptr, &frame.RenderFinished)))
+					vk::CreateSemaphore(Context.Device, &semInfo, nullptr, &frame.ImageAvailable)))
 					return false;
 
 				if (!addDescriptorPool(frame))
@@ -2076,8 +2084,6 @@ namespace irr
 					vk::DestroyDescriptorPool(Context.Device, frame.DescriptorPools[p], nullptr);
 				if (frame.ImageAvailable)
 					vk::DestroySemaphore(Context.Device, frame.ImageAvailable, nullptr);
-				if (frame.RenderFinished)
-					vk::DestroySemaphore(Context.Device, frame.RenderFinished, nullptr);
 				if (frame.Fence)
 					vk::DestroyFence(Context.Device, frame.Fence, nullptr);
 				if (frame.CommandPool)
@@ -2542,11 +2548,11 @@ namespace irr
 			submit.commandBufferCount = 1;
 			submit.pCommandBuffers = &frame.CommandBuffer;
 			submit.signalSemaphoreCount = 1;
-			submit.pSignalSemaphores = &frame.RenderFinished;
+			submit.pSignalSemaphores = &RenderFinished[CurrentImageIndex];
 			VkPresentInfoKHR present = {};
 			present.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
 			present.waitSemaphoreCount = 1;
-			present.pWaitSemaphores = &frame.RenderFinished;
+			present.pWaitSemaphores = &RenderFinished[CurrentImageIndex];
 			present.swapchainCount = 1;
 			present.pSwapchains = &Swapchain;
 			present.pImageIndices = &CurrentImageIndex;
