@@ -186,6 +186,9 @@
     <ClInclude Include="..\..\include\ITilePool.h">
       <Filter>include\video</Filter>
     </ClInclude>
+    <ClInclude Include="..\..\include\IAccelerationStructure.h">
+      <Filter>include\video</Filter>
+    </ClInclude>
     <ClInclude Include="..\..\include\IVideoDriver.h">
       <Filter>include\video</Filter>
     </ClInclude>
@@ -1478,6 +1481,15 @@
     <ClInclude Include="CVulkanCompute.h">
       <Filter>Irrlicht\video\Vulkan</Filter>
     </ClInclude>
+    <ClInclude Include="CAccelerationStructure.h">
+      <Filter>Irrlicht\video</Filter>
+    </ClInclude>
+    <ClInclude Include="CD3D12AccelerationStructure.h">
+      <Filter>Irrlicht\video\Direct3D12</Filter>
+    </ClInclude>
+    <ClInclude Include="CVulkanAccelerationStructure.h">
+      <Filter>Irrlicht\video\Vulkan</Filter>
+    </ClInclude>
     <ClInclude Include="CVulkanImmediate.h">
       <Filter>Irrlicht\video\Vulkan</Filter>
     </ClInclude>
@@ -2576,6 +2588,15 @@
       <Filter>Irrlicht\video\Vulkan</Filter>
     </ClCompile>
     <ClCompile Include="CVulkanCompute.cpp">
+      <Filter>Irrlicht\video\Vulkan</Filter>
+    </ClCompile>
+    <ClCompile Include="CAccelerationStructure.cpp">
+      <Filter>Irrlicht\video</Filter>
+    </ClCompile>
+    <ClCompile Include="CD3D12AccelerationStructure.cpp">
+      <Filter>Irrlicht\video\Direct3D12</Filter>
+    </ClCompile>
+    <ClCompile Include="CVulkanAccelerationStructure.cpp">
       <Filter>Irrlicht\video\Vulkan</Filter>
     </ClCompile>
     <ClCompile Include="CVulkanImmediate.cpp">

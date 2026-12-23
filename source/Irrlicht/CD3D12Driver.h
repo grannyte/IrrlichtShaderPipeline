@@ -52,6 +52,11 @@ namespace irr
 
 		static const UINT NativeFrameCount = 3;
 
+		class CD3D12AccelerationStructure;
+		struct SD3D12RayMemory;
+		struct SD3D12RaySizes;
+		struct SD3D12RayBuild;
+
 		//! CPU-only (non shader-visible) descriptor heap allocator: RTV, DSV, CBV/SRV/UAV, Sampler.
 		//! Simple linear free-list: descriptors are allocated one at a time and returned to the
 		//! pool when their owning resource is destroyed.
@@ -379,6 +384,13 @@ namespace irr
 
 			virtual bool dispatchMesh(const core::vector3d<u32>& groupCount) override;
 			virtual bool dispatchMeshIndirect(const SIndirectDraw& draw) override;
+
+			// --- acceleration structures, in CD3D12AccelerationStructure.cpp ---
+			virtual IAccelerationStructure* createMeshAccelerationStructure(const core::array<SRayGeometry>& parts, bool allowUpdate = false) override;
+			virtual IAccelerationStructure* createSceneAccelerationStructure(u32 maxInstances) override;
+			virtual bool updateAccelerationStructure(IAccelerationStructure* mesh, bool rebuild = false) override;
+			virtual bool buildSceneAccelerationStructure(IAccelerationStructure* scene, const SRayInstance* instances, u32 count) override;
+			void freeRaySize(s32& slot);
 
 			virtual void drawMeshBufferInstancedIndirect(const scene::IMeshBuffer* mb,
 				scene::IComputeBuffer* instanceBuffer, u32 instanceStride,
@@ -1401,6 +1413,33 @@ namespace irr
 			//! CD3D11Driver::prepareComputeBuffer(). Must be called OUTSIDE an UploadScope: creating
 			//! or updating a buffer opens one of its own and UploadMutex is not recursive.
 			CD3D12HardwareBuffer* prepareComputeBuffer(scene::IComputeBuffer* buffer);
+			//! The same without a place in the scene, for something a loader thread may do.
+			CD3D12HardwareBuffer* updateComputeBuffer(scene::IComputeBuffer* buffer);
+			//! For the buffers of a mesh, which must not be empty.
+			CD3D12HardwareBuffer* updateMeshBuffer(scene::IVertexBuffer* buffer);
+			CD3D12HardwareBuffer* updateMeshBuffer(scene::IIndexBuffer* buffer);
+
+			// --- acceleration structures ---
+			//! Brings the buffers up to date and describes the build of a mesh from them.
+			bool describeRayMesh(const std::vector<SRayTriangles>& parts, bool allowUpdate, SD3D12RayBuild& build);
+			void describeRayScene(D3D12_GPU_VIRTUAL_ADDRESS instances, u32 count, SD3D12RayBuild& build);
+			//! On `list`: that of `recorder`, or the pending one for null.
+			bool recordRayBuild(ID3D12GraphicsCommandList* list, const CD3D12Driver* recorder, const CD3D12AccelerationStructure& target,
+				const SD3D12RayMemory& scratch, SD3D12RayBuild& build, bool refit);
+			//! Moves a mesh to memory of the right size once the GPU has said what that is.
+			void compactRayMesh(CD3D12AccelerationStructure& mesh);
+			//! What `list` finds at t<slot>, 0 for nothing.
+			D3D12_GPU_VIRTUAL_ADDRESS useRayScene(u32 slot, ID3D12GraphicsCommandList* list);
+			//! On a deferred context: what the open recording uses, and the meshes of the scenes it builds.
+			void holdForRecording(CD3D12AccelerationStructure* structure);
+			void finishRecordedRayScenes(bool executed);
+			std::vector<CD3D12AccelerationStructure*> HeldForRecording;
+			std::vector<std::pair<CD3D12AccelerationStructure*, std::vector<std::shared_ptr<SD3D12RayMemory> > > > RecordedRayScenes;
+			//! The ResourceOwner's only: a place for the size of a compacted mesh, -1 for none left.
+			s32 takeRaySize();
+			std::shared_ptr<SD3D12RaySizes> RaySizes;
+			SD3D12SceneUse RayUse; //!< Of all structures.
+			bool HasRayQuery = false; //!< Raytracing tier 1.1, and Dxil has shader model 6.5.
 			//! Brings the graphics buffers up to date that `material` reads. Before a draw takes anything of
 			//! the scene's command list: an upload can submit it and start another one.
 			void prepareGraphicsBuffers(const SMaterial& material);

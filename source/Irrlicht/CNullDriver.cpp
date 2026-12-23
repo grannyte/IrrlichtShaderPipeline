@@ -3,6 +3,7 @@
 // For conditions of distribution and use, see copyright notice in irrlicht.h
 
 #include "CNullDriver.h"
+#include "CAccelerationStructure.h"
 #include "os.h"
 #include "CImage.h"
 #include "CAttributes.h"
@@ -204,6 +205,7 @@ namespace irr
 		CNullDriver::~CNullDriver()
 		{
 			CNullDriver::unbindGraphicsBuffers();
+			unbindRayScenes();
 
 			if (DriverAttributes)
 				DriverAttributes->drop();
@@ -287,7 +289,8 @@ namespace irr
 			if (kinds[slot] == kind)
 				return true;
 
-			static const c8* const names[] = { "", "a texture", "a structured or raw buffer", "a Buffer<T>" };
+			static const c8* const names[] = { "", "a texture", "a structured or raw buffer", "a Buffer<T>",
+				"an acceleration structure" };
 			core::stringc message = "The material is refused: its shader stages declare t";
 			message += slot;
 			message += " as ";

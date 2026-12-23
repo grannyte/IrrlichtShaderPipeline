@@ -1,4 +1,5 @@
 #include "CCommandBufferDriver.h"
+#include "CAccelerationStructure.h"
 
 #include "IImageLoader.h"
 #include "IImageWriter.h"
@@ -939,6 +940,54 @@ bool CCommandBufferDriver::dispatchMeshIndirect(const SIndirectDraw& draw)
 	deferedcalls.push([resolved, arguments = hold(resolved.Arguments), count = hold(resolved.Count)](IVideoDriver* driver) {
 		driver->dispatchMeshIndirect(resolved);
 		});
+	return true;
+}
+
+IAccelerationStructure* CCommandBufferDriver::createMeshAccelerationStructure(const core::array<SRayGeometry>& parts, bool allowUpdate)
+{
+	return Driver->createMeshAccelerationStructure(parts, allowUpdate);
+}
+
+IAccelerationStructure* CCommandBufferDriver::createSceneAccelerationStructure(u32 maxInstances)
+{
+	return Driver->createSceneAccelerationStructure(maxInstances);
+}
+
+bool CCommandBufferDriver::updateAccelerationStructure(IAccelerationStructure* mesh, bool rebuild)
+{
+	const c8* const call = "updateAccelerationStructure";
+	if (!hasRayQuery(call) || !ownRayStructure(call, mesh, false))
+		return false;
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([mesh = hold(mesh), rebuild](IVideoDriver* driver) { driver->updateAccelerationStructure(mesh.get(), rebuild); });
+	return true;
+}
+
+bool CCommandBufferDriver::buildSceneAccelerationStructure(IAccelerationStructure* scene, const SRayInstance* instances, u32 count)
+{
+	const c8* const call = "buildSceneAccelerationStructure";
+	CAccelerationStructure* const own = hasRayQuery(call) ? ownRayStructure(call, scene, true) : 0;
+	if (!own || !resolveRayInstances(call, *own, instances, count))
+		return false;
+	std::vector<std::shared_ptr<IAccelerationStructure>> meshes;
+	for (u32 i = 0; i < count; ++i)
+		meshes.push_back(hold(instances[i].Mesh));
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([scene = hold(scene), copy = std::vector<SRayInstance>(instances, instances + count), meshes](IVideoDriver* driver) {
+		driver->buildSceneAccelerationStructure(scene.get(), copy.data(), (u32)copy.size());
+		});
+	return true;
+}
+
+bool CCommandBufferDriver::bindAccelerationStructure(u32 slot, IAccelerationStructure* scene)
+{
+	const c8* const call = "bindAccelerationStructure";
+	if (!hasRayQuery(call) || (scene && !ownRayStructure(call, scene, true)))
+		return false;
+	if (slot >= EMCS_MAX_COMPUTE_SRV_SLOTS)
+		return refuse(call, "slot out of range");
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([slot, scene = hold(scene)](IVideoDriver* driver) { driver->bindAccelerationStructure(slot, scene.get()); });
 	return true;
 }
 

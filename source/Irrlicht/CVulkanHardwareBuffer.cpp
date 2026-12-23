@@ -558,6 +558,10 @@ namespace irr
 			if (usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)
 				usage |= VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
 
+			// Any mesh may be asked to be traced later, and neither the usage nor the memory can change then.
+			if (Context.HasRayQuery && Type != EHBT_CONSTANTS && usage)
+				usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+
 			// vkCreateBuffer rejects an empty usage mask, so a type with no bind point of its own
 			// still gets the transfer bits that make it useful as a copy source/target.
 			if (usage == 0)

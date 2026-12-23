@@ -313,6 +313,10 @@ namespace video
 		/** With an amplification shader as well. Needs EVDF_SHADER_MODEL_6. */
 		EVDF_MESH_SHADER,
 
+		//! RayQuery in shaders and the acceleration structures for it, IVideoDriver::createMeshAccelerationStructure().
+		/** Needs EVDF_SHADER_MODEL_6. */
+		EVDF_RAY_QUERY,
+
 		//! Only used for counting the elements of this enum
 		EVDF_COUNT
 	};

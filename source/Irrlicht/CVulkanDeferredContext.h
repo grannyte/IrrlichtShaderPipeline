@@ -150,6 +150,11 @@ namespace irr
 			}
 			virtual bool addTransientTargets(const core::array<STransientTarget>& wanted, core::array<ITexture*>& targets,
 				STransientMemory* memory = 0) _IRR_OVERRIDE_ { return ImmediateDriver->addTransientTargets(wanted, targets, memory); }
+			virtual IAccelerationStructure* createMeshAccelerationStructure(const core::array<SRayGeometry>& parts, bool allowUpdate = false) _IRR_OVERRIDE_
+			{
+				return ImmediateDriver->createMeshAccelerationStructure(parts, allowUpdate);
+			}
+			virtual IAccelerationStructure* createSceneAccelerationStructure(u32 maxInstances) _IRR_OVERRIDE_ { return ImmediateDriver->createSceneAccelerationStructure(maxInstances); }
 			virtual void removeTexture(ITexture* texture) _IRR_OVERRIDE_ { ImmediateDriver->removeTexture(texture); }
 			virtual void removeAllTextures() _IRR_OVERRIDE_ { ImmediateDriver->removeAllTextures(); }
 
@@ -177,6 +182,9 @@ namespace irr
 			//! "CVulkanDeferredContext_Target" in the immediate driver's cache, which owns it; after
 			//! execute() it is in the sampled layout, ready to be drawn by the immediate driver. OnResize() replaces it, so ask again per use.
 			virtual ITexture* getRenderTarget() const _IRR_OVERRIDE_ { return Target; }
+
+		protected:
+			virtual const CNullDriverCommon* getRayOwner() const _IRR_OVERRIDE_ { return ImmediateDriver; }
 
 		private:
 			CVulkanDriver* ImmediateDriver;

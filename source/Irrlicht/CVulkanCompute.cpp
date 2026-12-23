@@ -32,7 +32,7 @@ namespace irr
 				SpvOpTypeMatrix = 24, SpvOpTypeImage = 25, SpvOpTypeSampler = 26,
 				SpvOpTypeSampledImage = 27, SpvOpTypeArray = 28, SpvOpTypeRuntimeArray = 29,
 				SpvOpTypeStruct = 30, SpvOpTypePointer = 32, SpvOpConstant = 43, SpvOpVariable = 59,
-				SpvOpDecorate = 71, SpvOpMemberDecorate = 72
+				SpvOpDecorate = 71, SpvOpMemberDecorate = 72, SpvOpTypeAccelerationStructureKHR = 5341
 			};
 
 			enum
@@ -424,6 +424,7 @@ namespace irr
 					break;
 				case SpvOpTypeBool:
 				case SpvOpTypeSampler:
+				case SpvOpTypeAccelerationStructureKHR:
 					if (wordCount >= 2 && words[1] < bound)
 						ids[words[1]].Op = opcode;
 					break;
@@ -551,6 +552,11 @@ namespace irr
 					}
 					else if (type.Op == SpvOpTypeSampler)
 						descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+					else if (type.Op == SpvOpTypeAccelerationStructureKHR)
+					{
+						descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+						ReadsAccelerationStructures = true;
+					}
 					else if (type.Op == SpvOpTypeRuntimeArray)
 					{
 						logCompute("an array of resources needs a length: ", self.Name.c_str(), ELL_ERROR);
@@ -840,7 +846,7 @@ namespace irr
 		bool CVulkanComputeArena::addPool()
 		{
 			// Each set with as many descriptors of a kind as the slot convention allows.
-			VkDescriptorPoolSize poolSizes[8] = {};
+			VkDescriptorPoolSize poolSizes[9] = {};
 			poolSizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 			poolSizes[0].descriptorCount = 32 * VulkanComputeMaxDescriptorSets;
 			poolSizes[1].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
@@ -857,11 +863,13 @@ namespace irr
 			poolSizes[6].descriptorCount = 16 * VulkanComputeMaxDescriptorSets;
 			poolSizes[7].type = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
 			poolSizes[7].descriptorCount = 16 * VulkanComputeMaxDescriptorSets;
+			poolSizes[8].type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+			poolSizes[8].descriptorCount = 16 * VulkanComputeMaxDescriptorSets;
 
 			VkDescriptorPoolCreateInfo poolInfo = {};
 			poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
 			poolInfo.maxSets = VulkanComputeMaxDescriptorSets;
-			poolInfo.poolSizeCount = 8;
+			poolInfo.poolSizeCount = Context.HasRayQuery ? 9 : 8;
 			poolInfo.pPoolSizes = poolSizes;
 
 			VkDescriptorPool pool = VK_NULL_HANDLE;
@@ -1274,11 +1282,15 @@ namespace irr
 			std::vector<VkDescriptorImageInfo> images;
 			std::vector<VkBufferView> texelViews;
 			std::vector<VkWriteDescriptorSet> writes;
+			std::vector<VkAccelerationStructureKHR> scenes;
+			std::vector<VkWriteDescriptorSetAccelerationStructureKHR> sceneWrites;
 			std::vector<VkBuffer> counters; //!< append counters this dispatch touches, for the barriers
 			buffers.reserve(elementCount);
 			images.reserve(elementCount);
 			texelViews.reserve(elementCount);
 			writes.reserve(bindingCount);
+			scenes.reserve(elementCount);
+			sceneWrites.reserve(bindingCount);
 
 			VkDescriptorSet sets[VulkanComputeMaxSets] = {};
 			for (size_t i = 0; i < bindingCount; ++i)
@@ -1298,6 +1310,15 @@ namespace irr
 				write.pBufferInfo = buffers.data() + buffers.size();
 				write.pImageInfo = images.data() + images.size();
 				write.pTexelBufferView = texelViews.data() + texelViews.size();
+				if (binding.Type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR)
+				{
+					VkWriteDescriptorSetAccelerationStructureKHR sceneWrite = {};
+					sceneWrite.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR;
+					sceneWrite.accelerationStructureCount = binding.Count;
+					sceneWrite.pAccelerationStructures = scenes.data() + scenes.size();
+					sceneWrites.push_back(sceneWrite);
+					write.pNext = &sceneWrites.back();
+				}
 				writes.push_back(write);
 
 				for (u32 element = 0; element < binding.Count; ++element)
@@ -1350,6 +1371,11 @@ namespace irr
 						buffers.push_back(info);
 						break;
 					}
+					case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+						if (binding.Binding + element >= VulkanComputeUavBindingBase)
+							return false;
+						scenes.push_back(constants.RayScenes[binding.Binding + element]);
+						break;
 					case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
 					case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
 					{

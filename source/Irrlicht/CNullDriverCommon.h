@@ -34,6 +34,8 @@ namespace irr
 	{
 		class IImageLoader;
 		class IImageWriter;
+		class CAccelerationStructure;
+		struct SRayTriangles;
 
 		//! What a slot of a shader holds: a buffer, a texture or nothing. Keeps a reference.
 		struct SResourceSlot
@@ -207,6 +209,14 @@ namespace irr
 				virtual bool dispatchMesh(const core::vector3d<u32>& groupCount) override;
 				virtual bool dispatchMeshIndirect(const SIndirectDraw& draw) override;
 
+				//! Refused with one log line, for the drivers without EVDF_RAY_QUERY.
+				virtual IAccelerationStructure* createMeshAccelerationStructure(const core::array<SRayGeometry>& parts, bool allowUpdate = false) override;
+				virtual IAccelerationStructure* createSceneAccelerationStructure(u32 maxInstances) override;
+				virtual bool updateAccelerationStructure(IAccelerationStructure* mesh, bool rebuild = false) override;
+				virtual bool buildSceneAccelerationStructure(IAccelerationStructure* scene, const SRayInstance* instances, u32 count) override;
+				//! The slots are kept here; each driver reads them when it draws or dispatches.
+				virtual bool bindAccelerationStructure(u32 slot, IAccelerationStructure* scene) override;
+
 				//! No capture tool can attach to this driver.
 				virtual bool areDebugEventsActive() const override { return false; }
 		protected:
@@ -225,6 +235,21 @@ namespace irr
 			bool hasMeshShader(const c8* call) const;
 			//! Refuses a material of addMeshShaderMaterial() in another draw, and any other in dispatchMesh().
 			bool isRightMaterial(bool meshMaterial, bool meshDraw) const;
+
+			//! Checks for the calls about acceleration structures, in CAccelerationStructure.cpp. All log why not.
+			bool hasRayQuery(const c8* call) const;
+			//! 0 for one of another driver or of the other kind.
+			CAccelerationStructure* ownRayStructure(const c8* call, IAccelerationStructure* structure, bool scene) const;
+			//! The driver the structures belong to: a deferred context says its immediate driver.
+			virtual const CNullDriverCommon* getRayOwner() const { return this; }
+			bool resolveRayMesh(const c8* call, const core::array<SRayGeometry>& parts, std::vector<SRayTriangles>& out) const;
+			//! `rebuild` turns true when a refit is not enough.
+			bool resolveRayUpdate(const c8* call, const CAccelerationStructure& mesh, bool& rebuild, std::vector<SRayTriangles>& out) const;
+			bool resolveRaySceneSize(const c8* call, u32 maxInstances) const;
+			bool resolveRayInstances(const c8* call, const CAccelerationStructure& scene, const SRayInstance* instances, u32 count) const;
+			//! bindAccelerationStructure(), each with a reference.
+			CAccelerationStructure* RayScenes[EMCS_MAX_COMPUTE_SRV_SLOTS] = {};
+			void unbindRayScenes();
 
 			//! Checks the buffers of setStreamOutputBuffers(). An empty array is right.
 			bool resolveStreamOutput(const core::array<scene::IVertexBuffer*>& buffers);

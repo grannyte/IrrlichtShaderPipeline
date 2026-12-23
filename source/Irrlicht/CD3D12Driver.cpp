@@ -16,6 +16,7 @@
 #include "CAttributes.h"
 #include "CVertexDescriptor.h"
 #include "CD3D12DeferredContext.h"
+#include "CD3D12AccelerationStructure.h"
 #include "CImage.h"
 #include "CColorConverter.h"
 #include "IImageLoader.h"
@@ -160,6 +161,7 @@ namespace irr
 				SamplePositionCounts = sharedResources->SamplePositionCounts;
 				Dxil = sharedResources->Dxil;
 				HasMeshShaders = sharedResources->HasMeshShaders;
+				HasRayQuery = sharedResources->HasRayQuery;
 				FeatureOptions3 = sharedResources->FeatureOptions3;
 			}
 
@@ -554,6 +556,11 @@ namespace irr
 			HasMeshShaders = Dxil.Model > 5 &&
 				SUCCEEDED(Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &options7, sizeof(options7))) &&
 				options7.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
+			D3D12_FEATURE_DATA_D3D12_OPTIONS5 options5 = {};
+			HasRayQuery = Dxil.Model > 5 &&
+				SUCCEEDED(Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options5, sizeof(options5))) &&
+				options5.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1;
+			RaySizes = std::make_shared<SD3D12RaySizes>();
 			DriverAttributes->setAttribute("LogicOpOnUnorm", FeatureOptions.OutputMergerLogicOp != 0 &&
 				formatSupportsLogicOp(DXGI_FORMAT_R8G8B8A8_UNORM));
 			DriverAttributes->setAttribute("TiledResourcesTier", (s32)FeatureOptions.TiledResourcesTier);
@@ -3095,6 +3102,7 @@ namespace irr
 				switch (dimension)
 				{
 				case D3D12_SRV_DIMENSION_BUFFER: desc.Format = DXGI_FORMAT_R32_UINT; desc.Buffer.NumElements = 1; break;
+				case D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE: desc.Format = DXGI_FORMAT_UNKNOWN; break;
 				case D3D12_SRV_DIMENSION_TEXTURE1D: desc.Texture1D.MipLevels = 1; break;
 				case D3D12_SRV_DIMENSION_TEXTURE1DARRAY: desc.Texture1DArray.MipLevels = 1; desc.Texture1DArray.ArraySize = 1; break;
 				case D3D12_SRV_DIMENSION_TEXTURE2DARRAY: desc.Texture2DArray.MipLevels = 1; desc.Texture2DArray.ArraySize = 1; break;
@@ -3162,6 +3170,12 @@ namespace irr
 				{
 					// The shader decides: a buffer slot, whatever the material layer holds.
 					typedNull[i] = D3D12_SRV_DIMENSION_BUFFER;
+					tex = nullptr;
+					continue;
+				}
+				if (renderer && renderer->TextureDimensions[i] == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE)
+				{
+					typedNull[i] = renderer->TextureDimensions[i];
 					tex = nullptr;
 					continue;
 				}
@@ -3238,7 +3252,9 @@ namespace irr
 							D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 						continue;
 					}
-					const D3D12_SHADER_RESOURCE_VIEW_DESC nullDesc = makeNullSRVDesc(typedNull[i]);
+					D3D12_SHADER_RESOURCE_VIEW_DESC nullDesc = makeNullSRVDesc(typedNull[i]);
+					if (typedNull[i] == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE)
+						nullDesc.RaytracingAccelerationStructure.Location = useRayScene(i, CommandList.Get());
 					Device->CreateShaderResourceView(nullptr, &nullDesc, nullDest);
 					continue;
 				}
@@ -4309,6 +4325,30 @@ namespace irr
 			}
 		}
 
+		CD3D12HardwareBuffer* CD3D12Driver::updateMeshBuffer(scene::IVertexBuffer* buffer)
+		{
+			auto hardware = buffer->getHardwareBuffer();
+			if (!hardware || hardware->getDriverType() != EDT_DIRECT3D12)
+				hardware = createHardwareBuffer(buffer);
+			else if (hardware->isRequiredUpdate())
+				hardware->update(buffer->getHardwareMappingHint(),
+					buffer->getVertexCount() * buffer->getVertexSize(), buffer->getVertices());
+			CD3D12HardwareBuffer* const native = static_cast<CD3D12HardwareBuffer*>(hardware.get());
+			return native && native->getResource() ? native : nullptr;
+		}
+
+		CD3D12HardwareBuffer* CD3D12Driver::updateMeshBuffer(scene::IIndexBuffer* buffer)
+		{
+			auto hardware = buffer->getHardwareBuffer();
+			if (!hardware || hardware->getDriverType() != EDT_DIRECT3D12)
+				hardware = createHardwareBuffer(buffer);
+			else if (hardware->isRequiredUpdate())
+				hardware->update(buffer->getHardwareMappingHint(),
+					buffer->getIndexCount() * (buffer->getType() == EIT_32BIT ? 4 : 2), buffer->getIndices());
+			CD3D12HardwareBuffer* const native = static_cast<CD3D12HardwareBuffer*>(hardware.get());
+			return native && native->getResource() ? native : nullptr;
+		}
+
 		bool CD3D12Driver::bindMeshBuffer(const scene::IMeshBuffer* mb, const D3D12_VERTEX_BUFFER_VIEW* instances)
 		{
 			followScene();
@@ -4332,32 +4372,19 @@ namespace irr
 				if (!streamVb || streamVb->getVertexCount() == 0)
 					continue; // an indirect draw whose shader makes the vertices
 
-				auto streamHardware = streamVb->getHardwareBuffer();
-				if (!streamHardware || streamHardware->getDriverType() != EDT_DIRECT3D12)
-					streamHardware = createHardwareBuffer(streamVb);
-				else if (streamHardware->isRequiredUpdate())
-					streamHardware->update(streamVb->getHardwareMappingHint(),
-						streamVb->getVertexCount() * streamVb->getVertexSize(), streamVb->getVertices());
+				CD3D12HardwareBuffer* const streamHardware = updateMeshBuffer(streamVb);
 				if (!streamHardware)
 					return false;
-				vbViews[i] = static_cast<CD3D12HardwareBuffer*>(streamHardware.get())->getVertexBufferView(this);
+				vbViews[i] = streamHardware->getVertexBufferView(this);
 			}
 
 			D3D12_INDEX_BUFFER_VIEW ibView = {};
 			if (isIndexed(mb))
 			{
-				scene::IIndexBuffer* ib = mb->getIndexBuffer();
-				auto ibHardware = ib->getHardwareBuffer();
-				if (!ibHardware || ibHardware->getDriverType() != EDT_DIRECT3D12)
-					ibHardware = createHardwareBuffer(ib);
-				else if (ibHardware->isRequiredUpdate())
-				{
-					u32 indexSize = (ib->getType() == EIT_32BIT) ? 4 : 2;
-					ibHardware->update(ib->getHardwareMappingHint(), ib->getIndexCount() * indexSize, ib->getIndices());
-				}
+				CD3D12HardwareBuffer* const ibHardware = updateMeshBuffer(mb->getIndexBuffer());
 				if (!ibHardware)
 					return false;
-				ibView = static_cast<CD3D12HardwareBuffer*>(ibHardware.get())->getIndexBufferView(this);
+				ibView = ibHardware->getIndexBufferView(this);
 			}
 
 			// A material with HS *and* DS draws patches, of 3 control points unless the type says otherwise:
@@ -7786,6 +7813,8 @@ namespace irr
 				return Dxil.isEnabled();
 			case EVDF_MESH_SHADER:
 				return HasMeshShaders && CommandList6;
+			case EVDF_RAY_QUERY:
+				return HasRayQuery;
 			case EVDF_SHADER_16BIT_TYPES:
 				return Dxil.Native16Bit;
 			case EVDF_PIXEL_SHADER_UAV:
@@ -8106,6 +8135,11 @@ namespace irr
 		CD3D12HardwareBuffer* CD3D12Driver::prepareComputeBuffer(scene::IComputeBuffer* buffer)
 		{
 			followScene();
+			return updateComputeBuffer(buffer);
+		}
+
+		CD3D12HardwareBuffer* CD3D12Driver::updateComputeBuffer(scene::IComputeBuffer* buffer)
+		{
 			if (!buffer || buffer->getStructureCount() == 0)
 				return nullptr;
 
@@ -8366,9 +8400,12 @@ namespace irr
 			CD3D12HardwareBuffer* uavBuffers[EMCS_MAX_COMPUTE_UAV_SLOTS] = {};
 			CD3D12Texture* uavTextures[EMCS_MAX_COMPUTE_UAV_SLOTS] = {};
 
+			bool traces = false;
 			for (u32 s = 0; s < EMCS_MAX_COMPUTE_SRV_SLOTS; ++s)
 			{
-				if (ComputeSRV[s].Buffer)
+				if (renderer->TextureDimensions[s] == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE)
+					traces = true;
+				else if (ComputeSRV[s].Buffer)
 				{
 					srvBuffers[s] = prepareComputeBuffer(ComputeSRV[s].Buffer);
 					if (!srvBuffers[s] || !srvBuffers[s]->hasShaderResourceView())
@@ -8415,6 +8452,8 @@ namespace irr
 			{
 				if (TimerSegment == SceneSegment && canSplitScene())
 					flushCommandList(false);
+				if (traces)
+					orderAfterScene(RayUse, false, false);
 				for (CD3D12HardwareBuffer* buffer : srvBuffers)
 					if (buffer)
 						buffer->orderAfterScene(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -8518,7 +8557,9 @@ namespace irr
 				else if (s < renderer->TextureDimensions.size() &&
 					renderer->TextureDimensions[s] > D3D12_SRV_DIMENSION_BUFFER)
 				{
-					const D3D12_SHADER_RESOURCE_VIEW_DESC nullDesc = makeNullSRVDesc(renderer->TextureDimensions[s]);
+					D3D12_SHADER_RESOURCE_VIEW_DESC nullDesc = makeNullSRVDesc(renderer->TextureDimensions[s]);
+					if (renderer->TextureDimensions[s] == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE)
+						nullDesc.RaytracingAccelerationStructure.Location = useRayScene(s, cmdList);
 					Device->CreateShaderResourceView(nullptr, &nullDesc, destCPU);
 					destCPU.ptr += CBVSRVUAVDescriptorSize;
 					continue;
