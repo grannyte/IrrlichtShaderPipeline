@@ -111,14 +111,25 @@ bool CNullDriverCommon::resolveIndirectDraw(const scene::IMeshBuffer* mb, SIndir
 	const c8* const call = "drawMeshBufferIndirect";
 	if (!queryFeature(EVDF_MULTI_DRAW_INDIRECT))
 		return refuse(call, "EVDF_MULTI_DRAW_INDIRECT is absent");
-	if (draw.Count && !queryFeature(EVDF_INDIRECT_COUNT))
-		return refuse(call, "a count buffer needs EVDF_INDIRECT_COUNT");
 	if (!mb || !mb->getVertexDescriptor())
 		return refuse(call, "no mesh buffer or no vertex descriptor");
+	if (!resolveIndirectArguments(call, (isIndexed(mb) ? 5 : 4) * sizeof(u32), draw))
+		return false;
+	if (draw.InstanceBuffer && (!draw.InstanceStride || !(draw.InstanceBuffer->getBufferFlags() & EHBF_VERTEX_ADDITIONAL_BIND)))
+		return refuse(call, "the instance buffer needs EHBF_VERTEX_ADDITIONAL_BIND and a stride");
+	for (u32 i = 0; draw.InstanceBuffer && i < mb->getVertexBufferCount(); ++i)
+		if (mb->getVertexDescriptor()->getInstanceDataStepRate(i) == EIDSR_PER_INSTANCE && mb->getVertexDescriptor()->getVertexSize(i) != draw.InstanceStride)
+			return refuse(call, "InstanceStride is not the size the vertex descriptor gives");
+	return true;
+}
+
+bool CNullDriverCommon::resolveIndirectArguments(const c8* call, u32 size, SIndirectDraw& draw)
+{
+	if (draw.Count && !queryFeature(EVDF_INDIRECT_COUNT))
+		return refuse(call, "a count buffer needs EVDF_INDIRECT_COUNT");
 	if (!draw.Arguments || !draw.MaxDrawCount)
 		return refuse(call, "no arguments or no draws");
 
-	const u32 size = (isIndexed(mb) ? 5 : 4) * sizeof(u32);
 	if (!draw.ArgumentStride)
 		draw.ArgumentStride = size;
 	if (draw.ArgumentStride < size || draw.ArgumentStride % 4 || draw.ArgumentOffset % 4 || draw.CountOffset % 4)
@@ -130,12 +141,59 @@ bool CNullDriverCommon::resolveIndirectDraw(const scene::IMeshBuffer* mb, SIndir
 	if (draw.ArgumentOffset + u64(draw.MaxDrawCount - 1) * draw.ArgumentStride + size > bytes(draw.Arguments) ||
 		(draw.Count && u64(draw.CountOffset) + sizeof(u32) > bytes(draw.Count)))
 		return refuse(call, "the arguments or the count are past the end of their buffer");
-	if (draw.InstanceBuffer && (!draw.InstanceStride || !(draw.InstanceBuffer->getBufferFlags() & EHBF_VERTEX_ADDITIONAL_BIND)))
-		return refuse(call, "the instance buffer needs EHBF_VERTEX_ADDITIONAL_BIND and a stride");
-	for (u32 i = 0; draw.InstanceBuffer && i < mb->getVertexBufferCount(); ++i)
-		if (mb->getVertexDescriptor()->getInstanceDataStepRate(i) == EIDSR_PER_INSTANCE && mb->getVertexDescriptor()->getVertexSize(i) != draw.InstanceStride)
-			return refuse(call, "InstanceStride is not the size the vertex descriptor gives");
 	return true;
+}
+
+bool CNullDriverCommon::hasMeshShader(const c8* call) const
+{
+	return queryFeature(EVDF_MESH_SHADER) || refuse(call, "EVDF_MESH_SHADER is absent");
+}
+
+bool CNullDriverCommon::isRightMaterial(bool meshMaterial, bool meshDraw) const
+{
+	if (meshMaterial == meshDraw)
+		return true;
+	return meshDraw ? refuse("dispatchMesh", "the material is not one of addMeshShaderMaterial()") :
+		refuse("draw", "a material of addMeshShaderMaterial() needs dispatchMesh()");
+}
+
+bool CNullDriverCommon::resolveMeshDispatch(const core::vector3d<u32>& groupCount)
+{
+	const c8* const call = "dispatchMesh";
+	if (!hasMeshShader(call))
+		return false;
+	// What D3D12 allows, and the least a Vulkan device may offer.
+	const u32 side = 65535, all = 1u << 22;
+	if (groupCount.X > side || groupCount.Y > side || groupCount.Z > side ||
+		(groupCount.Z && u64(groupCount.X) * groupCount.Y > all / groupCount.Z))
+		return refuse(call, "more than 65535 groups in one direction or 4194304 in all");
+	return true;
+}
+
+bool CNullDriverCommon::resolveIndirectMeshDispatch(SIndirectDraw& draw)
+{
+	const c8* const call = "dispatchMeshIndirect";
+	if (!hasMeshShader(call))
+		return false;
+	if (draw.InstanceBuffer)
+		return refuse(call, "a mesh shader has no instance buffer");
+	return resolveIndirectArguments(call, 3 * sizeof(u32), draw);
+}
+
+s32 CNullDriverCommon::addMeshShaderMaterial(const SMeshShaderDesc& desc)
+{
+	hasMeshShader("addMeshShaderMaterial");
+	return -1;
+}
+
+bool CNullDriverCommon::dispatchMesh(const core::vector3d<u32>& groupCount)
+{
+	return hasMeshShader("dispatchMesh") && false;
+}
+
+bool CNullDriverCommon::dispatchMeshIndirect(const SIndirectDraw& draw)
+{
+	return hasMeshShader("dispatchMeshIndirect") && false;
 }
 
 bool CNullDriverCommon::resolveStreamOutput(const core::array<scene::IVertexBuffer*>& buffers)

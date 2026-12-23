@@ -44,7 +44,8 @@ struct SIndirectDraw
 {
 	//! Needs EHBF_DRAW_INDIRECT_ARGS.
 	/** One record per draw. With an index buffer: index count, instance count, first index, base vertex (signed),
-	first instance. Without: vertex count, instance count, first vertex, first instance. All 32 bit. */
+	first instance. Without: vertex count, instance count, first vertex, first instance. For
+	IVideoDriver::dispatchMeshIndirect(): the group counts in x, y and z. All 32 bit. */
 	scene::IComputeBuffer* Arguments = 0;
 
 	//! In bytes, a multiple of 4.
@@ -63,6 +64,7 @@ struct SIndirectDraw
 	u32 CountOffset = 0;
 
 	//! Replaces the per-instance buffers of the mesh buffer, needs EHBF_VERTEX_ADDITIONAL_BIND. 0: they are used.
+	/** Has to be 0 for dispatchMeshIndirect(). */
 	scene::IComputeBuffer* InstanceBuffer = 0;
 
 	//! Bytes per record of InstanceBuffer. Has to be the size the vertex descriptor gives.

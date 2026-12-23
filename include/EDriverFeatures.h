@@ -305,6 +305,10 @@ namespace video
 		/** EVDF_TEXTURE_MULTISAMPLING is about targets that are averaged when a shader reads them. */
 		EVDF_MULTISAMPLE_TEXTURES,
 
+		//! IGPUProgrammingServices::addMeshShaderMaterial(), dispatchMesh() and dispatchMeshIndirect().
+		/** With an amplification shader as well. Needs EVDF_SHADER_MODEL_6. */
+		EVDF_MESH_SHADER,
+
 		//! Only used for counting the elements of this enum
 		EVDF_COUNT
 	};

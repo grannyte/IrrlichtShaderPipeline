@@ -154,6 +154,8 @@ namespace irr
 			virtual void drawMeshBuffer(const scene::IMeshBuffer* mb) override;
 			virtual bool drawMeshBufferRange(const scene::IMeshBuffer* mb, const SDrawRange& range) override;
 			virtual bool drawMeshBufferIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw) override;
+			virtual bool dispatchMesh(const core::vector3d<u32>& groupCount) override;
+			virtual bool dispatchMeshIndirect(const SIndirectDraw& draw) override;
 			virtual void drawMeshBufferInstancedIndirect(const scene::IMeshBuffer* mb, scene::IComputeBuffer* instanceBuffer, u32 instanceStride,
 				scene::IComputeBuffer* argBuffer, u32 byteOffset) override;
 			virtual void drawMeshBufferNormals(const scene::IMeshBuffer* mb, f32 length = 10.f, SColor color = 0xffffffff) override;
@@ -394,6 +396,8 @@ namespace irr
 				E_COMPUTE_SHADER_TYPE csCompileTarget = ECST_CS_5_0,
 				IShaderConstantSetCallBack* callback = 0,
 				s32 userData = 0) override;
+
+			virtual s32 addMeshShaderMaterial(const SMeshShaderDesc& desc) override;
 
 			// Drains the recorded queue against `driver`, or against the
 			// immediate Driver supplied at construction if none is given.

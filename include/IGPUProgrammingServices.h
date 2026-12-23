@@ -36,6 +36,30 @@ namespace irr
 			EGSL_PCMP
 		};
 
+		//! The HLSL source of one shader stage.
+		struct SShaderStage
+		{
+			//! 0 or empty: the stage is not used.
+			const c8* Source = 0;
+			const c8* EntryPoint = "main";
+
+			bool isUsed() const { return Source && Source[0]; }
+		};
+
+		//! See IGPUProgrammingServices::addMeshShaderMaterial().
+		struct SMeshShaderDesc
+		{
+			//! Decides how many groups of the mesh shader run. Optional.
+			SShaderStage Amplification;
+			SShaderStage Mesh;
+			SShaderStage Pixel;
+			IShaderConstantSetCallBack* Callback = 0;
+			//! Gives the blending.
+			E_MATERIAL_TYPE BaseMaterial = EMT_SOLID;
+			//! Passed to the callback.
+			s32 UserData = 0;
+		};
+
 		//! Interface making it possible to create and use programs running on the GPU.
 		class IGPUProgrammingServices
 		{
@@ -627,6 +651,18 @@ namespace irr
 								E_COMPUTE_SHADER_TYPE csCompileTarget = ECST_CS_5_0,
 								IShaderConstantSetCallBack* callback = 0,
 								s32 userData = 0) = 0;
+
+			//! Adds a material whose vertices and primitives come from a mesh shader. EVDF_MESH_SHADER: D3D12 and Vulkan.
+			/** The mesh and the pixel stage have to be there. All are compiled as shader model 6.5 at least.
+			Only IVideoDriver::dispatchMesh() and dispatchMeshIndirect() draw with it, and they take no other
+			material.
+
+			Textures, samplers and the buffers of bindGraphicsBuffer() have the registers they have in every
+			stage. The callback sets the constants of the mesh shader with the calls for the vertex shader
+			(setVertexShaderConstant()...) and those of the amplification shader with the calls for the hull
+			shader. Stages may have a constant buffer at the same b# register: each has its own.
+			\return The number for SMaterial::MaterialType, or -1. The reason is in the log. */
+			virtual s32 addMeshShaderMaterial(const SMeshShaderDesc& desc) { return -1; }
 		};
 	} // end namespace video
 } // end namespace irr

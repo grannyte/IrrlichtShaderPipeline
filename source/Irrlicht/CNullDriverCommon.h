@@ -170,6 +170,11 @@ namespace irr
 
 				virtual bool setSamplePositions(const core::vector2df* positions, u32 count) override;
 
+				//! Refused with one log line, for the drivers without EVDF_MESH_SHADER.
+				virtual s32 addMeshShaderMaterial(const SMeshShaderDesc& desc) override;
+				virtual bool dispatchMesh(const core::vector3d<u32>& groupCount) override;
+				virtual bool dispatchMeshIndirect(const SIndirectDraw& draw) override;
+
 				//! No capture tool can attach to this driver.
 				virtual bool areDebugEventsActive() const override { return false; }
 		protected:
@@ -178,6 +183,16 @@ namespace irr
 
 			//! Checks what every driver asks of an indirect draw and fills in the stride.
 			bool resolveIndirectDraw(const scene::IMeshBuffer* mb, SIndirectDraw& draw);
+			//! The part about the argument and count buffers, for records of `size` bytes.
+			bool resolveIndirectArguments(const c8* call, u32 size, SIndirectDraw& draw);
+
+			//! The same for dispatchMesh() and dispatchMeshIndirect().
+			bool resolveMeshDispatch(const core::vector3d<u32>& groupCount);
+			bool resolveIndirectMeshDispatch(SIndirectDraw& draw);
+			//! Refuses, with one line for all the calls about mesh shaders.
+			bool hasMeshShader(const c8* call) const;
+			//! Refuses a material of addMeshShaderMaterial() in another draw, and any other in dispatchMesh().
+			bool isRightMaterial(bool meshMaterial, bool meshDraw) const;
 
 			//! Checks the buffers of setStreamOutputBuffers(). An empty array is right.
 			bool resolveStreamOutput(const core::array<scene::IVertexBuffer*>& buffers);
