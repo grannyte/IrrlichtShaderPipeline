@@ -428,6 +428,105 @@ static void transientMixed(SStateTest& t, const STransientMaterials& mat)
 		t.D->removeTexture(targets[i]);
 }
 
+// The passes of one scene by several threads in turn, each of which starts a target first, and sets made beside it.
+static void transientTurns(SStateTest& t, const STransientMaterials& mat)
+{
+	using namespace video;
+	const u32 count = 12;
+	core::array<STransientTarget> wanted;
+	wanted.push_back(transientTarget(64, ECF_A8R8G8B8, "turn0"));
+	wanted.push_back(transientTarget(64, ECF_A8R8G8B8, "turn1", 1, 1, 3));
+	core::array<ITexture*> targets;
+	check(t.D->addTransientTargets(wanted, targets), "turns: targets");
+	ITexture* copies[count];
+	for (u32 i = 0; i < count; ++i)
+		copies[i] = t.D->addRenderTargetTexture(core::dimension2d<u32>(64, 64), "turnCopy", ECF_A8R8G8B8);
+	if (targets.size() != 2 || !copies[count - 1])
+		return;
+	auto turn = [&](u32 i, u32 value)
+	{
+		ITexture* const target = targets[i % 2];
+		SRenderPassDesc desc = passOf(passTarget(target, 0, 0, value));
+		bool good = t.D->startTransientTarget(target) && t.D->setRenderPass(desc);
+		desc.Color[0] = passTarget(copies[i], 0, 0, 0);
+		good = good && t.D->setRenderPass(desc);
+		SMaterial m = flat(mat.Texel);
+		m.setTexture(0, target);
+		t.rect(m, 0);
+		return good;
+	};
+	for (u32 frame = 0; frame < 3; ++frame)
+	{
+		bool good = true, made = true;
+		t.Used = 0;
+		t.Device->run();
+		t.D->beginScene(true, true, SColor(255, 0, 0, 0));
+		core::array<ITexture*> beside[10];
+		// Direct3D 11 clears a new target on its context, which takes one caller at a time.
+		std::thread maker([&]
+		{
+			if (t.D->queryFeature(EVDF_TRANSIENT_TARGETS))
+				for (core::array<ITexture*>& set : beside)
+					made = t.D->addTransientTargets(wanted, set) && made;
+		});
+		for (u32 i = 0; i < count; ++i)
+			if (i % 3)
+				std::thread([&] { good = turn(i, 20 + i * 15 + frame) && good; }).join();
+			else
+				good = turn(i, 20 + i * 15 + frame) && good;
+		t.D->setRenderTarget((ITexture*)0, false, false, SColor(0));
+		maker.join();
+		t.D->endScene();
+		for (core::array<ITexture*>& set : beside)
+			for (u32 i = 0; i < set.size(); ++i)
+				t.D->removeTexture(set[i]);
+		check(good, "turns: started and drawn");
+		check(made, "turns: sets made by a thread beside them");
+		for (u32 i = 0; i < count; ++i)
+			t.expect(passTexel(copies[i], 1, 0, 0, 40, 30), 20 + i * 15 + frame, "turns: what a turn left");
+	}
+	for (u32 i = 0; i < count; ++i)
+		t.D->removeTexture(copies[i]);
+	for (u32 i = 0; i < 2; ++i)
+		t.D->removeTexture(targets[i]);
+
+	// ---- a picture of the scene before is read, then another thread gives its memory away
+	const u32 size = 256;
+	wanted.clear();
+	wanted.push_back(transientTarget(size, ECF_A8R8G8B8, "turnLarge"));
+	wanted.push_back(transientTarget(128, ECF_A8R8G8B8, "turnSmall"));
+	wanted.push_back(transientTarget(128, ECF_D32, "turnDepth"));
+	wanted.push_back(transientTarget(64, ECF_A8R8G8B8, "turnSamples", mat.Samples >= 0 ? 4 : 1));
+	check(t.D->addTransientTargets(wanted, targets), "turns: targets of several sizes");
+	ITexture* const copy = t.D->addRenderTargetTexture(core::dimension2d<u32>(size, size), "turnCopy", ECF_A8R8G8B8);
+	if (targets.size() != wanted.size() || !copy)
+		return;
+	t.D->beginScene(true, true, SColor(255, 0, 0, 0));
+	t.D->startTransientTarget(targets[0]);
+	t.D->setRenderPass(passOf(passTarget(targets[0], 0, 0, 170)));
+	t.D->endScene();
+	t.D->beginScene(true, true, SColor(255, 0, 0, 0));
+	bool good = t.D->copyTexture(copy, targets[0]);
+	std::thread([&]
+	{
+		for (u32 i = 1; i < targets.size(); ++i)
+			good = t.D->startTransientTarget(targets[i]) && good;
+	}).join();
+	t.D->setRenderTarget((ITexture*)0, false, false, SColor(0));
+	t.D->endScene();
+	check(good, "turns: copied and started");
+	long wrong = 0;
+	const u8* const p = static_cast<const u8*>(copy->lock(ETLM_READ_ONLY));
+	for (u32 y = 0; p && y < size; ++y)
+		for (u32 x = 0; x < size; ++x)
+			wrong += p[y * copy->getPitch() + x * 4 + 1] != 170;
+	check(p && !wrong, "turns: read before another thread starts the next, texels that differ", wrong, 0);
+	copy->unlock();
+	t.D->removeTexture(copy);
+	for (u32 i = 0; i < targets.size(); ++i)
+		t.D->removeTexture(targets[i]);
+}
+
 //! What the operating system says about it, with targets large enough to tell.
 static void transientVideoMemory(SStateTest& t)
 {
@@ -572,6 +671,8 @@ static void transientChecks(video::E_DRIVER_TYPE type, bool multithreaded)
 	test.Target = d->addRenderTargetTexture(core::dimension2d<u32>(32, 32), "transientTarget", video::ECF_A8R8G8B8);
 	transientChain(test, mat);
 	transientOrder(test, mat);
+	if (multithreaded)
+		transientTurns(test, mat);
 	transientRefusals(test, log);
 	transientVideoMemory(test);
 	// Direct3D 11 has none on a device for one thread.

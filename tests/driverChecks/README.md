@@ -57,8 +57,8 @@ All but the last may run side by side, and so may the three drivers.
 - `renderpass.inl`: `setRenderPass()` with mips, slices, layers, integer targets, read-only depth and no target,
   `createTextureView()`, and textures read as `Texture2DMS`, on the driver and in a deferred context
 - `transient.inl`: a chain of passes over the targets of `addTransientTargets()` against the same chain over separate
-  ones, bit for bit, many starts in one frame, removal while in use, between the driver and a recording, the memory
-  that is saved, and the one line in the log for a target used at the wrong time
+  ones, bit for bit, many starts in one frame, removal while in use, between the driver and a recording, several
+  threads in turn, the memory that is saved, and the one line in the log for a target used at the wrong time
 - `threads.inl`: draws, mips, dispatches, copies and tickets of one scene from several threads in turn, and a thread that
   loads textures and buffers meanwhile
 - `windowmode.inl`: `IrrlichtDevice::setWindowMode()` and the size of everything after it

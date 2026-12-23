@@ -5932,6 +5932,7 @@ namespace irr
 			SVulkanTransientBlock* const block = texture->getTransientBlock();
 			if (!block)
 				return true;
+			followScene();
 			const VkCommandBuffer commandBuffer = beginOrdered();
 			if (commandBuffer == VK_NULL_HANDLE)
 				return false;
