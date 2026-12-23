@@ -202,6 +202,13 @@ namespace irr
 			//! See CVulkanDriver::getBindlessIndex(). A view has its own.
 			u32 BindlessIndex = ~0u;
 			SVulkanComputeUse& getComputeUse() { return (Owner ? Owner : this)->ComputeUse; }
+			//! For IVulkanUploadContext::beginOrdered(). A target is null, so always in order: a pass that finds
+			//! it in the right layout leaves no mark.
+			const SVulkanComputeUse* getFillUse()
+			{
+				const CVulkanTexture& owner = *getOwner();
+				return owner.IsRenderTarget || owner.IsUnorderedAccess ? nullptr : &owner.ComputeUse;
+			}
 
 			//! For a layout change recorded elsewhere: calls barrier(old layout, part) for the parts that need one,
 			//! counted in the image.

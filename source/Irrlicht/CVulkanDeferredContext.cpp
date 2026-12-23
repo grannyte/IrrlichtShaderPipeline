@@ -297,6 +297,7 @@ namespace irr
 
 			// The recording executes here, after everything the immediate driver was told before this
 			// call: what its open frame has so far goes first.
+			ImmediateDriver->followScene();
 			if (BindlessRead)
 				if (const VkCommandBuffer before = ImmediateDriver->beginOrdered())
 				{

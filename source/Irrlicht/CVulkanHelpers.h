@@ -416,10 +416,12 @@ namespace irr
 			u64 Compute = 0; //!< Serial of a batch of the compute queue, 0 if it went to the graphics queue.
 		};
 
-		//! The last batches of the compute queue that used and that wrote a resource, see
-		//! IVulkanUploadContext::noteUse(). Contexts on other threads read it.
+		//! The last batches of the compute queue that used and that wrote a resource, and the last frame
+		//! that did, see IVulkanUploadContext::noteUse(). Contexts on other threads read it.
 		struct SVulkanComputeUse
 		{
+			static const u64 AnyFrame = ~0ull;
+			std::atomic<u64> Frame{ 0 }; //!< Serial of the frame recording, AnyFrame once a deferred context used it.
 			std::atomic<u64> Used{ 0 };
 			std::atomic<u64> Written{ 0 };
 			//! It has a bindless index, or a view of it: shaders may read it unknown to the driver.
@@ -457,16 +459,24 @@ namespace irr
 			//! Returns when the copy is done, so that what follows on the other queues has nothing to wait for.
 			virtual bool endCopyAndWait(VkCommandBuffer commandBuffer) = 0;
 
+			//! The calling thread records into the open frame from now on, as any thread may in its turn. For
+			//! whatever draws, sets a target, clears, dispatches or copies out of a target, not for what only
+			//! creates or fills a resource: that may run on another thread at the same time.
+			virtual void followScene() = 0;
+
 			//! Outside any rendering instance; VK_NULL_HANDLE on failure (already logged).
-			virtual VkCommandBuffer beginOrdered() = 0;
+			/** \param filled Of a resource that is only written, from the CPU. Once the frame has gone over to
+			another thread than that of beginScene(), such a write goes ahead of the frame if the frame has not
+			used the resource: the caller may be a loader that drew before, while others draw now. */
+			virtual VkCommandBuffer beginOrdered(const SVulkanComputeUse* filled = nullptr) = 0;
 			virtual void endOrdered(VkCommandBuffer commandBuffer, const SVulkanStaging* staging = nullptr,
 				SVulkanTicket* ticket = nullptr) = 0;
 			//! For a CPU readback: submits everything recorded so far and waits for it.
 			virtual void endOrderedAndWait(VkCommandBuffer commandBuffer) = 0;
 
 			//! beginOrdered(), on the compute queue between beginQueue() and endQueue(). Closed by endOrdered().
-			virtual VkCommandBuffer beginCompute() = 0;
-			//! Orders `commandBuffer` with the compute queue; called for whatever that queue may use too.
+			virtual VkCommandBuffer beginCompute(const SVulkanComputeUse* filled = nullptr) = 0;
+			//! Orders `commandBuffer` with the compute queue and marks the resource as used by the open frame.
 			virtual void noteUse(VkCommandBuffer commandBuffer, SVulkanComputeUse& use, bool writes) = 0;
 
 			//! Whether the commands behind `ticket` have executed; `wait` blocks (and submits the open

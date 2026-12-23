@@ -1309,7 +1309,10 @@ namespace irr
 				return;
 			}
 
-			// Mip 0 may have been drawn, and the old mips read, on the open scene's list.
+			// Mip 0 may have been drawn, and the old mips read, on the open scene's list. By any thread; a
+			// texture that is only loaded may get its mips beside it.
+			if (IsRenderTarget || IsUnorderedAccess)
+				Driver->followScene();
 			orderAfterScene(D3D12_RESOURCE_STATE_COPY_DEST);
 
 			// The state the whole texture is in between the blits and after them: what a draw reads it in.
@@ -1727,7 +1730,11 @@ namespace irr
 				return;
 
 			for (u32 i = 0; i < surfaces.size(); ++i)
+			{
+				if (surfaces[i]->isRenderTarget() || surfaces[i]->isUnorderedAccess())
+					Driver->followScene();
 				static_cast<CD3D12Texture*>(surfaces[i])->orderAfterScene(D3D12_RESOURCE_STATE_COPY_SOURCE);
+			}
 			CD3D12Driver::PendingComputeScope pending(Driver);
 			ID3D12GraphicsCommandList* cmdList = pending.commandList();
 			if (!cmdList)
