@@ -327,6 +327,11 @@ namespace video
 		/** Needs EVDF_SHADER_MODEL_6. */
 		EVDF_RAY_QUERY,
 
+		//! IGPUProgrammingServices::addRayTracingMaterial() and IVideoDriver::dispatchRays().
+		/** Only with EVDF_RAY_QUERY, whose acceleration structures it traces in. How deep shaders may trace is
+		getDriverAttributes() "MaxRayRecursion". */
+		EVDF_RAY_TRACING_PIPELINE,
+
 		//! Only used for counting the elements of this enum
 		EVDF_COUNT
 	};

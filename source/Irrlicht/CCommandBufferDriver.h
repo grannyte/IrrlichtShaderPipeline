@@ -168,6 +168,7 @@ namespace irr
 			virtual bool updateAccelerationStructure(IAccelerationStructure* mesh, bool rebuild = false) override;
 			virtual bool buildSceneAccelerationStructure(IAccelerationStructure* scene, const SRayInstance* instances, u32 count) override;
 			virtual bool bindAccelerationStructure(u32 slot, IAccelerationStructure* scene) override;
+			virtual bool dispatchRays(const core::vector3d<u32>& size) override;
 			virtual void drawMeshBufferInstancedIndirect(const scene::IMeshBuffer* mb, scene::IComputeBuffer* instanceBuffer, u32 instanceStride,
 				scene::IComputeBuffer* argBuffer, u32 byteOffset) override;
 			virtual void drawMeshBufferNormals(const scene::IMeshBuffer* mb, f32 length = 10.f, SColor color = 0xffffffff) override;
@@ -410,6 +411,7 @@ namespace irr
 				s32 userData = 0) override;
 
 			virtual s32 addMeshShaderMaterial(const SMeshShaderDesc& desc) override;
+			virtual s32 addRayTracingMaterial(const SRayTracingDesc& desc) override;
 
 			// Drains the recorded queue against `driver`, or against the
 			// immediate Driver supplied at construction if none is given.

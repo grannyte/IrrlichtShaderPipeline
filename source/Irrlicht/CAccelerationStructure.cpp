@@ -15,6 +15,8 @@ namespace
 {
 	//! What both APIs allow at most.
 	const u32 MaxRayInstances = 0xffffff, MaxRayTriangles = 0x1fffffff;
+	//! What an index in a hit group table can reach, and a bound that keeps the size of the stack sane.
+	const u32 MaxRayHitGroups = 0xffffff, MaxRayPayloadSize = 4096;
 
 	template <class T> bool isInRange(const void* indices, u32 count, u32 vertexCount)
 	{
@@ -147,7 +149,7 @@ void SRayInstanceRecord::set(const SRayInstance& instance, u64 address)
 	if (determinant < 0.f)
 		flags |= frontCounterClockwise;
 	IdAndMask = instance.Id | u32(instance.Mask) << 24;
-	OffsetAndFlags = flags << 24;
+	OffsetAndFlags = instance.HitGroup | flags << 24;
 
 	// Neither API takes a matrix without an inverse, and nothing is left of the mesh then.
 	bool usable = address && determinant != 0.f && isfinite(determinant);
@@ -158,6 +160,53 @@ void SRayInstanceRecord::set(const SRayInstance& instance, u64 address)
 		for (u32 row = 0; row < 3; ++row)
 			for (u32 column = 0; column < 4; ++column)
 				Transform[row][column] = row == column ? 1.f : 0.f;
+}
+
+const c8* SRayShaders::getStageName(E_STAGE stage)
+{
+	static const c8* const names[] = { "raygeneration", "miss", "closesthit", "anyhit" };
+	return names[stage];
+}
+
+s32 SRayShaders::add(const SShaderStage& stage, E_STAGE kind)
+{
+	if (!stage.isUsed())
+		return -1;
+	SShader shader = { 0, kind, stage.EntryPoint && stage.EntryPoint[0] ? stage.EntryPoint : "main" };
+	while (shader.Source < Sources.size() && strcmp(Sources[shader.Source], stage.Source))
+		++shader.Source;
+	if (shader.Source == Sources.size())
+		Sources.push_back(stage.Source);
+	for (size_t i = 0; i < Shaders.size(); ++i)
+		if (Shaders[i].Source == shader.Source && Shaders[i].Stage == kind && Shaders[i].EntryPoint == shader.EntryPoint)
+			return (s32)i;
+	Shaders.push_back(shader);
+	return (s32)Shaders.size() - 1;
+}
+
+void SRayShaders::set(const SRayTracingDesc& desc)
+{
+	*this = SRayShaders();
+	RayGeneration = add(desc.RayGeneration, ES_RAY_GENERATION);
+	for (u32 i = 0; i < desc.Miss.size(); ++i)
+		Miss.push_back(add(desc.Miss[i], ES_MISS));
+	for (u32 i = 0; i < desc.HitGroups.size(); ++i)
+	{
+		const s32 closestHit = add(desc.HitGroups[i].ClosestHit, ES_CLOSEST_HIT);
+		HitGroups.push_back({ closestHit, add(desc.HitGroups[i].AnyHit, ES_ANY_HIT) });
+	}
+	MaxPayloadSize = (desc.MaxPayloadSize + 3) & ~3u;
+	MaxRecursion = desc.MaxRecursion;
+}
+
+SRayTables::SRayTables(const SRayShaders& shaders)
+{
+	const auto align = [](u32 size) { return (size + Alignment - 1) / Alignment * Alignment; };
+	MissStart = align(RecordSize);
+	MissSize = core::max_((u32)shaders.Miss.size(), 1u) * RecordSize;
+	HitGroupStart = MissStart + align(MissSize);
+	HitGroupSize = core::max_((u32)shaders.HitGroups.size(), 1u) * RecordSize;
+	Data.resize(HitGroupStart + HitGroupSize);
 }
 
 bool CNullDriverCommon::hasRayQuery(const c8* call) const
@@ -214,18 +263,72 @@ bool CNullDriverCommon::resolveRaySceneSize(const c8* call, u32 maxInstances) co
 	return (maxInstances && maxInstances <= MaxRayInstances) || refuse(call, "maxInstances is 0 or too large");
 }
 
-bool CNullDriverCommon::resolveRayInstances(const c8* call, const CAccelerationStructure& scene, const SRayInstance* instances, u32 count) const
+bool CNullDriverCommon::resolveRayInstances(const c8* call, CAccelerationStructure& scene, const SRayInstance* instances, u32 count) const
 {
 	if (count > scene.MaxInstances || (count && !instances))
 		return refuse(call, "more instances than the scene was made for, or no array");
+	u32 hitGroups = 0;
 	for (u32 i = 0; i < count; ++i)
 	{
 		if (instances[i].Mesh && !ownRayStructure(call, instances[i].Mesh, false))
 			return false;
-		if (instances[i].Id > 0xffffff)
-			return refuse(call, "an id has more than 24 bits");
+		if (instances[i].Id > 0xffffff || instances[i].HitGroup > 0xffffff)
+			return refuse(call, "an id or a hit group has more than 24 bits");
+		if (instances[i].Mesh)
+			hitGroups = core::max_(hitGroups, instances[i].HitGroup + 1);
 	}
+	scene.HitGroups = hitGroups;
 	return true;
+}
+
+bool CNullDriverCommon::hasRayTracingPipeline(const c8* call) const
+{
+	return queryFeature(EVDF_RAY_TRACING_PIPELINE) || refuse(call, "EVDF_RAY_TRACING_PIPELINE is absent");
+}
+
+bool CNullDriverCommon::resolveRayTracing(const SRayTracingDesc& desc) const
+{
+	const c8* const call = "addRayTracingMaterial";
+	if (!hasRayTracingPipeline(call))
+		return false;
+	if (!desc.RayGeneration.isUsed())
+		return refuse(call, "the ray generation shader has to be there");
+	const s32 most = getDriverAttributes().getAttributeAsInt("MaxRayRecursion");
+	if (!desc.MaxRecursion || desc.MaxRecursion > (u32)most)
+		return refuse(call, "MaxRecursion is 0 or above MaxRayRecursion");
+	if (!desc.MaxPayloadSize || desc.MaxPayloadSize > MaxRayPayloadSize)
+		return refuse(call, "MaxPayloadSize is 0 or too large");
+	return desc.HitGroups.size() <= MaxRayHitGroups || refuse(call, "too many hit groups");
+}
+
+bool CNullDriverCommon::resolveRayDispatch(const core::vector3d<u32>& size) const
+{
+	const c8* const call = "dispatchRays";
+	if (!hasRayTracingPipeline(call))
+		return false;
+	if (!size.X || !size.Y || !size.Z)
+		return refuse(call, "the size is 0");
+	const u32 most = 1u << 30;
+	return (size.X <= most && size.Y <= most / size.X && size.Z <= most / size.X / size.Y) || refuse(call, "more than 2^30 rays");
+}
+
+bool CNullDriverCommon::areHitGroupsInside(u32 slots, u32 hitGroups) const
+{
+	for (u32 slot = 0; slot < EMCS_MAX_COMPUTE_SRV_SLOTS; ++slot)
+		if ((slots & 1u << slot) && RayScenes[slot] && RayScenes[slot]->HitGroups > core::max_(hitGroups, 1u))
+			return refuse("dispatchRays", "an instance has a HitGroup the material does not have");
+	return true;
+}
+
+s32 CNullDriverCommon::addRayTracingMaterial(const SRayTracingDesc& desc)
+{
+	hasRayTracingPipeline("addRayTracingMaterial");
+	return -1;
+}
+
+bool CNullDriverCommon::dispatchRays(const core::vector3d<u32>& size)
+{
+	return hasRayTracingPipeline("dispatchRays") && false;
 }
 
 IAccelerationStructure* CNullDriverCommon::createMeshAccelerationStructure(const core::array<SRayGeometry>& parts, bool allowUpdate)

@@ -1001,6 +1001,15 @@ bool CCommandBufferDriver::bindAccelerationStructure(u32 slot, IAccelerationStru
 	return true;
 }
 
+bool CCommandBufferDriver::dispatchRays(const core::vector3d<u32>& size)
+{
+	if (!resolveRayDispatch(size))
+		return false;
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([size](IVideoDriver* driver) { driver->dispatchRays(size); });
+	return true;
+}
+
 void CCommandBufferDriver::drawMeshBufferInstancedIndirect(const scene::IMeshBuffer* mb,
 	scene::IComputeBuffer* instanceBuffer, u32 instanceStride, scene::IComputeBuffer* argBuffer, u32 byteOffset)
 {
@@ -1739,6 +1748,11 @@ s32 CCommandBufferDriver::addComputeShader(const c8* computeShaderProgram, const
 s32 CCommandBufferDriver::addMeshShaderMaterial(const SMeshShaderDesc& desc)
 {
 	return Driver->getGPUProgrammingServices()->addMeshShaderMaterial(desc);
+}
+
+s32 CCommandBufferDriver::addRayTracingMaterial(const SRayTracingDesc& desc)
+{
+	return Driver->getGPUProgrammingServices()->addRayTracingMaterial(desc);
 }
 
 s32 CCommandBufferDriver::addComputeShaderFromFile(const io::path& computeShaderProgramFileName, const c8* computeShaderEntryPointName,

@@ -610,6 +610,7 @@ namespace irr
 			MaxViews (int) SRenderPassDesc::ViewMask may have the bits below this one. 0 or missing without EVDF_MULTIVIEW.
 			MultiviewGeometry (int) 1 if a geometry shader may draw into a pass with a ViewMask, 0 if not.
 			MultiviewTessellation (int) The same for hull and domain shaders.
+			MaxRayRecursion (int) Highest SRayTracingDesc::MaxRecursion. 0 or missing without EVDF_RAY_TRACING_PIPELINE.
 			ShaderModel (int) Highest HLSL shader model user shaders are compiled for, 10*Major+Minor: 66 is 6.6. 60 and more goes with EVDF_SHADER_MODEL_6. Only Direct3D 11, Direct3D 12 and Vulkan.
 			*/
 			virtual const io::IAttributes& getDriverAttributes() const = 0;
@@ -2446,8 +2447,9 @@ namespace irr
 			virtual u32 getBindlessIndex(scene::IComputeBuffer* buffer) { return ~0u; }
 
 			//! Makes the structure rays need to find the triangles of a mesh, and builds it. EVDF_RAY_QUERY: D3D12 and Vulkan.
-			/** Shaders trace with RayQuery of shader model 6.5, against a scene made of such meshes, see
-			buildSceneAccelerationStructure(). There are no ray tracing pipelines.
+			/** Shaders trace with RayQuery of shader model 6.5, or with TraceRay() in a material of
+			IGPUProgrammingServices::addRayTracingMaterial(), against a scene made of such meshes, see
+			buildSceneAccelerationStructure().
 
 			The build is done at once, with what the buffers hold now, also on a deferred context. It may be called while a
 			loader thread runs. Buffers that a shader writes have to be filled by work that was submitted, or recorded into
@@ -2486,6 +2488,16 @@ namespace irr
 			\param slot 0 to EMCS_MAX_COMPUTE_SRV_SLOTS - 1.
 			\param scene 0 to unbind. */
 			virtual bool bindAccelerationStructure(u32 slot, IAccelerationStructure* scene) { return false; }
+
+			//! Runs a material of IGPUProgrammingServices::addRayTracingMaterial(). EVDF_RAY_TRACING_PIPELINE: D3D12 and Vulkan.
+			/** Works like dispatchComputeShaderBound(), also inside beginQueue(): what bindComputeBuffer(),
+			bindComputeTexture() and bindAccelerationStructure() bound, and the same order with draws and dispatches.
+
+			Refused while a scene the shaders read has an instance whose SRayInstance::HitGroup is not one of the material:
+			the GPU would run whatever is behind the last. What TraceRay() adds to it is not checked, nor its MissShaderIndex.
+			\param size DispatchRaysDimensions(): the ray generation shader runs X * Y * Z times, at most 2^30.
+			\return false when nothing was traced. */
+			virtual bool dispatchRays(const core::vector3d<u32>& size) { return false; }
 		};
 
 	} // end namespace video

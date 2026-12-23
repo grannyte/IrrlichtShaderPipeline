@@ -9,6 +9,7 @@
 #include "EMaterialTypes.h"
 #include "EPrimitiveTypes.h"
 #include "path.h"
+#include "irrArray.h"
 
 #include "IVertexDescriptor.h"
 namespace irr
@@ -56,6 +57,37 @@ namespace irr
 			IShaderConstantSetCallBack* Callback = 0;
 			//! Gives the blending.
 			E_MATERIAL_TYPE BaseMaterial = EMT_SOLID;
+			//! Passed to the callback.
+			s32 UserData = 0;
+		};
+
+		//! What runs when a ray hits a triangle, see SRayTracingDesc.
+		struct SRayHitGroup
+		{
+			//! For the nearest hit, once it is known. Optional.
+			SShaderStage ClosestHit;
+			//! For every hit on the way with an instance whose SRayInstance::Opaque is false, in any order. Optional.
+			/** IgnoreHit() makes the ray go on as if nothing was there, for an alpha test. */
+			SShaderStage AnyHit;
+		};
+
+		//! See IGPUProgrammingServices::addRayTracingMaterial().
+		struct SRayTracingDesc
+		{
+			//! Runs once for each ray of IVideoDriver::dispatchRays(). The only shader that has to be there.
+			SShaderStage RayGeneration;
+			//! For rays that hit nothing: MissShaderIndex of TraceRay() counts these. An unused one does nothing.
+			core::array<SShaderStage> Miss;
+			//! SRayInstance::HitGroup tells which of these a hit runs. One without shaders does nothing.
+			core::array<SRayHitGroup> HitGroups;
+			//! Bytes of the largest payload a shader passes to TraceRay().
+			u32 MaxPayloadSize = 32;
+			//! How deep TraceRay() is nested. 1: only the ray generation shader calls it.
+			/** At most getDriverAttributes() "MaxRayRecursion", which may be 1: a loop in the ray generation shader
+			follows a ray over several bounces on every device, and is faster. Tracing deeper than this is
+			undefined, and may hang the GPU. */
+			u32 MaxRecursion = 1;
+			IShaderConstantSetCallBack* Callback = 0;
 			//! Passed to the callback.
 			s32 UserData = 0;
 		};
@@ -663,6 +695,22 @@ namespace irr
 			shader. Stages may have a constant buffer at the same b# register: each has its own.
 			\return The number for SMaterial::MaterialType, or -1. The reason is in the log. */
 			virtual s32 addMeshShaderMaterial(const SMeshShaderDesc& desc) { return -1; }
+
+			//! Adds a material for IVideoDriver::dispatchRays(). EVDF_RAY_TRACING_PIPELINE: D3D12 and Vulkan.
+			/** For scenes whose hits need many different shaders: TraceRay() finds and runs the one of the triangle. With a
+			few, a compute shader with RayQuery is simpler and often faster.
+
+			Each function is marked with its stage, [shader("raygeneration")], "miss", "closesthit" or "anyhit". Several
+			stages may name the same source with different entry points: it is compiled once.
+
+			All the shaders have the registers and constants of a compute shader, and share them: what one declares at t3
+			is t3 in the others too, and a constant buffer has to be the same in each that declares it. The
+			callback sets constants with the calls for the compute shader (setComputeShaderConstant()...). With several
+			sources give every resource its register: a compiler that chooses one knows its own source only.
+			What differs between objects is read from buffers with InstanceID(), InstanceIndex() and GeometryIndex(), textures
+			with IVideoDriver::getBindlessIndex(). Intersection and callable shaders are not supported.
+			\return The number for SMaterial::MaterialType, or -1. The reason is in the log. */
+			virtual s32 addRayTracingMaterial(const SRayTracingDesc& desc) { return -1; }
 		};
 	} // end namespace video
 } // end namespace irr

@@ -37,7 +37,7 @@ namespace irr
 			virtual u64 getMemorySize() const = 0;
 		};
 
-		//! A part of a mesh for rays, CommittedGeometryIndex() or CandidateGeometryIndex() in the shader.
+		//! A part of a mesh for rays: CommittedGeometryIndex(), CandidateGeometryIndex() or GeometryIndex() in the shader.
 		struct SRayGeometry
 		{
 			//! EPT_TRIANGLES, with an index buffer or without.
@@ -73,12 +73,17 @@ namespace irr
 
 			//! Hits count without asking the shader.
 			/** false: each triangle hit comes back from RayQuery::Proceed() as a CANDIDATE_NON_OPAQUE_TRIANGLE for the
-			shader to commit, for an alpha test. */
+			shader to commit, for an alpha test. In a ray tracing material it runs SRayHitGroup::AnyHit. */
 			bool Opaque = true;
 
 			//! Rays with RAY_FLAG_CULL_BACK_FACING_TRIANGLES or RAY_FLAG_CULL_FRONT_FACING_TRIANGLES cull triangles of it.
 			/** What is front is the same as for SMaterial::BackfaceCulling, whatever the transformation does. */
 			bool BackfaceCulling = true;
+
+			//! Where the hit groups of this instance start in SRayTracingDesc::HitGroups, 24 bits. Ray queries ignore it.
+			/** TraceRay() runs the group HitGroup + RayContributionToHitGroupIndex +
+			MultiplierForGeometryContributionToHitGroupIndex * GeometryIndex(). */
+			u32 HitGroup = 0;
 		};
 
 	} // end namespace video

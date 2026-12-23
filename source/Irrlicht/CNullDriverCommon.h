@@ -219,6 +219,10 @@ namespace irr
 				//! The slots are kept here; each driver reads them when it draws or dispatches.
 				virtual bool bindAccelerationStructure(u32 slot, IAccelerationStructure* scene) override;
 
+				//! Refused with one log line, for the drivers without EVDF_RAY_TRACING_PIPELINE.
+				virtual s32 addRayTracingMaterial(const SRayTracingDesc& desc) override;
+				virtual bool dispatchRays(const core::vector3d<u32>& size) override;
+
 				//! No capture tool can attach to this driver.
 				virtual bool areDebugEventsActive() const override { return false; }
 		protected:
@@ -248,7 +252,13 @@ namespace irr
 			//! `rebuild` turns true when a refit is not enough.
 			bool resolveRayUpdate(const c8* call, const CAccelerationStructure& mesh, bool& rebuild, std::vector<SRayTriangles>& out) const;
 			bool resolveRaySceneSize(const c8* call, u32 maxInstances) const;
-			bool resolveRayInstances(const c8* call, const CAccelerationStructure& scene, const SRayInstance* instances, u32 count) const;
+			//! Notes the hit groups in the scene as well, so nothing may refuse the build after it.
+			bool resolveRayInstances(const c8* call, CAccelerationStructure& scene, const SRayInstance* instances, u32 count) const;
+			bool hasRayTracingPipeline(const c8* call) const;
+			bool resolveRayTracing(const SRayTracingDesc& desc) const;
+			bool resolveRayDispatch(const core::vector3d<u32>& size) const;
+			//! Whether the instances of the scenes in these slots, one bit each, all have a hit group of the material.
+			bool areHitGroupsInside(u32 slots, u32 hitGroups) const;
 			//! bindAccelerationStructure(), each with a reference.
 			CAccelerationStructure* RayScenes[EMCS_MAX_COMPUTE_SRV_SLOTS] = {};
 			void unbindRayScenes();
