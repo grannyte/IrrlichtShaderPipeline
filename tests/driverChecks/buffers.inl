@@ -221,6 +221,13 @@ static void bufferDrawing(SStateTest& t, const SBufferMaterials& m)
 		t.rect(one, 0, -1, 0);
 	});
 	t.expect(t.P.at(L, 5), 60, "still bound in the next scene, and changed by the CPU");
+	t.frame(0, [&]
+	{
+		values->SetElement(3, 90);
+		values->getHardwareBuffer()->requestUpdateRange(3 * sizeof(u32), sizeof(u32));
+		t.rect(one, 0, -1, 0);
+	});
+	t.expect(t.P.at(L, 5), 90, "one element changed by the CPU, and only that one uploaded");
 	values->clear();
 	values->set_used(4000);
 	for (u32 i = 0; i < 4000; ++i)
