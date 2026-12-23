@@ -318,7 +318,24 @@ virtual u64 receiveSharedTexture(ITexture* texture, u64 after) { return 0; }
 - A ticket is a number rather than an object, so there is nothing to release.
 - On D3D11, or without the hardware queue, `beginQueue()` succeeds and the work runs on the main queue in
   call order. The application has one code path, and `EVDF_ASYNC_COMPUTE` tells whether it runs in parallel.
-- Uploads through the copy queue and through CPU-visible video memory stay internal to the drivers.
+- Uploads through the copy queue stay internal to the drivers.
+- Uploads through CPU-visible video memory were measured and left out. On a Radeon Pro V620 with the whole memory
+  visible, medians of a Release build, dynamic vertex buffers and the rings for constants and immediate draws moved there:
+
+  | | D3D12, system memory | D3D12, video memory | Vulkan, system memory | Vulkan, video memory |
+  |---|---|---|---|---|
+  | 500 meshes of 24 vertices written per frame, CPU | 5.0 ms | 4.9 ms | 4.3 ms | - |
+  | 1 mesh of 60000 vertices written per frame, CPU | 0.42 ms | 0.38 ms | 0.33 ms | 69 ms |
+  | 20 meshes of 60000 vertices written per frame, CPU | 4.8 ms | 5.3 ms | 5.8 ms | - |
+  | 20 meshes of 60000 vertices only drawn, GPU | 0.04 ms | 0.03 ms | 1.6 ms | 0.11 ms |
+  | 3000 draws of a small mesh, CPU | 23 ms | 29 ms | 24 ms | 31 ms |
+
+  (-: not finished in the time given.) D3D12 already copies large dynamic buffers to video memory once per version, so the
+  GPU gains nothing. On Vulkan it does read them faster, but the driver allocates new memory every few updates of a dynamic
+  buffer, and the first write to new memory is slow: 30 ms for 2 MB in a test outside of the engine, 0.2 ms from the second
+  on. That fits the 69 ms above. The driver has to reuse its memory first, as D3D12 does, which should help without video
+  memory too: the 20 written meshes take 30 to 37 ms per frame, most of it outside of the draw calls. Reading back what was written is
+  slower as well, 14 MB/s instead of 200.
 - Shared textures are done (`EVDF_SHARED_TEXTURES`). Each device draws into a render target of its own, and sending and
   receiving copy between that and the shared memory. The copy is what keeps the rest of the drivers out of it: a
   Direct3D 12 texture that Direct3D 11 can open falls back to the common state after every submission, which the state

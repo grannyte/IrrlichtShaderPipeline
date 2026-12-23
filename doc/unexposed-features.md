@@ -99,7 +99,7 @@ Partly exposed, or different from one driver to the next:
 | Rendering several views in one draw (view instancing, multiview) | opt | opt | Shadow cascades, cube maps, VR |
 | Residency priority | yes | opt | The memory budget is reported by `getVideoMemoryInfo()` |
 | Resource aliasing (transient targets sharing memory) | yes | yes | |
-| CPU-visible video memory for uploads | opt | opt | |
+| CPU-visible video memory for uploads | opt | opt | Measured and left out, see section 6 of `modern-features-api-plan.md` |
 | Application-visible fences / timeline semaphores | yes | opt | |
 | Cooperative vectors / matrices | opt | opt | |
 | 16-bit types in user shaders | opt | opt | Works on D3D12 with `PreferShaderModel6`; Vulkan enables `shaderInt16` only |
