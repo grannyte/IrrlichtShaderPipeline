@@ -82,6 +82,7 @@ marked "probed", fails when the answer differs from what the driver does.
 | `SCISSOR` | yes | yes | yes | by the `state` run |
 | `TEXTURE_REGIONS` | yes | yes | yes | yes, and by the `transfers` run |
 | `VIDEO_MEMORY_INFO` | yes | yes | device | by the `sharing` run |
+| `SHARED_TEXTURES` | immediate driver, Windows 10 | immediate driver | immediate driver, device | by the `sharing` run |
 | `HDR_METADATA` | immediate driver | immediate driver | immediate driver, device | by the `presentation` run |
 | `FRAME_LATENCY` | immediate driver | immediate driver | immediate driver | by the `presentation` run |
 
@@ -122,6 +123,9 @@ marked "probed", fails when the answer differs from what the driver does.
   Deferred contexts do all but `tryReadTexture()`.
 - `VIDEO_MEMORY_INFO`: `getVideoMemoryInfo()`, the memory of the card. An application can use it to pick texture sizes; the
   drivers don't act on it.
+- `SHARED_TEXTURES`: `addSharedTexture()` and its three companions. The devices have to be on one graphics card. Direct3D 11 and
+  12 open each other's textures; Vulkan opens those of all three, but nothing else opens a Vulkan one. Vulkan needs
+  `VK_KHR_external_memory_win32`, `VK_KHR_external_semaphore_win32` and timeline semaphores, which llvmpipe does not have.
 - `HDR_METADATA`: `setHDRMetadata()`, while the swapchain is a HDR one. Tested on D3D, where the calls
   succeed. The Vulkan call needs a HDR surface, which neither driver at hand offers, and what a HDR screen makes of the values
   was never looked at.

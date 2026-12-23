@@ -75,6 +75,7 @@ static const char* const kFeatureNames[] =
 	"FRAME_LATENCY",
 	"HDR_METADATA",
 	"VIDEO_MEMORY_INFO",
+	"SHARED_TEXTURES",
 };
 static_assert(sizeof(kFeatureNames) / sizeof(kFeatureNames[0]) == video::EVDF_COUNT, "a name for every EVDF_* flag");
 

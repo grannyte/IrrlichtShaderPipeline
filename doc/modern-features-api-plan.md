@@ -285,6 +285,13 @@ virtual bool setHDRMetadata(const SHDRMetadata& metadata) { return false; }
 
 struct SVideoMemoryInfo { u64 Budget = 0, Usage = 0; };
 virtual bool getVideoMemoryInfo(SVideoMemoryInfo& out) const { return false; }
+
+struct SSharedTexture { void* Memory; void* Fence; E_DRIVER_TYPE Driver; core::dimension2d<u32> Size; ECOLOR_FORMAT Format; };
+virtual ITexture* addSharedTexture(const core::dimension2d<u32>& size, const io::path& name, ECOLOR_FORMAT format,
+	SSharedTexture& out) { return 0; }
+virtual ITexture* openSharedTexture(const SSharedTexture& shared, const io::path& name) { return 0; }
+virtual u64 sendSharedTexture(ITexture* texture, u64 after = 0) { return 0; }
+virtual u64 receiveSharedTexture(ITexture* texture, u64 after) { return 0; }
 ```
 
 - `setMaxFrameLatency()` and `waitForNextFrame()` are done (`EVDF_FRAME_LATENCY`). The wait is part of `beginScene()`, so an
@@ -296,7 +303,12 @@ virtual bool getVideoMemoryInfo(SVideoMemoryInfo& out) const { return false; }
 - On D3D11, or without the hardware queue, `beginQueue()` succeeds and the work runs on the main queue in
   call order. The application has one code path, and `EVDF_ASYNC_COMPUTE` tells whether it runs in parallel.
 - Uploads through the copy queue and through CPU-visible video memory stay internal to the drivers.
-- Transient targets and shared textures are designed in their phase, when there is a first user.
+- Shared textures are done (`EVDF_SHARED_TEXTURES`). Each device draws into a render target of its own, and sending and
+  receiving copy between that and the shared memory. The copy is what keeps the rest of the drivers out of it: a
+  Direct3D 12 texture that Direct3D 11 can open falls back to the common state after every submission, which the state
+  tracking of ordinary textures does not know. It also lets both sides keep their picture. The tickets are values of one
+  fence that both devices wait for and signal on the GPU.
+- Transient targets are designed in their phase, when there is a first user.
 
 ## 7. Features of D3D12 and Vulkan
 
@@ -350,7 +362,7 @@ Appended before `EVDF_COUNT`:
 | 1 | `EVDF_STENCIL_STATE`, `EVDF_DEPTH_CLAMP`, `EVDF_SCISSOR` |
 | 2 | `EVDF_GRAPHICS_BUFFERS`, `EVDF_TYPED_BUFFERS`, `EVDF_DRAW_RANGE`, `EVDF_TEXTURE_REGIONS` |
 | 3 | `EVDF_RENDER_PASS`, `EVDF_READ_ONLY_DEPTH`, `EVDF_TEXTURE_VIEWS`, `EVDF_MULTISAMPLE_TEXTURES`, `EVDF_LAYERED_RENDERING`, `EVDF_LAYER_FROM_VERTEX_SHADER` |
-| any | `EVDF_FRAME_LATENCY`, `EVDF_HDR_METADATA`, `EVDF_VIDEO_MEMORY_INFO` |
+| any | `EVDF_FRAME_LATENCY`, `EVDF_HDR_METADATA`, `EVDF_VIDEO_MEMORY_INFO`, `EVDF_SHARED_TEXTURES` |
 | 4 | `EVDF_MULTI_DRAW_INDIRECT`, `EVDF_INDIRECT_COUNT`, `EVDF_ASYNC_COMPUTE`, `EVDF_BINDLESS` |
 | 5 | `EVDF_MESH_SHADER`, `EVDF_RAY_QUERY`, `EVDF_VARIABLE_RATE_SHADING`, `EVDF_MULTIVIEW`, `EVDF_DEPTH_BOUNDS`, `EVDF_SAMPLE_POSITIONS` |
 

@@ -1205,6 +1205,28 @@ namespace irr
 				Context.HasMemoryBudget = true;
 			}
 
+#ifdef VK_USE_PLATFORM_WIN32_KHR
+			VkPhysicalDeviceTimelineSemaphoreFeatures timelineSemaphore = {};
+			timelineSemaphore.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
+			if (Context.DeviceProperties.apiVersion >= VK_API_VERSION_1_2 && vk::GetPhysicalDeviceFeatures2 &&
+				vk::GetPhysicalDeviceImageFormatProperties2 &&
+				hasExtension(available, VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME) &&
+				hasExtension(available, VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME))
+			{
+				VkPhysicalDeviceFeatures2 features2 = {};
+				features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+				features2.pNext = &timelineSemaphore;
+				vk::GetPhysicalDeviceFeatures2(Context.PhysicalDevice, &features2);
+				if (timelineSemaphore.timelineSemaphore)
+				{
+					extensions.push_back(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
+					extensions.push_back(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME);
+					chain(&timelineSemaphore, &timelineSemaphore.pNext);
+					Context.HasSharedTextures = true;
+				}
+			}
+#endif
+
 			// Extensions with a feature structure that has to be queried and then enabled.
 			VkPhysicalDeviceCustomBorderColorFeaturesEXT customBorder = {};
 			customBorder.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT;
@@ -2440,10 +2462,24 @@ namespace irr
 				submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 				submit.commandBufferCount = 1;
 				submit.pCommandBuffers = &commandBuffer;
+				VkTimelineSemaphoreSubmitInfo timeline = {};
+				const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+				if (upload.Timeline)
+				{
+					timeline.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+					timeline.waitSemaphoreValueCount = submit.waitSemaphoreCount = upload.WaitFor ? 1 : 0;
+					timeline.pWaitSemaphoreValues = &upload.WaitFor;
+					timeline.signalSemaphoreValueCount = submit.signalSemaphoreCount = 1;
+					timeline.pSignalSemaphoreValues = &upload.SignalAs;
+					submit.pNext = &timeline;
+					submit.pWaitSemaphores = submit.pSignalSemaphores = &upload.Timeline;
+					submit.pWaitDstStageMask = &waitStage;
+				}
 				std::lock_guard<std::mutex> queueLock(QueueMutex);
 				submitted = !vulkanFailed("CVulkanDriver: submit upload",
 					vk::QueueSubmit(Context.GraphicsQueue, 1, &submit, upload.Fence));
 			}
+			upload.Timeline = VK_NULL_HANDLE;
 			closeRecording(commandBuffer);
 
 			if (submitted)
@@ -2587,7 +2623,8 @@ namespace irr
 
 		void CVulkanDriver::retire(const SVulkanRetired& retired)
 		{
-			if (!retired.Buffer && !retired.Image && !retired.View && !retired.Sampler && !retired.Memory)
+			if (!retired.Buffer && !retired.Image && !retired.View && !retired.Sampler && !retired.Memory &&
+				!retired.Semaphore)
 				return;
 			CVulkanDriver& owner = *ResourceOwner;
 			std::lock_guard<std::mutex> lock(owner.RetireMutex);
@@ -2915,6 +2952,8 @@ namespace irr
 				return Context.HasMemoryBudget;
 			case EVDF_HDR_METADATA:
 				return OwnsDevice && Context.HasHdrMetadata;
+			case EVDF_SHARED_TEXTURES:
+				return OwnsDevice && Context.HasSharedTextures;
 			case EVDF_TIMER_QUERY:
 				return OwnsDevice && Context.DeviceProperties.limits.timestampComputeAndGraphics == VK_TRUE;
 			case EVDF_TILED_RESOURCES:
@@ -7708,6 +7747,226 @@ namespace irr
 			endOrdered(cmd, between.Buffer ? &between : nullptr);
 			return true;
 		}
+
+#ifdef VK_USE_PLATFORM_WIN32_KHR
+		bool CVulkanDriver::createSharedMemory(CVulkanTexture& texture, const SSharedTexture* source)
+		{
+			const c8* const caller = source ? "CVulkanDriver::openSharedTexture" : "CVulkanDriver::addSharedTexture";
+			texture.Shared = std::make_unique<CVulkanTexture::SSharedMemory>();
+			CVulkanTexture::SSharedMemory& shared = *texture.Shared;
+			const bool opaque = !source || source->Driver == EDT_VULKAN;
+			const VkExternalMemoryHandleTypeFlagBits memoryType = opaque ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT :
+				source->Driver == EDT_DIRECT3D11 ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT :
+				VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;
+			const VkExternalSemaphoreHandleTypeFlagBits semaphoreType = opaque ? VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT :
+				VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT;
+
+			VkExternalMemoryImageCreateInfo external = {};
+			external.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+			external.handleTypes = memoryType;
+			VkImageCreateInfo info = {};
+			info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+			info.pNext = &external;
+			info.imageType = VK_IMAGE_TYPE_2D;
+			info.format = texture.getVkFormat();
+			info.extent = { texture.getSize().Width, texture.getSize().Height, 1 };
+			info.mipLevels = 1;
+			info.arrayLayers = 1;
+			info.samples = VK_SAMPLE_COUNT_1_BIT;
+			info.tiling = VK_IMAGE_TILING_OPTIMAL;
+			// What the image of a D3D render target allows; every device has to say the same.
+			info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+				VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+
+			VkPhysicalDeviceExternalImageFormatInfo asked = {};
+			asked.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO;
+			asked.handleType = memoryType;
+			VkPhysicalDeviceImageFormatInfo2 image = {};
+			image.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
+			image.pNext = &asked;
+			image.format = info.format;
+			image.type = info.imageType;
+			image.tiling = info.tiling;
+			image.usage = info.usage;
+			VkExternalImageFormatProperties answer = {};
+			answer.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES;
+			VkImageFormatProperties2 properties = {};
+			properties.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+			properties.pNext = &answer;
+			const VkExternalMemoryFeatureFlags needed = source ? VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT : VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
+			if (vk::GetPhysicalDeviceImageFormatProperties2(Context.PhysicalDevice, &image, &properties) != VK_SUCCESS ||
+				!(answer.externalMemoryProperties.externalMemoryFeatures & needed))
+			{
+				os::Printer::log(caller, "the device does not share this format", ELL_ERROR);
+				return false;
+			}
+			if (vulkanFailed(caller, vk::CreateImage(Context.Device, &info, nullptr, &shared.Image)))
+				return false;
+
+			VkMemoryRequirements requirements = {};
+			vk::GetImageMemoryRequirements(Context.Device, shared.Image, &requirements);
+			u32 types = requirements.memoryTypeBits;
+			if (!opaque)
+			{
+				VkMemoryWin32HandlePropertiesKHR handle = {};
+				handle.sType = VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR;
+				if (vulkanFailed(caller, vk::GetMemoryWin32HandlePropertiesKHR(Context.Device, memoryType, source->Memory, &handle)))
+					return false;
+				types &= handle.memoryTypeBits;
+			}
+			VkMemoryDedicatedAllocateInfo dedicated = {};
+			dedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+			dedicated.image = shared.Image;
+			VkImportMemoryWin32HandleInfoKHR import = {};
+			import.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR;
+			import.handleType = memoryType;
+			VkExportMemoryAllocateInfo exported = {};
+			exported.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
+			exported.handleTypes = memoryType;
+			if (source)
+			{
+				import.handle = source->Memory;
+				dedicated.pNext = &import;
+			}
+			else
+				dedicated.pNext = &exported;
+			VkMemoryAllocateInfo alloc = {};
+			alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+			alloc.pNext = &dedicated;
+			alloc.allocationSize = requirements.size;
+			alloc.memoryTypeIndex = findMemoryTypeIndex(Context.MemoryProperties, types, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+			if (alloc.memoryTypeIndex == 0xFFFFFFFFu ||
+				vulkanFailed(caller, vk::AllocateMemory(Context.Device, &alloc, nullptr, &shared.Memory)) ||
+				vulkanFailed(caller, vk::BindImageMemory(Context.Device, shared.Image, shared.Memory, 0)))
+				return false;
+
+			VkExportSemaphoreCreateInfo exportable = {};
+			exportable.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;
+			exportable.handleTypes = semaphoreType;
+			VkSemaphoreTypeCreateInfo timeline = {};
+			timeline.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+			timeline.pNext = source ? nullptr : &exportable;
+			timeline.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+			VkSemaphoreCreateInfo semaphore = {};
+			semaphore.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+			semaphore.pNext = &timeline;
+			if (vulkanFailed(caller, vk::CreateSemaphore(Context.Device, &semaphore, nullptr, &shared.Semaphore)))
+				return false;
+
+			if (source)
+			{
+				VkImportSemaphoreWin32HandleInfoKHR fence = {};
+				fence.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR;
+				fence.semaphore = shared.Semaphore;
+				fence.handleType = semaphoreType;
+				fence.handle = source->Fence;
+				return !vulkanFailed(caller, vk::ImportSemaphoreWin32HandleKHR(Context.Device, &fence));
+			}
+			VkMemoryGetWin32HandleInfoKHR memoryHandle = {};
+			memoryHandle.sType = VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR;
+			memoryHandle.memory = shared.Memory;
+			memoryHandle.handleType = memoryType;
+			VkSemaphoreGetWin32HandleInfoKHR fenceHandle = {};
+			fenceHandle.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_WIN32_HANDLE_INFO_KHR;
+			fenceHandle.semaphore = shared.Semaphore;
+			fenceHandle.handleType = semaphoreType;
+			return !vulkanFailed(caller, vk::GetMemoryWin32HandleKHR(Context.Device, &memoryHandle, &shared.Handles.Memory)) &&
+				!vulkanFailed(caller, vk::GetSemaphoreWin32HandleKHR(Context.Device, &fenceHandle, &shared.Handles.Fence));
+		}
+
+		ITexture* CVulkanDriver::addSharedTexture(const core::dimension2d<u32>& size, const io::path& name,
+			ECOLOR_FORMAT format, SSharedTexture& out)
+		{
+			if (!queryFeature(EVDF_SHARED_TEXTURES) || !isSharableFormat(format, "CVulkanDriver::addSharedTexture"))
+				return nullptr;
+			CVulkanTexture* const texture = static_cast<CVulkanTexture*>(addRenderTargetTexture(size, name, format));
+			if (!texture)
+				return nullptr;
+			if (!createSharedMemory(*texture, nullptr))
+			{
+				removeTexture(texture);
+				return nullptr;
+			}
+			describeSharedTexture(EDT_VULKAN, texture, texture->Shared->Handles, out);
+			return texture;
+		}
+
+		ITexture* CVulkanDriver::openSharedTexture(const SSharedTexture& source, const io::path& name)
+		{
+			const c8* const caller = "CVulkanDriver::openSharedTexture";
+			if (!queryFeature(EVDF_SHARED_TEXTURES) || !isSharableFormat(source.Format, caller))
+				return nullptr;
+			if ((source.Driver != EDT_VULKAN && source.Driver != EDT_DIRECT3D11 && source.Driver != EDT_DIRECT3D12) ||
+				!source.Memory || !source.Fence)
+			{
+				os::Printer::log(caller, "not a shared texture", ELL_ERROR);
+				return nullptr;
+			}
+			CVulkanTexture* const texture = static_cast<CVulkanTexture*>(addRenderTargetTexture(source.Size, name, source.Format));
+			if (!texture)
+				return nullptr;
+			if (!createSharedMemory(*texture, &source))
+			{
+				removeTexture(texture);
+				return nullptr;
+			}
+			return texture;
+		}
+
+		u64 CVulkanDriver::copySharedTexture(ITexture* texture, u64 after, bool send)
+		{
+			const c8* const caller = send ? "CVulkanDriver::sendSharedTexture" : "CVulkanDriver::receiveSharedTexture";
+			CVulkanTexture* const own = checkRegionTexture(texture, caller);
+			if (!own || !own->Shared || SceneOpen)
+			{
+				os::Printer::log(caller, "needs a shared texture, between two scenes", ELL_ERROR);
+				return 0;
+			}
+			CVulkanTexture::SSharedMemory& shared = *own->Shared;
+			VkCommandBuffer cmd = beginUpload();
+			if (cmd == VK_NULL_HANDLE)
+				return 0;
+
+			// Between two copies the image belongs to no device in particular.
+			VkImageMemoryBarrier barrier = {};
+			barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+			barrier.image = shared.Image;
+			barrier.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+			barrier.srcQueueFamilyIndex = send ? VK_QUEUE_FAMILY_IGNORED : VK_QUEUE_FAMILY_EXTERNAL;
+			barrier.dstQueueFamilyIndex = send ? VK_QUEUE_FAMILY_IGNORED : Context.GraphicsQueueFamily;
+			barrier.oldLayout = send ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL;
+			barrier.newLayout = send ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+			barrier.dstAccessMask = send ? VK_ACCESS_TRANSFER_WRITE_BIT : VK_ACCESS_TRANSFER_READ_BIT;
+			// The semaphore is waited for at all stages.
+			vk::CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+
+			const VkImageLayout ownAfter = layoutAfterCopy(own);
+			own->transitionTo(cmd, send ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+			VkImageCopy copy = {};
+			copy.srcSubresource = copy.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+			copy.extent = { own->getSize().Width, own->getSize().Height, 1 };
+			vk::CmdCopyImage(cmd, send ? own->getImage() : shared.Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+				send ? shared.Image : own->getImage(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+			own->transitionTo(cmd, ownAfter);
+
+			barrier.oldLayout = barrier.newLayout;
+			barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+			barrier.srcQueueFamilyIndex = Context.GraphicsQueueFamily;
+			barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+			barrier.srcAccessMask = barrier.dstAccessMask;
+			barrier.dstAccessMask = 0;
+			vk::CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+
+			SVulkanUpload& upload = OpenUploads.back();
+			upload.Timeline = shared.Semaphore;
+			upload.WaitFor = after;
+			const u64 result = nextSharedTicket(shared.Last, after);
+			upload.SignalAs = result;
+			SVulkanTicket ticket;
+			endUpload(cmd, nullptr, &ticket);
+			return ticket.Upload ? result : 0;
+		}
+#endif
 
 		bool CVulkanDriver::beginTextureReadback(ITexture* texture, const STextureRegion& where, u32 slot)
 		{

@@ -625,6 +625,17 @@ namespace irr
 			Staging = SStagingBuffer();
 			for (SReadbackSlot& readback : Readbacks)
 				releaseReadback(readback);
+#ifdef VK_USE_PLATFORM_WIN32_KHR
+			if (Shared)
+			{
+				SVulkanRetired shared;
+				shared.Image = Shared->Image;
+				shared.Memory = Shared->Memory;
+				shared.Semaphore = Shared->Semaphore;
+				Upload.retire(shared);
+				Shared.reset();
+			}
+#endif
 
 			// A draw recorded this frame or still in flight may reference any of these, so nothing is
 			// destroyed here. Views are retired before the image they were created over.

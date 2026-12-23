@@ -91,7 +91,6 @@ Formats without an `ECF_*` value: every UINT/SINT format, `R10G10B10A2`, `R11G11
 | Feature | D3D11 | D3D12 | Vulkan | Today |
 |---|---|---|---|---|
 | Stereo swapchain | yes | yes | opt | `Stereobuffer` is ignored |
-| Sharing textures with another device or process | yes | yes | opt | None |
 
 ## 3. Missing from the interface, D3D12 and Vulkan only
 

@@ -114,6 +114,9 @@ namespace irr
 			u64 Serial = 0;
 			VkDeviceSize StagingBytes = 0;
 			std::vector<SVulkanRetired> Retired;
+			//! Timeline semaphore of a shared texture the submission waits for and signals, 0 for no wait.
+			VkSemaphore Timeline = VK_NULL_HANDLE;
+			u64 WaitFor = 0, SignalAs = 0;
 		};
 
 		class CVulkanDriver : public CNullDriver, public IVulkanUploadContext,
@@ -440,6 +443,17 @@ namespace irr
 			virtual void waitForNextFrame() _IRR_OVERRIDE_;
 			virtual bool setHDRMetadata(const SHDRMetadata& metadata) _IRR_OVERRIDE_;
 			virtual bool getVideoMemoryInfo(SVideoMemoryInfo& out) const _IRR_OVERRIDE_;
+#ifdef VK_USE_PLATFORM_WIN32_KHR
+			virtual ITexture* addSharedTexture(const core::dimension2d<u32>& size, const io::path& name,
+				ECOLOR_FORMAT format, SSharedTexture& out) _IRR_OVERRIDE_;
+			virtual ITexture* openSharedTexture(const SSharedTexture& shared, const io::path& name) _IRR_OVERRIDE_;
+			virtual u64 sendSharedTexture(ITexture* texture, u64 after = 0) _IRR_OVERRIDE_ { return copySharedTexture(texture, after, true); }
+			virtual u64 receiveSharedTexture(ITexture* texture, u64 after) _IRR_OVERRIDE_ { return copySharedTexture(texture, after, false); }
+			//! Between the texture and the memory other devices see; the ticket, 0 on failure.
+			u64 copySharedTexture(ITexture* texture, u64 after, bool send);
+			//! The image other devices see and the semaphore of its tickets: made here, or opened from `source`.
+			bool createSharedMemory(CVulkanTexture& texture, const SSharedTexture* source);
+#endif
 
 			//! The last finished frame, also while the next scene is already open. An HDR one is converted
 			//! to SDR, except scRGB asked for as ECF_A16B16G16R16F.

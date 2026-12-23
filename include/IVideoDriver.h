@@ -1986,6 +1986,47 @@ namespace irr
 			GPU is done with it, a few frames after it was removed. Cheap enough for every frame.
 			\return false when unknown, out is then left as it was. */
 			virtual bool getVideoMemoryInfo(SVideoMemoryInfo& out) const { return false; }
+
+			//! What another device needs to open a shared texture.
+			struct SSharedTexture
+			{
+				//! NT handles of the memory and of the fence behind the tickets. They belong to the texture that
+				//! made them and are closed with it. Another process needs its own, made by DuplicateHandle().
+				void* Memory = 0;
+				void* Fence = 0;
+				E_DRIVER_TYPE Driver = EDT_NULL;	//!< of the device that made the texture
+				core::dimension2d<u32> Size;
+				ECOLOR_FORMAT Format = ECF_UNKNOWN;
+			};
+
+			//! Adds a render target whose content can be passed to another device or process. EVDF_SHARED_TEXTURES.
+			/** Each device has a texture of its own to draw into and to sample as any other. sendSharedTexture() copies
+			it to the memory they share and receiveSharedTexture() copies that memory to the texture. The devices have
+			to be on the same graphics card. Direct3D 11 and 12 open each other's textures, Vulkan opens those of all
+			three, but its own can only be opened by Vulkan. ECF_A8R8G8B8, ECF_A16B16G16R16F and ECF_R32F work between
+			all of them; other formats may be refused by either side, depth, block-compressed and 16 bit ones always are.
+			One mip level, one sample. Not on deferred contexts.
+			\param out Filled on success. */
+			virtual ITexture* addSharedTexture(const core::dimension2d<u32>& size, const io::path& name,
+				ECOLOR_FORMAT format, SSharedTexture& out) { return 0; }
+
+			//! Adds a texture for the memory made by addSharedTexture() on another device. EVDF_SHARED_TEXTURES.
+			/** The memory stays valid when the first device removes its texture. The new texture is black until the
+			first receiveSharedTexture(). */
+			virtual ITexture* openSharedTexture(const SSharedTexture& shared, const io::path& name) { return 0; }
+
+			//! Copies a shared texture to the shared memory.
+			/** Outside of beginScene() and endScene(). The CPU does not wait, the GPU does.
+			\param after Ticket of the last send or receive on the other device: the copy waits until that one is
+			done, so nothing is overwritten that is still being read. 0 when there was none. A number that is not
+			such a ticket may stop the GPU for good.
+			\return Ticket for the other device, 0 on failure. */
+			virtual u64 sendSharedTexture(ITexture* texture, u64 after = 0) { return 0; }
+
+			//! Copies the shared memory to a shared texture.
+			/** As sendSharedTexture(), with the ticket returned by the send as `after`.
+			\return Ticket for the next send of the other device, 0 on failure. */
+			virtual u64 receiveSharedTexture(ITexture* texture, u64 after) { return 0; }
 		};
 
 	} // end namespace video

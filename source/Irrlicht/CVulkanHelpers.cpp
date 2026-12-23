@@ -37,6 +37,7 @@ namespace irr
 			PFN_vkGetPhysicalDeviceFeatures2 GetPhysicalDeviceFeatures2 = nullptr;
 			PFN_vkGetPhysicalDeviceProperties2 GetPhysicalDeviceProperties2 = nullptr;
 			PFN_vkGetPhysicalDeviceMemoryProperties2 GetPhysicalDeviceMemoryProperties2 = nullptr;
+			PFN_vkGetPhysicalDeviceImageFormatProperties2 GetPhysicalDeviceImageFormatProperties2 = nullptr;
 			PFN_vkGetPhysicalDeviceSparseImageFormatProperties GetPhysicalDeviceSparseImageFormatProperties = nullptr;
 			PFN_vkCreateDevice CreateDevice = nullptr;
 			PFN_vkGetDeviceProcAddr GetDeviceProcAddr = nullptr;
@@ -174,6 +175,12 @@ namespace irr
 			PFN_vkCmdBeginConditionalRenderingEXT CmdBeginConditionalRenderingEXT = nullptr;
 			PFN_vkCmdEndConditionalRenderingEXT CmdEndConditionalRenderingEXT = nullptr;
 			PFN_vkSetHdrMetadataEXT SetHdrMetadataEXT = nullptr;
+#ifdef VK_USE_PLATFORM_WIN32_KHR
+			PFN_vkGetMemoryWin32HandleKHR GetMemoryWin32HandleKHR = nullptr;
+			PFN_vkGetMemoryWin32HandlePropertiesKHR GetMemoryWin32HandlePropertiesKHR = nullptr;
+			PFN_vkGetSemaphoreWin32HandleKHR GetSemaphoreWin32HandleKHR = nullptr;
+			PFN_vkImportSemaphoreWin32HandleKHR ImportSemaphoreWin32HandleKHR = nullptr;
+#endif
 
 			// --- Device: dynamic rendering ---
 			PFN_vkCmdBeginRendering CmdBeginRendering = nullptr;
@@ -283,6 +290,7 @@ namespace irr
 			vk::GetPhysicalDeviceFeatures2 = nullptr;
 			vk::GetPhysicalDeviceProperties2 = nullptr;
 			vk::GetPhysicalDeviceMemoryProperties2 = nullptr;
+			vk::GetPhysicalDeviceImageFormatProperties2 = nullptr;
 			vk::GetPhysicalDeviceSparseImageFormatProperties = nullptr;
 			vk::CreateDevice = nullptr;
 			vk::GetDeviceProcAddr = nullptr;
@@ -410,6 +418,12 @@ namespace irr
 			vk::CmdBeginConditionalRenderingEXT = nullptr;
 			vk::CmdEndConditionalRenderingEXT = nullptr;
 			vk::SetHdrMetadataEXT = nullptr;
+#ifdef VK_USE_PLATFORM_WIN32_KHR
+			vk::GetMemoryWin32HandleKHR = nullptr;
+			vk::GetMemoryWin32HandlePropertiesKHR = nullptr;
+			vk::GetSemaphoreWin32HandleKHR = nullptr;
+			vk::ImportSemaphoreWin32HandleKHR = nullptr;
+#endif
 
 			vk::CmdBeginRendering = nullptr;
 			vk::CmdEndRendering = nullptr;
@@ -469,6 +483,8 @@ namespace irr
 					vk::GetInstanceProcAddr(instance, "vkGetPhysicalDeviceFeatures2KHR");
 			vk::GetPhysicalDeviceMemoryProperties2 = (PFN_vkGetPhysicalDeviceMemoryProperties2)
 				vk::GetInstanceProcAddr(instance, "vkGetPhysicalDeviceMemoryProperties2");
+			vk::GetPhysicalDeviceImageFormatProperties2 = (PFN_vkGetPhysicalDeviceImageFormatProperties2)
+				vk::GetInstanceProcAddr(instance, "vkGetPhysicalDeviceImageFormatProperties2");
 			vk::GetPhysicalDeviceProperties2 = (PFN_vkGetPhysicalDeviceProperties2)
 				vk::GetInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties2");
 			if (!vk::GetPhysicalDeviceProperties2)
@@ -614,6 +630,12 @@ namespace irr
 			IRR_VK_OPTIONAL_DEVICE_PROC(CmdBeginConditionalRenderingEXT)
 			IRR_VK_OPTIONAL_DEVICE_PROC(CmdEndConditionalRenderingEXT)
 			IRR_VK_OPTIONAL_DEVICE_PROC(SetHdrMetadataEXT)
+#ifdef VK_USE_PLATFORM_WIN32_KHR
+			IRR_VK_OPTIONAL_DEVICE_PROC(GetMemoryWin32HandleKHR)
+			IRR_VK_OPTIONAL_DEVICE_PROC(GetMemoryWin32HandlePropertiesKHR)
+			IRR_VK_OPTIONAL_DEVICE_PROC(GetSemaphoreWin32HandleKHR)
+			IRR_VK_OPTIONAL_DEVICE_PROC(ImportSemaphoreWin32HandleKHR)
+#endif
 
 			// Optional, so resolved by hand: core name first, then the extension alias a 1.1/1.2
 			// driver with VK_KHR_dynamic_rendering exposes. Absence is not a load failure.
@@ -925,6 +947,8 @@ namespace irr
 				vk::DestroyBuffer(device, retired.Buffer, 0);
 			if (retired.Memory != VK_NULL_HANDLE)
 				vk::FreeMemory(device, retired.Memory, 0);
+			if (retired.Semaphore != VK_NULL_HANDLE)
+				vk::DestroySemaphore(device, retired.Semaphore, 0);
 		}
 
 		namespace

@@ -12,8 +12,10 @@
 #include "IImage.h"
 #include "CTiledResourceHelpers.h"
 #include "CTextureRegionHelpers.h"
+#include "CSharedTextureHelpers.h"
 #include <memory>
-#include <d3d11.h>
+#include <d3d11_4.h>
+#include <wrl/client.h>
 
 namespace irr
 {
@@ -136,6 +138,16 @@ namespace irr
 				bool Started = false;
 			};
 			SReadbackSlot Readbacks[4];
+
+			//! CD3D11Driver::addSharedTexture()
+			struct SSharedMemory
+			{
+				Microsoft::WRL::ComPtr<ID3D11Texture2D> Memory;
+				Microsoft::WRL::ComPtr<ID3D11Fence> Fence;
+				SSharedHandles Handles;
+				u64 Last = 0;
+			};
+			std::unique_ptr<SSharedMemory> Shared;
 			//! Builds the smaller levels of a texture GenerateMips() refuses, through a temporary one.
 			void rebuildMipLevels();
 			//! Pixels went to CreateTexture2D as initial data, so copyTexture() has nothing to do.

@@ -15,6 +15,7 @@
 #include "CVulkanHelpers.h"
 #include "CTiledResourceHelpers.h"
 #include "CTextureRegionHelpers.h"
+#include "CSharedTextureHelpers.h"
 #include <memory>
 #include <vector>
 
@@ -110,6 +111,18 @@ namespace irr
 				SRecordingToken Recording;		//!< from a deferred context: holds the upload serial instead
 			};
 			SReadbackSlot Readbacks[4];
+#ifdef VK_USE_PLATFORM_WIN32_KHR
+			//! CVulkanDriver::addSharedTexture()
+			struct SSharedMemory
+			{
+				VkImage Image = VK_NULL_HANDLE;
+				VkDeviceMemory Memory = VK_NULL_HANDLE;
+				VkSemaphore Semaphore = VK_NULL_HANDLE;	//!< a timeline, or the fence of a D3D device
+				SSharedHandles Handles;
+				u64 Last = 0;
+			};
+			std::unique_ptr<SSharedMemory> Shared;
+#endif
 			//! Hands the buffer of a slot to the retire list.
 			void releaseReadback(SReadbackSlot& readback);
 

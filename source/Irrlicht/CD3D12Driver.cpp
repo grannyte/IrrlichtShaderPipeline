@@ -4553,6 +4553,119 @@ namespace irr
 			return true;
 		}
 
+		//! The fence lives as long as the memory: a signal or wait may still be queued when the texture goes.
+		static void attachSharedFence(CD3D12Texture::SSharedMemory& shared)
+		{
+			static const GUID fenceId = { 0x5d1c2f6e, 0x91b7, 0x4c0a, { 0x9e, 0x33, 0x27, 0x6a, 0x48, 0x15, 0xd0, 0x8b } };
+			shared.Memory->SetPrivateDataInterface(fenceId, shared.Fence.Get());
+		}
+
+		ITexture* CD3D12Driver::addSharedTexture(const core::dimension2d<u32>& size, const io::path& name,
+			ECOLOR_FORMAT format, SSharedTexture& out)
+		{
+			const c8* const caller = "CD3D12Driver::addSharedTexture";
+			if (!isSharableFormat(format, caller))
+				return nullptr;
+			CD3D12Texture* const texture = static_cast<CD3D12Texture*>(addRenderTargetTexture(size, name, format));
+			if (!texture)
+				return nullptr;
+
+			auto shared = std::make_unique<CD3D12Texture::SSharedMemory>();
+			D3D12_RESOURCE_DESC desc = texture->getResource()->GetDesc();
+			desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+			D3D12_HEAP_PROPERTIES heap = {};
+			heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+			HRESULT hr = Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_SHARED, &desc, D3D12_RESOURCE_STATE_COMMON,
+				nullptr, IID_PPV_ARGS(&shared->Memory));
+			if (SUCCEEDED(hr))
+				hr = Device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&shared->Fence));
+			if (SUCCEEDED(hr))
+				hr = Device->CreateSharedHandle(shared->Memory.Get(), nullptr, GENERIC_ALL, nullptr, &shared->Handles.Memory);
+			if (SUCCEEDED(hr))
+				hr = Device->CreateSharedHandle(shared->Fence.Get(), nullptr, GENERIC_ALL, nullptr, &shared->Handles.Fence);
+			if (FAILED(hr))
+			{
+				logD3D12Failure(caller, hr, Device.Get());
+				removeTexture(texture);
+				return nullptr;
+			}
+			attachSharedFence(*shared);
+			describeSharedTexture(EDT_DIRECT3D12, texture, shared->Handles, out);
+			texture->Shared = std::move(shared);
+			return texture;
+		}
+
+		ITexture* CD3D12Driver::openSharedTexture(const SSharedTexture& source, const io::path& name)
+		{
+			const c8* const caller = "CD3D12Driver::openSharedTexture";
+			if ((source.Driver != EDT_DIRECT3D11 && source.Driver != EDT_DIRECT3D12) || !source.Memory || !source.Fence)
+			{
+				os::Printer::log(caller, "not a texture shared by a Direct3D driver", ELL_ERROR);
+				return nullptr;
+			}
+			auto shared = std::make_unique<CD3D12Texture::SSharedMemory>();
+			HRESULT hr = Device->OpenSharedHandle(source.Memory, IID_PPV_ARGS(&shared->Memory));
+			if (SUCCEEDED(hr))
+				hr = Device->OpenSharedHandle(source.Fence, IID_PPV_ARGS(&shared->Fence));
+			if (FAILED(hr))
+			{
+				logD3D12Failure(caller, hr, Device.Get());
+				return nullptr;
+			}
+			CD3D12Texture* const texture = static_cast<CD3D12Texture*>(addRenderTargetTexture(source.Size, name, source.Format));
+			if (!texture)
+				return nullptr;
+			const D3D12_RESOURCE_DESC theirs = shared->Memory->GetDesc(), ours = texture->getResource()->GetDesc();
+			if (theirs.Width != ours.Width || theirs.Height != ours.Height || theirs.Format != ours.Format ||
+				!(theirs.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS))
+			{
+				os::Printer::log(caller, "the memory does not fit the size and format", ELL_ERROR);
+				removeTexture(texture);
+				return nullptr;
+			}
+			attachSharedFence(*shared);
+			texture->Shared = std::move(shared);
+			return texture;
+		}
+
+		u64 CD3D12Driver::copySharedTexture(ITexture* texture, u64 after, bool send)
+		{
+			const c8* const caller = send ? "CD3D12Driver::sendSharedTexture" : "CD3D12Driver::receiveSharedTexture";
+			CD3D12Texture* const own = checkRegionTexture(texture, caller);
+			if (!own || !own->Shared || SceneOpen)
+			{
+				os::Printer::log(caller, "needs a shared texture, between two scenes", ELL_ERROR);
+				return 0;
+			}
+			CD3D12Texture::SSharedMemory& shared = *own->Shared;
+			// Only the copy waits for the other device, not what was drawn before.
+			flushPendingCompute();
+			if (after)
+				DirectQueue->Wait(shared.Fence.Get(), after);
+			{
+				PendingComputeScope pending(this);
+				ID3D12GraphicsCommandList* const cmd = pending.commandList();
+				if (!cmd)
+					return 0;
+				const D3D12_RESOURCE_STATES before = own->getCurrentState();
+				own->transitionTo(cmd, send ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_COPY_DEST);
+				if (send)
+					cmd->CopyResource(shared.Memory.Get(), own->getResource());
+				else
+					cmd->CopyResource(own->getResource(), shared.Memory.Get());
+				own->transitionTo(cmd, before);
+			}
+			flushPendingCompute();
+			const u64 ticket = nextSharedTicket(shared.Last, after);
+			const HRESULT hr = DirectQueue->Signal(shared.Fence.Get(), ticket);
+			if (FAILED(hr))
+			{
+				logD3D12Failure(caller, hr, Device.Get());
+				return 0;
+			}
+			return ticket;
+		}
+
 		bool CD3D12Driver::beginTextureReadback(ITexture* texture, const STextureRegion& where, u32 slot)
 		{
 			const c8* const caller = "CD3D12Driver::beginTextureReadback";
@@ -7128,6 +7241,8 @@ namespace irr
 			case EVDF_TEXTURE_REGIONS:
 			case EVDF_VIDEO_MEMORY_INFO:
 				return true;
+			case EVDF_SHARED_TEXTURES:
+				return ResourceOwner == this;
 			// Always there on a feature level 11 device: setRenderTarget(array) with per-target
 			// IRenderTarget blend/mask (IndependentBlendEnable), AlphaToCoverageEnable, multisampled
 			// render target textures with an explicit resolve, geometry shaders.

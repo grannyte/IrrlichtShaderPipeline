@@ -240,6 +240,9 @@ namespace video
 		//! getVideoMemoryInfo().
 		EVDF_VIDEO_MEMORY_INFO,
 
+		//! addSharedTexture(), openSharedTexture(), sendSharedTexture() and receiveSharedTexture().
+		EVDF_SHARED_TEXTURES,
+
 		//! Only used for counting the elements of this enum
 		EVDF_COUNT
 	};

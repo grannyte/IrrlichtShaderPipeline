@@ -465,6 +465,9 @@ namespace irr
 			for (SReadbackSlot& readback : Readbacks)
 				readback = SReadbackSlot();
 			Driver->retireResource(std::move(StagingResource));
+			if (Shared)
+				Driver->retireResource(std::move(Shared->Memory));
+			Shared.reset();
 			Driver = nullptr;
 		}
 

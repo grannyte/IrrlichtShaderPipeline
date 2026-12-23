@@ -84,6 +84,7 @@
 #include "CD3D12Helpers.h"
 #include "CTiledResourceHelpers.h"
 #include "CTextureRegionHelpers.h"
+#include "CSharedTextureHelpers.h"
 #include "IImage.h"
 
 namespace irr
@@ -192,6 +193,17 @@ namespace irr
 				SRecordingToken Recording;		//!< from a deferred context: holds the value instead
 			};
 			SReadbackSlot Readbacks[4];
+
+			//! CD3D12Driver::addSharedTexture(). The memory is a simultaneous access texture: always in COMMON
+			//! between two submissions, whichever device used it.
+			struct SSharedMemory
+			{
+				ComPtr<ID3D12Resource> Memory;
+				ComPtr<ID3D12Fence> Fence;
+				SSharedHandles Handles;
+				u64 Last = 0;
+			};
+			std::unique_ptr<SSharedMemory> Shared;
 
 			ID3D12Resource* getResource() const { return Resource.Get(); }
 			UINT getMipLevelCount() const { return MipLevelCount; }

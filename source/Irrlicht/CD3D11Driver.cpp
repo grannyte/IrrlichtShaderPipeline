@@ -1480,6 +1480,11 @@ namespace irr
 			case EVDF_FRAME_LATENCY:
 			case EVDF_HDR_METADATA:
 				return SwapChain != NULL; // a deferred context has no scene to time
+			case EVDF_SHARED_TEXTURES:
+			{
+				Microsoft::WRL::ComPtr<ID3D11Device5> device; // fences
+				return SwapChain != NULL && getDriverType() == EDT_DIRECT3D11 && SUCCEEDED(Device->QueryInterface(IID_PPV_ARGS(&device)));
+			}
 			case EVDF_TILED_RESOURCES:
 				return Device2 != NULL && FeatureOptions2.TiledResourcesTier != D3D11_TILED_RESOURCES_NOT_SUPPORTED;
 			case EVDF_NATIVE_DEFERRED_CONTEXT:
@@ -4452,6 +4457,107 @@ namespace irr
 			if (!dstRegion.MipLevel)
 				target->LevelZeroWritten = true;
 			return true;
+		}
+
+		ITexture* CD3D11Driver::addSharedTexture(const core::dimension2d<u32>& size, const io::path& name,
+			ECOLOR_FORMAT format, SSharedTexture& out)
+		{
+			const c8* const caller = "CD3D11Driver::addSharedTexture";
+			Microsoft::WRL::ComPtr<ID3D11Device5> device;
+			if (!queryFeature(EVDF_SHARED_TEXTURES) || !isSharableFormat(format, caller) ||
+				FAILED(Device->QueryInterface(IID_PPV_ARGS(&device))))
+				return 0;
+			CD3D11Texture* const texture = static_cast<CD3D11Texture*>(addRenderTargetTexture(size, name, format, 1, 0, 1));
+			if (!texture || !texture->Texture)
+				return 0;
+
+			auto shared = std::make_unique<CD3D11Texture::SSharedMemory>();
+			D3D11_TEXTURE2D_DESC desc;
+			static_cast<ID3D11Texture2D*>(texture->Texture)->GetDesc(&desc);
+			desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+			HRESULT hr = Device->CreateTexture2D(&desc, NULL, &shared->Memory);
+			if (SUCCEEDED(hr))
+				hr = device->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&shared->Fence));
+			Microsoft::WRL::ComPtr<IDXGIResource1> resource;
+			if (SUCCEEDED(hr))
+				hr = shared->Memory.As(&resource);
+			if (SUCCEEDED(hr))
+				hr = resource->CreateSharedHandle(NULL, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, NULL, &shared->Handles.Memory);
+			if (SUCCEEDED(hr))
+				hr = shared->Fence->CreateSharedHandle(NULL, GENERIC_ALL, NULL, &shared->Handles.Fence);
+			if (FAILED(hr))
+			{
+				logFormatError(hr, caller);
+				removeTexture(texture);
+				return 0;
+			}
+			describeSharedTexture(EDT_DIRECT3D11, texture, shared->Handles, out);
+			texture->Shared = std::move(shared);
+			return texture;
+		}
+
+		ITexture* CD3D11Driver::openSharedTexture(const SSharedTexture& source, const io::path& name)
+		{
+			const c8* const caller = "CD3D11Driver::openSharedTexture";
+			Microsoft::WRL::ComPtr<ID3D11Device5> device;
+			if ((source.Driver != EDT_DIRECT3D11 && source.Driver != EDT_DIRECT3D12) || !source.Memory || !source.Fence ||
+				!queryFeature(EVDF_SHARED_TEXTURES) || FAILED(Device->QueryInterface(IID_PPV_ARGS(&device))))
+			{
+				os::Printer::log(caller, "not a texture shared by a Direct3D driver", ELL_ERROR);
+				return 0;
+			}
+			auto shared = std::make_unique<CD3D11Texture::SSharedMemory>();
+			HRESULT hr = device->OpenSharedResource1(source.Memory, IID_PPV_ARGS(&shared->Memory));
+			if (SUCCEEDED(hr))
+				hr = device->OpenSharedFence(source.Fence, IID_PPV_ARGS(&shared->Fence));
+			if (FAILED(hr))
+			{
+				logFormatError(hr, caller);
+				return 0;
+			}
+			CD3D11Texture* const texture = static_cast<CD3D11Texture*>(addRenderTargetTexture(source.Size, name, source.Format, 1, 0, 1));
+			if (!texture || !texture->Texture)
+				return 0;
+			D3D11_TEXTURE2D_DESC theirs, ours;
+			shared->Memory->GetDesc(&theirs);
+			static_cast<ID3D11Texture2D*>(texture->Texture)->GetDesc(&ours);
+			if (theirs.Width != ours.Width || theirs.Height != ours.Height || theirs.Format != ours.Format)
+			{
+				os::Printer::log(caller, "the memory does not fit the size and format", ELL_ERROR);
+				removeTexture(texture);
+				return 0;
+			}
+			texture->Shared = std::move(shared);
+			return texture;
+		}
+
+		u64 CD3D11Driver::copySharedTexture(ITexture* texture, u64 after, bool send)
+		{
+			const c8* const caller = send ? "CD3D11Driver::sendSharedTexture" : "CD3D11Driver::receiveSharedTexture";
+			CD3D11Texture* const own = checkRegionTexture(texture, caller);
+			Microsoft::WRL::ComPtr<ID3D11DeviceContext4> context;
+			if (!own || !own->Shared || SceneOpen || FAILED(Context->QueryInterface(IID_PPV_ARGS(&context))))
+			{
+				os::Printer::log(caller, "needs a shared texture, between two scenes", ELL_ERROR);
+				return 0;
+			}
+			CD3D11Texture::SSharedMemory& shared = *own->Shared;
+			if (after)
+				context->Wait(shared.Fence.Get(), after);
+			if (send)
+				Context->CopyResource(shared.Memory.Get(), own->Texture);
+			else
+				Context->CopyResource(own->Texture, shared.Memory.Get());
+			const u64 ticket = nextSharedTicket(shared.Last, after);
+			const HRESULT hr = context->Signal(shared.Fence.Get(), ticket);
+			// The other device waits for it, so it has to leave now.
+			Context->Flush();
+			if (FAILED(hr))
+			{
+				logFormatError(hr, caller);
+				return 0;
+			}
+			return ticket;
 		}
 
 		bool CD3D11Driver::beginTextureReadback(ITexture* texture, const STextureRegion& where, u32 slot)
