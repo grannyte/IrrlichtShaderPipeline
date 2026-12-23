@@ -369,11 +369,9 @@ bool CCommandBufferDriver::startTransientTarget(ITexture* target)
 {
 	if (!target)
 		return Driver->startTransientTarget(target); // logs once
-	target->grab();
 	std::lock_guard<std::mutex> lock(QueueMutex);
-	deferedcalls.push([target](IVideoDriver* driver) {
-		driver->startTransientTarget(target);
-		target->drop();
+	deferedcalls.push([target = hold(target)](IVideoDriver* driver) {
+		driver->startTransientTarget(target.get());
 		});
 	return true;
 }
