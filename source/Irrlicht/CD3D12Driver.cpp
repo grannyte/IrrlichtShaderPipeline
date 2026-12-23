@@ -2152,11 +2152,7 @@ namespace irr
 			inputs.RootSignature = rootSignatureForRenderer(renderer);
 			inputs.VS = chooseVertexShaderForMaterial(material, descriptor);
 			inputs.PS = choosePixelShaderForMaterial(material, descriptor);
-			if (ViewMask)
-			{
-				inputs.VS = CD3D12MaterialRenderer::getBuiltInDxil(inputs.VS, ResourceOwner->Dxil);
-				inputs.PS = CD3D12MaterialRenderer::getBuiltInDxil(inputs.PS, ResourceOwner->Dxil);
-			}
+			useDxilForViews(inputs);
 			inputs.GS = gs;
 			inputs.HS = hs;
 			inputs.DS = ds;
@@ -4217,9 +4213,18 @@ namespace irr
 			inputs.RootSignature = RootSignature.Get();
 			inputs.VS = getSolidVertexShader();
 			inputs.PS = getSolidPixelShader();
+			useDxilForViews(inputs);
 			inputs.InputElements = kS3DVertexInputLayout;
 			inputs.InputElementCount = _countof(kS3DVertexInputLayout);
 			return PSOCache.getOrCreate(ResourceOwner->PipelineLibrary, auxKey, inputs);
+		}
+
+		void CD3D12Driver::useDxilForViews(SD3D12PipelineInputs& inputs) const
+		{
+			if (!ViewMask)
+				return;
+			inputs.VS = CD3D12MaterialRenderer::getBuiltInDxil(inputs.VS, ResourceOwner->Dxil);
+			inputs.PS = CD3D12MaterialRenderer::getBuiltInDxil(inputs.PS, ResourceOwner->Dxil);
 		}
 
 		void CD3D12Driver::setTransform(E_TRANSFORMATION_STATE state, const core::matrix4& mat)

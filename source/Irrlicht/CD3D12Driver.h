@@ -1750,6 +1750,8 @@ namespace irr
 			//! default shader/root signature/input layout (see CD3D12PSOCache.h), but with stencil/
 			//! write-mask states buildPSOKeyFromMaterial() never builds for a normal SMaterial.
 			ID3D12PipelineState* getOrCreateAuxPSO(const SPSOKey& key);
+			//! Built-in shaders of a pipeline for a pass with a ViewMask.
+			void useDxilForViews(SD3D12PipelineInputs& inputs) const;
 
 			//! Occlusion query resources (see OcclusionQueries below).
 			//! Adds OcclusionBlockSize free query slots.
