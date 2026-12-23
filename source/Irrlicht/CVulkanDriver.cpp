@@ -549,7 +549,7 @@ namespace irr
 			DepthPool = new CVulkanDepthBufferPool(Context, DepthFormat);
 			// One target object reused by every setRenderTarget(): it owns nothing, so rebinding it
 			// is just re-describing attachments.
-			RenderTarget = new CVulkanRenderTarget(Context);
+			RenderTarget = new CVulkanRenderTarget;
 
 			// The built-in vertex layouts every CMeshBuffer looks up by index. Without these
 			// getVertexDescriptor(0) hands back null and the geometry creator dereferences it.
@@ -699,6 +699,7 @@ namespace irr
 					false, zero, 6, false, 1, ETT_CUBE_ARRAY);
 			sampled[VK_IMAGE_VIEW_TYPE_3D] = new CVulkanTexture(Context, *this, core::vector3d<u32>(1, 1, 1),
 				ECF_A8R8G8B8, zero, 1);
+			sampled[VulkanMultisampledView] = new CVulkanTexture(Context, *this, texel, ECF_A8R8G8B8, true, zero, 1, false, 4, ETT_2D, 1, true);
 			for (u32 i = 0; i < SVulkanNullTextures::Count; ++i)
 				if (sampled[i] && (!sampled[i]->hasDeviceResource() || sampled[i]->getImageView() == VK_NULL_HANDLE))
 				{
@@ -1234,6 +1235,12 @@ namespace irr
 			{
 				extensions.push_back(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME);
 				Context.HasStencilExport = true;
+			}
+
+			if (hasExtension(available, VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME))
+			{
+				extensions.push_back(VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME);
+				Context.HasLayerFromVertexShader = true;
 			}
 
 			if (hasExtension(available, VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME))
@@ -2308,15 +2315,15 @@ namespace irr
 			return true;
 		}
 
-		void CVulkanDriver::beginRendering(u32 clearColorMask, bool clearDepth, SColor color, bool resume)
+		void CVulkanDriver::beginRendering(bool clearColor, bool clearDepth, SColor color, bool resume)
 		{
 			SVulkanFrameContext& frame = Frames[CurrentFrameIndex];
 			RenderingSuspended = false;
-			const bool ownTarget = RenderTargetActive && RenderTarget->isValid();
-			if (!resume)
-				CurrentSamplePositions = pickSamplePositions(ownTarget ? RenderTarget->getSampleCount() : SwapchainSamples,
-					ownTarget ? RenderTarget->getDepthSamplePositions() : &DepthSamplePositions, clearDepth);
 			FrameTouched = true;
+			if (!resume)
+				CurrentSamplePositions = RenderTargetActive ?
+					pickSamplePositions(RenderTarget->getPass().Samples, RenderTarget->getDepthSamplePositions(), RenderTarget->getPass().clearsDepth()) :
+					pickSamplePositions(SwapchainSamples, &DepthSamplePositions, clearDepth);
 
 			// Two instances on the same attachments are not ordered by themselves: this one may load
 			// what an earlier one wrote, and the depth buffers are shared by the frames in flight.
@@ -2332,9 +2339,9 @@ namespace irr
 
 			// A bound render target describes its own attachments; the swapchain path below is only
 			// for the default target. Both end with the same viewport/scissor setup.
-			if (ownTarget)
+			if (RenderTargetActive)
 			{
-				const VkRenderingInfo& targetInfo = RenderTarget->getRenderingInfo(clearColorMask, clearDepth, color);
+				const VkRenderingInfo& targetInfo = RenderTarget->getRenderingInfo(!resume);
 				vk::CmdBeginRendering(frame.CommandBuffer, &targetInfo);
 				RenderingActive = true;
 
@@ -2358,7 +2365,7 @@ namespace irr
 					SwapchainImageViews[CurrentImageIndex];
 				colorAttachment.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 			}
-			colorAttachment.loadOp = clearColorMask ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+			colorAttachment.loadOp = clearColor ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
 			colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 			colorAttachment.clearValue.color.float32[0] = color.getRed() / 255.f;
 			colorAttachment.clearValue.color.float32[1] = color.getGreen() / 255.f;
@@ -3474,7 +3481,15 @@ namespace irr
 			const VkSampleCountFlags supported =
 				Context.DeviceProperties.limits.framebufferColorSampleCounts &
 				Context.DeviceProperties.limits.framebufferDepthSampleCounts;
-			return (supported & numSamples) ? 1 : 0;
+			if (!(supported & numSamples))
+				return 0;
+			// What an integer format has, for example, is less than the limits say.
+			const VkFormat created = CVulkanTexture::getCreatedFormat(Context, format, true);
+			VkImageFormatProperties properties = {};
+			return created != VK_FORMAT_UNDEFINED && vk::GetPhysicalDeviceImageFormatProperties(Context.PhysicalDevice, created,
+				VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_SAMPLED_BIT |
+				(CVulkanTexture::isDepthFormat(created) ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT),
+				0, &properties) == VK_SUCCESS && (properties.sampleCounts & numSamples);
 		}
 
 		bool CVulkanDriver::setClipPlane(u32 index, const core::plane3df& plane, bool enable)
@@ -3540,6 +3555,10 @@ namespace irr
 			case EVDF_GRAPHICS_BUFFERS:
 			case EVDF_TEXTURE_REGIONS:
 			case EVDF_FENCES:
+			case EVDF_RENDER_PASS:
+			case EVDF_READ_ONLY_DEPTH:
+			case EVDF_TEXTURE_VIEWS:
+			case EVDF_MULTISAMPLE_TEXTURES:
 			// alphaToCoverageEnable is core pipeline state; multisampled render targets resolve
 			// into their sampled image at the end of the pass (see CVulkanTexture).
 			case EVDF_ALPHA_TO_COVERAGE:
@@ -3561,6 +3580,7 @@ namespace irr
 			case EVDF_GEOMETRY_SHADER_4_0:
 			case EVDF_GEOMETRY_SHADER_4_1:
 			case EVDF_GEOMETRY_SHADER_5_0:
+			case EVDF_LAYERED_RENDERING:
 				return HasGeometryShader;
 			// Which source language a user material may be written in is a build-time question: the
 			// two front ends are optional, and a build with neither takes pre-compiled SPIR-V only.
@@ -3597,6 +3617,8 @@ namespace irr
 				return Context.HasDualSrcBlend;
 			case EVDF_LOGIC_OP:
 				return Context.HasLogicOp;
+			case EVDF_LAYER_FROM_VERTEX_SHADER:
+				return Context.HasLayerFromVertexShader;
 			case EVDF_CONSERVATIVE_RASTERIZATION:
 				return Context.HasConservativeRaster;
 			case EVDF_PIXEL_SHADER_STENCIL_REF:
@@ -3763,21 +3785,24 @@ namespace irr
 
 		void CVulkanDriver::clearZBuffer()
 		{
-			if (!ensureRendering())
+			if (!ensureRendering() || (RenderTargetActive && RenderTarget->getDepthFormat() == VK_FORMAT_UNDEFINED))
 				return;
 
 			VkClearAttachment clear = {};
-			clear.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+			if (!writesReadOnly(true, false))
+				clear.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
 			// Stencil goes with it, as the D3D12 driver's ClearDepthStencilView() clears both.
-			if (currentTargetHasStencil())
+			if (currentTargetHasStencil() && !writesReadOnly(false, true))
 				clear.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+			if (!clear.aspectMask)
+				return;
 			clear.clearValue.depthStencil.depth = 0.0f; // reversed-Z, see beginRendering()
 			clear.clearValue.depthStencil.stencil = 0;
 
 			VkClearRect rect = {};
 			rect.rect.extent.width = CurrentRenderTargetSize.Width;
 			rect.rect.extent.height = CurrentRenderTargetSize.Height;
-			rect.layerCount = 1;
+			rect.layerCount = RenderTargetActive ? RenderTarget->getPass().Layers : 1;
 			vk::CmdClearAttachments(Frames[CurrentFrameIndex].CommandBuffer, 1, &clear, 1, &rect);
 		}
 
@@ -3910,13 +3935,15 @@ namespace irr
 
 			// Attachment formats of what is bound right now: a pipeline whose formats disagree with
 			// the running VkRenderingInfo is invalid, exactly as a D3D12 PSO's RTV formats are.
-			if (RenderTargetActive && RenderTarget->isValid())
+			if (RenderTargetActive)
 			{
-				key.ColorAttachmentCount = RenderTarget->getColorAttachmentCount();
+				const SVulkanPass& pass = RenderTarget->getPass();
+				key.ColorAttachmentCount = pass.ColorCount;
 				for (u32 i = 0; i < 8; ++i)
-					key.ColorFormats[i] = RenderTarget->getColorFormat(i);
-				key.DepthFormat = RenderTarget->getDepthFormat();
-				key.SampleCount = RenderTarget->getSampleCount();
+					key.ColorFormats[i] = pass.Color[i].Format;
+				key.DepthFormat = pass.Depth.Format;
+				key.SampleCount = pass.Samples;
+				key.PassColorMask = pass.ColorMask;
 			}
 			else
 			{
@@ -4254,7 +4281,7 @@ namespace irr
 			{
 				CVulkanTexture* texture = getSampledTexture(material.getTexture(i), VK_IMAGE_VIEW_TYPE_2D);
 
-				images[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+				images[i].imageLayout = getSampledLayout(texture);
 				images[i].imageView = texture->getImageView();
 				// The layer's own settings (filter, wrap, bias, min/max, min LOD), as on the D3D drivers.
 				images[i].sampler = getLayerSampler(material, i);
@@ -4280,9 +4307,14 @@ namespace irr
 			if (RenderTargetActive && RenderTarget->uses(texture))
 				return true;
 			for (u32 i = 0; i < MaxPixelUAVSlots; ++i)
-				if (PixelUAV[i].Texture && PixelUAV[i].Texture == texture)
+				if (PixelUAV[i].Texture && texture->overlaps(static_cast<CVulkanTexture*>(PixelUAV[i].Texture)))
 					return true;
 			return false;
+		}
+
+		VkImageLayout CVulkanDriver::getSampledLayout(const CVulkanTexture* texture) const
+		{
+			return RenderTargetActive ? RenderTarget->getSampledLayout(texture) : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 		}
 
 		CVulkanTexture* CVulkanDriver::getSampledTexture(ITexture* texture, VkImageViewType declared)
@@ -4301,7 +4333,7 @@ namespace irr
 			{
 				if (!WarnedViewType)
 					os::Printer::log("CVulkanDriver: a shader declares another kind of texture (2D, array, cube, "
-						"volume) than its layer holds, it reads zero", texture->getName().getPath(), ELL_WARNING);
+						"volume, multisampled) than its layer holds, it reads zero", texture->getName().getPath(), ELL_WARNING);
 				WarnedViewType = true;
 				return zero;
 			}
@@ -4333,7 +4365,6 @@ namespace irr
 		{
 			SVulkanFrameContext& frame = Frames[CurrentFrameIndex];
 
-
 			// Buffers first: bringing one up to date may move on to another command buffer.
 			if (shader && shader->ReadsStorageBuffers)
 				for (u32 i = 0; i < EMCS_MAX_COMPUTE_SRV_SLOTS; ++i)
@@ -4347,8 +4378,8 @@ namespace irr
 					CVulkanTexture* texture = static_cast<CVulkanTexture*>(PixelUAV[i].Texture);
 					if (!texture)
 						continue;
-					noteUse(frame.CommandBuffer, texture->ComputeUse, true);
-					if (texture->getImageLayout() == VK_IMAGE_LAYOUT_GENERAL)
+					noteUse(frame.CommandBuffer, texture->getComputeUse(), true);
+					if (texture->isInLayout(VK_IMAGE_LAYOUT_GENERAL))
 						continue;
 					suspendRendering();
 					texture->transitionTo(frame.CommandBuffer, VK_IMAGE_LAYOUT_GENERAL);
@@ -4373,11 +4404,12 @@ namespace irr
 					WarnedSampledWhileBound = true;
 					continue;
 				}
-				noteUse(frame.CommandBuffer, texture->ComputeUse, false);
-				if (texture->getImageLayout() == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+				noteUse(frame.CommandBuffer, texture->getComputeUse(), false);
+				const VkImageLayout layout = getSampledLayout(texture);
+				if (texture->isInLayout(layout))
 					continue;
 				suspendRendering();
-				texture->transitionTo(frame.CommandBuffer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+				texture->transitionTo(frame.CommandBuffer, layout);
 			}
 		}
 
@@ -4606,7 +4638,7 @@ namespace irr
 							VkDescriptorImageInfo info = {};
 							if (!samplerOnly)
 							{
-								info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+								info.imageLayout = getSampledLayout(texture);
 								info.imageView = texture->getImageView();
 							}
 							if (binding.Type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)
@@ -4719,6 +4751,8 @@ namespace irr
 				*input, topology, stencil);
 			if (key.Topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST)
 				key.PatchControlPoints = patchControlPoints;
+			if (!key.RasterizerDiscard && writesReadOnly(key.writesDepth(), key.writesStencil()))
+				return false;
 
 			// A patch list with no HS+DS pair makes pipeline creation invalid.
 			if (key.Topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST &&
@@ -5657,34 +5691,197 @@ namespace irr
 			RenderTarget->unbind(Frames[CurrentFrameIndex].CommandBuffer);
 			RenderTargetActive = false;
 			RenderTarget->reset();
+			ReadOnlyDepth = ReadOnlyStencil = false;
 		}
 
-		bool CVulkanDriver::activateRenderTarget(u32 clearColorMask, bool clearDepth, SColor color)
+		bool CVulkanDriver::attachPart(SVulkanAttachment& attachment, ITexture* texture, u32 mip, u32 firstSlice, u32 sliceCount)
 		{
-			SVulkanFrameContext& frame = Frames[CurrentFrameIndex];
-			if (!OwnsDevice)
-				openRecording(this); // beginScene() did it on the immediate driver
-
-			if (RenderTargetActive)
+			CVulkanTexture* native = static_cast<CVulkanTexture*>(texture);
+			attachment.Texture = native;
+			attachment.Range = native->getTargetRange(mip, firstSlice, sliceCount);
+			attachment.View = native->getTargetView(mip, firstSlice, sliceCount);
+			attachment.Format = native->getVkFormat();
+			if (attachment.View != VK_NULL_HANDLE && native->getMultisampleView() != VK_NULL_HANDLE)
 			{
-				// bind() records layout transitions, which a dynamic rendering instance forbids.
-				RenderTarget->bind(frame.CommandBuffer);
-				CurrentRenderTargetSize = RenderTarget->getSize();
+				attachment.ResolveView = attachment.View;
+				attachment.View = native->getMultisampleView();
 			}
-			else
+			if (attachment.View == VK_NULL_HANDLE)
+				os::Printer::log("CVulkanDriver: no such mip or slice to render to", texture->getName().getPath(), ELL_ERROR);
+			return attachment.View != VK_NULL_HANDLE;
+		}
+
+		bool CVulkanDriver::describeTargets(SVulkanPass& pass, ITexture* const* textures, u32 count, ITexture* depthStencil)
+		{
+			// Truncate at the first unusable entry rather than failing outright, so a caller
+			// asking for more targets than it has valid textures still gets the good ones.
+			for (u32 i = 0; i < core::min_(count, (u32)SVulkanPass::MaxColorAttachments); ++i)
 			{
-				CurrentRenderTargetSize = core::dimension2d<u32>(SwapchainExtent.width, SwapchainExtent.height);
+				const c8* problem = nullptr;
+				CVulkanTexture* texture = static_cast<CVulkanTexture*>(textures[i]);
+				if (!texture || texture->getDriverType() != EDT_VULKAN || !texture->hasDeviceResource())
+					problem = "missing or incomplete render target texture";
+				else if (!texture->isRenderTarget() || texture->isDeptStencil())
+					problem = "a color target is not a render target texture";
+				// Vulkan renders one area at one sample count for the whole set, as D3D does.
+				else if (i && texture->getSize() != pass.Size)
+					problem = "inconsistent MRT size";
+				else if (i && texture->getSampleCount() != pass.Samples)
+					problem = "inconsistent MRT sample count";
+				if (problem)
+				{
+					os::Printer::log("CVulkanDriver::setRenderTarget", problem, i ? ELL_WARNING : ELL_ERROR);
+					break;
+				}
+
+				const u32 layers = getTextureInfo(texture).Slices;
+				if (!attachPart(pass.Color[i], texture, 0, 0, layers))
+					break;
+				pass.Layers = i ? core::min_(pass.Layers, layers) : layers;
+				pass.Size = texture->getSize();
+				pass.Samples = texture->getSampleCount();
+				++pass.ColorCount;
+			}
+			if (!pass.ColorCount)
+				return false;
+
+			// An explicit depth texture wins: it is the deferred-rendering case, where the
+			// lighting pass samples back the very depth the G-buffer wrote, which a pooled
+			// image (attachment usage only) could not serve.
+			if (depthStencil)
+			{
+				const c8* problem = nullptr;
+				CVulkanTexture* depth = static_cast<CVulkanTexture*>(depthStencil);
+				if (depth->getDriverType() != EDT_VULKAN || !depth->hasDeviceResource() || !depth->isDeptStencil())
+					problem = "the given depthStencil texture has no depth format, falling back on the shared depth buffer";
+				else if (depth->getSize() != pass.Size)
+					problem = "depth texture size differs from the colour targets, falling back on the shared depth buffer";
+				else if (depth->getSampleCount() != pass.Samples)
+					problem = "depth texture sample count differs from the colour targets, falling back on the shared depth buffer";
+				else if (depth->getLayerCount() < pass.Layers)
+					return true; // no depth: the shared one has a single layer as well
+				else
+					return attachPart(pass.Depth, depth, 0, 0, pass.Layers);
+				os::Printer::log("CVulkanDriver::setRenderTarget", problem, ELL_WARNING);
 			}
 
-			// A different target resets the viewport to the full surface, as on every other backend.
-			resetViewPorts(CurrentRenderTargetSize);
-			beginRendering(clearColorMask, clearDepth, color);
+			// One of the pool, sized to this target. It has a single layer, so a layered target gets none.
+			if (pass.Layers == 1)
+				pass.PooledDepth = DepthPool->checkDepthBuffer(pass.Size.Width, pass.Size.Height, pass.Samples);
+			if (pass.PooledDepth)
+			{
+				pass.Depth.View = pass.PooledDepth->View;
+				pass.Depth.Format = pass.PooledDepth->Format;
+			}
 			return true;
 		}
 
 		// Unlike D3D12's OMSetRenderTargets, changing target here means ending one dynamic rendering
 		// instance and starting another: the attachments are described afresh each time, and the
 		// layout transitions the change needs are illegal inside a running instance.
+		bool CVulkanDriver::bindPass(const SVulkanPass& pass)
+		{
+			endRendering();
+			unbindRenderTarget();
+			MrtBlend.reset(); // per-target overrides belong to an IRenderTarget set only
+			if (!OwnsDevice)
+				openRecording(this); // beginScene() did it on the immediate driver
+			if (pass.ColorMask != 0xffffffff && !Context.HasIndependentBlend)
+				warnNoIndependentBlend();
+
+			RenderTarget->set(pass);
+			RenderTargetActive = true;
+			ReadOnlyDepth = pass.ReadOnlyDepth;
+			ReadOnlyStencil = pass.ReadOnlyStencil;
+			RenderTarget->bind(Frames[CurrentFrameIndex].CommandBuffer);
+			CurrentRenderTargetSize = pass.Size;
+			// A different target resets the viewport to the full surface, as on every other backend.
+			beginRendering(false, false, SColor());
+			return true;
+		}
+
+		bool CVulkanDriver::bindBackBuffer(bool clearColor, bool clearDepth, SColor color)
+		{
+			endRendering();
+			unbindRenderTarget();
+			MrtBlend.reset();
+			// The swapchain image is still in COLOR_ATTACHMENT_OPTIMAL.
+			CurrentRenderTargetSize = core::dimension2d<u32>(SwapchainExtent.width, SwapchainExtent.height);
+			beginRendering(clearColor, clearDepth, color);
+			return true;
+		}
+
+		CNullDriver::STextureInfo CVulkanDriver::getTextureInfo(const ITexture* texture) const
+		{
+			STextureInfo shape;
+			const CVulkanTexture* const native = static_cast<const CVulkanTexture*>(texture);
+			if (!native->hasDeviceResource())
+				return shape;
+			shape.IsTarget = native->isRenderTarget() || native->isDeptStencil();
+			shape.MipLevels = native->getMipLevelCount();
+			shape.Slices = native->getLayerCount() * native->getDepth();
+			shape.Samples = native->getSampleCount();
+			shape.Owner = native->getOwner();
+			shape.FirstMip = native->getOwnerRange().FirstMip;
+			shape.FirstSlice = native->getOwnerRange().FirstSlice;
+			return shape;
+		}
+
+		ITexture* CVulkanDriver::createTextureView(ITexture* texture, const STextureViewDesc& wanted)
+		{
+			STextureViewDesc desc = wanted;
+			if (!checkTextureView(texture, desc))
+				return nullptr;
+			CVulkanTexture* const view = new CVulkanTexture(static_cast<CVulkanTexture*>(texture), desc);
+			if (view->getImageView() != VK_NULL_HANDLE)
+				return view;
+			view->drop();
+			return nullptr;
+		}
+
+		bool CVulkanDriver::setRenderPass(const SRenderPassDesc& wanted)
+		{
+			if (!SceneOpen)
+			{
+				os::Printer::log("CVulkanDriver::setRenderPass: only valid between beginScene() and endScene()", ELL_ERROR);
+				return false;
+			}
+			SRenderPassDesc desc = wanted;
+			SVulkanPass pass;
+			u32 samples;
+			if (!checkRenderPass(desc, pass.Size, samples, pass.Layers))
+				return false;
+			pass.Samples = static_cast<VkSampleCountFlagBits>(samples);
+			if (desc.Color.empty() && !desc.DepthStencil.Texture &&
+				!(Context.DeviceProperties.limits.framebufferNoAttachmentsSampleCounts & samples))
+			{
+				os::Printer::log("CVulkanDriver::setRenderPass: the device can not rasterize at this sample count without a target", ELL_ERROR);
+				return false;
+			}
+
+			pass.ColorCount = desc.Color.size();
+			pass.ColorMask = packColorMasks(desc.Color);
+			for (u32 i = 0; i < pass.ColorCount; ++i)
+			{
+				const SRenderPassTarget& target = desc.Color[i];
+				if (!attachPart(pass.Color[i], target.Texture, target.MipLevel, target.FirstSlice, target.SliceCount))
+					return false; // already logged
+				if (target.Clear)
+					pass.Color[i].clear(target.ClearColor);
+			}
+			if (desc.DepthStencil.Texture)
+			{
+				if (!attachPart(pass.Depth, desc.DepthStencil.Texture, desc.DepthStencil.MipLevel, desc.DepthStencil.FirstSlice,
+					desc.DepthStencil.SliceCount))
+					return false;
+				pass.Depth.Clear = desc.ClearDepth;
+				pass.ClearStencil = desc.ClearStencil;
+				pass.ReadOnlyDepth = desc.ReadOnlyDepth;
+				pass.ReadOnlyStencil = desc.ReadOnlyStencil && depthFormatHasStencil(pass.Depth.Format);
+			}
+			return bindPass(pass);
+		}
+
 		bool CVulkanDriver::setRenderTarget(video::ITexture* texture, bool clearBackBuffer,
 			bool clearZBufferFlag, SColor color, video::ITexture* depthStencil)
 		{
@@ -5694,41 +5891,17 @@ namespace irr
 					"and endScene()", ELL_WARNING);
 				return false;
 			}
-
-			// Each target owns a dynamic rendering instance: close the running one first.
-			endRendering();
-			unbindRenderTarget();
-			MrtBlend.reset(); // per-target overrides belong to an MRT set only
-
 			if (!texture)
-			{
-				// Back to the swapchain image, which is still in COLOR_ATTACHMENT_OPTIMAL.
-				return activateRenderTarget(clearBackBuffer, clearZBufferFlag, color);
-			}
+				return bindBackBuffer(clearBackBuffer, clearZBufferFlag, color);
 
-			if (texture->getDriverType() != EDT_VULKAN)
-			{
-				os::Printer::log("CVulkanDriver::setRenderTarget: texture is not a Vulkan one", ELL_ERROR);
-				activateRenderTarget(false, false, color);
+			SVulkanPass pass;
+			if (!describeTargets(pass, &texture, 1, depthStencil))
 				return false;
-			}
-
-			CVulkanTexture* colorTexture = static_cast<CVulkanTexture*>(texture);
-			// An explicit depth texture is honoured when it carries a depth format; otherwise the
-			// pool supplies one sized to this target.
-			CVulkanTexture* explicitDepth = static_cast<CVulkanTexture*>(depthStencil);
-			if (explicitDepth && !CVulkanTexture::isDepthFormat(explicitDepth->getVkFormat()))
-				explicitDepth = nullptr;
-
-			if (!RenderTarget->setTarget(colorTexture, explicitDepth, DepthPool))
-			{
-				activateRenderTarget(false, false, color);
-				return false;
-			}
-
-			RenderTargetActive = true;
-			RenderTarget->swapClearRedBlue();
-			return activateRenderTarget(clearBackBuffer, clearZBufferFlag, color);
+			// D3D11 swaps red and blue of the clear colour for a texture target (the default target is not swapped).
+			if (clearBackBuffer)
+				pass.Color[0].clear(getTargetClearColor(texture, color, true));
+			pass.Depth.Clear = pass.ClearStencil = clearZBufferFlag;
+			return bindPass(pass);
 		}
 
 		bool CVulkanDriver::setRenderTarget(const core::array<video::IRenderTarget>& targets,
@@ -5747,47 +5920,27 @@ namespace irr
 				return false;
 			}
 
-			endRendering();
-			unbindRenderTarget();
-
-			CVulkanTexture* colorTextures[CVulkanRenderTarget::MaxColorAttachments] = {};
-			u32 count = 0;
-			for (u32 i = 0; i < targets.size() && count < CVulkanRenderTarget::MaxColorAttachments; ++i)
-			{
-				video::ITexture* entry = targets[i].RenderTexture;
-				if (!entry || entry->getDriverType() != EDT_VULKAN)
-				{
-					os::Printer::log("CVulkanDriver::setRenderTarget: unusable MRT entry, truncated "
-						"at that point", ELL_WARNING);
-					break;
-				}
-				colorTextures[count++] = static_cast<CVulkanTexture*>(entry);
-			}
-
-			if (!count)
-			{
-				os::Printer::log("CVulkanDriver::setRenderTarget: no usable MRT target", ELL_ERROR);
-				activateRenderTarget(false, false, color);
+			ITexture* textures[SVulkanPass::MaxColorAttachments] = {};
+			const u32 count = core::min_(targets.size(), (u32)SVulkanPass::MaxColorAttachments);
+			for (u32 i = 0; i < count; ++i)
+				textures[i] = targets[i].RenderTexture;
+			SVulkanPass pass;
+			if (!describeTargets(pass, textures, count, depthStencil))
 				return false;
-			}
 
-			CVulkanTexture* explicitDepth = static_cast<CVulkanTexture*>(depthStencil);
-			if (explicitDepth && !CVulkanTexture::isDepthFormat(explicitDepth->getVkFormat()))
-				explicitDepth = nullptr;
-
-			if (!RenderTarget->setTargets(colorTextures, count, explicitDepth, DepthPool))
-			{
-				activateRenderTarget(false, false, color);
-				return false;
-			}
+			// One flag per target; the last one stands for the targets past the end of the array, as
+			// on the D3D drivers.
+			for (u32 i = 0; i < pass.ColorCount; ++i)
+				if (clearBackBuffer.empty() || clearBackBuffer[core::min_(i, (u32)clearBackBuffer.size() - 1)])
+					pass.Color[i].clear(getTargetClearColor(textures[i], color, true));
+			pass.Depth.Clear = pass.ClearStencil = clearZBufferFlag;
+			bindPass(pass);
 
 			// The per-target blend and colour mask of the IRenderTarget entries, slots 1 and up:
 			// baked into the pipelines drawn while this set is bound (see buildPipelineKeyFromMaterial).
 			// Slot 0 follows the material, as CD3D11Driver::setBasicRenderStates() rewrites it.
 			// Opt-in (setPerTargetBlend()): by default every target follows the material, as on D3D11.
-			MrtBlend.reset();
-			const u32 bound = RenderTarget->getColorAttachmentCount();
-			for (u32 i = 1; PerTargetBlend && i < bound && i < 8; ++i)
+			for (u32 i = 1; PerTargetBlend && i < pass.ColorCount; ++i)
 			{
 				const video::IRenderTarget& target = targets[i];
 				MrtBlend.Mask |= static_cast<u8>(1u << i);
@@ -5813,16 +5966,7 @@ namespace irr
 			}
 			if (MrtBlend.Mask && !Context.HasIndependentBlend)
 				warnNoIndependentBlend();
-
-			// One flag per target; the last one stands for the targets past the end of the array, as
-			// on the D3D drivers.
-			u32 clearColor = clearBackBuffer.empty() ? ~0u : 0u;
-			for (u32 i = 0; i < bound && !clearBackBuffer.empty(); ++i)
-				if (clearBackBuffer[core::min_(i, (u32)clearBackBuffer.size() - 1)])
-					clearColor |= 1u << i;
-			RenderTargetActive = true;
-			RenderTarget->swapClearRedBlue();
-			return activateRenderTarget(clearColor, clearZBufferFlag, color);
+			return true;
 		}
 
 		IImage* CVulkanDriver::createScreenShot(video::ECOLOR_FORMAT format, video::E_RENDER_TARGET target)
@@ -6639,9 +6783,7 @@ namespace irr
 
 		bool CVulkanDriver::currentTargetHasStencil() const
 		{
-			const VkFormat format = (RenderTargetActive && RenderTarget->isValid()) ?
-				RenderTarget->getDepthFormat() : DepthFormat;
-			return depthFormatHasStencil(format);
+			return depthFormatHasStencil(RenderTargetActive ? RenderTarget->getDepthFormat() : DepthFormat);
 		}
 
 		// ================================ stencil shadows ================================
@@ -6727,7 +6869,7 @@ namespace irr
 				core::IdentityMatrix, core::IdentityMatrix,
 				CVulkanImmediateGeometry::build2DProjection(CurrentRenderTargetSize), &test);
 
-			if (clearStencilBuffer)
+			if (clearStencilBuffer && !writesReadOnly(false, true))
 			{
 				VkClearAttachment clear = {};
 				clear.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
@@ -6736,7 +6878,7 @@ namespace irr
 				VkClearRect rect = {};
 				rect.rect.extent.width = CurrentRenderTargetSize.Width;
 				rect.rect.extent.height = CurrentRenderTargetSize.Height;
-				rect.layerCount = 1;
+				rect.layerCount = RenderTargetActive ? RenderTarget->getPass().Layers : 1;
 				vk::CmdClearAttachments(Frames[CurrentFrameIndex].CommandBuffer, 1, &clear, 1, &rect);
 			}
 		}
@@ -7381,7 +7523,7 @@ namespace irr
 			if (cmd != VK_NULL_HANDLE)
 			{
 				noteUse(cmd, src->ComputeUse, false);
-				noteUse(cmd, dstTexture->ComputeUse, true);
+				noteUse(cmd, dstTexture->getComputeUse(), true);
 				CVulkanCompute::barrierBeforeDispatch(cmd, src->getBuffer(), VK_NULL_HANDLE);
 				Compute->dispatchToTexture(cmd, getComputeArena(cmd), material, getConstants(*material),
 					src, dstTexture, groupCount);
@@ -7549,10 +7691,9 @@ namespace irr
 			{
 				// A change of layout is a write.
 				for (size_t i = 0; i < readTextures.size(); ++i)
-					noteUse(cmd, readTextures[i]->ComputeUse,
-						readTextures[i]->getImageLayout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+					noteUse(cmd, readTextures[i]->getComputeUse(), !readTextures[i]->isInLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
 				for (size_t i = 0; i < writeTextures.size(); ++i)
-					noteUse(cmd, writeTextures[i]->ComputeUse, true);
+					noteUse(cmd, writeTextures[i]->getComputeUse(), true);
 				for (size_t i = 0; i < readBuffers.size(); ++i)
 					noteUse(cmd, readBuffers[i]->ComputeUse, false);
 				for (size_t i = 0; i < writeBuffers.size(); ++i)
@@ -8288,11 +8429,11 @@ namespace irr
 				return false;
 			}
 			CVulkanTexture* const vkTexture = static_cast<CVulkanTexture*>(texture);
-			const VkImageLayout before = vkTexture->getImageLayout();
-			vkTexture->transitionTo(commandBuffer, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+			const SSubresourceRange level(region.MipLevel, 1, region.ArraySlice, 1);
+			vkTexture->transitionTo(commandBuffer, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, level);
 			vk::CmdCopyBufferToImage(commandBuffer, staging.Buffer, vkTexture->getImage(),
 				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<u32>(copies.size()), copies.data());
-			vkTexture->transitionTo(commandBuffer, before);
+			vkTexture->transitionTo(commandBuffer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, level);
 			endOrdered(commandBuffer, &staging);
 			return true;
 		}
@@ -8326,18 +8467,11 @@ namespace irr
 		{
 			const ECOLOR_FORMAT actual = (format == ECF_UNKNOWN) ? ECF_A8R8G8B8 : format;
 
-			// The same two rules as CD3D12Driver::addRenderTargetTexture(): an array is never
-			// multisampled (its slices are written one at a time by full-screen blits), and a count
-			// the device cannot rasterize into colour and depth at once falls back to one sample.
+			// A count the device cannot rasterize into colour and depth at once falls back to one sample.
 			u32 samples = (sampleCount > 1) ? sampleCount : 1;
 			if (!checkRenderTargetFormat(actual, samples, mipLevels, name))
 				return nullptr;
-			if (samples > 1 && arraySlices > 1)
-			{
-				os::Printer::log("CVulkanDriver::addRenderTargetTexture: an array target cannot be "
-					"multisampled, a single-sample array is created", name, ELL_WARNING);
-				samples = 1;
-			}
+			checkMultisampleArray(samples, arraySlices, name);
 			if (samples > 1 && queryMultisampleLevels(actual, samples) == 0)
 			{
 				os::Printer::log("CVulkanDriver::addRenderTargetTexture: the device does not support "
@@ -8354,6 +8488,25 @@ namespace irr
 				return nullptr;
 			}
 
+			CNullDriver::addTexture(texture);
+			texture->drop();
+			return texture;
+		}
+
+		ITexture* CVulkanDriver::addRenderTargetTexture(const core::dimension2d<u32>& size,
+			const io::path& name, const ECOLOR_FORMAT format, u32 multiSamples, bool mipmap)
+		{
+			if (multiSamples <= 1)
+				return addRenderTargetTexture(size, name, format, 1, 0, 1, ETT_2D, mipmap ? 0 : 1);
+			if (!checkMultisampleTexture(format, queryMultisampleLevels(format, multiSamples), name))
+				return nullptr;
+			CVulkanTexture* texture = new CVulkanTexture(Context, *this, size, format, true, name, 1, false, multiSamples, ETT_2D, 1, true);
+			if (!texture->hasDeviceResource() || texture->getImageView() == VK_NULL_HANDLE)
+			{
+				os::Printer::log("addRenderTargetTexture: could not create the multisampled texture", name, ELL_ERROR);
+				texture->drop();
+				return nullptr;
+			}
 			CNullDriver::addTexture(texture);
 			texture->drop();
 			return texture;
@@ -8376,25 +8529,15 @@ namespace irr
 				return false;
 			}
 
-			CVulkanTexture* colorTexture = static_cast<CVulkanTexture*>(texture);
-			if (arraySlice >= colorTexture->getLayerCount())
-			{
-				os::Printer::log("CVulkanDriver::setRenderTargetSlice: slice out of range", ELL_ERROR);
+			SVulkanPass pass;
+			if (!attachPart(pass.Color[0], texture, 0, arraySlice, 1))
 				return false;
-			}
-
-			endRendering();
-			unbindRenderTarget();
-			MrtBlend.reset();
-
-			if (!RenderTarget->setTarget(colorTexture, nullptr, nullptr, arraySlice))
-			{
-				activateRenderTarget(false, false, color);
-				return false;
-			}
-
-			RenderTargetActive = true;
-			return activateRenderTarget(clearTarget, false, color);
+			pass.ColorCount = 1;
+			pass.Size = texture->getSize();
+			pass.Samples = static_cast<CVulkanTexture*>(texture)->getSampleCount();
+			if (clearTarget)
+				pass.Color[0].clear(getTargetClearColor(texture, color, false));
+			return bindPass(pass);
 		}
 
 		bool CVulkanDriver::setRenderTarget(E_RENDER_TARGET target, bool clearTarget, bool clearZBuffer,
@@ -8423,12 +8566,18 @@ namespace irr
 			CVulkanTexture* s = static_cast<CVulkanTexture*>(source);
 			if (!d->hasDeviceResource() || !s->hasDeviceResource())
 				return false;
+			if (d->getOwner() != d || s->getOwner() != s)
+			{
+				os::Printer::log("copyTexture: not for a texture view", ELL_ERROR);
+				return false;
+			}
 
 			// vkCmdCopyImage moves texels without conversion: the VkFormats have to agree (not just
 			// the ECOLOR_FORMATs, ECF_R8G8B8 being promoted on upload) and so do the sizes.
-			if (d->getSize() != s->getSize() || d->getDepth() != s->getDepth() || d->getVkFormat() != s->getVkFormat())
+			if (d->getSize() != s->getSize() || d->getDepth() != s->getDepth() || d->getVkFormat() != s->getVkFormat() ||
+				d->getNumMultiSamples() != s->getNumMultiSamples())
 			{
-				os::Printer::log("CVulkanDriver::copyTexture: size or format mismatch", ELL_ERROR);
+				os::Printer::log("CVulkanDriver::copyTexture: size, format or sample mismatch", ELL_ERROR);
 				return false;
 			}
 			if (destSlice >= d->getLayerCount())
@@ -8442,8 +8591,6 @@ namespace irr
 			if (cmd == VK_NULL_HANDLE)
 				return false;
 
-			const VkImageLayout sourcePrevious = s->getImageLayout();
-			const VkImageLayout destPrevious = d->getImageLayout();
 			s->transitionTo(cmd, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 			d->transitionTo(cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 
@@ -8467,14 +8614,11 @@ namespace irr
 			}
 			vk::CmdCopyImage(cmd, s->getImage(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
 				d->getImage(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, levels, regions.data());
-			d->SamplePositions = s->SamplePositions; // a depth copy takes them along
+			d->getSamplePositions() = s->getSamplePositions(); // a depth copy takes them along
 
-			// Both go back where they were; nothing may transition back to UNDEFINED, so a texture
-			// that was never written lands in the sampled layout instead.
-			s->transitionTo(cmd, (sourcePrevious == VK_IMAGE_LAYOUT_UNDEFINED) ?
-				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : sourcePrevious);
-			d->transitionTo(cmd, (destPrevious == VK_IMAGE_LAYOUT_UNDEFINED) ?
-				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : destPrevious);
+			// A bound target goes back to its attachment layout with the next draw.
+			s->transitionTo(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+			d->transitionTo(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
 			endOrdered(cmd);
 			return true;
@@ -8482,9 +8626,10 @@ namespace irr
 
 		CVulkanTexture* CVulkanDriver::checkRegionTexture(ITexture* texture, const c8* caller)
 		{
-			if (texture && texture->getDriverType() == EDT_VULKAN && static_cast<CVulkanTexture*>(texture)->hasDeviceResource())
-				return static_cast<CVulkanTexture*>(texture);
-			os::Printer::log(caller, "not a texture of this driver", ELL_ERROR);
+			CVulkanTexture* const own = (texture && texture->getDriverType() == EDT_VULKAN) ? static_cast<CVulkanTexture*>(texture) : nullptr;
+			if (own && own->hasDeviceResource() && own->getOwner() == own)
+				return own;
+			os::Printer::log(caller, (own && own->getOwner() != own) ? "not for a texture view" : "not a texture of this driver", ELL_ERROR);
 			return nullptr;
 		}
 
@@ -8532,12 +8677,14 @@ namespace irr
 				vk::CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, stage, 0, 0, nullptr, 1, &barrier, 0, nullptr);
 			}
 
-			//! The layout a texture returns to after a copy; nothing may go back to UNDEFINED.
-			VkImageLayout layoutAfterCopy(const CVulkanTexture* texture)
+			//! What a copy from or to a region touches.
+			SSubresourceRange regionRange(const STextureRegion& region)
 			{
-				const VkImageLayout layout = texture->getImageLayout();
-				return layout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : layout;
+				return SSubresourceRange(region.MipLevel, 1, region.ArraySlice, 1);
 			}
+
+			//! The layout that a copy leaves; a bound target goes back to its own with the next draw.
+			const VkImageLayout LayoutAfterCopy = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 		}
 
 		bool CVulkanDriver::updateTextureRegion(ITexture* texture, const STextureRegion& where, const void* data,
@@ -8582,11 +8729,10 @@ namespace irr
 					retireBuffer(staging.Buffer, staging.Memory);
 				return false;
 			}
-			const VkImageLayout after = layoutAfterCopy(target);
-			target->transitionTo(cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+			target->transitionTo(cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, regionRange(region));
 			const VkBufferImageCopy copy = regionBufferCopy(region, range.Offset);
 			vk::CmdCopyBufferToImage(cmd, range.Buffer, target->getImage(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-			target->transitionTo(cmd, after);
+			target->transitionTo(cmd, LayoutAfterCopy, regionRange(region));
 			endOrdered(cmd, staging.Buffer ? &staging : nullptr);
 			return true;
 		}
@@ -8604,9 +8750,9 @@ namespace irr
 			if (!resolveTextureCopy(target->getShape(), dstRegion, srcShape, srcRegion, caller))
 				return false;
 
-			// The whole texture is in one layout, so it can't be read and written at once.
+			// A mip of a slice is in one layout, so it can't be read and written at once.
 			SVulkanStaging between;
-			if (target == source)
+			if (target == source && srcRegion.MipLevel == dstRegion.MipLevel && srcRegion.ArraySlice == dstRegion.ArraySlice)
 			{
 				between.Size = srcShape.getLayout(srcRegion).getTotalBytes();
 				if (!createVulkanBuffer(Context, between.Size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -8621,19 +8767,18 @@ namespace irr
 				return false;
 			}
 
-			const VkImageLayout srcAfter = layoutAfterCopy(source), dstAfter = layoutAfterCopy(target);
-			source->transitionTo(cmd, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+			source->transitionTo(cmd, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, regionRange(srcRegion));
 			if (between.Buffer)
 			{
 				const VkBufferImageCopy out = regionBufferCopy(srcRegion, 0), in = regionBufferCopy(dstRegion, 0);
 				vk::CmdCopyImageToBuffer(cmd, source->getImage(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, between.Buffer, 1, &out);
 				bufferBarrier(cmd, between.Buffer, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-				target->transitionTo(cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+				target->transitionTo(cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, regionRange(dstRegion));
 				vk::CmdCopyBufferToImage(cmd, between.Buffer, target->getImage(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &in);
 			}
 			else
 			{
-				target->transitionTo(cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+				target->transitionTo(cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, regionRange(dstRegion));
 				VkImageCopy copy = {};
 				copy.srcSubresource = regionLayers(srcRegion);
 				copy.srcOffset = regionOffset(srcRegion);
@@ -8642,9 +8787,9 @@ namespace irr
 				copy.extent = regionExtent(srcRegion);
 				vk::CmdCopyImage(cmd, source->getImage(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
 					target->getImage(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-				source->transitionTo(cmd, srcAfter);
+				source->transitionTo(cmd, LayoutAfterCopy, regionRange(srcRegion));
 			}
-			target->transitionTo(cmd, dstAfter);
+			target->transitionTo(cmd, LayoutAfterCopy, regionRange(dstRegion));
 			endOrdered(cmd, between.Buffer ? &between : nullptr);
 			return true;
 		}
@@ -8841,14 +8986,13 @@ namespace irr
 			// The semaphore is waited for at all stages.
 			vk::CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
 
-			const VkImageLayout ownAfter = layoutAfterCopy(own);
 			own->transitionTo(cmd, send ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 			VkImageCopy copy = {};
 			copy.srcSubresource = copy.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
 			copy.extent = { own->getSize().Width, own->getSize().Height, 1 };
 			vk::CmdCopyImage(cmd, send ? own->getImage() : shared.Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
 				send ? shared.Image : own->getImage(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-			own->transitionTo(cmd, ownAfter);
+			own->transitionTo(cmd, LayoutAfterCopy);
 
 			barrier.oldLayout = barrier.newLayout;
 			barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -8905,11 +9049,10 @@ namespace irr
 			VkCommandBuffer cmd = beginOrdered();
 			if (cmd == VK_NULL_HANDLE)
 				return false;
-			const VkImageLayout after = layoutAfterCopy(source);
-			source->transitionTo(cmd, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+			source->transitionTo(cmd, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, regionRange(region));
 			const VkBufferImageCopy copy = regionBufferCopy(region, 0);
 			vk::CmdCopyImageToBuffer(cmd, source->getImage(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback.Buffer, 1, &copy);
-			source->transitionTo(cmd, after);
+			source->transitionTo(cmd, LayoutAfterCopy, regionRange(region));
 			bufferBarrier(cmd, readback.Buffer, VK_ACCESS_HOST_READ_BIT, VK_PIPELINE_STAGE_HOST_BIT);
 			endOrdered(cmd, nullptr, &readback.Ticket);
 			readback.Recording = readback.Ticket.Record ? Recording : nullptr;

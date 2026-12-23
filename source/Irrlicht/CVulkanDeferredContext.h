@@ -127,6 +127,11 @@ namespace irr
 			{
 				return ImmediateDriver->addRenderTargetTexture(size, name, format, sampleCount, sampleQuality, arraySlices, type, mipLevels);
 			}
+			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
+				const io::path& name, const ECOLOR_FORMAT format, u32 multiSamples, bool mipmap = false) override
+			{
+				return ImmediateDriver->addRenderTargetTexture(size, name, format, multiSamples, mipmap);
+			}
 			virtual ITexture* addUAVTexture(const core::dimension2d<u32>& size, const io::path& name,
 				const ECOLOR_FORMAT format = ECF_UNKNOWN) _IRR_OVERRIDE_
 			{
@@ -189,6 +194,7 @@ namespace irr
 			//! Binds Target (cleared to opaque black) with a depth buffer from the pool on the
 			//! current frame's command buffer, so the first draw of a recording has somewhere to go.
 			bool prepareRecordingState();
+			bool bindOwnTarget(bool clearColor, bool clearDepth, SColor color);
 		};
 	}
 }

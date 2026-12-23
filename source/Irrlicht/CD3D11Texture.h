@@ -14,6 +14,8 @@
 #include "CTextureRegionHelpers.h"
 #include "CSharedTextureHelpers.h"
 #include <memory>
+#include <mutex>
+#include <vector>
 #include <d3d11_4.h>
 #include <wrl/client.h>
 
@@ -22,6 +24,7 @@ namespace irr
 	namespace video
 	{
 		class CD3D11Driver;
+		struct STextureViewDesc;
 		// forward declaration for RTT depth buffer handling
 
 		class CD3D11Texture : public ITexture
@@ -36,7 +39,7 @@ namespace irr
 			CD3D11Texture(CD3D11Driver* driver, const core::dimension2d<u32>& size, const io::path& name,
 				const ECOLOR_FORMAT format = ECF_UNKNOWN, u32 arraySlices = 1,
 				u32 sampleCount = 1, u32 sampleQuality = 0, bool unorderedAccess = false,
-				E_TEXTURE_TYPE type = ETT_2D, u32 mipLevels = 1);
+				E_TEXTURE_TYPE type = ETT_2D, u32 mipLevels = 1, bool readSamples = false);
 			//! compute-writable 3D texture constructor
 			CD3D11Texture(CD3D11Driver* driver, const core::vector3d<u32>& size, const io::path& name,
 				const ECOLOR_FORMAT format, u32 mipLevels);
@@ -49,8 +52,13 @@ namespace irr
 			//! CD3D11Driver::updateTileMappings(). mipLevels 0 = the full chain.
 			CD3D11Texture(CD3D11Driver* driver, const core::dimension2d<u32>& size, const io::path& name,
 				ECOLOR_FORMAT format, u32 mipLevels, u32 arraySlices, bool renderTarget, STiledTextureTag);
+			//! A view, see IVideoDriver::createTextureView(). `desc` went through checkTextureView().
+			CD3D11Texture(CD3D11Texture* texture, const STextureViewDesc& desc);
 			//! destructor
 			virtual ~CD3D11Texture();
+
+			//! The texture a view is of, otherwise this.
+			const CD3D11Texture* getOwner() const { return Owner ? Owner : this; }
 
 			//! lock function
 			virtual void* lock(E_TEXTURE_LOCK_MODE mode = ETLM_READ_WRITE, u32 mipmapLevel = 0, u32 layer = 0,
@@ -68,6 +76,8 @@ namespace irr
 
 			virtual u32 getNumberOfArraySlices() const;
 
+			virtual u32 getNumMultiSamples() const _IRR_OVERRIDE_ { return ReadSamples ? SampleCount : 0; }
+
 		public:
 			//! return texture resource
 			//! return texture resource
@@ -76,11 +86,10 @@ namespace irr
 				return Texture;
 			}
 
-			//! return render target view
-			ID3D11RenderTargetView* getRenderTargetView() const;
-
-			//! render target view for one array slice, created on first use
-			ID3D11RenderTargetView* getRenderTargetView(u32 arraySlice);
+			//! A render target view, or a depth stencil view of a depth texture, over one mip and some slices
+			//! (depth slices of a volume). Made on first use and kept; null, logged, when that fails.
+			//! `readOnly` has the D3D11_DSV_FLAG bits of a depth texture.
+			ID3D11View* getTargetView(u32 mip, u32 firstSlice, u32 sliceCount, u32 readOnly = 0);
 
 			//! return shader resource view; a multisampled target is resolved on this context
 			ID3D11ShaderResourceView* getShaderResourceView(ID3D11DeviceContext* context) const;
@@ -98,6 +107,9 @@ namespace irr
 			STextureShape getShape() const;
 
 		private:
+			CD3D11Texture* Owner = 0;	//!< Of a view, grabbed; never a view itself.
+			u32 FirstMip = 0;	//!< What a view starts with there.
+			u32 FirstSlice = 0;
 			std::unique_ptr<STiledTextureRecord> Tiled;
 			core::array<ID3D11UnorderedAccessView*> MipUAViews;
 			friend class CD3D11Driver;
@@ -105,12 +117,17 @@ namespace irr
 			ID3D11Device* Device;
 			ID3D11DeviceContext* Context;
 			ID3D11Resource* Texture;
-			ID3D11RenderTargetView* RTView;
-			//! per-slice views, built lazily; index is the array slice
-			core::array<ID3D11RenderTargetView*> SliceRTViews;
+			//! See getTargetView().
+			struct STargetView
+			{
+				u32 Mip, FirstSlice, SliceCount, ReadOnly;
+				ID3D11View* View;
+			};
+			std::vector<STargetView> TargetViews;
+			std::mutex TargetViewMutex;
 			ID3D11ShaderResourceView* SRView;
 			ID3D11UnorderedAccessView* UAView;
-			ID3D11DepthStencilView* dsView;
+			ID3D11DepthStencilView* dsView;	//!< Over all of mip 0, one of TargetViews.
 			D3D11_RESOURCE_DIMENSION TextureDimension;
 			D3D11_MAP LastMapDirection;
 
@@ -118,6 +135,7 @@ namespace irr
 			u32 NumberOfMipLevels;
 			u32 NumberOfArraySlices;
 			u32 SampleCount;
+			bool ReadSamples = false;	//!< See getNumMultiSamples().
 			u32 SampleQuality;
 
 			ID3D11Resource* TextureBuffer;		// staging texture used for lock/unlock
@@ -159,7 +177,8 @@ namespace irr
 			ID3D11ShaderResourceView* ResolvedSRView = 0;
 			DXGI_FORMAT ResolveFormat = DXGI_FORMAT_UNKNOWN;
 
-			//! creates hardware render target; mipLevels != 1 (0 = full chain) asks for an autogen mip chain
+			//! creates hardware render target; mipLevels != 1 (0 = full chain) asks for an autogen mip chain. A depth
+			//! buffer or a volume takes one above 1, without autogen.
 			void createRenderTarget(const ECOLOR_FORMAT format, u32 mipLevels = 1);
 
 			//! creates the hardware texture

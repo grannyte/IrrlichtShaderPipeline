@@ -120,6 +120,12 @@ namespace irr
 			// (that's a property of the RTV/DSV resource itself, see
 			// CD3D12Texture::createResource()/CD3D12Driver::checkRTTDepthBuffer()).
 			desc.SampleDesc = { key.SampleCount, 0 };
+			if (!key.NumRenderTargets && key.DSVFormat == DXGI_FORMAT_UNKNOWN && key.SampleCount > 1)
+			{
+				// Nothing is bound that has samples, so the rasterizer is told.
+				desc.SampleDesc.Count = 1;
+				desc.RasterizerState.ForcedSampleCount = key.SampleCount;
+			}
 			desc.SampleMask = key.SampleMask;
 
 			// Rasterizer state
@@ -240,6 +246,19 @@ namespace irr
 					desc.BlendState.RenderTarget[slot] = rtBlend;
 				desc.BlendState.IndependentBlendEnable = TRUE;
 				desc.BlendState.RenderTarget[i].BlendEnable = FALSE;
+			}
+
+			if (key.PassColorMask != 0xffffffff)
+			{
+				const bool independent = desc.BlendState.IndependentBlendEnable;
+				desc.BlendState.IndependentBlendEnable |= key.PassColorMask != (key.PassColorMask & 15) * 0x11111111u;
+				for (UINT i = 8; i-- > 0;)
+				{
+					D3D12_RENDER_TARGET_BLEND_DESC& slot = desc.BlendState.RenderTarget[i];
+					if (!independent)
+						slot = rtBlend;
+					slot.RenderTargetWriteMask &= (key.PassColorMask >> (4 * i)) & 15;
+				}
 			}
 		}
 

@@ -833,7 +833,7 @@ namespace irr
 			// A buffer may be read in several states, and has none between two lists.
 			Driver->noteUse(SceneUse, cmdList, newState, false);
 			D3D12_RESOURCE_STATES before = newState;
-			if (!Driver->changeState(cmdList, this, nullptr, newState, CurrentState, before))
+			if (!Driver->changeState(cmdList, this, newState, CurrentState, before))
 				return;
 
 			CD3DX12_RESOURCE_BARRIER barrier = CD3DX12_RESOURCE_BARRIER::Transition(

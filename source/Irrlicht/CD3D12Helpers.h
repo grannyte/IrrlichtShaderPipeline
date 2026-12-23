@@ -210,6 +210,12 @@ namespace irr
 			drainD3D12DebugMessages(device);
 		}
 
+		//! Whether a depth format has a stencil plane.
+		inline bool hasStencil(DXGI_FORMAT format)
+		{
+			return format == DXGI_FORMAT_D24_UNORM_S8_UINT || format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+		}
+
 		//! {1B5C7E0D-6E3B-4C0B-9A55-3C1D0F6F2A41}
 		static const GUID D3D12SamplePositionsKey = { 0x1b5c7e0d, 0x6e3b, 0x4c0b, { 0x9a, 0x55, 0x3c, 0x1d, 0x0f, 0x6f, 0x2a, 0x41 } };
 

@@ -1445,6 +1445,9 @@
     <ClInclude Include="CTiledResourceHelpers.h">
       <Filter>Irrlicht\video</Filter>
     </ClInclude>
+    <ClInclude Include="CSubresourceStates.h">
+      <Filter>Irrlicht\video</Filter>
+    </ClInclude>
     <ClInclude Include="CDXGIFrameLatency.h">
       <Filter>Irrlicht\video</Filter>
     </ClInclude>

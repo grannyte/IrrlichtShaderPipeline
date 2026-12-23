@@ -286,6 +286,25 @@ namespace video
 		//! What beginQueue(EGQ_COMPUTE) encloses runs beside the graphics work, on a queue of its own.
 		EVDF_ASYNC_COMPUTE,
 
+		//! setRenderPass().
+		EVDF_RENDER_PASS,
+
+		//! SRenderPassTarget::SliceCount: a geometry shader writes SV_RenderTargetArrayIndex.
+		EVDF_LAYERED_RENDERING,
+
+		//! A vertex or domain shader may write SV_RenderTargetArrayIndex as well.
+		EVDF_LAYER_FROM_VERTEX_SHADER,
+
+		//! SRenderPassDesc::ReadOnlyDepth.
+		EVDF_READ_ONLY_DEPTH,
+
+		//! createTextureView().
+		EVDF_TEXTURE_VIEWS,
+
+		//! Render targets whose samples a shader reads one by one, IVideoDriver::addRenderTargetTexture() with multiSamples.
+		/** EVDF_TEXTURE_MULTISAMPLING is about targets that are averaged when a shader reads them. */
+		EVDF_MULTISAMPLE_TEXTURES,
+
 		//! Only used for counting the elements of this enum
 		EVDF_COUNT
 	};

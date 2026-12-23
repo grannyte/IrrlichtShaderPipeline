@@ -169,6 +169,8 @@ namespace irr
 			for (SResourceSlot& slot : ComputeUAV)
 				slot.set(0, 0);
 			unbindGraphicsBuffers();
+			for (u32 i = 0; i < OutputTextures.size(); ++i)
+				OutputTextures[i]->drop();
 			removeAllHardwareBuffers();
 
 			if (BridgeCalls)
@@ -505,6 +507,8 @@ namespace irr
 				::ZeroMemory(&FeatureOptions1, sizeof(FeatureOptions1));
 			if (FAILED(Device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS2, &FeatureOptions2, sizeof(FeatureOptions2))))
 				::ZeroMemory(&FeatureOptions2, sizeof(FeatureOptions2));
+			if (FAILED(Device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS3, &FeatureOptions3, sizeof(FeatureOptions3))))
+				::ZeroMemory(&FeatureOptions3, sizeof(FeatureOptions3));
 
 			// Get adapter used by this device and query informations
 			IDXGIDevice4* DXGIDevice = NULL;
@@ -1433,6 +1437,9 @@ namespace irr
 			case EVDF_TEXTURE_REGIONS:
 			case EVDF_VIDEO_MEMORY_INFO:
 			case EVDF_FENCES:
+			case EVDF_RENDER_PASS:
+			case EVDF_TEXTURE_VIEWS:
+			case EVDF_LAYERED_RENDERING:
 			// Vertex and pixel targets below 4.0 are compiled as 5.0.
 			case EVDF_VERTEX_SHADER_1_1:
 			case EVDF_VERTEX_SHADER_2_0:
@@ -1460,6 +1467,7 @@ namespace irr
 			case EVDF_VERTEX_SHADER_4_1:
 			case EVDF_PIXEL_SHADER_4_1:
 			case EVDF_GEOMETRY_SHADER_4_1:
+			case EVDF_MULTISAMPLE_TEXTURES:
 				return FeatureLevel >= D3D_FEATURE_LEVEL_10_1;
 
 			case EVDF_VERTEX_SHADER_5_0:
@@ -1469,6 +1477,7 @@ namespace irr
 			case EVDF_BOUND_COMPUTE_PIPELINE:
 			case EVDF_GRAPHICS_BUFFERS:
 			case EVDF_TYPED_BUFFERS:
+			case EVDF_READ_ONLY_DEPTH:
 				return FeatureLevel >= D3D_FEATURE_LEVEL_11_0;
 
 			case EVDF_COMPUTING_SHADER_4_0:
@@ -1493,6 +1502,8 @@ namespace irr
 				return FeatureLevel >= D3D_FEATURE_LEVEL_10_0;
 			case EVDF_LOGIC_OP:
 				return Device1 != NULL && FeatureOptions.OutputMergerLogicOp != 0;
+			case EVDF_LAYER_FROM_VERTEX_SHADER:
+				return FeatureOptions3.VPAndRTArrayIndexFromAnyShaderFeedingRasterizer != FALSE;
 			case EVDF_CONSERVATIVE_RASTERIZATION:
 				return Device3 != NULL && FeatureOptions2.ConservativeRasterizationTier != D3D11_CONSERVATIVE_RASTERIZATION_NOT_SUPPORTED;
 			case EVDF_PIXEL_SHADER_STENCIL_REF:
@@ -1710,14 +1721,8 @@ namespace irr
 			// Bind textures and samplers
 			BridgeCalls->setShaderResources(SamplerDesc, CurrentTexture);
 
-			// Bind depth-stencil view
-			BridgeCalls->setDepthStencilState(DepthStencilDesc, Material.Stencil.Ref);
-
-			// Bind blend state
-			sendBlendState();
-
-			// Bind rasterizer state
-			BridgeCalls->setRasterizerState(RasterizerDesc);
+			if (!bindRenderStates())
+				return;
 
 			// Bind input layout
 			BridgeCalls->setInputLayout(getVertexDescriptor(vType), getRendererFor(Material.MaterialType));
@@ -1939,10 +1944,15 @@ namespace irr
 			// The views are asked for again each time: an update of a buffer may have replaced them.
 			ID3D11ShaderResourceView* srvs[EMCS_MAX_COMPUTE_SRV_SLOTS] = {};
 			ID3D11UnorderedAccessView* uavs[EMCS_MAX_COMPUTE_UAV_SLOTS] = {};
+			u32 multisampled = 0;
 			for (u32 i = 0; i < ComputeSRVCount; ++i)
 			{
-				if (ComputeSRV[i].Texture)
-					srvs[i] = static_cast<CD3D11Texture*>(ComputeSRV[i].Texture)->getShaderResourceView(Context);
+				if (CD3D11Texture* texture = static_cast<CD3D11Texture*>(ComputeSRV[i].Texture))
+				{
+					srvs[i] = texture->getShaderResourceView(Context);
+					if (texture->getNumMultiSamples())
+						multisampled |= 1u << i;
+				}
 				else if (CD3D11HardwareBuffer* hw = prepareComputeBuffer(ComputeSRV[i].Buffer))
 					srvs[i] = hw->getShaderResourceView();
 			}
@@ -1956,6 +1966,13 @@ namespace irr
 
 			if (ComputeSRVCount)
 			{
+				const u32 wrong = BridgeCalls->getMultisampleMismatch(EST_COMPUTE_SHADER, multisampled);
+				for (u32 i = 0; wrong && i < ComputeSRVCount; ++i)
+					if (srvs[i] && (wrong & (1u << i)))
+					{
+						warnMultisampleMismatch("in a compute shader");
+						srvs[i] = NULL;
+					}
 				Context->CSSetShaderResources(0, ComputeSRVCount, srvs);
 				BridgeCalls->forgetComputeTextures(ComputeSRVCount);
 			}
@@ -2362,42 +2379,180 @@ namespace irr
 		{
 			SD3D11_BLEND_DESC desc = BlendDesc;
 			// Blending into integers is an error. A logic op replaces it on every target already.
-			if (IntegerOutputMask && !desc.LogicOpEnable)
+			const u32 integers = desc.LogicOpEnable ? 0 : IntegerOutputMask;
+			if (integers || PassColorMask != 0xffffffff)
 			{
-				for (u32 i = 1; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT && !desc.IndependentBlendEnable; ++i)
-					desc.RenderTarget[i] = desc.RenderTarget[0];
-				desc.IndependentBlendEnable = TRUE;
+				desc.IndependentBlendEnable |= integers || PassColorMask != (PassColorMask & 15) * 0x11111111u;
 				for (u32 i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
-					if (IntegerOutputMask & (1u << i))
+				{
+					desc.RenderTarget[i] = BlendDesc.RenderTarget[BlendDesc.IndependentBlendEnable ? i : 0];
+					desc.RenderTarget[i].RenderTargetWriteMask &= (PassColorMask >> (4 * i)) & 15;
+					if (integers & (1u << i))
 						desc.RenderTarget[i].BlendEnable = FALSE;
+				}
 			}
 			BridgeCalls->setBlendState(desc, Material.BlendConstant);
 		}
 
-		void CD3D11Driver::noteOutputTextures(ITexture* const* colors, u32 count, ITexture* depth)
+		void CD3D11Driver::noteOutputTextures(const SD3D11Pass& pass)
 		{
-			// D3D11 unbinds the new outputs from every SRV slot, and it bound null for each SRV of the
-			// previous outputs set while they were current: neither is what the bridge has cached.
+			// D3D11 bound null for each SRV of the previous outputs set while they were current, which is not
+			// what the bridge has cached. The new ones are out of the SRV slots since bindPass().
 			for (u32 i = 0; i < OutputTextures.size(); ++i)
+			{
 				BridgeCalls->invalidateTextureBinding(OutputTextures[i]);
-
+				OutputTextures[i]->drop();
+			}
 			OutputTextures.set_used(0);
 			IntegerOutputMask = 0;
-			for (u32 i = 0; i < count; ++i)
-			{
-				OutputTextures.push_back(colors[i]);
-				if (colors[i] && IImage::isIntegerFormat(colors[i]->getColorFormat()))
-					IntegerOutputMask |= 1u << i;
-			}
-			if (depth)
-				OutputTextures.push_back(depth);
+			for (u32 i = 0; i <= pass.ColorCount; ++i)
+				if (ITexture* output = i < pass.ColorCount ? pass.Color[i].Texture : pass.Depth.Texture)
+				{
+					output->grab();
+					OutputTextures.push_back(output);
+					if (i < pass.ColorCount && IImage::isIntegerFormat(output->getColorFormat()))
+						IntegerOutputMask |= 1u << i;
+				}
 
-			for (u32 i = 0; i < OutputTextures.size(); ++i)
-				BridgeCalls->invalidateTextureBinding(OutputTextures[i]);
-
-			CurrentRenderTargetCount = core::max_(1u, count);
+			CurrentRenderTargetCount = pass.ColorCount;
 			PixelUAVBoundCount = 0;
 			applyPixelShaderUAVs();
+		}
+
+		bool CD3D11Driver::attachPart(SD3D11Attachment& attachment, ITexture* texture, u32 mip, u32 firstSlice, u32 sliceCount, u32 readOnly)
+		{
+			attachment.Texture = texture;
+			attachment.View = static_cast<CD3D11Texture*>(texture)->getTargetView(mip, firstSlice, sliceCount, readOnly);
+			return attachment.View != 0;
+		}
+
+		// The depth buffer of a target set: the texture the caller passed, or one of the pool, which has a
+		// single slice and so does not go with a layered target. D3D11 wants as many slices as the target has.
+		void CD3D11Driver::attachDepth(SD3D11Pass& pass, ITexture* target, ITexture* depthStencil)
+		{
+			const u32 slices = static_cast<CD3D11Texture*>(target)->getNumberOfArraySlices();
+			if (!depthStencil && slices == 1)
+				depthStencil = checkDepthBuffer(target);
+			if (depthStencil && static_cast<CD3D11Texture*>(depthStencil)->getNumberOfArraySlices() >= slices)
+				attachPart(pass.Depth, depthStencil, 0, 0, slices);
+		}
+
+		void CD3D11Driver::bindPass(const SD3D11Pass& pass)
+		{
+			ID3D11RenderTargetView* views[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+			for (u32 i = 0; i < pass.ColorCount; ++i)
+				views[i] = static_cast<ID3D11RenderTargetView*>(pass.Color[i].View);
+			CurrentBackBuffer = views[0];
+			CurrentDepthView = static_cast<ID3D11DepthStencilView*>(pass.Depth.View);
+			CurrentRendertargetSize = pass.Size;
+			PassColorMask = pass.ColorMask;
+			PassForcedSamples = pass.ForcedSamples;
+			ReadOnlyDepth = pass.ReadOnlyDepth;
+			ReadOnlyStencil = pass.ReadOnlyStencil;
+
+			for (u32 i = 0; i <= pass.ColorCount; ++i)
+				if (ITexture* output = i < pass.ColorCount ? pass.Color[i].Texture : pass.Depth.Texture)
+					BridgeCalls->unbindTexture(output);
+			Context->OMSetRenderTargets(pass.ColorCount, views, CurrentDepthView);
+			noteOutputTextures(pass);
+
+			for (u32 i = 0; i < pass.ColorCount; ++i)
+				if (pass.Color[i].Clear && views[i])
+					Context->ClearRenderTargetView(views[i], pass.Color[i].ClearColor);
+			if (CurrentDepthView && pass.ClearDepth)
+				Context->ClearDepthStencilView(CurrentDepthView, pass.ClearDepth, 0.0f, 0);
+
+			// Every target follows the material, until setRenderTarget(array) says otherwise. The shaders stay
+			// as they are: a cache claiming none never unbinds them.
+			BlendDesc.IndependentBlendEnable = FALSE;
+			MrtBlendActive = false;
+			ResetRenderStates = true;
+
+			const core::dimension2d<u32>& size = getCurrentRenderTargetSize();
+			setViewPort(core::rect<s32>(0, 0, size.Width, size.Height));
+		}
+
+		CNullDriver::STextureInfo CD3D11Driver::getTextureInfo(const ITexture* texture) const
+		{
+			STextureInfo shape;
+			const CD3D11Texture* const tex = static_cast<const CD3D11Texture*>(texture);
+			if (!tex->SRView)
+				return shape;
+			shape.IsTarget = !tex->getOwner()->TargetViews.empty(); // the first is made with the texture
+			shape.MipLevels = tex->NumberOfMipLevels;
+			shape.Slices = tex->NumberOfArraySlices;
+			if (tex->TextureType == ETT_3D && tex->getOwner() == tex)
+			{
+				D3D11_TEXTURE3D_DESC desc;
+				static_cast<ID3D11Texture3D*>(tex->Texture)->GetDesc(&desc);
+				shape.Slices = desc.Depth; // the texture does not count them when it was loaded
+			}
+			shape.Samples = core::max_(tex->SampleCount, 1u);
+			shape.Owner = tex->getOwner();
+			shape.FirstMip = tex->FirstMip;
+			shape.FirstSlice = tex->FirstSlice;
+			return shape;
+		}
+
+		ITexture* CD3D11Driver::createTextureView(ITexture* texture, const STextureViewDesc& wanted)
+		{
+			STextureViewDesc desc = wanted;
+			if (!checkTextureView(texture, desc))
+				return 0;
+			CD3D11Texture* const view = new CD3D11Texture(static_cast<CD3D11Texture*>(texture), desc);
+			if (view->SRView)
+				return view;
+			view->drop();
+			return 0;
+		}
+
+		bool CD3D11Driver::setRenderPass(const SRenderPassDesc& wanted)
+		{
+			if (!SceneOpen && !getDeferredContextControl())
+			{
+				os::Printer::log("CD3D11Driver::setRenderPass: only valid between beginScene() and endScene()", ELL_ERROR);
+				return false;
+			}
+			SRenderPassDesc desc = wanted;
+			SD3D11Pass pass;
+			u32 samples, slices;
+			if (!checkRenderPass(desc, pass.Size, samples, slices))
+				return false;
+			if (desc.Color.empty() && !desc.DepthStencil.Texture && samples > 1)
+			{
+				if (!Device3 || !FeatureOptions.UAVOnlyRenderingForcedSampleCount)
+				{
+					os::Printer::log("CD3D11Driver::setRenderPass: the device can not rasterize at a sample count without a target", ELL_ERROR);
+					return false;
+				}
+				pass.ForcedSamples = samples;
+			}
+
+			pass.ColorCount = desc.Color.size();
+			pass.ColorMask = packColorMasks(desc.Color);
+			for (u32 i = 0; i < pass.ColorCount; ++i)
+			{
+				const SRenderPassTarget& target = desc.Color[i];
+				if (!attachPart(pass.Color[i], target.Texture, target.MipLevel, target.FirstSlice, target.SliceCount))
+					return false; // already logged
+				if (target.Clear)
+					pass.Color[i].clear(target.ClearColor);
+			}
+			if (desc.DepthStencil.Texture)
+			{
+				const ECOLOR_FORMAT format = desc.DepthStencil.Texture->getColorFormat();
+				pass.ReadOnlyDepth = desc.ReadOnlyDepth;
+				pass.ReadOnlyStencil = desc.ReadOnlyStencil && (format == ECF_D24S8 || format == ECF_DF32S8);
+				if (!attachPart(pass.Depth, desc.DepthStencil.Texture, desc.DepthStencil.MipLevel, desc.DepthStencil.FirstSlice,
+					desc.DepthStencil.SliceCount, (pass.ReadOnlyDepth ? D3D11_DSV_READ_ONLY_DEPTH : 0) | (pass.ReadOnlyStencil ? D3D11_DSV_READ_ONLY_STENCIL : 0)))
+					return false;
+				if (desc.ClearDepth)
+					pass.ClearDepth |= D3D11_CLEAR_DEPTH;
+				if (desc.ClearStencil)
+					pass.ClearDepth |= D3D11_CLEAR_STENCIL;
+			}
+			bindPass(pass);
+			return true;
 		}
 
 		bool CD3D11Driver::setRenderTargetSlice(video::ITexture* texture, u32 arraySlice,
@@ -2409,30 +2564,16 @@ namespace irr
 				return false;
 			}
 
-			CD3D11Texture* tex = static_cast<CD3D11Texture*>(texture);
-			ID3D11RenderTargetView* view = tex->getRenderTargetView(arraySlice);
-			if (!view)
-				return false;
-
 			// No depth: slices are written by a full-screen blit, never depth-tested.
-			CurrentDepthBuffer = 0;
-			MrtBlendActive = false;
-			Context->OMSetRenderTargets(1, &view, NULL);
-			noteOutputTextures(&texture, 1, 0);
-			// Shaders sizing in pixels read getCurrentRenderTargetSize(); D3D12 already sets it here.
-			CurrentRendertargetSize = texture->getSize();
-
+			SD3D11Pass pass;
+			pass.ColorCount = 1;
+			pass.Size = texture->getSize();
+			if (arraySlice >= static_cast<CD3D11Texture*>(texture)->getNumberOfArraySlices() ||
+				!attachPart(pass.Color[0], texture, 0, arraySlice, 1))
+				return false;
 			if (clearTarget)
-			{
-				f32 clear[4] = { color.getRed() / 255.f, color.getGreen() / 255.f,
-					color.getBlue() / 255.f, color.getAlpha() / 255.f };
-				if (IImage::isIntegerFormat(tex->getColorFormat()))
-					getIntegerClearColor(tex->getColorFormat(), color, clear);
-				Context->ClearRenderTargetView(view, clear);
-			}
-
-			// Not invalidateCache(): the context keeps its shaders, and a cache claiming none never unbinds them.
-			setViewPort(core::rect<s32>(0, 0, (s32)texture->getSize().Width, (s32)texture->getSize().Height));
+				pass.Color[0].clear(getTargetClearColor(texture, color, false));
+			bindPass(pass);
 			return true;
 		}
 
@@ -2458,70 +2599,28 @@ namespace irr
 				return false;
 			}
 
-			CD3D11Texture* tex = static_cast<CD3D11Texture*>(texture);
-			CD3D11Texture* depth = static_cast<CD3D11Texture*>(depthStencil);
-
-			if (depthStencil)
-				CurrentDepthBuffer = (CD3D11Texture*)depthStencil;
-			else if (texture)
-				CurrentDepthBuffer = checkDepthBuffer(tex);
-			else
-				CurrentDepthBuffer = DefaultDepthBuffer;
-
-			ID3D11DepthStencilView* dsview = NULL;
-			if (CurrentDepthBuffer && ((!tex) || tex->getTextureType() != ETT_2D_ARRAY))
-				dsview = CurrentDepthBuffer->dsView;
-
-			// check if we should set the previous RT back
-			if (tex == NULL)
+			SD3D11Pass pass;
+			pass.ColorCount = 1;
+			if (texture)
 			{
-				CurrentBackBuffer = DefaultBackBuffer;
-				;
-
-				//os::Printer::log("DefaultDepthBufferSet", irr::ELL_INFORMATION);
-				Context->OMSetRenderTargets(1, &CurrentBackBuffer, dsview);
-				noteOutputTextures(0, 0, dsview ? CurrentDepthBuffer : 0);
-				CurrentRendertargetSize = core::dimension2d<u32>(0, 0);
+				pass.Size = texture->getSize();
+				attachPart(pass.Color[0], texture, 0, 0, static_cast<CD3D11Texture*>(texture)->getNumberOfArraySlices());
+				attachDepth(pass, texture, depthStencil);
 			}
 			else
 			{
-				CurrentBackBuffer = tex->getRenderTargetView();
-
-				Context->OMSetRenderTargets(1, &CurrentBackBuffer, dsview);
-				noteOutputTextures(&texture, 1, dsview ? CurrentDepthBuffer : 0);
-				CurrentRendertargetSize = tex->getSize();
+				pass.Color[0].View = DefaultBackBuffer;
+				if (depthStencil || DefaultDepthBuffer)
+					attachPart(pass.Depth, depthStencil ? depthStencil : DefaultDepthBuffer, 0, 0, 1);
 			}
-
-			// clear views
-			if (clearBackBuffer && CurrentBackBuffer)
+			if (clearBackBuffer)
 			{
-				SColorf fCol(color);
-				// swizzle clear color if texture is passed
-				// i.e.: if is default render target, don't swizzle
-				FLOAT c[4] = { tex == NULL ? fCol.r : fCol.b,
-					fCol.g,
-					tex == NULL ? fCol.b : fCol.r,
-					fCol.a };
-				if (tex && IImage::isIntegerFormat(tex->getColorFormat()))
-					getIntegerClearColor(tex->getColorFormat(), color, c);
-				Context->ClearRenderTargetView(CurrentBackBuffer, c);
+				// Red and blue change places for a texture, not for the back buffer.
+				pass.Color[0].clear(getTargetClearColor(texture, color, texture != 0));
 			}
-
-			// clear depth
 			if (clearZBuffer)
-				this->clearZBuffer();
-
-			// set blend
-			BlendDesc.IndependentBlendEnable = FALSE;
-			MrtBlendActive = false;
-
-			if (tex && CurrentRendertargetSize != tex->getSize())
-				CurrentRendertargetSize = tex->getSize();
-
-			core::dimension2du size = getCurrentRenderTargetSize();
-			// don't forget to set viewport
-			setViewPort(core::rect<s32>(0, 0, size.Width, size.Height));
-
+				pass.ClearDepth = D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL;
+			bindPass(pass);
 			return true;
 		}
 
@@ -2604,19 +2703,20 @@ namespace irr
 				return false;
 			}
 
-			CD3D11Texture* tex = static_cast<CD3D11Texture*>(targets[0].RenderTexture);
-
-			ID3D11RenderTargetView* RTViews[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
-
-			ZeroMemory(&RTViews, sizeof(ID3D11RenderTargetView*) * D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT);
-			// parse clear color
-			SColorf fCol(color);
-			// swizzle clear color is texture is passed
-			// i.e.: is is default render target, don't swizzle
-			FLOAT c[4] = { tex == NULL ? fCol.r : fCol.b,
-				fCol.g,
-				tex == NULL ? fCol.b : fCol.r,
-				fCol.a };
+			SD3D11Pass pass;
+			pass.ColorCount = maxMultipleRTTs;
+			pass.Size = targets[0].RenderTexture->getSize();
+			for (i = 0; i < maxMultipleRTTs; ++i)
+			{
+				attachPart(pass.Color[i], targets[i].RenderTexture, 0, 0,
+					static_cast<CD3D11Texture*>(targets[i].RenderTexture)->getNumberOfArraySlices());
+				if (clearBackBuffer.empty() || clearBackBuffer[min(i, clearBackBuffer.size() - 1)])
+					pass.Color[i].clear(getTargetClearColor(targets[i].RenderTexture, color, true)); // as for a single texture
+			}
+			attachDepth(pass, targets[0].RenderTexture, depthStencil);
+			if (clearZBuffer)
+				pass.ClearDepth = D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL;
+			bindPass(pass);
 
 			// reset(), not ZeroMemory: 0 is not a valid D3D11_BLEND (ZERO is 1), and with
 			// IndependentBlendEnable all 8 RenderTarget entries are validated -- zeroing the slots
@@ -2653,19 +2753,6 @@ namespace irr
 					// set color mask
 					BlendDesc.RenderTarget[i].RenderTargetWriteMask = getColorWriteEnable(targets[i].ColorMask);
 				}
-
-				// store render target view in array
-				RTViews[i] = static_cast<CD3D11Texture*>(targets[i].RenderTexture)->getRenderTargetView();
-
-				// clear render target view
-				if (clearBackBuffer[min(i, clearBackBuffer.size() - 1)] && RTViews[i])
-				{
-					const ECOLOR_FORMAT format = targets[i].RenderTexture->getColorFormat();
-					FLOAT integers[4];
-					if (IImage::isIntegerFormat(format))
-						getIntegerClearColor(format, color, integers);
-					Context->ClearRenderTargetView(RTViews[i], IImage::isIntegerFormat(format) ? integers : c);
-				}
 			}
 
 			// Kept for setBasicRenderStates(), which resets BlendDesc whenever the material changes
@@ -2674,30 +2761,6 @@ namespace irr
 			// after which every target follows the material, as this driver has always behaved.
 			MrtBlendDesc = BlendDesc;
 			MrtBlendActive = PerTargetBlend && maxMultipleRTTs > 1;
-
-			// set depth buffer
-			//os::Printer::log(tex->getName().getPath().c_str(), irr::ELL_INFORMATION);
-			if (depthStencil)
-				CurrentDepthBuffer = (CD3D11Texture*)depthStencil;
-			else
-				CurrentDepthBuffer = checkDepthBuffer(tex);
-			if (clearZBuffer)
-				this->clearZBuffer();
-
-			// set targets
-			Context->OMSetRenderTargets(maxMultipleRTTs, RTViews, CurrentDepthBuffer->dsView);
-			ITexture* outputs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
-			for (i = 0; i < maxMultipleRTTs; ++i)
-				outputs[i] = targets[i].RenderTexture;
-			noteOutputTextures(outputs, maxMultipleRTTs, CurrentDepthBuffer);
-
-			// don't forget to set viewport
-			if (tex && CurrentRendertargetSize != tex->getSize())
-				CurrentRendertargetSize = tex->getSize();
-
-			core::dimension2du size = getCurrentRenderTargetSize();
-			// don't forget to set viewport
-			setViewPort(core::rect<s32>(0, 0, size.Width, size.Height));
 
 			// BlendDesc was just overwritten from the targets' own blend settings, so the current
 			// material's blend state is gone. Force the next draw to re-apply it -- otherwise a
@@ -2785,6 +2848,28 @@ namespace irr
 			}
 			return texture;
 		}
+		bool CD3D11Driver::bindRenderStates()
+		{
+			if (ReadOnlyDepth || ReadOnlyStencil)
+			{
+				auto writes = [](const D3D11_DEPTH_STENCILOP_DESC& face)
+				{
+					return face.StencilFailOp != D3D11_STENCIL_OP_KEEP || face.StencilDepthFailOp != D3D11_STENCIL_OP_KEEP ||
+						face.StencilPassOp != D3D11_STENCIL_OP_KEEP;
+				};
+				const D3D11_DEPTH_STENCIL_DESC& depth = DepthStencilDesc;
+				if (!BridgeCalls->hasStreamOutputShader() &&
+					writesReadOnly(depth.DepthEnable && depth.DepthWriteMask != D3D11_DEPTH_WRITE_MASK_ZERO,
+						depth.StencilEnable && depth.StencilWriteMask && (writes(depth.FrontFace) || writes(depth.BackFace))))
+					return false;
+			}
+			BridgeCalls->setDepthStencilState(DepthStencilDesc, Material.Stencil.Ref);
+			sendBlendState();
+			RasterizerDesc.ForcedSampleCount = PassForcedSamples;
+			BridgeCalls->setRasterizerState(RasterizerDesc);
+			return true;
+		}
+
 		bool CD3D11Driver::bindDrawStates(scene::E_PRIMITIVE_TYPE pType)
 		{
 			// A bound HS+DS pair requires a patch topology; meshes are authored as EPT_TRIANGLES,
@@ -2795,14 +2880,8 @@ namespace irr
 			BridgeCalls->setPrimitiveTopology(BridgeCalls->hasTessellationStages()
 				? D3D11_PRIMITIVE_TOPOLOGY(D3D11_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST + (controlPoints ? controlPoints : 3) - 1) : getTopology(pType));
 
-			// Bind depth-stencil view
-			BridgeCalls->setDepthStencilState(DepthStencilDesc, Material.Stencil.Ref);
-
-			// Bind blend state
-			sendBlendState();
-
-			// Bind rasterizer state
-			BridgeCalls->setRasterizerState(RasterizerDesc);
+			if (!bindRenderStates())
+				return false;
 
 #ifdef _DEBUG
 			// Catches what the debug layer would only report as DEVICE_DRAW_VERTEX_SHADER_NOT_SET a
@@ -3451,8 +3530,8 @@ namespace irr
 			setTransform(ETS_VIEW, view);
 			setTransform(ETS_PROJECTION, projection);
 
-			if (clearStencilBuffer && CurrentDepthBuffer)
-				Context->ClearDepthStencilView(CurrentDepthBuffer->dsView, D3D11_CLEAR_STENCIL, 0.0f, 0);
+			if (clearStencilBuffer && CurrentDepthView && !writesReadOnly(false, true))
+				Context->ClearDepthStencilView(CurrentDepthView, D3D11_CLEAR_STENCIL, 0.0f, 0);
 		}
 
 		void CD3D11Driver::drawWithMaterial(const SMaterial& material, const core::array<S3DVertex>& vertices, const core::array<u32>& indices)
@@ -4339,10 +4418,34 @@ namespace irr
 				sampleCount = 1;
 				sampleQuality = 0;
 			}
+			if (type == ETT_3D && (sampleCount > 1 || format == ECF_D16 || format == ECF_D32 || format == ECF_D24S8 || format == ECF_DF32S8))
+			{
+				os::Printer::log("CD3D11Driver::addRenderTargetTexture: a volume has a color format and one sample", name, ELL_ERROR);
+				return 0;
+			}
+			checkMultisampleArray(sampleCount, arraySlices, name);
 			if (!checkRenderTargetFormat(format, sampleCount, mipLevels, name))
 				return 0;
 			CD3D11Texture* tex = new CD3D11Texture(this, size, name, format, arraySlices, sampleCount,
 				sampleCount > 1 ? sampleQuality : 0, false, type, mipLevels);
+			if (!tex->getTextureResource())
+			{
+				tex->drop();
+				return 0;
+			}
+			addTexture(tex);
+			tex->drop();
+			return tex;
+		}
+
+		ITexture* CD3D11Driver::addRenderTargetTexture(const core::dimension2d<u32>& size,
+			const io::path& name, const ECOLOR_FORMAT format, u32 multiSamples, bool mipmap)
+		{
+			if (multiSamples <= 1)
+				return addRenderTargetTexture(size, name, format, 1, 0, 1, ETT_2D, mipmap ? 0 : 1);
+			if (!checkMultisampleTexture(format, queryMultisampleLevels(format, multiSamples), name))
+				return nullptr;
+			CD3D11Texture* tex = new CD3D11Texture(this, size, name, format, 1, multiSamples, 0, false, ETT_2D, 1, true);
 			if (!tex->getTextureResource())
 			{
 				tex->drop();
@@ -4436,9 +4539,9 @@ namespace irr
 				return false;
 
 			if (dest->getSize() != source->getSize() ||
-				dest->getColorFormat() != source->getColorFormat())
+				dest->getColorFormat() != source->getColorFormat() || dest->getNumMultiSamples() != source->getNumMultiSamples())
 			{
-				os::Printer::log("copyTexture needs matching size and format.", ELL_ERROR);
+				os::Printer::log("copyTexture needs matching size, format and samples.", ELL_ERROR);
 				return false;
 			}
 
@@ -4447,6 +4550,11 @@ namespace irr
 			ID3D11Resource* s = static_cast<CD3D11Texture*>(source)->getTextureResource();
 			if (!d || !s)
 				return false;
+			if (destTex->getOwner() != destTex || static_cast<CD3D11Texture*>(source)->getOwner() != source)
+			{
+				os::Printer::log("copyTexture: not for a texture view", ELL_ERROR);
+				return false;
+			}
 
 			if (destSlice >= destTex->getNumberOfArraySlices())
 			{
@@ -4497,9 +4605,10 @@ namespace irr
 
 		CD3D11Texture* CD3D11Driver::checkRegionTexture(ITexture* texture, const c8* caller)
 		{
-			if (texture && texture->getDriverType() == EDT_DIRECT3D11 && static_cast<CD3D11Texture*>(texture)->getTextureResource())
-				return static_cast<CD3D11Texture*>(texture);
-			os::Printer::log(caller, "not a texture of this driver", ELL_ERROR);
+			CD3D11Texture* const own = (texture && texture->getDriverType() == EDT_DIRECT3D11) ? static_cast<CD3D11Texture*>(texture) : NULL;
+			if (own && own->getTextureResource() && own->getOwner() == own)
+				return own;
+			os::Printer::log(caller, (own && own->getOwner() != own) ? "not for a texture view" : "not a texture of this driver", ELL_ERROR);
 			return NULL;
 		}
 
@@ -4629,6 +4738,7 @@ namespace irr
 			auto shared = std::make_unique<CD3D11Texture::SSharedMemory>();
 			D3D11_TEXTURE2D_DESC desc;
 			static_cast<ID3D11Texture2D*>(texture->Texture)->GetDesc(&desc);
+			desc.Format = (DXGI_FORMAT)texture->getShape().NativeFormat; // the texture may be typeless
 			desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
 			HRESULT hr = Device->CreateTexture2D(&desc, NULL, &shared->Memory);
 			if (SUCCEEDED(hr))
@@ -4676,6 +4786,7 @@ namespace irr
 			D3D11_TEXTURE2D_DESC theirs, ours;
 			shared->Memory->GetDesc(&theirs);
 			static_cast<ID3D11Texture2D*>(texture->Texture)->GetDesc(&ours);
+			ours.Format = (DXGI_FORMAT)texture->getShape().NativeFormat;
 			if (theirs.Width != ours.Width || theirs.Height != ours.Height || theirs.Format != ours.Format)
 			{
 				os::Printer::log(caller, "the memory does not fit the size and format", ELL_ERROR);
@@ -4783,8 +4894,9 @@ namespace irr
 
 		void CD3D11Driver::clearZBuffer()
 		{
-			if (CurrentDepthBuffer)
-				Context->ClearDepthStencilView(CurrentDepthBuffer->dsView, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 0.0f, 0);
+			const UINT planes = (writesReadOnly(true, false) ? 0 : D3D11_CLEAR_DEPTH) | (writesReadOnly(false, true) ? 0 : D3D11_CLEAR_STENCIL);
+			if (CurrentDepthView && planes)
+				Context->ClearDepthStencilView(CurrentDepthView, planes, 0.0f, 0);
 		}
 
 		IImage* CD3D11Driver::createScreenShot(video::ECOLOR_FORMAT format, video::E_RENDER_TARGET target)
@@ -5706,14 +5818,10 @@ namespace irr
 
 			DefaultDepthBuffer = createDepthStencilView(core::dimension2du(tdesc.Width, tdesc.Height), getColorFormatFromD3DFormat(DepthStencilFormat), BackBufferSamples);
 			// Pooled DepthBuffers are sized by their RTTs, not the window, and RTTs hold them by pointer.
-			// Set render targets
-			Context->OMSetRenderTargets(1, &DefaultBackBuffer, DefaultDepthBuffer->dsView);
-			// The cached views were just released; the bridge still holds the pre-resize viewport.
-			CurrentBackBuffer = DefaultBackBuffer;
-			CurrentDepthBuffer = DefaultDepthBuffer;
-			CurrentRendertargetSize = core::dimension2d<u32>(0, 0);
-			noteOutputTextures(0, 0, DefaultDepthBuffer);
-			setViewPort(ViewPort);
+			// Set render targets. The cached views were just released; the bridge still holds the pre-resize viewport.
+			const core::rect<s32> viewport = ViewPort;
+			setRenderTarget(static_cast<video::ITexture*>(0), false, false, SColor(0), 0);
+			setViewPort(viewport);
 
 			ResetRenderStates = true;
 

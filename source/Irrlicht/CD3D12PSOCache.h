@@ -82,6 +82,17 @@ namespace irr
 			D3D12_DEPTH_STENCILOP_DESC StencilFront = { D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
 				D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS };
 			D3D12_DEPTH_STENCILOP_DESC StencilBack = StencilFront;
+			bool writesStencil() const
+			{
+				auto writes = [](const D3D12_DEPTH_STENCILOP_DESC& face)
+				{
+					return face.StencilFailOp != D3D12_STENCIL_OP_KEEP || face.StencilDepthFailOp != D3D12_STENCIL_OP_KEEP ||
+						face.StencilPassOp != D3D12_STENCIL_OP_KEEP;
+				};
+				return StencilEnable && StencilWriteMask && (writes(StencilFront) || writes(StencilBack));
+			}
+			bool writesDepth() const { return DepthTestEnable && DepthWriteEnable; }
+
 			UINT8 RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
 
 			//! CNullDriver::getPolygonOffset().
@@ -123,6 +134,8 @@ namespace irr
 			D3D12_BLEND_OP TargetBlendOp[8] = {};
 			D3D12_BLEND_OP TargetBlendOpAlpha[8] = {};
 			UINT8 TargetWriteMask[8] = {};
+			//! CNullDriver::packColorMasks(): what a render pass lets through of the write masks above.
+			UINT PassColorMask = 0xffffffff;
 
 			bool operator==(const SPSOKey& other) const
 			{
@@ -142,7 +155,7 @@ namespace irr
 						TargetWriteMask[i] != other.TargetWriteMask[i])
 						return false;
 				}
-				return VSHash == other.VSHash && PSHash == other.PSHash &&
+				return PassColorMask == other.PassColorMask && VSHash == other.VSHash && PSHash == other.PSHash &&
 					AlphaToCoverage == other.AlphaToCoverage &&
 					MultisampleEnable == other.MultisampleEnable && AntialiasedLine == other.AntialiasedLine &&
 					LogicOpEnable == other.LogicOpEnable && LogicOp == other.LogicOp &&
@@ -234,6 +247,7 @@ namespace irr
 				combine(static_cast<size_t>(LogicOp));
 				combine(static_cast<size_t>(ConservativeRaster));
 				combine(static_cast<size_t>(SampleMask));
+				combine(static_cast<size_t>(PassColorMask));
 				combine(static_cast<size_t>(TargetOverrideMask));
 				for (UINT i = 0; i < 8; ++i)
 				{
