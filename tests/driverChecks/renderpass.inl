@@ -1146,6 +1146,20 @@ static void passSamples(SStateTest& t, const SPassMaterials& mat)
 	for (u32 x = 0; x < 16; ++x)
 		different += byHand.at(x, 5) > t.P.at(x, 5) + 1 || t.P.at(x, 5) > byHand.at(x, 5) + 1;
 	t.expect(different, 0, "samples: the same as the texture that the driver averages");
+	different = 0;
+	const u8* const texels = static_cast<const u8*>(averaged->lock(ETLM_READ_ONLY));
+	check(texels != 0, "samples: lock() of that texture");
+	for (u32 x = 0; texels && x < 16; ++x)
+	{
+		const u32 got = texels[5 * averaged->getPitch() + x * 4];
+		different += byHand.at(x, 5) > got + 1 || got > byHand.at(x, 5) + 1;
+	}
+	if (texels)
+		averaged->unlock();
+	t.expect(different, 0, "samples: and lock() reads the average");
+	check(!color->lock(ETLM_READ_ONLY), "samples: no lock() without an average");
+	t.frame(0, [&] { show(mat.Show2D, averaged, 0, -1, 0); });
+	t.expect(t.P.at(1, 3), 100, "samples: drawn with after lock()");
 	for (u32 sample = 0; sample < 4; ++sample)
 	{
 		t.frame(0, [&] { show(mat.Samples, color, sample, -1, 0); });

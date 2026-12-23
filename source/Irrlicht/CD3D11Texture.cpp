@@ -690,6 +690,11 @@ namespace irr
 				os::Printer::log("CD3D11Texture::lock: a multisampled texture cannot be read", getName().getPath(), ELL_WARNING);
 				return 0;
 			}
+			if (ResolvedTexture && mode != ETLM_READ_ONLY)
+			{
+				os::Printer::log("CD3D11Texture::lock: the average of a multisampled target can only be read", getName().getPath(), ELL_WARNING);
+				return 0;
+			}
 			if (!Texture)
 				return 0;
 
@@ -712,7 +717,10 @@ namespace irr
 			LevelsLocked = levels;
 			SubresourceLocked = D3D11CalcSubresource(mipmapLevel, shape.IsVolume ? 0 : layer, levels);
 			LastMapDirection = mode == ETLM_READ_ONLY ? D3D11_MAP_READ : D3D11_MAP_READ_WRITE;
-			Context->CopySubresourceRegion(TextureBuffer, SubresourceLocked, 0, 0, 0, Texture, SubresourceLocked, NULL);
+			if (ResolvedTexture)
+				Context->ResolveSubresource(ResolvedTexture, 0, Texture, 0, ResolveFormat);
+			Context->CopySubresourceRegion(TextureBuffer, SubresourceLocked, 0, 0, 0, ResolvedTexture ? ResolvedTexture : Texture,
+				SubresourceLocked, NULL);
 
 			const u64 mapStart = profile::on() ? profile::nowNs() : 0;
 			D3D11_MAPPED_SUBRESOURCE mappedData = {};
@@ -1501,7 +1509,7 @@ namespace irr
 			if (TextureBuffer == NULL && (TextureType == ETT_2D || TextureType == ETT_2D_ARRAY || TextureType == ETT_CUBE || TextureType == ETT_CUBE_ARRAY))
 			{
 				D3D11_TEXTURE2D_DESC desc;
-				((ID3D11Texture2D*)Texture)->GetDesc(&desc);
+				((ID3D11Texture2D*)(ResolvedTexture ? ResolvedTexture : Texture))->GetDesc(&desc);
 
 				desc.BindFlags = 0;
 				desc.Usage = D3D11_USAGE_STAGING;
