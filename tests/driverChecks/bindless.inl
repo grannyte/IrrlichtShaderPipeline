@@ -414,6 +414,21 @@ static void bindlessDrawing(SStateTest& t, const SBindlessScene& s)
 	results->downloadFromGPU();
 	t.expect(results->getElement(5), 55, "its new part in a dispatch");
 	t.expect(results->getElement(6), 25 + 0x98, "a buffer and a texture in one dispatch");
+	t.frame(0, [&]
+	{
+		which(grownIndex, 4500 * 4);
+		t.rect(flat(s.Value), 0, -1, 0);
+		grown->SetElement(4500, 75);
+		grown->setDirtyRange(4500, 1);
+		which(index(grown), 4500 * 4);
+		t.rect(flat(s.Value), 0, 0, .5f);
+		which(index(grown), 3 * 4);
+		t.rect(flat(s.Value), 0, .5f, 1);
+	});
+	// The update of a buffer goes to the GPU before a recording that is still open.
+	t.expect(t.P.at(L, 5), t.On == d ? 55 : 75, "a buffer before a range of it is updated");
+	t.expect(t.P.at(20, 5), 75, "and after");
+	t.expect(t.P.at(28, 5), 45, "beside the range");
 
 	// ---- the arguments of an indirect draw have an index as well
 	BufU32* args = bufMake({ 6, 1, 0, 0, 0, 65 }, EHBF_DRAW_INDIRECT_ARGS);
