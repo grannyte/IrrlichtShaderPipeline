@@ -789,8 +789,8 @@ namespace irr
 			//! on a format without it is undefined, so setBasicRenderStates() drops it (warned once).
 			std::map<DXGI_FORMAT, bool> LogicOpFormatSupport;
 			bool formatSupportsLogicOp(DXGI_FORMAT format);
-			//! The format of the render target view currently bound (the back buffer's when none).
-			DXGI_FORMAT currentRenderTargetFormat() const;
+			//! Every render target view currently bound.
+			bool targetsSupportLogicOp();
 
 			// Back and depth buffers
 			ID3D11RenderTargetView* DefaultBackBuffer;

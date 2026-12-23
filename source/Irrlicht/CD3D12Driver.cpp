@@ -1735,6 +1735,14 @@ namespace irr
 			return ok;
 		}
 
+		bool CD3D12Driver::targetsSupportLogicOp() const
+		{
+			for (UINT i = 0; i < CurrentRTVCount && i < 8; ++i)
+				if (!formatSupportsLogicOp(CurrentRTVFormats[i]))
+					return false;
+			return true;
+		}
+
 		D3D12_COMPARISON_FUNC CD3D12Driver::getD3D12DepthFunc(E_COMPARISON_FUNC func)
 		{
 			switch (func)
@@ -2029,12 +2037,12 @@ namespace irr
 						os::Printer::log("CD3D12Driver: SMaterial::LogicOp needs EVDF_LOGIC_OP, ignored", ELL_WARNING);
 					WarnedNoLogicOp = true;
 				}
-				else if (!formatSupportsLogicOp(CurrentRTVFormats[0]))
+				else if (!targetsSupportLogicOp())
 				{
 					// The runtime refuses the PSO otherwise (UNORM targets on most hardware; see
 					// getDriverAttributes() "LogicOpOnUnorm").
 					if (!WarnedLogicOpFormat)
-						os::Printer::log("CD3D12Driver: the bound render target format does not support "
+						os::Printer::log("CD3D12Driver: the format of a bound render target does not support "
 							"logic ops (use an integer format), SMaterial::LogicOp ignored", ELL_WARNING);
 					WarnedLogicOpFormat = true;
 				}

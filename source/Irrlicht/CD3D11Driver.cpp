@@ -3903,10 +3903,10 @@ namespace irr
 						os::Printer::log("CD3D11Driver: SMaterial::LogicOp needs EVDF_LOGIC_OP, ignored", ELL_WARNING);
 					WarnedNoLogicOp = true;
 				}
-				else if (!formatSupportsLogicOp(currentRenderTargetFormat()))
+				else if (!targetsSupportLogicOp())
 				{
 					if (!WarnedLogicOpFormat)
-						os::Printer::log("CD3D11Driver: the bound render target format does not support "
+						os::Printer::log("CD3D11Driver: the format of a bound render target does not support "
 							"logic ops (use an integer format), SMaterial::LogicOp ignored", ELL_WARNING);
 					WarnedLogicOpFormat = true;
 				}
@@ -4289,15 +4289,21 @@ namespace irr
 			return ok;
 		}
 
-		DXGI_FORMAT CD3D11Driver::currentRenderTargetFormat() const
+		bool CD3D11Driver::targetsSupportLogicOp()
 		{
-			if (CurrentBackBuffer)
+			ID3D11RenderTargetView* views[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+			Context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, views, NULL);
+			bool supported = true;
+			for (ID3D11RenderTargetView* view : views)
 			{
+				if (!view)
+					continue;
 				D3D11_RENDER_TARGET_VIEW_DESC desc = {};
-				CurrentBackBuffer->GetDesc(&desc);
-				return desc.Format;
+				view->GetDesc(&desc);
+				supported = supported && formatSupportsLogicOp(desc.Format);
+				view->Release();
 			}
-			return D3DColorFormat;
+			return supported;
 		}
 
 		E_DRIVER_TYPE CD3D11Driver::getDriverType() const
