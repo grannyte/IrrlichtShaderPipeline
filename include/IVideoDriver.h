@@ -901,6 +901,10 @@ namespace irr
 				SColor color = video::SColor(0, 0, 0, 0)) = 0;
 
 			//! set StreamOutput buffer 
+			/** How many vertices drawMeshBuffer() takes from a captured buffer differs: what was captured on
+			D3D11 (not points, nor indexed or instanced) and Vulkan, else IVertexBuffer::getVertexCount(). Where
+			it matters, capture with setStreamOutputBuffers() and draw the count of getStreamOutputResult() with
+			drawMeshBufferRange(). */
 			virtual bool setStreamOutputBuffer(scene::IVertexBuffer* buffer) = 0;
 
 			//! Sets a new viewport.
