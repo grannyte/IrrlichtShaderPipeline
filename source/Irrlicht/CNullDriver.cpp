@@ -1817,6 +1817,11 @@ namespace irr
 		//! Creates a software image from part of a texture.
 		IImage* CNullDriver::createImage(ITexture* texture, const core::position2d<s32>& pos, const core::dimension2d<u32>& size)
 		{
+			if (IImage::isCompressedFormat(texture->getColorFormat()))
+			{
+				os::Printer::log("createImage: not from a block compressed texture", texture->getName().getPath(), ELL_ERROR);
+				return 0;
+			}
 			// make sure to avoid buffer overruns
 			// make the vector a separate variable for g++ 3.x
 			const core::dimension2d<u32>& whole = texture->getSize();

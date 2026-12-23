@@ -44,10 +44,10 @@ static const char* kPixelAtomic = VS_FLAT
 static const char* kColorAndId = VS_FLAT
 	"struct Out { float4 color : SV_Target0; uint id : SV_Target1; };\n"
 	"Out psMain(VSOut i) { Out o; o.color = i.col; o.id = 3000000000u + (uint)i.pos.x; return o; }\n";
-// Three gradients and an alpha.
 static const char* kIdAndFloat = VS_FLAT
 	"struct Out { uint id : SV_Target0; float value : SV_Target1; };\n"
 	"Out psMain(VSOut i) { Out o; o.id = 9; o.value = i.col.r; return o; }\n";
+// Three gradients and an alpha.
 static const char* kGradient = VS_FLAT
 	"float4 psMain(VSOut i) : SV_Target { return float4(i.pos.x / 32.0, i.pos.y / 32.0, 1.0 - i.pos.x / 32.0, i.pos.y < 16.0 ? 1.0 : 1.0 / 3.0); }\n";
 static const char* kSignedGradient = VS_FLAT
@@ -291,6 +291,14 @@ static void formatLockChecks(video::IVideoDriver* d)
 	image->setPixel(0, 0, SColor(1, 2, 3, 4));
 	check(image->getPixel(0, 0) == SColor(0), "an integer image has no colors");
 	image->drop();
+	u32 blocks[8] = { 1, 2, 3, 4, 5, 6, 7, 8 }; // 8x8 texels of BC1
+	image = d->createImageFromData(ECF_DXT1, core::dimension2d<u32>(8, 8), blocks, true, false);
+	ITexture* compressed = d->addTexture("blocks", image);
+	image->drop();
+	image = compressed ? d->createImage(compressed, core::position2di(0, 0), core::dimension2d<u32>(8, 8)) : 0;
+	check(compressed && !image, "createImage() refuses a block compressed texture");
+	if (image)
+		image->drop();
 }
 
 //! Everything rendered, on the driver or in a deferred context.

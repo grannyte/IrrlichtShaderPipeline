@@ -178,9 +178,7 @@ D3D12 do not). A day per driver to add a depth parameter to the empty-texture co
   `IImage` (which the container-neutral description of 3.3 provides).
 - **Partial cube maps** (fewer than six faces) are refused by the loader; D3D would accept them
   as a 2D array. Rare in practice.
-- **`lock()` on a block-compressed texture**: D3D11 / D3D12 return the block data, Vulkan
-  returns 0. Unify by having Vulkan return the staging copy of the block data, or by having all
-  three refuse; the former is a few lines in `CVulkanTexture::lock()`.
+- **`createImage()` of a block-compressed texture** returns 0; `lock()` gives the rows of blocks.
 - **Legacy `.dds` row pitch**: the loader honours the header pitch of level 0 only, and assumes
   every deeper level is tightly packed (as DDSTextureLoader does). Files written with padded
   mip rows are not known to exist.

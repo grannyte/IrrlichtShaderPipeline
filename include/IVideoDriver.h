@@ -1535,7 +1535,7 @@ namespace irr
 				const core::dimension2d<u32>& size) = 0;
 
 			//! Creates a software image from a part of a texture.
-			/**
+			/** 0 for a block compressed texture: an image has no rows of blocks. ITexture::lock() reads those.
 			\param texture Texture to copy to the new image in part.
 			\param pos Position of rectangle to copy.
 			\param size Extents of rectangle to copy.
