@@ -128,6 +128,22 @@ namespace irr
 		{
 			// Default heap whatever the hint: a compute buffer must be able to carry UNORDERED_ACCESS.
 			IsDefaultHeapPath = true;
+			if (computeBuffer->getElementFormat() != ECF_UNKNOWN)
+			{
+				ElementSize = CNullDriver::getElementFormatSize(computeBuffer->getElementFormat());
+				D3D12_FEATURE_DATA_FORMAT_SUPPORT support = {};
+				if (ElementSize)
+					support.Format = getD3D12ColorFormat(computeBuffer->getElementFormat());
+				if (!ElementSize || FAILED(Driver->getDevice()->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) ||
+					!(support.Support1 & D3D12_FORMAT_SUPPORT1_BUFFER))
+				{
+					os::Printer::log("CD3D12HardwareBuffer: the element format can not be used for a buffer", ELL_ERROR);
+					ElementSize = 0;
+				}
+				else
+					ElementFormat = support.Format;
+				ElementWritable = (support.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) != 0;
+			}
 			createStaticOrComputeResource(computeBuffer->getBufferPointer(), true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 			createComputeViews();
 		}
@@ -757,32 +773,37 @@ namespace irr
 			// Same view shapes as CD3D11HardwareBuffer::createInternalBuffer() picks from the flags: an
 			// indirect-args / vertex-bindable / raw buffer is addressed by byte (RWByteAddressBuffer),
 			// everything else by structure.
-			const bool raw = (Flags & (EHBF_COMPUTE_RAW | EHBF_DRAW_INDIRECT_ARGS |
+			const bool raw = !isTyped() && (Flags & (EHBF_COMPUTE_RAW | EHBF_DRAW_INDIRECT_ARGS |
 				EHBF_VERTEX_ADDITIONAL_BIND | EHBF_INDEX_ADDITIONAL_BIND)) != 0;
-			const bool counted = !raw && (Flags & (EHBF_COMPUTE_APPEND | EHBF_COMPUTE_CONSUME)) != 0;
-			const UINT elementCount = raw ? (Size / 4) : ((Stride > 0) ? (Size / Stride) : 0);
+			const bool structured = !raw && !isTyped();
+			const bool counted = structured && (Flags & (EHBF_COMPUTE_APPEND | EHBF_COMPUTE_CONSUME)) != 0;
+			const UINT elementCount = raw ? (Size / 4) : isTyped() ? (Size / ElementSize) : ((Stride > 0) ? (Size / Stride) : 0);
+			const DXGI_FORMAT format = raw ? DXGI_FORMAT_R32_TYPELESS : ElementFormat;
 
 			if (counted && !createCounterResource())
 				return false;
 
-			CD3DX12_CPU_DESCRIPTOR_HANDLE uavHandle;
-			if (!Driver->getSRVHeap().allocate(UAVHeapIndex, uavHandle))
+			if (!isTyped() || ElementWritable)
 			{
-				os::Printer::log("CD3D12HardwareBuffer: CBV/SRV/UAV heap full (UAV)", ELL_ERROR);
-				return false;
+				CD3DX12_CPU_DESCRIPTOR_HANDLE uavHandle;
+				if (!Driver->getSRVHeap().allocate(UAVHeapIndex, uavHandle))
+				{
+					os::Printer::log("CD3D12HardwareBuffer: CBV/SRV/UAV heap full (UAV)", ELL_ERROR);
+					return false;
+				}
+				D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc = {};
+				uavDesc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+				uavDesc.Format = format;
+				uavDesc.Buffer.FirstElement = 0;
+				uavDesc.Buffer.NumElements = elementCount;
+				uavDesc.Buffer.StructureByteStride = structured ? Stride : 0;
+				uavDesc.Buffer.CounterOffsetInBytes = 0;
+				uavDesc.Buffer.Flags = raw ? D3D12_BUFFER_UAV_FLAG_RAW : D3D12_BUFFER_UAV_FLAG_NONE;
+				device->CreateUnorderedAccessView(Resources[0].Get(), counted ? CounterResource.Get() : nullptr,
+					&uavDesc, uavHandle);
+				UAVHandle = uavHandle;
+				HasUAV = true;
 			}
-			D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc = {};
-			uavDesc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-			uavDesc.Format = raw ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_UNKNOWN;
-			uavDesc.Buffer.FirstElement = 0;
-			uavDesc.Buffer.NumElements = elementCount;
-			uavDesc.Buffer.StructureByteStride = raw ? 0 : Stride;
-			uavDesc.Buffer.CounterOffsetInBytes = 0;
-			uavDesc.Buffer.Flags = raw ? D3D12_BUFFER_UAV_FLAG_RAW : D3D12_BUFFER_UAV_FLAG_NONE;
-			device->CreateUnorderedAccessView(Resources[0].Get(), counted ? CounterResource.Get() : nullptr,
-				&uavDesc, uavHandle);
-			UAVHandle = uavHandle;
-			HasUAV = true;
 
 			CD3DX12_CPU_DESCRIPTOR_HANDLE srvHandle;
 			if (!Driver->getSRVHeap().allocate(SRVHeapIndex, srvHandle))
@@ -792,11 +813,11 @@ namespace irr
 			}
 			D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
 			srvDesc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-			srvDesc.Format = raw ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_UNKNOWN;
+			srvDesc.Format = format;
 			srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 			srvDesc.Buffer.FirstElement = 0;
 			srvDesc.Buffer.NumElements = elementCount;
-			srvDesc.Buffer.StructureByteStride = raw ? 0 : Stride;
+			srvDesc.Buffer.StructureByteStride = structured ? Stride : 0;
 			srvDesc.Buffer.Flags = raw ? D3D12_BUFFER_SRV_FLAG_RAW : D3D12_BUFFER_SRV_FLAG_NONE;
 			device->CreateShaderResourceView(Resources[0].Get(), &srvDesc, srvHandle);
 			SRVHandle = srvHandle;

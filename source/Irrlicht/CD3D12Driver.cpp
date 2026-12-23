@@ -24,6 +24,7 @@
 #include "CMeshManipulator.h"
 #include "coreutil.h"
 #include "CDriverProfile.h"
+#include "CDXGIFormats.h"
 #include "CDXGISwapchainColorSpace.h"
 #include "HDROutput.h"
 
@@ -202,6 +203,7 @@ namespace irr
 			removeAllGpuTimers();
 			for (u32 i = 0; i < MaxPixelUAVSlots; ++i)
 				setPixelUAV(i, nullptr, nullptr, "");
+			unbindGraphicsBuffers();
 
 			deleteAllTextures();
 			NullTexture = nullptr;
@@ -1025,7 +1027,9 @@ namespace irr
 			srvRange.NumDescriptors = MaxUserShaderTextureSlots;
 			srvRange.BaseShaderRegister = 0;
 			srvRange.RegisterSpace = 0;
-			srvRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE; // the bound texture changes from one draw to the next
+			// The bound texture changes from one draw to the next. Out of bounds of a buffer reads zero, as on Direct3D 11.
+			srvRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE |
+				D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_STATIC_KEEPING_BUFFER_BOUNDS_CHECKS;
 			srvRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
 
 			rootParams[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -2120,78 +2124,6 @@ namespace irr
 				default: return "POSITION";
 				}
 			}
-
-			// Same table as CD3D11VertexDescriptor::getFormat() -- DXGI_FORMAT is
-			// shared between D3D11 and D3D12 (dxgiformat.h), so the type/component-count
-			// -> format mapping is identical on the D3D12 side.
-			DXGI_FORMAT getD3D12VertexAttributeFormat(E_VERTEX_ATTRIBUTE_TYPE type, u32 count)
-			{
-				switch (type)
-				{
-				case EVAT_BYTE:
-					switch (count)
-					{
-					case 1: return DXGI_FORMAT_R8_SNORM;
-					case 2: return DXGI_FORMAT_R8G8_SNORM;
-					case 4: return DXGI_FORMAT_R8G8B8A8_SNORM;
-					default: return DXGI_FORMAT_UNKNOWN;
-					}
-				case EVAT_UBYTE:
-					switch (count)
-					{
-					case 1: return DXGI_FORMAT_R8_UNORM;
-					case 2: return DXGI_FORMAT_R8G8_UNORM;
-					case 4: return DXGI_FORMAT_R8G8B8A8_UNORM;
-					default: return DXGI_FORMAT_UNKNOWN;
-					}
-				case EVAT_SHORT:
-					switch (count)
-					{
-					case 1: return DXGI_FORMAT_R16_SINT;
-					case 2: return DXGI_FORMAT_R16G16_SINT;
-					case 4: return DXGI_FORMAT_R16G16B16A16_SINT;
-					default: return DXGI_FORMAT_UNKNOWN;
-					}
-				case EVAT_USHORT:
-					switch (count)
-					{
-					case 1: return DXGI_FORMAT_R16_UINT;
-					case 2: return DXGI_FORMAT_R16G16_UINT;
-					case 4: return DXGI_FORMAT_R16G16B16A16_UINT;
-					default: return DXGI_FORMAT_UNKNOWN;
-					}
-				case EVAT_INT:
-					switch (count)
-					{
-					case 1: return DXGI_FORMAT_R32_SINT;
-					case 2: return DXGI_FORMAT_R32G32_SINT;
-					case 3: return DXGI_FORMAT_R32G32B32_SINT;
-					case 4: return DXGI_FORMAT_R32G32B32A32_SINT;
-					default: return DXGI_FORMAT_UNKNOWN;
-					}
-				case EVAT_UINT:
-					switch (count)
-					{
-					case 1: return DXGI_FORMAT_R32_UINT;
-					case 2: return DXGI_FORMAT_R32G32_UINT;
-					case 3: return DXGI_FORMAT_R32G32B32_UINT;
-					case 4: return DXGI_FORMAT_R32G32B32A32_UINT;
-					default: return DXGI_FORMAT_UNKNOWN;
-					}
-				case EVAT_DOUBLE:
-				case EVAT_FLOAT:
-					switch (count)
-					{
-					case 1: return DXGI_FORMAT_R32_FLOAT;
-					case 2: return DXGI_FORMAT_R32G32_FLOAT;
-					case 3: return DXGI_FORMAT_R32G32B32_FLOAT;
-					case 4: return DXGI_FORMAT_R32G32B32A32_FLOAT;
-					default: return DXGI_FORMAT_UNKNOWN;
-					}
-				default:
-					return DXGI_FORMAT_UNKNOWN;
-				}
-			}
 		}
 
 		bool CD3D12Driver::buildStreamOutputDeclaration(IVertexDescriptor* descriptor,
@@ -2274,13 +2206,13 @@ namespace irr
 				E_VERTEX_ATTRIBUTE_SEMANTIC semantic = attr->getSemantic();
 				desc.SemanticIndex = (semantic >= EVAS_TEXCOORD0 && semantic <= EVAS_TEXCOORD15) ?
 					localIndex[EVAS_TEXCOORD0]++ : localIndex[semantic]++;
-				// No B8G8R8A8 "correction" for EVAS_COLOR: getD3D12VertexAttributeFormat() returns
-				// R8G8B8A8_UNORM for a UBYTE*4, exactly like CD3D11VertexDescriptor::getFormat(),
+				// No B8G8R8A8 "correction" for EVAS_COLOR: getVertexDXGIFormat() returns
+				// R8G8B8A8_UNORM for a UBYTE*4, as on D3D11,
 				// and that's the (shifted) convention all of the engine's content is written against
 				// -- the engine's shaders carry a ".bgra" on the vertex color to compensate
 				// (see CD3D12DefaultShaders.h and IrrRocketRenderer's RmlUI shader), never on
 				// textures. See also kS3DVertexInputLayout and getD3D12ColorFormat() (CD3D12Texture.cpp).
-				desc.Format = getD3D12VertexAttributeFormat(attr->getType(), attr->getElementCount());
+				desc.Format = getVertexDXGIFormat(attr->getType(), attr->getElementCount());
 				desc.InputSlot = attr->getBufferID();
 				desc.AlignedByteOffset = D3D12_APPEND_ALIGNED_ELEMENT;
 
@@ -3078,6 +3010,7 @@ namespace irr
 				desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 				switch (dimension)
 				{
+				case D3D12_SRV_DIMENSION_BUFFER: desc.Format = DXGI_FORMAT_R32_UINT; desc.Buffer.NumElements = 1; break;
 				case D3D12_SRV_DIMENSION_TEXTURE1D: desc.Texture1D.MipLevels = 1; break;
 				case D3D12_SRV_DIMENSION_TEXTURE1DARRAY: desc.Texture1DArray.MipLevels = 1; desc.Texture1DArray.ArraySize = 1; break;
 				case D3D12_SRV_DIMENSION_TEXTURE2DARRAY: desc.Texture2DArray.MipLevels = 1; desc.Texture2DArray.ArraySize = 1; break;
@@ -3130,9 +3063,17 @@ namespace irr
 			// typed null descriptor instead: a 2D descriptor there is a dimension mismatch (device fault).
 			std::array<CD3D12Texture*, MaxUserShaderTextureSlots> textures = texturesIn;
 			std::array<D3D12_SRV_DIMENSION, MaxUserShaderTextureSlots> typedNull = {};
+			const u32 buffersUsed = renderer ? renderer->BuffersUsed : 0;
 			for (UINT i = 0; i < MaxUserShaderTextureSlots; ++i)
 			{
 				CD3D12Texture*& tex = textures[i];
+				if (buffersUsed & (1u << i))
+				{
+					// The shader decides: a buffer slot, whatever the material layer holds.
+					typedNull[i] = D3D12_SRV_DIMENSION_BUFFER;
+					tex = nullptr;
+					continue;
+				}
 				if (tex && tex->hasShaderResourceView())
 				{
 					if (!isBoundForOutput(tex))
@@ -3194,6 +3135,14 @@ namespace irr
 				{
 					D3D12_CPU_DESCRIPTOR_HANDLE nullDest = frame.ShaderVisibleSRVHeapStartCPU;
 					nullDest.ptr += static_cast<SIZE_T>(slot + i) * CBVSRVUAVDescriptorSize;
+					if (CD3D12HardwareBuffer* const buffer = (buffersUsed & (1u << i)) ? getGraphicsBuffer(i, *renderer) : nullptr)
+					{
+						buffer->transitionTo(CommandList.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+							D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+						Device->CopyDescriptorsSimple(1, nullDest, buffer->getShaderResourceView(),
+							D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+						continue;
+					}
 					const D3D12_SHADER_RESOURCE_VIEW_DESC nullDesc = makeNullSRVDesc(typedNull[i]);
 					Device->CreateShaderResourceView(nullptr, &nullDesc, nullDest);
 					continue;
@@ -3970,6 +3919,8 @@ namespace irr
 			if (!vertexCount)
 				return;
 
+			if (GraphicsBufferMask)
+				prepareGraphicsBuffers(material);
 			D3D12_VERTEX_BUFFER_VIEW vbView = allocateVertices(vertices, vertexCount, sizeof(S3DVertex));
 			if (vbView.SizeInBytes == 0)
 				return;
@@ -4211,6 +4162,8 @@ namespace irr
 			const u32 vbCount = mb->getVertexBufferCount();
 			if (vbCount > D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT)
 				return refuse("draw", "more vertex buffers than the input assembler has slots");
+			if (GraphicsBufferMask)
+				prepareGraphicsBuffers(Material);
 
 			// Every upload comes before bindDrawState(): one may submit the list, which forgets what is bound.
 			IVertexDescriptor* descriptor = mb->getVertexDescriptor();
@@ -4407,6 +4360,37 @@ namespace irr
 
 		// ============================ Phase 5: render target management ============================
 
+		bool CD3D12Driver::queryTextureFormat(ECOLOR_FORMAT format, u32 usage) const
+		{
+			if (format >= ECF_UNKNOWN || !Device)
+				return false;
+			const DXGI_FORMAT dxgi = getDXGIFormat(format);
+			auto query = [this](DXGI_FORMAT queried)
+			{
+				D3D12_FEATURE_DATA_FORMAT_SUPPORT data = { queried };
+				return SUCCEEDED(Device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &data, sizeof(data))) ?
+					static_cast<UINT>(data.Support1) : 0u;
+			};
+			UINT support;
+			if (IImage::isDepthFormat(format))
+			{
+				if (usage & (EFU_BLEND | EFU_UNORDERED_ACCESS))
+					return false;
+				support = (query(dxgi) & D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL ? D3D12_FORMAT_SUPPORT1_RENDER_TARGET : 0) |
+					(query(getDepthViewDXGIFormat(format)) & (D3D12_FORMAT_SUPPORT1_TEXTURE2D |
+						D3D12_FORMAT_SUPPORT1_SHADER_LOAD | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE));
+			}
+			else // only render targets are R8G8B8A8, see CD3D12Texture
+				support = query((usage & (EFU_RENDER_TARGET | EFU_BLEND)) ? dxgi : getSampledDXGIFormat(dxgi));
+
+			auto lacks = [&](u32 asked, UINT needed) { return (usage & asked) && (support & needed) != needed; };
+			return !(lacks(EFU_SAMPLE, D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_LOAD) ||
+				lacks(EFU_FILTER, D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE) ||
+				lacks(EFU_RENDER_TARGET, D3D12_FORMAT_SUPPORT1_RENDER_TARGET) ||
+				lacks(EFU_BLEND, D3D12_FORMAT_SUPPORT1_RENDER_TARGET | D3D12_FORMAT_SUPPORT1_BLENDABLE) ||
+				lacks(EFU_UNORDERED_ACCESS, D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW));
+		}
+
 		u32 CD3D12Driver::queryMultisampleLevels(ECOLOR_FORMAT format, u32 numSamples) const
 		{
 			// Same contract as CD3D11Driver::queryMultisampleLevels() -- 0 if numSamples
@@ -4497,6 +4481,19 @@ namespace irr
 			if (ID3D12GraphicsCommandList* cmd = recorder.commandList())
 				cmd->ClearDepthStencilView(CurrentDSVHandle,
 					D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0.0f, 0, 0, nullptr);
+		}
+
+		static void getClearColor(const ITexture* target, SColor color, FLOAT (&out)[4])
+		{
+			if (target && IImage::isIntegerFormat(target->getColorFormat()))
+			{
+				getIntegerClearColor(target->getColorFormat(), color, out);
+				return;
+			}
+			out[0] = color.getRed() / 255.0f;
+			out[1] = color.getGreen() / 255.0f;
+			out[2] = color.getBlue() / 255.0f;
+			out[3] = color.getAlpha() / 255.0f;
 		}
 
 		bool CD3D12Driver::setRenderTarget(video::ITexture* texture, bool clearBackBuffer,
@@ -4648,10 +4645,8 @@ namespace irr
 			// The back buffer rests in PRESENT outside a scene, so only a texture target can be cleared there.
 			if (clearBackBuffer && (CurrentRenderTarget || SceneOpen))
 			{
-				FLOAT clearColor[4] = {
-					color.getRed() / 255.0f, color.getGreen() / 255.0f,
-					color.getBlue() / 255.0f, color.getAlpha() / 255.0f
-				};
+				FLOAT clearColor[4];
+				getClearColor(CurrentRenderTarget, color, clearColor);
 				cmd->ClearRenderTargetView(rtv, clearColor, 0, nullptr);
 			}
 			CurrentRTVHandles[0] = rtv; // to re-bind after a flushCommandList()
@@ -4714,10 +4709,8 @@ namespace irr
 
 			if (clearTarget)
 			{
-				const FLOAT clearColor[4] = {
-					color.getRed() / 255.0f, color.getGreen() / 255.0f,
-					color.getBlue() / 255.0f, color.getAlpha() / 255.0f
-				};
+				FLOAT clearColor[4];
+				getClearColor(d3dTex, color, clearColor);
 				cmd->ClearRenderTargetView(rtv, clearColor, 0, nullptr);
 			}
 			CurrentRTVHandles[0] = rtv; // to re-bind after a flushCommandList()
@@ -4848,10 +4841,8 @@ namespace irr
 					clearBackBuffer[core::min_(i, clearBackBuffer.size() - 1)];
 				if (doClear)
 				{
-					FLOAT clearColor[4] = {
-						color.getRed() / 255.0f, color.getGreen() / 255.0f,
-						color.getBlue() / 255.0f, color.getAlpha() / 255.0f
-					};
+					FLOAT clearColor[4];
+					getClearColor(d3dTex, color, clearColor);
 					cmd->ClearRenderTargetView(rtvs[i], clearColor, 0, nullptr);
 				}
 			}
@@ -7100,6 +7091,8 @@ namespace irr
 			case EVDF_STENCIL_STATE:
 			case EVDF_DEPTH_CLAMP:
 			case EVDF_SCISSOR:
+			case EVDF_GRAPHICS_BUFFERS:
+			case EVDF_TYPED_BUFFERS:
 			case EVDF_FENCES:
 			case EVDF_ASYNC_COMPUTE: // every device has the queue
 				return true;
@@ -7503,6 +7496,44 @@ namespace irr
 
 			CD3D12HardwareBuffer* native = static_cast<CD3D12HardwareBuffer*>(hardware.get());
 			return native->getResource() ? native : nullptr;
+		}
+
+		void CD3D12Driver::prepareGraphicsBuffers(const SMaterial& material)
+		{
+			const CD3D12MaterialRenderer* const renderer = getNativeRenderer(material.MaterialType);
+			const u32 used = renderer ? renderer->BuffersUsed & GraphicsBufferMask : 0;
+			for (u32 slot = 0; used >> slot; ++slot)
+				if (used & (1u << slot))
+					prepareComputeBuffer(GraphicsBuffers[slot]);
+		}
+
+		CD3D12HardwareBuffer* CD3D12Driver::getGraphicsBuffer(u32 slot, const CD3D12MaterialRenderer& renderer)
+		{
+			scene::IComputeBuffer* const bound = GraphicsBuffers[slot];
+			if (!bound || !bound->getStructureCount() || !bound->getHardwareBuffer() ||
+				bound->getHardwareBuffer()->getDriverType() != EDT_DIRECT3D12)
+				return nullptr;
+			// The pixel stage may write it in this draw, which is another state.
+			for (u32 i = CurrentRTVCount; i < MaxPixelUAVSlots; ++i)
+				if (PixelUAV[i].Buffer == bound)
+					return nullptr;
+			CD3D12HardwareBuffer* const buffer = static_cast<CD3D12HardwareBuffer*>(bound->getHardwareBuffer().get());
+			if (buffer->isTyped() != (renderer.ResourceKinds[slot] == ESRK_TYPED_BUFFER))
+			{
+				warnBufferKind(slot);
+				return nullptr;
+			}
+			return buffer->hasShaderResourceView() ? buffer : nullptr;
+		}
+
+		D3D12_RESOURCE_STATES CD3D12Driver::getGraphicsReadState(const scene::IComputeBuffer* buffer, const SMaterial& material)
+		{
+			const CD3D12MaterialRenderer* const renderer = getNativeRenderer(material.MaterialType);
+			const u32 used = renderer ? renderer->BuffersUsed & GraphicsBufferMask : 0;
+			for (u32 slot = 0; used >> slot; ++slot)
+				if ((used & (1u << slot)) && GraphicsBuffers[slot] == buffer)
+					return D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+			return D3D12_RESOURCE_STATE_COMMON;
 		}
 
 		bool CD3D12Driver::ensureComputeDescriptorHeap(SD3D12ComputeStream& s)
@@ -8203,7 +8234,7 @@ namespace irr
 			// on the upload list (which the GPU runs ahead of this frame's list).
 			for (auto& read : reads)
 			{
-				D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+				D3D12_RESOURCE_STATES state = getGraphicsReadState(read.Source, Material);
 				for (const auto& other : reads)
 					if (other.Hardware == read.Hardware)
 						state |= other.State;
@@ -8828,35 +8859,6 @@ namespace irr
 		// createDeviceDependentTexture() ci-dessus et en gerant le cache (grab a l'insertion, drop
 		// a la sortie) -- c'est aussi ce qui fait qu'un echec de creation remonte desormais en
 		// nullptr a l'appelant au lieu d'une texture sans ressource GPU.
-		//
-		// addTexture(size, name, format) reste surcharge pour UNE raison : la garde
-		// IImage::isRenderTargetOnlyFormat() de CNullDriver. Malgre son nom, cette fonction ne
-		// teste rien du materiel -- elle renvoie `true` par DEFAUT pour tout format hors d'une
-		// petite liste historique (A1R5G5B5/R5G6B5/R8G8B8/A8R8G8B8 + les BC/DXT). Elle refuse donc
-		// TOUS les formats flottants : ECF_R16F, ECF_A16B16G16R16F, ECF_R32F, ECF_B32G32R32F,
-		// ECF_A32B32G32R32F... C'est une prudence heritee du vieil Irrlicht (ses convertisseurs
-		// CImage ne savent pas manipuler ces formats), pas une limite du GPU : D3D12 cree
-		// parfaitement une texture flottante normale et sait y uploader des donnees. Appliquer
-		// cette garde ici supprimerait une capacite reelle du driver (cf. le test
-		// TextureFormat_B32G32R32F_CreatesAndRoundTripsFloatData). Le reste du corps est celui de
-		// CNullDriver::addTexture().
-		ITexture* CD3D12Driver::addTexture(const core::dimension2d<u32>& size,
-			const io::path& name, ECOLOR_FORMAT format)
-		{
-			if (0 == name.size())
-				return nullptr;
-
-			IImage* image = new CImage(format, size);
-			ITexture* texture = createDeviceDependentTexture(image, name);
-			image->drop();
-
-			if (!texture)
-				return nullptr;
-
-			CNullDriver::addTexture(texture);
-			texture->drop();
-			return texture;
-		}
 
 		ITexture* CD3D12Driver::addRenderTargetTexture(const core::dimension2d<u32>& size,
 			const io::path& name, const ECOLOR_FORMAT format)
@@ -8886,6 +8888,9 @@ namespace irr
 				arraySlices = 1;
 			}
 
+			if (!checkRenderTargetFormat(format, sampleCount, mipLevels, name))
+				return nullptr;
+
 			CD3D12Texture* texture = new CD3D12Texture(ResourceOwner, size, name, format, true, sampleCount, sampleQuality, arraySlices, false, type, mipLevels);
 			if (!texture->hasDeviceResource())
 			{
@@ -8904,6 +8909,8 @@ namespace irr
 		ITexture* CD3D12Driver::addUAVTexture3D(const core::vector3d<u32>& size,
 			const io::path& name, const ECOLOR_FORMAT format, u32 mipLevels)
 		{
+			if (!checkTextureFormat(format, EFU_UNORDERED_ACCESS, name))
+				return nullptr;
 			CD3D12Texture* texture = new CD3D12Texture(ResourceOwner, size, name, format, mipLevels);
 			if (!texture->hasDeviceResource() || !texture->hasUnorderedAccessView())
 			{
@@ -8920,6 +8927,8 @@ namespace irr
 		ITexture* CD3D12Driver::addUAVTexture(const core::dimension2d<u32>& size,
 			const io::path& name, const ECOLOR_FORMAT format)
 		{
+			if (!checkTextureFormat(format, EFU_UNORDERED_ACCESS, name))
+				return nullptr;
 			CD3D12Texture* texture = new CD3D12Texture(ResourceOwner, size, name, format, false, 1, 0, 1, true);
 			if (!texture->hasDeviceResource() || !texture->hasUnorderedAccessView())
 			{

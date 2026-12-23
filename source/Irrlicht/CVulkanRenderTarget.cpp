@@ -7,6 +7,7 @@
 #ifdef _IRR_COMPILE_WITH_VULKAN_
 
 #include "CVulkanTexture.h"
+#include "CNullDriver.h" // getIntegerClearColor
 #include "os.h"
 
 namespace irr
@@ -216,6 +217,7 @@ namespace irr
 			}
 			ColorCount = 0;
 			ColorLayer = WholeImage;
+			SwappedClear = false;
 
 			DepthTexture = 0;
 			PooledDepth = 0;
@@ -407,9 +409,9 @@ namespace irr
 
 		const VkClearValue* CVulkanRenderTarget::getClearValues(SColor color)
 		{
-			const float r = color.getRed() / 255.f;
+			const float r = (SwappedClear ? color.getBlue() : color.getRed()) / 255.f;
 			const float g = color.getGreen() / 255.f;
-			const float b = color.getBlue() / 255.f;
+			const float b = (SwappedClear ? color.getRed() : color.getBlue()) / 255.f;
 			const float a = color.getAlpha() / 255.f;
 
 			for (u32 i = 0; i < ColorCount; ++i)
@@ -418,6 +420,9 @@ namespace irr
 				ClearValues[i].color.float32[1] = g;
 				ClearValues[i].color.float32[2] = b;
 				ClearValues[i].color.float32[3] = a;
+				// Small positive numbers, the same bits with and without a sign.
+				if (IImage::isIntegerFormat(ColorTextures[i]->getColorFormat()))
+					getIntegerClearColor(ColorTextures[i]->getColorFormat(), color, ClearValues[i].color.uint32);
 			}
 
 			if (hasDepth())

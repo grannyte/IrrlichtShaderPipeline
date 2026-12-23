@@ -43,6 +43,16 @@ namespace irr
 		class IImageLoader;
 		class IImageWriter;
 
+		//! A clear color for a render target of an integer format, see IVideoDriver::addRenderTargetTexture().
+		template<class T> inline void getIntegerClearColor(ECOLOR_FORMAT format, SColor color, T (&out)[4])
+		{
+			const u32 highest = format == ECF_R8_SINT || format == ECF_R8G8_SINT || format == ECF_R8G8B8A8_SINT ? 127 : 255;
+			out[0] = static_cast<T>(core::min_(color.getRed(), highest));
+			out[1] = static_cast<T>(core::min_(color.getGreen(), highest));
+			out[2] = static_cast<T>(core::min_(color.getBlue(), highest));
+			out[3] = static_cast<T>(core::min_(color.getAlpha(), highest));
+		}
+
 		class CNullDriver : public CNullDriverCommon
 		{
 		public:
@@ -67,6 +77,25 @@ namespace irr
 
 			//! queries the features of the driver, returns true if feature is available
 			virtual bool queryFeature(E_VIDEO_DRIVER_FEATURE feature) const _IRR_OVERRIDE_;
+
+			//! The slots are kept here; each driver reads them when it draws.
+			virtual bool bindGraphicsBuffer(u32 slot, scene::IComputeBuffer* buffer) _IRR_OVERRIDE_;
+			virtual void unbindGraphicsBuffers() _IRR_OVERRIDE_;
+
+			//! Bytes of one element in an IComputeBuffer::setElementFormat() format, 0 when it can't be one.
+			static u32 getElementFormatSize(ECOLOR_FORMAT format);
+
+			//! What a shader declares at a t# register.
+			enum E_SHADER_RESOURCE_KIND
+			{
+				ESRK_NONE = 0,
+				ESRK_TEXTURE,
+				ESRK_BUFFER,		//!< StructuredBuffer, ByteAddressBuffer
+				ESRK_TYPED_BUFFER
+			};
+			//! Merges what a stage declares at t<slot> into `kinds`, one entry per slot for all graphics stages.
+			/** \return false, logged, when another stage declares something else there. */
+			static bool mergeResourceKind(u8* kinds, u32 slot, E_SHADER_RESOURCE_KIND kind);
 
 			//! See IVideoDriver: the flag is stored here, the drivers read PerTargetBlend in their
 			//! setRenderTarget(array).
@@ -826,6 +855,16 @@ namespace irr
 				return scissor;
 			}
 
+			//! For a graphics slot whose buffer is no Buffer<T> where the shader wants one, or the reverse.
+			void warnBufferKind(u32 slot);
+
+			//! queryTextureFormat() for a function about to create a texture: false is logged.
+			bool checkTextureFormat(ECOLOR_FORMAT format, u32 usage, const io::path& name) const;
+
+			//! The same for a render target. Takes the samples and mips from an integer one: only averaging
+			//! its texels could resolve or fill them.
+			bool checkRenderTargetFormat(ECOLOR_FORMAT format, u32& sampleCount, u32& mipLevels, const io::path& name) const;
+
 			//! deletes all textures
 			void deleteAllTextures();
 
@@ -1014,6 +1053,12 @@ namespace irr
 
 			//! Atomic: deferred contexts read it while recording.
 			std::atomic<u8> AnisotropyLimit{ 16 };
+
+			//! bindGraphicsBuffer(), each with a reference. Bit s of the mask: slot s holds one.
+			scene::IComputeBuffer* GraphicsBuffers[EMCS_MAX_COMPUTE_SRV_SLOTS] = {};
+			u32 GraphicsBufferMask = 0;
+			bool WarnedGraphicsBuffers = false;
+			bool WarnedBufferKind = false;
 		};
 
 	} // end namespace video

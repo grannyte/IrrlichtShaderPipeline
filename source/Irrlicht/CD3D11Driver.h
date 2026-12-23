@@ -324,6 +324,7 @@ namespace irr
 			virtual void setViewPorts(const core::array<core::rect<s32> >& areas) _IRR_OVERRIDE_;
 			virtual bool setViewPortRanges(const core::array<SViewport>& viewports) _IRR_OVERRIDE_;
 			virtual bool setScissorRects(const core::array<core::rect<s32> >& rects) _IRR_OVERRIDE_;
+			virtual bool queryTextureFormat(ECOLOR_FORMAT format, u32 usage = EFU_SAMPLE) const _IRR_OVERRIDE_;
 
 			//! GPU timers by id and per-frame pipeline statistics, in the ring of the named timers.
 			virtual void beginTimer(u32 id) _IRR_OVERRIDE_;
@@ -773,6 +774,10 @@ namespace irr
 			//! To call after each OMSetRenderTargets(): makes the bridge bind these and the previous outputs
 			//! again, and binds the pixel-stage UAVs that call dropped.
 			void noteOutputTextures(ITexture* const* colors, u32 count, ITexture* depth);
+			//! One bit per bound render target of an integer format.
+			u32 IntegerOutputMask = 0;
+			//! BlendDesc to the context, with blending off on those.
+			void sendBlendState();
 
 			// Buffers for dynamic data
 			ID3D11Buffer* DynVertexBuffer;
@@ -1059,6 +1064,9 @@ namespace irr
 
 			//! Uploads/refreshes buffer's hardware buffer, then returns it. 0 on failure.
 			CD3D11HardwareBuffer* prepareComputeBuffer(scene::IComputeBuffer* buffer);
+			//! What a draw reads at t<slot> where its shader declares a buffer, null for zeros.
+			ID3D11ShaderResourceView* getGraphicsBufferView(u32 slot, bool typed);
+			friend class CD3D11CallBridge;
 
 			// Multi-slot compute bindings, valid until unbindComputeResources().
 			ID3D11ShaderResourceView* ComputeSRV[EMCS_MAX_COMPUTE_SRV_SLOTS] = {};
@@ -1069,6 +1077,7 @@ namespace irr
 			u32 ComputeUAVInitialCounts[EMCS_MAX_COMPUTE_UAV_SLOTS] = {};
 			u32 ComputeSRVCount = 0;
 			u32 ComputeUAVCount = 0;
+			u32 ComputeUAVBoundCount = 0;	//!< slots the last dispatch left filled on the context
 
 			//! Pixel-stage UAVs, valid until unbindPixelShaderResources(). They share the slots of the
 			//! render targets: a slot below the bound target count is refused.

@@ -86,6 +86,8 @@ marked "probed", fails when the answer differs from what the driver does.
 | `STREAM_OUTPUT_BUFFERS` | level 11.0 | yes | device | by the `draws` run |
 | `MULTI_DRAW_INDIRECT` | level 11.0 | yes | device | by the `draws` run |
 | `INDIRECT_COUNT` | no | yes | device | by the `draws` run |
+| `GRAPHICS_BUFFERS` | level 11.0 | yes | yes | yes, and by the `buffers` run |
+| `TYPED_BUFFERS` | level 11.0 | yes | device | yes, and by the `buffers` run |
 | `SHADER_16BIT_TYPES` | no | with `SHADER_MODEL_6`, device | with `SHADER_MODEL_6`, device | by the `devices` run |
 | `FENCES` | yes | yes | yes | by the `queues` run |
 | `ASYNC_COMPUTE` | no | yes | device | by the `queues` run |
@@ -120,6 +122,11 @@ marked "probed", fails when the answer differs from what the driver does.
   can each blend differently. A target the material doesn't set follows target 0, or its `IRenderTarget` entry
   after `setPerTargetBlend(true)`. `LogicOp` replaces all blending.
 - `DEPTH_CLAMP`: `SMaterial::DepthClamp`.
+- `GRAPHICS_BUFFERS`: `bindGraphicsBuffer()`, for `StructuredBuffer`, `ByteAddressBuffer` and `Buffer<T>` in the
+  five graphics stages.
+- `TYPED_BUFFERS`: `IComputeBuffer::setElementFormat()`, for `Buffer<T>` and `RWBuffer<T>` in compute and graphics
+  shaders. Vulkan needs storage images without a format in the shader. Without them the format is the one that the
+  shader declares, 32 bit per channel for a plain `Buffer<float4>`.
 - `SCISSOR`: `setScissorRects()` and `setViewPortRanges()`. Both last until the next viewport or render target.
 - `DRAW_RANGE`: `drawMeshBufferRange()`. On Vulkan it needs `shaderDrawParameters`, with which HLSL is compiled so
   that `SV_VertexID` and `SV_InstanceID` leave out the first vertex, base vertex and first instance as on D3D.
@@ -147,3 +154,10 @@ marked "probed", fails when the answer differs from what the driver does.
   families, except for render targets: a dispatch that binds one runs on the graphics queue. The graphics queue waits
   for a job when a command of its own uses what the job writes or writes what it reads; executing a deferred context
   waits for every job.
+
+## Formats
+
+No flag tells which texture formats work: `queryTextureFormat(format, usage)` does, for sampling, filtering,
+rendering, blending and compute writes, from what the device reports. The `formats` run checks its answers against
+what the drivers create, and draws with, clears, copies and reads back the integer, packed, 16 bit and sRGB formats.
+The compact vertex attributes (`EVAT_HALF` and after) work on every device.

@@ -76,9 +76,12 @@ namespace irr
 			void setStreamOutputCaptured(bool captured) { StreamOutputCaptured = captured; }
 
 			VkBuffer getBuffer() const { return Buffer; }
-			//! The buffer as an array of `format` texels, for an HLSL Buffer<T>/RWBuffer<T>. Made on the
-			//! first ask, null when it cannot be (see createVulkanTexelView()).
-			VkBufferView getTexelView(VkFormat format, bool storage);
+			//! The buffer as an array of texels, for an HLSL Buffer<T>/RWBuffer<T>. Made on the first ask,
+			//! null when it cannot be (see createVulkanTexelView()). In the format of setElementFormat() if
+			//! there is one and the shader takes `anyFormat`, else in the one it declares.
+			VkBufferView getTexelView(VkFormat declared, bool anyFormat, bool storage);
+			//! IComputeBuffer::setElementFormat(), before the first view.
+			void setElementFormat(VkFormat format) { ElementFormat = format; }
 			//! Byte offset of the live content inside getBuffer(): 0 except for a renaming dynamic buffer.
 			VkDeviceSize getOffset() const { return RegionOffset; }
 			VkDeviceMemory getMemory() const { return Memory; }
@@ -152,10 +155,12 @@ namespace irr
 			struct STexelView
 			{
 				VkFormat Format;
+				bool Storage;
 				VkBufferView View;
 			};
 			std::vector<STexelView> TexelViews;
 			std::mutex TexelViewMutex;
+			VkFormat ElementFormat = VK_FORMAT_UNDEFINED;
 
 			//! See hasStreamOutputCount().
 			bool StreamOutputCaptured = false;

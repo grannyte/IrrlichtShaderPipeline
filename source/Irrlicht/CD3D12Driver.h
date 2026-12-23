@@ -722,13 +722,6 @@ namespace irr
 			virtual ITexture* createDeviceDependentTexture(const core::array<ITexture*>& surfaces,
 				const E_TEXTURE_TYPE Type, const io::path& name, void* mipmapData = 0) _IRR_OVERRIDE_;
 
-			//! Declaring one addTexture() overload hides all the base class's others for name
-			//! resolution on a CD3D12Driver* (name hiding) -- re-expose them.
-			using CNullDriver::addTexture;
-			//! Same as CNullDriver::addTexture(), minus the IImage::isRenderTargetOnlyFormat() guard --
-			//! see CD3D12Driver.cpp for why it doesn't apply to this driver.
-			virtual ITexture* addTexture(const core::dimension2d<u32>& size, const io::path& name,
-				ECOLOR_FORMAT format = ECF_A8R8G8B8) _IRR_OVERRIDE_;
 			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
 				const io::path& name = "rt", const ECOLOR_FORMAT format = ECF_UNKNOWN) _IRR_OVERRIDE_;
 			//! arraySlices > 1 creates a true render-target-texture array (see CD3D12Texture.h) -- a
@@ -1334,6 +1327,13 @@ namespace irr
 			//! CD3D11Driver::prepareComputeBuffer(). Must be called OUTSIDE an UploadScope: creating
 			//! or updating a buffer opens one of its own and UploadMutex is not recursive.
 			CD3D12HardwareBuffer* prepareComputeBuffer(scene::IComputeBuffer* buffer);
+			//! Brings the graphics buffers up to date that `material` reads. Before a draw takes anything of
+			//! the scene's command list: an upload can submit it and start another one.
+			void prepareGraphicsBuffers(const SMaterial& material);
+			//! What a draw with `renderer` reads at t<slot>, null for zeros.
+			CD3D12HardwareBuffer* getGraphicsBuffer(u32 slot, const CD3D12MaterialRenderer& renderer);
+			//! PIXEL and NON_PIXEL_SHADER_RESOURCE when `material` reads the buffer at a graphics slot, else 0.
+			D3D12_RESOURCE_STATES getGraphicsReadState(const scene::IComputeBuffer* buffer, const SMaterial& material);
 
 			//! The shared tail of every compute dispatch: prepares the slots' buffers, transitions
 			//! them, fills the three descriptor tables (16 SRV, 16 UAV, 8 CBV) from
@@ -1674,6 +1674,7 @@ namespace irr
 			virtual const core::rect<s32>& getViewPort() const _IRR_OVERRIDE_;
 			virtual bool setViewPortRanges(const core::array<SViewport>& viewports) _IRR_OVERRIDE_;
 			virtual bool setScissorRects(const core::array<core::rect<s32> >& rects) _IRR_OVERRIDE_;
+			virtual bool queryTextureFormat(ECOLOR_FORMAT format, u32 usage = EFU_SAMPLE) const _IRR_OVERRIDE_;
 
 		protected:
 			//! The state behind the setViewPort() family. Takes the scissor away; false when no area is on the target.

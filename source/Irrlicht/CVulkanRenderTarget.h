@@ -101,6 +101,10 @@ namespace irr
 
 			void reset();
 
+			//! D3D11 swaps red and blue of the clear colour for a texture target (not for the default target, a
+			//! slice or an integer format). To be called after setTarget()/setTargets(), which end it.
+			void swapClearRedBlue() { SwappedClear = true; }
+
 			//! Colour attachments to COLOR_ATTACHMENT_OPTIMAL and depth to
 			//! DEPTH_STENCIL_ATTACHMENT_OPTIMAL, ready for CmdBeginRendering.
 			void bind(VkCommandBuffer commandBuffer);
@@ -172,6 +176,7 @@ namespace irr
 			u32 ColorCount = 0;
 			//! Slice of ColorTextures[0] bound as the attachment, or WholeImage. Single-target only.
 			u32 ColorLayer = WholeImage;
+			bool SwappedClear = false;
 
 			CVulkanTexture* DepthTexture = 0;		//!< Explicit attachment, owned elsewhere.
 			SVulkanRTTDepthBuffer* PooledDepth = 0;	//!< Borrowed, owned by the pool.

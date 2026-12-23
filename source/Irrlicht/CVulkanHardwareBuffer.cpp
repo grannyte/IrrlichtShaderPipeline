@@ -140,16 +140,17 @@ namespace irr
 			return CounterBuffer;
 		}
 
-		VkBufferView CVulkanHardwareBuffer::getTexelView(VkFormat format, bool storage)
+		VkBufferView CVulkanHardwareBuffer::getTexelView(VkFormat declared, bool anyFormat, bool storage)
 		{
+			const VkFormat format = (anyFormat && ElementFormat != VK_FORMAT_UNDEFINED) ? ElementFormat : declared;
 			std::lock_guard<std::mutex> lock(TexelViewMutex);
 			for (size_t i = 0; i < TexelViews.size(); ++i)
-				if (TexelViews[i].Format == format)
+				if (TexelViews[i].Format == format && TexelViews[i].Storage == storage)
 					return TexelViews[i].View;
 			const VkBufferView view = createVulkanTexelView(Context, Buffer, ArenaCapacity, format, storage);
 			if (view != VK_NULL_HANDLE)
 			{
-				const STexelView entry = { format, view };
+				const STexelView entry = { format, storage, view };
 				TexelViews.push_back(entry);
 			}
 			return view;

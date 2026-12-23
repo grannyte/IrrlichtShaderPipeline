@@ -245,6 +245,13 @@ namespace video
 
 		//! SIndirectDraw::Count, a number of draws the GPU wrote.
 		EVDF_INDIRECT_COUNT,
+
+		//! bindGraphicsBuffer(): vertex, hull, domain, geometry and pixel shaders read buffers at t#.
+		EVDF_GRAPHICS_BUFFERS,
+
+		//! IComputeBuffer::setElementFormat(), for Buffer<T> and RWBuffer<T>.
+		EVDF_TYPED_BUFFERS,
+
 		//! float16_t, int16_t and uint16_t in user shaders, in buffers and constants as well. Needs
 		//! EVDF_SHADER_MODEL_6.
 		EVDF_SHADER_16BIT_TYPES,

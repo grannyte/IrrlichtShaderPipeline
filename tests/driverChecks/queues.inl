@@ -39,7 +39,7 @@ struct SQueueTest
 	IrrlichtDevice* Device;
 	video::IVideoDriver* D;
 	U32Buffer* Work;
-	s32 Busy, Add, Move, Append, Sample, Fill, Flat, Textured;
+	s32 Busy, Add, Move, Append, Sample, Fill, Flat, Textured, Values;
 	u32 Turns;
 
 	void busy(U32Buffer* buffer, u32 turns)
@@ -450,6 +450,44 @@ static void computeQueueChecks(SQueueTest& test)
 			check(close(samples->getElement(i), want[i]), name, samples->getElement(i), want[i]);
 	}
 
+	// ---- a buffer that draws read and the job writes, in turn
+	if (d->queryFeature(video::EVDF_GRAPHICS_BUFFERS))
+	{
+		U32Buffer* values = filled(16, 10);
+		check(test.Values >= 0 && d->bindGraphicsBuffer(2, values), "bindGraphicsBuffer()");
+		for (u32 round = 0; round < 4; ++round)
+		{
+			const bool inScene = round % 2 != 0;
+			long seen[2];
+			for (u32 half = 0; half < 2; ++half)
+			{
+				if (inScene && !half)
+					d->beginScene(true, true, grey(0));
+				d->beginQueue(video::EGQ_COMPUTE);
+				test.slowStart();
+				test.dispatch(test.Add, 20, values);
+				d->endQueue();
+				if (!inScene)
+					d->beginScene(true, true, grey(0));
+				d->setRenderTarget(half ? target : out, true, true, grey(0));
+				test.draw(quad, test.Values, 0);
+				d->setRenderTarget((video::ITexture*)0, false, false, grey(0));
+				if (!inScene || half)
+					d->endScene();
+			}
+			// Must not be seen by the draws in front of it.
+			d->beginQueue(video::EGQ_COMPUTE);
+			test.dispatch(test.Add, 10, values);
+			d->endQueue();
+			seen[0] = texel(out);
+			seen[1] = texel(target);
+			const long want = 30 + round * 50;
+			check(close(seen[0], want) && close(seen[1], want + 20), inScene ? "draws read what the job wrote, in a scene" : "draws read what the job wrote", seen[0], want);
+		}
+		d->unbindGraphicsBuffers();
+		values->drop();
+	}
+
 	// ---- the counter of an append buffer, arguments for the graphics queue
 	if (d->queryFeature(video::EVDF_MULTI_DRAW_INDIRECT))
 	{
@@ -673,6 +711,7 @@ static void queueChecks(video::E_DRIVER_TYPE type)
 	};
 	test.Flat = graphics(kFlat);
 	test.Textured = graphics(kTextured);
+	test.Values = d->queryFeature(video::EVDF_GRAPHICS_BUFFERS) ? graphics(kBufOne) : -1;
 	check(test.Flat >= 0 && test.Textured >= 0, "materials");
 	test.Work = filled(16, 0);
 	test.Slow = filled(16, 0);

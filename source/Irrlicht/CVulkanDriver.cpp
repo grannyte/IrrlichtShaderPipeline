@@ -327,6 +327,7 @@ namespace irr
 				vk::DeviceWaitIdle(Context.Device);
 			for (u32 i = 0; i < MaxPixelUAVSlots; ++i)
 				setPixelUAV(i, nullptr, nullptr, "");
+			unbindGraphicsBuffers();
 
 			// A deferred context shares the device, the loader and the compiler state with the
 			// immediate driver: it tears down what it created (frames, caches, its own pools) and
@@ -3179,6 +3180,31 @@ namespace irr
 			return core::dimension2du(limit ? limit : 2048, limit ? limit : 2048);
 		}
 
+		bool CVulkanDriver::queryTextureFormat(ECOLOR_FORMAT format, u32 usage) const
+		{
+			if (format >= ECF_UNKNOWN || Context.PhysicalDevice == VK_NULL_HANDLE)
+				return false;
+			const VkFormat vkFormat = CVulkanTexture::getCreatedFormat(Context, format,
+				(usage & (EFU_RENDER_TARGET | EFU_BLEND | EFU_UNORDERED_ACCESS)) != 0);
+			VkFormatProperties properties = {};
+			vk::GetPhysicalDeviceFormatProperties(Context.PhysicalDevice, vkFormat, &properties);
+
+			const VkFormatFeatureFlags target = CVulkanTexture::isDepthFormat(vkFormat) ?
+				VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+			VkFormatFeatureFlags needed = 0;
+			if (usage & (EFU_SAMPLE | EFU_FILTER))
+				needed |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+			if (usage & EFU_FILTER)
+				needed |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+			if (usage & EFU_RENDER_TARGET)
+				needed |= target;
+			if (usage & EFU_BLEND)
+				needed |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
+			if (usage & EFU_UNORDERED_ACCESS)
+				needed |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+			return (properties.optimalTilingFeatures & needed) == needed;
+		}
+
 		u32 CVulkanDriver::queryMultisampleLevels(ECOLOR_FORMAT format, u32 numSamples) const
 		{
 			if (numSamples <= 1)
@@ -3254,12 +3280,16 @@ namespace irr
 			case EVDF_POLYGON_OFFSET:
 			case EVDF_STENCIL_STATE:
 			case EVDF_SCISSOR:
+			case EVDF_GRAPHICS_BUFFERS:
 			case EVDF_FENCES:
 			// alphaToCoverageEnable is core pipeline state; multisampled render targets resolve
 			// into their sampled image at the end of the pass (see CVulkanTexture).
 			case EVDF_ALPHA_TO_COVERAGE:
 			case EVDF_TEXTURE_MULTISAMPLING:
 				return true;
+			// Else an RWBuffer<T> has the format that the shader declares, whatever the buffer holds.
+			case EVDF_TYPED_BUFFERS:
+				return Context.HasFormatlessStorage;
 			// The per-target IRenderTarget blend/mask of setRenderTarget(array) needs independentBlend.
 			case EVDF_MRT_BLEND:
 			case EVDF_MRT_COLOR_MASK:
@@ -4003,6 +4033,27 @@ namespace irr
 			return isBoundForOutput(native) ? zero : native;
 		}
 
+		static CVulkanHardwareBuffer* getNativeBuffer(scene::IComputeBuffer* buffer)
+		{
+			const std::shared_ptr<IHardwareBuffer> hardware = buffer ? buffer->getHardwareBuffer() : nullptr;
+			return (hardware && hardware->getDriverType() == EDT_VULKAN) ?
+				static_cast<CVulkanHardwareBuffer*>(hardware.get()) : nullptr;
+		}
+
+		CVulkanHardwareBuffer* CVulkanDriver::getGraphicsBuffer(u32 slot) const
+		{
+			if (slot >= EMCS_MAX_COMPUTE_SRV_SLOTS)
+				return nullptr;
+			scene::IComputeBuffer* const buffer = GraphicsBuffers[slot];
+			if (!buffer)
+				return getNativeBuffer(ComputeSRV[slot].Buffer);
+			// As on Direct3D, which has no buffer read and written by one draw.
+			for (u32 i = 0; i < MaxPixelUAVSlots; ++i)
+				if (PixelUAV[i].Buffer == buffer)
+					return nullptr;
+			return buffer->getStructureCount() ? getNativeBuffer(buffer) : nullptr;
+		}
+
 		void CVulkanDriver::prepareDrawResources(const SMaterial& material, const CVulkanUserMaterial* shader)
 		{
 			SVulkanFrameContext& frame = Frames[CurrentFrameIndex];
@@ -4011,7 +4062,7 @@ namespace irr
 			// Buffers first: bringing one up to date may move on to another command buffer.
 			if (shader && shader->ReadsStorageBuffers)
 				for (u32 i = 0; i < EMCS_MAX_COMPUTE_SRV_SLOTS; ++i)
-					if (CVulkanHardwareBuffer* buffer = prepareComputeBuffer(ComputeSRV[i].Buffer))
+					if (CVulkanHardwareBuffer* buffer = prepareComputeBuffer(GraphicsBuffers[i] ? GraphicsBuffers[i] : ComputeSRV[i].Buffer))
 						noteUse(frame.CommandBuffer, buffer->ComputeUse, false);
 			if (shader && shader->UsesUnorderedAccess)
 				for (u32 i = 0; i < MaxPixelUAVSlots; ++i)
@@ -4185,17 +4236,10 @@ namespace irr
 						for (u32 element = 0; element < binding.Count; ++element)
 						{
 							const u32 slot = binding.Binding + element - (unorderedAccess ? VulkanComputeUavBindingBase : 0);
-							scene::IComputeBuffer* bound = nullptr;
-							if (unorderedAccess && slot < MaxPixelUAVSlots)
-								bound = PixelUAV[slot].Buffer;
-							else if (!unorderedAccess && slot < EMCS_MAX_COMPUTE_SRV_SLOTS)
-								bound = ComputeSRV[slot].Buffer;
-
-							VkBufferView view = VK_NULL_HANDLE;
-							if (bound && bound->getHardwareBuffer() &&
-								bound->getHardwareBuffer()->getDriverType() == EDT_VULKAN)
-								view = static_cast<CVulkanHardwareBuffer*>(bound->getHardwareBuffer().get())->
-									getTexelView(binding.TexelFormat, unorderedAccess);
+							CVulkanHardwareBuffer* const native = !unorderedAccess ? getGraphicsBuffer(slot) :
+								slot < MaxPixelUAVSlots ? getNativeBuffer(PixelUAV[slot].Buffer) : nullptr;
+							VkBufferView view = native ?
+								native->getTexelView(binding.TexelFormat, binding.AnyTexelFormat, unorderedAccess) : VK_NULL_HANDLE;
 							if (view == VK_NULL_HANDLE && ResourceOwner->Compute)
 								view = ResourceOwner->Compute->getNullTexelView(binding.TexelFormat, unorderedAccess);
 							if (view == VK_NULL_HANDLE)
@@ -4206,8 +4250,8 @@ namespace irr
 					}
 					else if (binding.Type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
 					{
-						// By register, as in the compute stage: u# is a pixel-stage UAV slot, t# a slot of
-						// bindComputeBuffer(). prepareDrawResources() brought the buffers up to date.
+						// By register, as in the compute stage: u# is a pixel-stage UAV slot, t# a graphics
+						// buffer slot. prepareDrawResources() brought the buffers up to date.
 						const SVulkanUserDescriptorBinding* source = binding.CounterOf.size() ?
 							shader.findDescriptorBinding(binding.CounterOf.c_str()) : &binding;
 						const bool unorderedAccess = source != &binding ||
@@ -4216,25 +4260,20 @@ namespace irr
 						write.pBufferInfo = buffers.data() + buffers.size();
 						for (u32 element = 0; element < binding.Count; ++element)
 						{
-							scene::IComputeBuffer* bound = nullptr;
+							CVulkanHardwareBuffer* native = nullptr;
 							if (source && unorderedAccess)
 							{
 								const u32 slot = source->Binding - VulkanComputeUavBindingBase + element;
 								if (source->Binding >= VulkanComputeUavBindingBase && slot < MaxPixelUAVSlots)
-									bound = PixelUAV[slot].Buffer;
+									native = getNativeBuffer(PixelUAV[slot].Buffer);
 							}
-							else if (source && source->Binding + element < EMCS_MAX_COMPUTE_SRV_SLOTS)
-								bound = ComputeSRV[source->Binding + element].Buffer;
+							else if (source)
+								native = getGraphicsBuffer(source->Binding + element);
 
 							VkDescriptorBufferInfo info = {};
 							info.range = VK_WHOLE_SIZE;
-							if (bound && bound->getHardwareBuffer() &&
-								bound->getHardwareBuffer()->getDriverType() == EDT_VULKAN)
-							{
-								CVulkanHardwareBuffer* native =
-									static_cast<CVulkanHardwareBuffer*>(bound->getHardwareBuffer().get());
+							if (native)
 								info.buffer = binding.CounterOf.size() ? native->getCounterBuffer(true) : native->getBuffer();
-							}
 							if (info.buffer == VK_NULL_HANDLE && ResourceOwner->Compute)
 								info.buffer = ResourceOwner->Compute->getNullBuffer(unorderedAccess);
 							if (info.buffer == VK_NULL_HANDLE)
@@ -5394,9 +5433,8 @@ namespace irr
 			}
 
 			RenderTargetActive = true;
-			// D3D11 swaps red and blue of the clear colour for a texture target (the default target is not swapped).
-			return activateRenderTarget(clearBackBuffer, clearZBufferFlag,
-				SColor(color.getAlpha(), color.getBlue(), color.getGreen(), color.getRed()));
+			RenderTarget->swapClearRedBlue();
+			return activateRenderTarget(clearBackBuffer, clearZBufferFlag, color);
 		}
 
 		bool CVulkanDriver::setRenderTarget(const core::array<video::IRenderTarget>& targets,
@@ -5489,9 +5527,8 @@ namespace irr
 				if (clearBackBuffer[core::min_(i, (u32)clearBackBuffer.size() - 1)])
 					clearColor |= 1u << i;
 			RenderTargetActive = true;
-			// Swapped red/blue as in the single-target overload.
-			return activateRenderTarget(clearColor, clearZBufferFlag,
-				SColor(color.getAlpha(), color.getBlue(), color.getGreen(), color.getRed()));
+			RenderTarget->swapClearRedBlue();
+			return activateRenderTarget(clearColor, clearZBufferFlag, color);
 		}
 
 		IImage* CVulkanDriver::createScreenShot(video::ECOLOR_FORMAT format, video::E_RENDER_TARGET target)
@@ -6924,6 +6961,12 @@ namespace irr
 				computeBuffer->getStructureStride(), computeBuffer->getBufferPointer());
 			if (buffer->getBuffer() == VK_NULL_HANDLE)
 				return nullptr;
+			const ECOLOR_FORMAT element = computeBuffer->getElementFormat();
+			if (getElementFormatSize(element))
+				buffer->setElementFormat(element == ECF_A8R8G8B8 ? VK_FORMAT_R8G8B8A8_UNORM : // red first, as on Direct3D
+					CVulkanTexture::getVulkanFormat(element));
+			else if (element != ECF_UNKNOWN)
+				os::Printer::log("CVulkanDriver::createHardwareBuffer: the element format can not be used for a buffer", ELL_ERROR);
 
 			computeBuffer->setHardwareBuffer(buffer);
 			return buffer;
@@ -7608,6 +7651,8 @@ namespace irr
 		ITexture* CVulkanDriver::addUAVTexture(const core::dimension2d<u32>& size, const io::path& name,
 			const ECOLOR_FORMAT format)
 		{
+			if (!checkTextureFormat(format, EFU_UNORDERED_ACCESS, name))
+				return nullptr;
 			CVulkanTexture* texture = new CVulkanTexture(Context, *this, size, format, false, name, 1, true);
 			if (!texture->hasDeviceResource() || !texture->isUnorderedAccess())
 			{
@@ -7624,6 +7669,8 @@ namespace irr
 		ITexture* CVulkanDriver::addUAVTexture3D(const core::vector3d<u32>& size, const io::path& name,
 			const ECOLOR_FORMAT format, u32 mipLevels)
 		{
+			if (!checkTextureFormat(format, EFU_UNORDERED_ACCESS, name))
+				return nullptr;
 			CVulkanTexture* texture = new CVulkanTexture(Context, *this, size, format, name, mipLevels);
 			if (!texture->hasDeviceResource() || !texture->isUnorderedAccess())
 			{
@@ -8000,6 +8047,8 @@ namespace irr
 			// multisampled (its slices are written one at a time by full-screen blits), and a count
 			// the device cannot rasterize into colour and depth at once falls back to one sample.
 			u32 samples = (sampleCount > 1) ? sampleCount : 1;
+			if (!checkRenderTargetFormat(actual, samples, mipLevels, name))
+				return nullptr;
 			if (samples > 1 && arraySlices > 1)
 			{
 				os::Printer::log("CVulkanDriver::addRenderTargetTexture: an array target cannot be "

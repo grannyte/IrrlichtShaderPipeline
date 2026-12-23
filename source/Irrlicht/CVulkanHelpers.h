@@ -22,6 +22,7 @@
 #ifdef _IRR_COMPILE_WITH_VULKAN_
 
 #include <atomic>
+#include <set>
 #include <vector>
 #include "irrTypes.h"
 
@@ -473,6 +474,14 @@ namespace irr
 
 		//! Whether the module declares a texel buffer without a format: its view could not be chosen.
 		bool hasFormatlessTexelBuffer(const std::vector<u32>& spirv);
+
+		//! Takes the declared format out of the Buffer<T> types of a module, so that a view of any format
+		//! may be bound: the one of IComputeBuffer::setElementFormat() instead of a guess from T.
+		/** \param storage Also out of RWBuffer<T> (SVulkanContext::HasFormatlessStorage), but for the ones
+		an atomic may use, which must have one.
+		\param outTypes The ids of the image types in `spirv` that take any format.
+		\return The changed module. `spirv` is still the one to reflect. */
+		std::vector<u32> relaxTexelBufferFormats(const std::vector<u32>& spirv, bool storage, std::set<u32>& outTypes);
 
 		//! A view of the whole buffer for a texel buffer descriptor, clamped to what the device can
 		//! address. Null (logged) when the format cannot be used that way or not one texel fits.

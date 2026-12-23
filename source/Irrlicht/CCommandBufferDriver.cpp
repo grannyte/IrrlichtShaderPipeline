@@ -2,6 +2,8 @@
 
 #include "IImageLoader.h"
 #include "IImageWriter.h"
+#include "IComputebuffer.h"
+#include "os.h"
 #include <array>
 
 
@@ -407,6 +409,11 @@ bool CCommandBufferDriver::setViewPortRanges(const core::array<SViewport>& viewp
 	return true;
 }
 
+bool CCommandBufferDriver::queryTextureFormat(ECOLOR_FORMAT format, u32 usage) const
+{
+	return Driver->queryTextureFormat(format, usage);
+}
+
 bool CCommandBufferDriver::setScissorRects(const core::array<core::rect<s32> >& rects)
 {
 	if (!Driver->queryFeature(EVDF_SCISSOR) || rects.size() > 16)
@@ -416,6 +423,34 @@ bool CCommandBufferDriver::setScissorRects(const core::array<core::rect<s32> >& 
 		driver->setScissorRects(rects);
 		});
 	return true;
+}
+
+bool CCommandBufferDriver::bindGraphicsBuffer(u32 slot, scene::IComputeBuffer* buffer)
+{
+	if (!Driver->queryFeature(EVDF_GRAPHICS_BUFFERS))
+		return Driver->bindGraphicsBuffer(slot, buffer); // logs once
+	if (slot >= EMCS_MAX_COMPUTE_SRV_SLOTS)
+	{
+		os::Printer::log("bindGraphicsBuffer: slot out of range", ELL_ERROR);
+		return false;
+	}
+	if (buffer)
+		buffer->grab();
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([slot, buffer](IVideoDriver* driver) {
+		driver->bindGraphicsBuffer(slot, buffer);
+		if (buffer)
+			buffer->drop();
+		});
+	return true;
+}
+
+void CCommandBufferDriver::unbindGraphicsBuffers()
+{
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([](IVideoDriver* driver) {
+		driver->unbindGraphicsBuffers();
+		});
 }
 
 const core::rect<s32>& CCommandBufferDriver::getViewPort() const
