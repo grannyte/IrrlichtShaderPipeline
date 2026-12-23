@@ -3245,8 +3245,8 @@ namespace irr
 
 		void CVulkanDriver::retire(const SVulkanRetired& retired)
 		{
-			if (!retired.Buffer && !retired.Image && !retired.View && !retired.Sampler && !retired.Memory &&
-				!retired.Semaphore)
+			if (!retired.Buffer && !retired.Image && !retired.View && !retired.TexelView && !retired.Sampler &&
+				!retired.Memory && !retired.Semaphore)
 				return;
 			CVulkanDriver& owner = *ResourceOwner;
 			std::lock_guard<std::mutex> lock(owner.RetireMutex);
