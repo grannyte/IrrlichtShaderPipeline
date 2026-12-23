@@ -1,6 +1,6 @@
 // Command ordering check: every result has to be what an immediate context would give, i.e. each
 // upload, dispatch, copy and readback takes effect exactly where it was issued.
-//   driverChecks.exe [vulkan|d3d11|d3d12] [devices|materials|capabilities|state|transfers|presentation|sharing|window], see README.md
+//   driverChecks.exe [vulkan|d3d11|d3d12] [devices|materials|capabilities|state|formats|draws|buffers|transfers|presentation|sharing|window], see README.md
 #include <irrlicht.h>
 #include <IDeferredContext.h>
 #include <ComputeBuffer.h>
@@ -209,6 +209,9 @@ static bool close(long a, long b) { return a >= b - 1 && a <= b + 1; }
 #include "materials.inl"
 #include "capabilities.inl"
 #include "state.inl"
+#include "formats.inl"
+#include "draws.inl"
+#include "buffers.inl"
 #include "transfers.inl"
 #include "presentation.inl"
 #include "sharing.inl"
@@ -249,6 +252,28 @@ int main(int argc, char** argv)
 		stateChecks(params.DriverType, false);
 		stateChecks(params.DriverType, true);
 		printf("%s STATE CHECK %s (%d failures)\n", name, failures ? "FAILED" : "PASSED", failures);
+		return failures ? 1 : 0;
+	}
+	if (argc > 2 && !strcmp(argv[2], "formats"))
+	{
+		formatChecks(params.DriverType, false);
+		formatChecks(params.DriverType, true);
+		printf("%s FORMAT CHECK %s (%d failures)\n", name, failures ? "FAILED" : "PASSED", failures);
+		return failures ? 1 : 0;
+	}
+	if (argc > 2 && !strcmp(argv[2], "draws"))
+	{
+		drawChecks(params.DriverType, false);
+		drawChecks(params.DriverType, true);
+		printf("%s DRAW CHECK %s (%d failures)\n", name, failures ? "FAILED" : "PASSED", failures);
+		return failures ? 1 : 0;
+	}
+	if (argc > 2 && !strcmp(argv[2], "buffers"))
+	{
+		bufferRefusals();
+		bufferChecks(params.DriverType, false);
+		bufferChecks(params.DriverType, true);
+		printf("%s BUFFER CHECK %s (%d failures)\n", name, failures ? "FAILED" : "PASSED", failures);
 		return failures ? 1 : 0;
 	}
 	if (argc > 2 && !strcmp(argv[2], "transfers"))

@@ -970,6 +970,13 @@ bool CMeshManipulator::createUniquePrimitives(IMeshBuffer* srcBuffer, IMeshBuffe
 }
 
 // TO-DO: support mesh buffers with more than 1 vertex buffer
+static f32 halfToFloat(u16 half)
+{
+	const s32 exponent = (half >> 10) & 31, fraction = half & 1023;
+	const f32 value = exponent ? ldexpf((f32)(1024 + fraction), exponent - 25) : ldexpf((f32)fraction, -24);
+	return (half & 0x8000) ? -value : value;
+}
+
 bool CMeshManipulator::createWelded(IMeshBuffer* srcBuffer, IMeshBuffer* dstBuffer, f32 tolerance,
 	bool check4Component, bool check3Component, bool check2Component, bool check1Component) const
 {
@@ -1031,6 +1038,7 @@ bool CMeshManipulator::createWelded(IMeshBuffer* srcBuffer, IMeshBuffer* dstBuff
 				switch (attribute->getType())
 				{
 				case video::EVAT_BYTE:
+				case video::EVAT_BYTE_INT:
 					{
 						s8* valueA = (s8*)(Vertices + AttributeOffset + vertexSize * i);
 						s8* valueB = (s8*)(Vertices + AttributeOffset + vertexSize * j);
@@ -1048,6 +1056,7 @@ bool CMeshManipulator::createWelded(IMeshBuffer* srcBuffer, IMeshBuffer* dstBuff
 					}
 					break;
 				case video::EVAT_UBYTE:
+				case video::EVAT_UBYTE_INT:
 					{
 						u8* valueA = (u8*)(Vertices + AttributeOffset + vertexSize * i);
 						u8* valueB = (u8*)(Vertices + AttributeOffset + vertexSize * j);
@@ -1065,6 +1074,7 @@ bool CMeshManipulator::createWelded(IMeshBuffer* srcBuffer, IMeshBuffer* dstBuff
 					}
 					break;
 				case video::EVAT_SHORT:
+				case video::EVAT_SHORT_NORM:
 					{
 						s16* valueA = (s16*)(Vertices + AttributeOffset + vertexSize * i);
 						s16* valueB = (s16*)(Vertices + AttributeOffset + vertexSize * j);
@@ -1082,6 +1092,7 @@ bool CMeshManipulator::createWelded(IMeshBuffer* srcBuffer, IMeshBuffer* dstBuff
 					}
 					break;
 				case video::EVAT_USHORT:
+				case video::EVAT_USHORT_NORM:
 					{
 						u16* valueA = (u16*)(Vertices + AttributeOffset + vertexSize * i);
 						u16* valueB = (u16*)(Vertices + AttributeOffset + vertexSize * j);
@@ -1116,6 +1127,7 @@ bool CMeshManipulator::createWelded(IMeshBuffer* srcBuffer, IMeshBuffer* dstBuff
 					}
 					break;
 				case video::EVAT_UINT:
+				case video::EVAT_UINT_10_10_10_2:
 					{
 						u32* valueA = (u32*)(Vertices + AttributeOffset + vertexSize * i);
 						u32* valueB = (u32*)(Vertices + AttributeOffset + vertexSize * j);
@@ -1142,6 +1154,23 @@ bool CMeshManipulator::createWelded(IMeshBuffer* srcBuffer, IMeshBuffer* dstBuff
 							for (u32 k = 0; k < ElementCount; ++k)
 							{
 								if (!core::equals((f32)(valueA[k]), (f32)(valueB[k]), (f32)tolerance))
+									Equal = false;
+							}
+
+							Compare = true;
+						}
+					}
+					break;
+				case video::EVAT_HALF:
+					{
+						const u16* valueA = (const u16*)(Vertices + AttributeOffset + vertexSize * i);
+						const u16* valueB = (const u16*)(Vertices + AttributeOffset + vertexSize * j);
+
+						if (checkComponents[ElementCount - 1])
+						{
+							for (u32 k = 0; k < ElementCount; ++k)
+							{
+								if (!core::equals(halfToFloat(valueA[k]), halfToFloat(valueB[k]), tolerance))
 									Equal = false;
 							}
 

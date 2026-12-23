@@ -48,6 +48,18 @@ namespace irr
 				binding.inputRate = inputRate;
 				bindings.push_back(binding);
 			}
+
+			void setDivisors(SVulkanVertexInputState& state, const IVertexDescriptor* descriptor)
+			{
+				state.Divisors.clear();
+				for (const VkVertexInputBindingDescription& binding : state.Bindings)
+				{
+					const VkVertexInputBindingDivisorDescriptionEXT divisor = { binding.binding,
+						descriptor ? descriptor->getInstancesPerRecord(binding.binding) : 1 };
+					if (binding.inputRate == VK_VERTEX_INPUT_RATE_INSTANCE && divisor.divisor > 1)
+						state.Divisors.push_back(divisor);
+				}
+			}
 		}
 
 		u32 getVulkanAttributeLocation(E_VERTEX_ATTRIBUTE_SEMANTIC semantic)
@@ -169,6 +181,48 @@ namespace irr
 				case 4: return VK_FORMAT_R32G32B32A32_SFLOAT;
 				default: return VK_FORMAT_UNDEFINED;
 				}
+			case EVAT_HALF:
+				switch (elementCount)
+				{
+				case 1: return VK_FORMAT_R16_SFLOAT;
+				case 2: return VK_FORMAT_R16G16_SFLOAT;
+				case 4: return VK_FORMAT_R16G16B16A16_SFLOAT;
+				default: return VK_FORMAT_UNDEFINED;
+				}
+			case EVAT_UINT_10_10_10_2:
+				return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+			case EVAT_SHORT_NORM:
+				switch (elementCount)
+				{
+				case 1: return VK_FORMAT_R16_SNORM;
+				case 2: return VK_FORMAT_R16G16_SNORM;
+				case 4: return VK_FORMAT_R16G16B16A16_SNORM;
+				default: return VK_FORMAT_UNDEFINED;
+				}
+			case EVAT_USHORT_NORM:
+				switch (elementCount)
+				{
+				case 1: return VK_FORMAT_R16_UNORM;
+				case 2: return VK_FORMAT_R16G16_UNORM;
+				case 4: return VK_FORMAT_R16G16B16A16_UNORM;
+				default: return VK_FORMAT_UNDEFINED;
+				}
+			case EVAT_BYTE_INT:
+				switch (elementCount)
+				{
+				case 1: return VK_FORMAT_R8_SINT;
+				case 2: return VK_FORMAT_R8G8_SINT;
+				case 4: return VK_FORMAT_R8G8B8A8_SINT;
+				default: return VK_FORMAT_UNDEFINED;
+				}
+			case EVAT_UBYTE_INT:
+				switch (elementCount)
+				{
+				case 1: return VK_FORMAT_R8_UINT;
+				case 2: return VK_FORMAT_R8G8_UINT;
+				case 4: return VK_FORMAT_R8G8B8A8_UINT;
+				default: return VK_FORMAT_UNDEFINED;
+				}
 			default:
 				return VK_FORMAT_UNDEFINED;
 			}
@@ -182,6 +236,13 @@ namespace irr
 			CreateInfo.pVertexBindingDescriptions = Bindings.empty() ? nullptr : Bindings.data();
 			CreateInfo.vertexAttributeDescriptionCount = static_cast<u32>(Attributes.size());
 			CreateInfo.pVertexAttributeDescriptions = Attributes.empty() ? nullptr : Attributes.data();
+
+			DivisorInfo = {};
+			DivisorInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT;
+			DivisorInfo.vertexBindingDivisorCount = static_cast<u32>(Divisors.size());
+			DivisorInfo.pVertexBindingDivisors = Divisors.data();
+			if (!Divisors.empty())
+				CreateInfo.pNext = &DivisorInfo;
 		}
 
 		size_t SVulkanVertexInputState::hash() const
@@ -238,6 +299,7 @@ namespace irr
 				[](const VkVertexInputAttributeDescription& a, const VkVertexInputAttributeDescription& b)
 				{ return (a.binding != b.binding) ? (a.binding < b.binding) : (a.location < b.location); });
 
+			setDivisors(out, descriptor);
 			out.finalize();
 			return !out.Attributes.empty();
 		}
@@ -246,6 +308,8 @@ namespace irr
 		{
 			out.Bindings.clear();
 			out.Attributes.clear();
+
+			out.Divisors.clear();
 
 			// Stride and offsets match kS3DVertexInputLayout; locations, standard.vert's inputs.
 			VkVertexInputBindingDescription binding = {};
@@ -405,6 +469,7 @@ namespace irr
 			std::sort(out.Attributes.begin(), out.Attributes.end(),
 				[](const VkVertexInputAttributeDescription& a, const VkVertexInputAttributeDescription& b)
 				{ return (a.binding != b.binding) ? (a.binding < b.binding) : (a.location < b.location); });
+			setDivisors(out, descriptor);
 			out.finalize();
 			return true;
 		}

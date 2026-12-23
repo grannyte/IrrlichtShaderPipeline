@@ -181,6 +181,9 @@ namespace irr
 			//! stages declare (D3D12_SRV_DIMENSION_UNKNOWN = not declared, or built-in).
 			//! Lets an empty slot get a null descriptor of the declared dimension.
 			std::array<D3D12_SRV_DIMENSION, MATERIAL_MAX_TEXTURES> TextureDimensions = {};
+			//! CNullDriver::E_SHADER_RESOURCE_KIND of the same registers, and the ones that are buffers.
+			u8 ResourceKinds[MATERIAL_MAX_TEXTURES] = {};
+			u32 BuffersUsed = 0;
 			//! The same for the RWTexture registers u0.. of a compute or pixel shader.
 			std::array<D3D12_UAV_DIMENSION, MATERIAL_MAX_TEXTURES> UAVTextureDimensions = {};
 			//! The pixel shader declares UAVs in space0: their table is at PixelUAVRootSlot.
@@ -247,9 +250,10 @@ namespace irr
 			 * @brief Records into TextureDimensions (and UAVTextureDimensions) the dimension of every texture register of space0
 			 * that `code` declares; a register already recorded by an earlier stage keeps its value.
 			 * @param code compiled stage blob, may be null.
-			 * @return true if `code` declares any kind of UAV in space0.
+			 * @param declaresUAV true if `code` declares any kind of UAV in space0.
+			 * @return false, logged, when a register was recorded as another kind of resource.
 			 */
-			bool reflectTextureDimensions(ID3DBlob* code);
+			bool reflectTextureDimensions(ID3DBlob* code, bool& declaresUAV);
 		};
 
 		//! An entry in the CD3D12Driver::MaterialRenderers registry, indexed by

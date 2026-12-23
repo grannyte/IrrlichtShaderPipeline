@@ -2,6 +2,7 @@
 
 #ifdef _IRR_COMPILE_WITH_DIRECT3D_11_
 
+#include "CDXGIFormats.h"
 #include "os.h"
 
 #include <d3d11.h>
@@ -64,6 +65,21 @@ namespace irr
 			clear();
 		}
 
+		void CD3D11VertexDescriptor::setInstanceDataStepRate(E_INSTANCE_DATA_STEP_RATE rate, u32 bufferID, u32 IRate)
+		{
+			CVertexDescriptor::setInstanceDataStepRate(rate, bufferID, IRate);
+			clear();
+			StepRateHash = 0;
+			for (u32 i = 0; i < EInstanceDataStepRate.size(); ++i)
+				StepRateHash = StepRateHash * 0x01000193 + (EInstanceDataStepRate[i] == EIDSR_PER_INSTANCE ? getInstancesPerRecord(i) : 0);
+		}
+
+		void CD3D11VertexDescriptor::setOutputStream(u32 bufferID, u32 stream)
+		{
+			CVertexDescriptor::setOutputStream(bufferID, stream);
+			clear();
+		}
+
 		core::array<D3D11_INPUT_ELEMENT_DESC>& CD3D11VertexDescriptor::getInputLayoutDescription()
 		{
 			if (InputLayoutDesc.empty())
@@ -117,7 +133,7 @@ namespace irr
 				}
 
 				desc.SemanticIndex = index;
-				desc.Format = getFormat(Attribute[i]->getType(), Attribute[i]->getElementCount());
+				desc.Format = getVertexDXGIFormat(Attribute[i]->getType(), Attribute[i]->getElementCount());
 				desc.InputSlot = Attribute[i]->getBufferID();
 				desc.AlignedByteOffset = D3D11_APPEND_ALIGNED_ELEMENT;
 
@@ -129,7 +145,7 @@ namespace irr
 				else
 				{
 					desc.InputSlotClass = D3D11_INPUT_PER_INSTANCE_DATA;
-					desc.InstanceDataStepRate = 1;
+					desc.InstanceDataStepRate = getInstancesPerRecord(Attribute[i]->getBufferID());
 				}
 
 				InputLayoutDesc.push_back(desc);
@@ -198,7 +214,7 @@ namespace irr
 				default:
 					index = localIndex[Attribute[i]->getSemantic()]++;
 				}
-				desc.Stream = 0;
+				desc.Stream = getOutputStream(Attribute[i]->getBufferID());
 				desc.SemanticIndex = index;
 				desc.StartComponent = 0;
 				// ComponentCount is the number of 32-bit scalars to capture.
@@ -257,106 +273,6 @@ namespace irr
 				return "CUSTOM";
 			default:
 				return "POSITION";
-			}
-		}
-
-		DXGI_FORMAT CD3D11VertexDescriptor::getFormat(E_VERTEX_ATTRIBUTE_TYPE type, u32 count) const
-		{
-			switch (type)
-			{
-			case EVAT_BYTE:
-				switch (count)
-				{
-				case 1:
-					return DXGI_FORMAT_R8_SNORM;
-				case 2:
-					return DXGI_FORMAT_R8G8_SNORM;
-				case 4:
-					return DXGI_FORMAT_R8G8B8A8_SNORM;
-				default:
-					return DXGI_FORMAT_UNKNOWN;
-				}
-			case EVAT_UBYTE:
-				switch (count)
-				{
-				case 1:
-					return DXGI_FORMAT_R8_UNORM;
-				case 2:
-					return DXGI_FORMAT_R8G8_UNORM;
-				case 4:
-					return DXGI_FORMAT_R8G8B8A8_UNORM;
-				default:
-					return DXGI_FORMAT_UNKNOWN;
-				}
-			case EVAT_SHORT:
-				switch (count)
-				{
-				case 1:
-					return DXGI_FORMAT_R16_SINT;
-				case 2:
-					return DXGI_FORMAT_R16G16_SINT;
-				case 4:
-					return DXGI_FORMAT_R16G16B16A16_SINT;
-				default:
-					return DXGI_FORMAT_UNKNOWN;
-				}
-			case EVAT_USHORT:
-				switch (count)
-				{
-				case 1:
-					return DXGI_FORMAT_R16_UINT;
-				case 2:
-					return DXGI_FORMAT_R16G16_UINT;
-				case 4:
-					return DXGI_FORMAT_R16G16B16A16_UINT;
-				default:
-					return DXGI_FORMAT_UNKNOWN;
-				}
-			case EVAT_INT:
-				switch (count)
-				{
-				case 1:
-					return DXGI_FORMAT_R32_SINT;
-				case 2:
-					return DXGI_FORMAT_R32G32_SINT;
-				case 3:
-					return DXGI_FORMAT_R32G32B32_SINT;
-				case 4:
-					return DXGI_FORMAT_R32G32B32A32_SINT;
-				default:
-					return DXGI_FORMAT_UNKNOWN;
-				}
-			case EVAT_UINT:
-				switch (count)
-				{
-				case 1:
-					return DXGI_FORMAT_R32_UINT;
-				case 2:
-					return DXGI_FORMAT_R32G32_UINT;
-				case 3:
-					return DXGI_FORMAT_R32G32B32_UINT;
-				case 4:
-					return DXGI_FORMAT_R32G32B32A32_UINT;
-				default:
-					return DXGI_FORMAT_UNKNOWN;
-				}
-			case EVAT_DOUBLE:
-			case EVAT_FLOAT:
-				switch (count)
-				{
-				case 1:
-					return DXGI_FORMAT_R32_FLOAT;
-				case 2:
-					return DXGI_FORMAT_R32G32_FLOAT;
-				case 3:
-					return DXGI_FORMAT_R32G32B32_FLOAT;
-				case 4:
-					return DXGI_FORMAT_R32G32B32A32_FLOAT;
-				default:
-					return DXGI_FORMAT_UNKNOWN;
-				}
-			default:
-				return DXGI_FORMAT_UNKNOWN;
 			}
 		}
 

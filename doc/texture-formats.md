@@ -70,25 +70,39 @@ and Vulkan (lavapipe):
 
 ## 3. Remaining gaps and what each would take
 
-### 3.1 sRGB for uncompressed textures and the swapchain
+### 3.1 sRGB for uncompressed textures
 
-There is no `ECF_A8R8G8B8_SRGB`. A DX10 `.dds` tagged `R8G8B8A8_UNORM_SRGB` loads as plain
-A8R8G8B8, and a PNG/JPG is always sampled as linear. BC7 (`ECF_BC7_S`) and now BC1..3 carry the
-tag, so the BC path is fine.
+Done, as `ECF_A8R8G8B8_SRGB`. It is a choice of the application: a PNG or JPG is still sampled as stored, and a
+`.dds` tagged `R8G8B8A8_UNORM_SRGB` still loads as plain A8R8G8B8. To have a loaded file decoded, copy its image
+into one of the new format and create the texture from that:
 
-Needed: `ECF_A8R8G8B8_SRGB` (and optionally `ECF_R8_SRGB`), the three format tables, an sRGB
-swapchain option in `SIrrlichtCreationParameters` (Vulkan picks `B8G8R8A8_UNORM` today, D3D
-`R8G8B8A8_UNORM`), and a texture creation flag so image loaders can mark colour textures as
-sRGB. Half a day; the risk is content authored against the current linear pipeline looking
-different.
+```cpp
+video::IImage* linear = driver->createImage(video::ECF_A8R8G8B8_SRGB, loaded->getDimension());
+loaded->copyTo(linear);	// the bytes as they are
+```
+
+Filtering, blending, mip chains and the averaging of samples are done in linear, alpha is never encoded. A clear
+color counts as linear. No format of this kind is a compute-write (UAV) texture. The swapchain has
+`SIrrlichtCreationParameters::ColorSpace`.
+
+Left: a texture creation flag, so that image loaders make color textures sRGB on their own.
 
 ### 3.2 Packed and integer formats
 
-`R10G10B10A2`, `R11G11B10_FLOAT`, `R9G9B9E5`, `R16G16B16A16_UNORM/SNORM` and every UINT/SINT
-format have no enum value. They matter for HDR render targets and G-buffers more than for files.
-Each is one enum value plus three table entries plus a `getBitsPerPixelFromFormat()` line;
-`CImage` cannot hold them, so like the float formats they stay render-target / raw-`.dds` only.
-A day for the lot, including a parity test per format.
+Done: every UINT and SINT format with 1, 2 or 4 channels of 8, 16 or 32 bits, `ECF_R10G10B10A2`,
+`ECF_R11G11B10F`, `ECF_R9G9B9E5`, `ECF_R16G16B16A16` and `ECF_R16G16B16A16S`. `queryTextureFormat()` answers what
+the device can do with each, texture creation returns 0 for the rest, and `.dds` files with these formats load.
+
+- **`IImage`** knows their size but holds no colors in them: `createImage()` refuses them, and textures are filled
+  through `ITexture::lock()` or `addTexture(size, name, format)`.
+- **Integer targets** have one sample and one mip level, are never blended into, and are cleared to the numbers of
+  the clear color, 0 to 255: red goes into the first channel, without the swap of red and blue the other targets
+  have. Integer textures have no mips and no filter; a shader uses `Load()`.
+- **Atomics** work on `ECF_R32_UINT` and `ECF_R32_SINT` textures from `addUAVTexture()`.
+- **`ECF_R9G9B9E5`** is for sampling. Some devices can render to it as well.
+
+The D3D drivers take their formats from one table, `CDXGIFormats.h`, Vulkan from
+`CVulkanTexture::getVulkanFormat()`.
 
 ### 3.3 The mobile compressed families: ETC2 / EAC, ASTC, PVRTC
 

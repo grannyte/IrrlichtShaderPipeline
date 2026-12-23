@@ -80,6 +80,14 @@ marked "probed", fails when the answer differs from what the driver does.
 | `STENCIL_STATE` | yes | yes | yes | by the `state` run |
 | `DEPTH_CLAMP` | level 10.0 | yes | device | by the `state` run |
 | `SCISSOR` | yes | yes | yes | by the `state` run |
+| `DRAW_RANGE` | level 10.0 | yes | device | by the `draws` run |
+| `INSTANCE_STEP_RATE` | level 10.0 | yes | device | by the `draws` run |
+| `TESSELLATION` | level 11.0 | yes | device | by the `draws` run |
+| `STREAM_OUTPUT_BUFFERS` | level 11.0 | yes | device | by the `draws` run |
+| `MULTI_DRAW_INDIRECT` | level 11.0 | yes | device | by the `draws` run |
+| `INDIRECT_COUNT` | no | yes | device | by the `draws` run |
+| `GRAPHICS_BUFFERS` | level 11.0 | yes | yes | yes, and by the `buffers` run |
+| `TYPED_BUFFERS` | level 11.0 | yes | device | yes, and by the `buffers` run |
 | `TEXTURE_REGIONS` | yes | yes | yes | yes, and by the `transfers` run |
 | `VIDEO_MEMORY_INFO` | yes | yes | device | by the `sharing` run |
 | `SHARED_TEXTURES` | immediate driver, Windows 10 | immediate driver | immediate driver, device | by the `sharing` run |
@@ -91,6 +99,7 @@ marked "probed", fails when the answer differs from what the driver does.
 - `ARB_VERTEX_PROGRAM_1`, `ARB_FRAGMENT_PROGRAM_1`: OpenGL assembly programs.
 - `ARB_GLSL`: the D3D drivers have no GLSL compiler.
 - `TEXTURE_MATRIX`: none of the built-in shaders applies the texture matrix of a material.
+- `INDIRECT_COUNT` on D3D11: the API has no draw that reads its count from a buffer.
 - `SHADER_MODEL_6` on D3D11: the API stops at 5.0. On Vulkan, HLSL is compiled for `vulkan1.0`, which has no
   wave intrinsics.
 
@@ -116,7 +125,21 @@ marked "probed", fails when the answer differs from what the driver does.
   can each blend differently. A target the material doesn't set follows target 0, or its `IRenderTarget` entry
   after `setPerTargetBlend(true)`. `LogicOp` replaces all blending.
 - `DEPTH_CLAMP`: `SMaterial::DepthClamp`.
+- `GRAPHICS_BUFFERS`: `bindGraphicsBuffer()`, for `StructuredBuffer`, `ByteAddressBuffer` and `Buffer<T>` in the
+  five graphics stages.
+- `TYPED_BUFFERS`: `IComputeBuffer::setElementFormat()`, for `Buffer<T>` and `RWBuffer<T>` in compute and graphics
+  shaders. Vulkan needs storage images without a format in the shader. Without them the format is the one that the
+  shader declares, 32 bit per channel for a plain `Buffer<float4>`.
 - `SCISSOR`: `setScissorRects()` and `setViewPortRanges()`. Both last until the next viewport or render target.
+- `DRAW_RANGE`: `drawMeshBufferRange()`. On Vulkan it needs `shaderDrawParameters`, with which HLSL is compiled so
+  that `SV_VertexID` and `SV_InstanceID` leave out the first vertex, base vertex and first instance as on D3D.
+- `INSTANCE_STEP_RATE`: `setInstanceDataStepRate()` with more than one instance per record. On Vulkan it needs the
+  vertex attribute divisor. Without it a draw with a higher rate is refused.
+- `TESSELLATION`: hull and domain shaders, and `EPT_PATCHES_1` to `EPT_PATCHES_32`.
+- `STREAM_OUTPUT_BUFFERS`: `setStreamOutputBuffers()` and `getStreamOutputResult()`, with 4 buffers and 4 streams.
+  `setStreamOutputBuffer()` works without it.
+- `MULTI_DRAW_INDIRECT`: `drawMeshBufferIndirect()`. On D3D11 a loop over the draws on the CPU.
+- `INDIRECT_COUNT`: `SIndirectDraw::Count`.
 - `TEXTURE_REGIONS`: `updateTextureRegion()`, `copyTextureRegion()`, `beginTextureReadback()` and `tryReadTexture()`.
   Not for depth and multisampled textures. A copy needs the same format on both sides, and an `ECF_A8R8G8B8`
   render target or UAV texture holds its bytes as RGBA where a plain texture has BGRA, so there is no copy between them.
@@ -132,3 +155,10 @@ marked "probed", fails when the answer differs from what the driver does.
 - `FRAME_LATENCY`: `setMaxFrameLatency()` and `waitForNextFrame()`. The D3D drivers replace the swapchain with a waitable
   one, which counts a frame until it is shown. Vulkan waits for the GPU to finish the frame; frames that wait for the display
   after that are not counted, as neither driver at hand has `VK_KHR_present_wait`. It never has more than two frames under way.
+
+## Formats
+
+No flag tells which texture formats work: `queryTextureFormat(format, usage)` does, for sampling, filtering,
+rendering, blending and compute writes, from what the device reports. The `formats` run checks its answers against
+what the drivers create, and draws with, clears, copies and reads back the integer, packed, 16 bit and sRGB formats.
+The compact vertex attributes (`EVAT_HALF` and after) work on every device.

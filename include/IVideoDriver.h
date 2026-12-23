@@ -25,6 +25,7 @@
 #include "IHardwareBuffer.h"
 #include "IComputebuffer.h"
 #include "ITilePool.h"
+#include "SDrawRange.h"
 
 namespace irr
 {
@@ -248,6 +249,23 @@ namespace irr
 			"FogLinear",
 			"FogExp2",
 			0
+		};
+
+		//! What a texture format can be used for, see IVideoDriver::queryTextureFormat().
+		enum E_FORMAT_USAGE
+		{
+			//! A shader can read it. Integer formats with Load(), or as Texture2D<uint4> and Texture2D<int4>.
+			EFU_SAMPLE = 1,
+			//! A sampler can filter it. Never true for integer formats.
+			EFU_FILTER = 2,
+			//! addRenderTargetTexture() can create it, for depth formats as a depth buffer.
+			EFU_RENDER_TARGET = 4,
+			//! Materials can blend into such a render target. On others they draw as if they were opaque.
+			EFU_BLEND = 8,
+			//! addUAVTexture() can create it, for a shader to write to.
+			/** The atomic functions, and reading it back as a RWTexture2D on every device, are for
+			ECF_R32_UINT and ECF_R32_SINT. */
+			EFU_UNORDERED_ACCESS = 16
 		};
 
 		struct SOverrideMaterial
@@ -554,7 +572,9 @@ namespace irr
 			getTexture() with this name will return this texture
 			\param format Desired color format of the texture. Please note
 			that the driver may choose to create the texture in another
-			color format.
+			color format. Formats that images cannot have work as well where
+			queryTextureFormat() says so, depth formats excepted; fill the
+			texture with ITexture::lock().
 			\return Pointer to the newly created texture. This pointer
 			should not be dropped. See IReferenceCounted::drop() for more
 			information. */
@@ -592,6 +612,9 @@ namespace irr
 			shares the zbuffer with the screen buffer.
 			\param name An optional name for the RTT.
 			\param format The color format of the render target. Floating point formats are supported.
+			An integer format has one sample and one mip level whatever is asked for, is never blended into,
+			and is cleared to the values of the clear color itself: red 0 to 255 into the first channel, then
+			green, blue and alpha, up to 127 where a channel is 8 bits with a sign.
 			\return Pointer to the created texture or 0 if the texture
 			could not be created. This pointer should not be dropped. See
 			IReferenceCounted::drop() for more information. */
@@ -1207,6 +1230,9 @@ namespace irr
 			* \param slot Register index (t# for EHBT_SHADER_RESOURCE, u# for EHBT_COMPUTE)
 			* \param buffer Buffer to bind, or 0 to clear the slot
 			* \param binding EHBT_SHADER_RESOURCE for a read-only SRV, EHBT_COMPUTE for a UAV
+			*
+			* On Vulkan the read-only slots also serve the graphics stages where bindGraphicsBuffer() bound
+			* nothing. Portable code calls that one for a draw.
 			*/
 			virtual void bindComputeBuffer(u32 slot, scene::IComputeBuffer* buffer,
 				E_HARDWARE_BUFFER_TYPE binding) {};
@@ -1916,6 +1942,60 @@ namespace irr
 			render target change.
 			\return false when nothing was changed. */
 			virtual bool setScissorRects(const core::array<core::rect<s32> >& rects) { return false; }
+
+			//! Whether textures of a format can be created, and used in all the ways asked for.
+			/** Direct3D 11, 12 and Vulkan; the other drivers answer false.
+			\param usage Any E_FORMAT_USAGE values together. addTexture(size, name, format), addRenderTargetTexture()
+			and addUAVTexture() return 0 for a format without the usage they need. */
+			virtual bool queryTextureFormat(ECOLOR_FORMAT format, u32 usage = EFU_SAMPLE) const { return false; }
+
+			//! Draw a part of a mesh buffer, so that several meshes can share one vertex and one index buffer. EVDF_DRAW_RANGE.
+			/** Otherwise as drawMeshBuffer(). See SDrawRange for what SV_VertexID and SV_InstanceID are then.
+			\return false when nothing was drawn. A range past the end of the index buffer, the vertices or the
+			instances is refused; what the indices themselves point at is not checked. */
+			virtual bool drawMeshBufferRange(const scene::IMeshBuffer* mb, const SDrawRange& range) { return false; }
+
+			//! Draw with arguments the GPU reads from a buffer. EVDF_MULTI_DRAW_INDIRECT, with SIndirectDraw::Count also EVDF_INDIRECT_COUNT.
+			/** Indexed when the mesh buffer has indices. Vertex buffers may be empty for a vertex shader that
+			makes its vertices from SV_VertexID. Every draw uses the current material and transformations; a
+			first instance other than 0 picks its record in the per-instance buffers, which is how a shader
+			learns which draw it belongs to. D3D11 loops over the draws, and has no Count: unused draws need an
+			instance count of 0 there.
+			\return false when nothing was drawn. */
+			virtual bool drawMeshBufferIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw) { return false; }
+
+			//! setStreamOutputBuffer() with up to 4 buffers. EVDF_STREAM_OUTPUT_BUFFERS.
+			/** The n-th takes what the material's output descriptor has for its buffer n, from the stream given
+			by IVertexDescriptor::setOutputStream(). Each buffer once. An empty array ends the capture.
+			\return false when a buffer was refused; none is bound then. */
+			virtual bool setStreamOutputBuffers(const core::array<scene::IVertexBuffer*>& buffers) { return false; }
+
+			//! Primitives counted between setStreamOutputBuffers() and the next call that ends or replaces the capture.
+			/** Those of the last capture that has been counted: the GPU is some frames behind. EVDF_STREAM_OUTPUT_BUFFERS.
+			\param stream 0 to 3
+			\param wait Wait for the last capture that has ended. Not in a deferred context, which has no results.
+			\return false while there is no result. */
+			virtual bool getStreamOutputResult(SStreamOutputResult& out, u32 stream = 0, bool wait = false) { return false; }
+
+			//! Buffer read by the vertex, hull, domain, geometry and pixel shader at t<slot>. EVDF_GRAPHICS_BUFFERS.
+			/** For StructuredBuffer, ByteAddressBuffer and, with IComputeBuffer::setElementFormat(),
+			Buffer<T>. Stays bound, for every material, until it is replaced or unbindGraphicsBuffers() is
+			called; the driver holds a reference until then. It is brought up to date by each draw that reads
+			it, so it may be written by a dispatch, changed or resized in between without binding it again.
+			A deferred context has slots of its own.
+
+			The slots t0 to t15 are shared with the textures of the material, and the shader decides which of
+			the two a slot reads: a buffer type takes the bound buffer, a texture type the material layer. A
+			slot without a buffer reads zero. It does so as well while the buffer is bound with
+			bindPixelShaderBuffer(). A material is refused at creation when one stage declares a buffer
+			and another a texture at the same t#, or one a Buffer<T> and another a StructuredBuffer.
+			\param slot Register number, below EMCS_MAX_COMPUTE_SRV_SLOTS.
+			\param buffer Buffer to bind, 0 to clear the slot.
+			\return false when nothing was changed. */
+			virtual bool bindGraphicsBuffer(u32 slot, scene::IComputeBuffer* buffer) { return false; }
+
+			//! Clears every slot of bindGraphicsBuffer().
+			virtual void unbindGraphicsBuffers() {}
 
 			//! Uploads texels into a box of one mip level and slice. EVDF_TEXTURE_REGIONS.
 			/** Takes its place among the draws around it and waits for nothing; `data` is copied before the call

@@ -147,6 +147,9 @@
     <ClInclude Include="..\..\include\SDisplayColorInfo.h">
       <Filter>include</Filter>
     </ClInclude>
+    <ClInclude Include="..\..\include\SDrawRange.h">
+      <Filter>include</Filter>
+    </ClInclude>
     <ClInclude Include="..\..\include\SIrrCreationParameters.h">
       <Filter>include</Filter>
     </ClInclude>
@@ -1396,6 +1399,9 @@
     </ClInclude>
     <ClInclude Include="CD3D12HardwareBuffer.h">
       <Filter>Irrlicht\video\Direct3D12</Filter>
+    </ClInclude>
+    <ClInclude Include="CDXGIFormats.h">
+      <Filter>Irrlicht\video</Filter>
     </ClInclude>
     <ClInclude Include="CD3D12Texture.h">
       <Filter>Irrlicht\video\Direct3D12</Filter>

@@ -1385,6 +1385,7 @@
     <ClInclude Include="..\..\include\IVertexDescriptor.h" />
     <ClInclude Include="..\..\include\Keycodes.h" />
     <ClInclude Include="..\..\include\SDisplayColorInfo.h" />
+    <ClInclude Include="..\..\include\SDrawRange.h" />
     <ClInclude Include="..\..\include\SIrrCreationParameters.h" />
     <ClInclude Include="..\..\include\SKeyMap.h" />
     <ClInclude Include="..\..\include\EDriverTypes.h" />
@@ -1550,6 +1551,7 @@
     <ClInclude Include="CD3D12Driver.h">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
     </ClInclude>
+    <ClInclude Include="CDXGIFormats.h" />
     <ClInclude Include="CLiveDeviceObjects.h" />
     <ClInclude Include="CD3D12Helpers.h">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>

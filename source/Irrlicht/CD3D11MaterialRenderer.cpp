@@ -861,6 +861,20 @@ namespace irr
 			if (StreamOutputFormat && !createShader(geometryShaderProgram, geometryShaderEntryPointName, GEOMETRY_SHADER_TYPE_NAMES[gsCompileTarget], flags, EST_STREAM_OUTPUT_SHADER))
 				return false;
 
+			// D3D11 could run a t# that differs between two stages, but not the other drivers.
+			u8 kinds[MATERIAL_MAX_TEXTURES] = {};
+			for (u32 stage = 0; stage < EST_COUNT; ++stage)
+			{
+				const SShader* const shader = shaders[stage];
+				for (u32 i = 0; shader && i < MATERIAL_MAX_TEXTURES; ++i)
+				{
+					const u32 bit = 1u << i;
+					if (((shader->texturesUsed | shader->buffersUsed) & bit) &&
+						!CNullDriver::mergeResourceKind(kinds, i, (shader->texturesUsed & bit) ? CNullDriver::ESRK_TEXTURE :
+							(shader->typedBuffersUsed & bit) ? CNullDriver::ESRK_TYPED_BUFFER : CNullDriver::ESRK_BUFFER))
+						return false;
+				}
+			}
 			return true;
 		}
 
@@ -1066,8 +1080,22 @@ namespace irr
 					//os::Printer::log(BindingTexture.c_str());
 					break;
 				}
+				case D3D_SIT_STRUCTURED:
+				case D3D_SIT_BYTEADDRESS:
+				{
+					for (u32 j = resourceDesc.BindPoint; j < resourceDesc.BindPoint + resourceDesc.BindCount && j < 32; ++j)
+						sh->buffersUsed |= 1u << j;
+					break;
+				}
 				case D3D_SIT_TEXTURE:
 				{
+					if (resourceDesc.Dimension == D3D_SRV_DIMENSION_BUFFER)
+					{
+						for (u32 j = resourceDesc.BindPoint; j < resourceDesc.BindPoint + resourceDesc.BindCount && j < 32; ++j)
+							sh->typedBuffersUsed |= 1u << j;
+						sh->buffersUsed |= sh->typedBuffersUsed;
+						break;
+					}
 					for (u32 j = resourceDesc.BindPoint; j < resourceDesc.BindPoint + resourceDesc.BindCount; ++j)
 						sh->texturesUsed |= 1 << j;
 					//irr::core::stringc BindingTexture = "Texture bind count : ";

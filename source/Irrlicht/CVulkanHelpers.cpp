@@ -9,6 +9,7 @@
 #ifdef _IRR_COMPILE_WITH_VULKAN_
 
 #include "os.h"
+#include <map>
 #include <stdio.h>
 
 namespace irr
@@ -144,7 +145,10 @@ namespace irr
 			PFN_vkCmdBindIndexBuffer CmdBindIndexBuffer = nullptr;
 			PFN_vkCmdDraw CmdDraw = nullptr;
 			PFN_vkCmdDrawIndexed CmdDrawIndexed = nullptr;
+			PFN_vkCmdDrawIndirect CmdDrawIndirect = nullptr;
 			PFN_vkCmdDrawIndexedIndirect CmdDrawIndexedIndirect = nullptr;
+			PFN_vkCmdDrawIndirectCountKHR CmdDrawIndirectCountKHR = nullptr;
+			PFN_vkCmdDrawIndexedIndirectCountKHR CmdDrawIndexedIndirectCountKHR = nullptr;
 			PFN_vkCmdDispatch CmdDispatch = nullptr;
 			PFN_vkCmdDispatchIndirect CmdDispatchIndirect = nullptr;
 			PFN_vkCmdSetViewport CmdSetViewport = nullptr;
@@ -193,6 +197,8 @@ namespace irr
 			PFN_vkCmdBeginTransformFeedbackEXT CmdBeginTransformFeedbackEXT = nullptr;
 			PFN_vkCmdEndTransformFeedbackEXT CmdEndTransformFeedbackEXT = nullptr;
 			PFN_vkCmdDrawIndirectByteCountEXT CmdDrawIndirectByteCountEXT = nullptr;
+			PFN_vkCmdBeginQueryIndexedEXT CmdBeginQueryIndexedEXT = nullptr;
+			PFN_vkCmdEndQueryIndexedEXT CmdEndQueryIndexedEXT = nullptr;
 		}
 
 		namespace
@@ -388,7 +394,10 @@ namespace irr
 			vk::CmdBindIndexBuffer = nullptr;
 			vk::CmdDraw = nullptr;
 			vk::CmdDrawIndexed = nullptr;
+			vk::CmdDrawIndirect = nullptr;
 			vk::CmdDrawIndexedIndirect = nullptr;
+			vk::CmdDrawIndirectCountKHR = nullptr;
+			vk::CmdDrawIndexedIndirectCountKHR = nullptr;
 			vk::CmdDispatch = nullptr;
 			vk::CmdDispatchIndirect = nullptr;
 			vk::CmdSetViewport = nullptr;
@@ -432,6 +441,8 @@ namespace irr
 			vk::CmdBeginTransformFeedbackEXT = nullptr;
 			vk::CmdEndTransformFeedbackEXT = nullptr;
 			vk::CmdDrawIndirectByteCountEXT = nullptr;
+			vk::CmdBeginQueryIndexedEXT = nullptr;
+			vk::CmdEndQueryIndexedEXT = nullptr;
 		}
 
 		bool loadInstanceFunctions(VkInstance instance)
@@ -598,6 +609,7 @@ namespace irr
 			IRR_VK_DEVICE_PROC(CmdBindIndexBuffer)
 			IRR_VK_DEVICE_PROC(CmdDraw)
 			IRR_VK_DEVICE_PROC(CmdDrawIndexed)
+			IRR_VK_DEVICE_PROC(CmdDrawIndirect)
 			IRR_VK_DEVICE_PROC(CmdDrawIndexedIndirect)
 			IRR_VK_DEVICE_PROC(CmdDispatch)
 			IRR_VK_DEVICE_PROC(CmdDispatchIndirect)
@@ -657,6 +669,12 @@ namespace irr
 			IRR_VK_OPTIONAL_DEVICE_PROC(CmdBeginTransformFeedbackEXT)
 			IRR_VK_OPTIONAL_DEVICE_PROC(CmdEndTransformFeedbackEXT)
 			IRR_VK_OPTIONAL_DEVICE_PROC(CmdDrawIndirectByteCountEXT)
+			IRR_VK_OPTIONAL_DEVICE_PROC(CmdBeginQueryIndexedEXT)
+			IRR_VK_OPTIONAL_DEVICE_PROC(CmdEndQueryIndexedEXT)
+
+			// VK_KHR_draw_indirect_count: null without the extension.
+			IRR_VK_OPTIONAL_DEVICE_PROC(CmdDrawIndirectCountKHR)
+			IRR_VK_OPTIONAL_DEVICE_PROC(CmdDrawIndexedIndirectCountKHR)
 
 			return ok;
 		}
@@ -817,6 +835,98 @@ namespace irr
 				offset += wordCount;
 			}
 			return false;
+		}
+
+		std::vector<u32> relaxTexelBufferFormats(const std::vector<u32>& spirv, bool storage, std::set<u32>& outTypes)
+		{
+			enum { HeaderWords = 5, OpName = 5, OpCapability = 17, OpTypeVoid = 19, OpTypeImage = 25, OpTypeSampledImage = 27,
+				OpTypeArray = 28, OpTypeRuntimeArray = 29, OpTypePointer = 32, OpTypeFunction = 33,
+				OpImageTexelPointer = 60, OpDecorate = 71, CapabilityReadWithoutFormat = 55, CapabilityWriteWithoutFormat = 56 };
+			outTypes.clear();
+
+			bool atomics = false, canRead = false, canWrite = false, relaxedStorage = false;
+			for (size_t offset = HeaderWords; offset < spirv.size(); offset += spirv[offset] >> 16)
+			{
+				const u32 op = spirv[offset] & 0xFFFFu, wordCount = spirv[offset] >> 16;
+				if (wordCount == 0 || offset + wordCount > spirv.size())
+					return spirv; // the reflection reports it
+				atomics = atomics || op == OpImageTexelPointer;
+				canRead = canRead || (op == OpCapability && spirv[offset + 1] == CapabilityReadWithoutFormat);
+				canWrite = canWrite || (op == OpCapability && spirv[offset + 1] == CapabilityWriteWithoutFormat);
+			}
+
+			// Two types that differed by their format only are one now, a module must not declare it twice.
+			std::map<std::vector<u32>, u32> declared;
+			std::map<u32, u32> replaced;
+			for (size_t offset = HeaderWords; offset < spirv.size(); offset += spirv[offset] >> 16)
+			{
+				const u32* const words = &spirv[offset];
+				const u32 wordCount = words[0] >> 16;
+				if ((words[0] & 0xFFFFu) != OpTypeImage || wordCount < 9)
+					continue;
+				SVulkanSpirvImage image;
+				image.read(words);
+				if (!image.isTexelBuffer())
+					continue;
+				const bool writable = image.Sampled == SVulkanSpirvImage::SampledStorage;
+				const VkFormat format = image.getFormat(VK_FORMAT_UNDEFINED);
+				const bool maybeAtomic = atomics && (format == VK_FORMAT_R32_SINT || format == VK_FORMAT_R32_UINT ||
+					format == VK_FORMAT_R64_SINT || format == VK_FORMAT_R64_UINT);
+				if (format != VK_FORMAT_UNDEFINED && writable && (!storage || maybeAtomic))
+					continue;
+				outTypes.insert(words[1]);
+				relaxedStorage = relaxedStorage || (writable && format != VK_FORMAT_UNDEFINED);
+				std::vector<u32> key(words + 2, words + wordCount);
+				key[8 - 2] = SVulkanSpirvImage::FormatUnknown;
+				const auto known = declared.insert(std::make_pair(key, words[1]));
+				if (!known.second)
+					replaced[words[1]] = known.first->second;
+			}
+			if (outTypes.empty())
+				return spirv;
+
+			std::vector<u32> out(spirv.begin(), spirv.begin() + HeaderWords);
+			out.reserve(spirv.size() + 4);
+			const u32 capability = (2u << 16) | OpCapability;
+			if (relaxedStorage && !canRead)
+			{
+				out.push_back(capability);
+				out.push_back(CapabilityReadWithoutFormat);
+			}
+			if (relaxedStorage && !canWrite)
+			{
+				out.push_back(capability);
+				out.push_back(CapabilityWriteWithoutFormat);
+			}
+			bool types = false; // word 1 is an id from the first type on, a result type if it names one
+			for (size_t offset = HeaderWords; offset < spirv.size(); offset += spirv[offset] >> 16)
+			{
+				const u32* const words = &spirv[offset];
+				const u32 op = words[0] & 0xFFFFu, wordCount = words[0] >> 16;
+				types = types || (op >= OpTypeVoid && op <= OpTypeFunction);
+				if ((op == OpName || op == OpDecorate || op == OpTypeImage) && replaced.count(words[1]))
+					continue;
+				const size_t start = out.size();
+				out.insert(out.end(), words, words + wordCount);
+				if (op == OpTypeImage && outTypes.count(words[1]))
+					out[start + 8] = SVulkanSpirvImage::FormatUnknown;
+				if (!types || replaced.empty())
+					continue;
+				u32 first = 1, last = 1;
+				if (op == OpTypePointer)
+					first = last = 3;
+				else if (op == OpTypeSampledImage || op == OpTypeArray || op == OpTypeRuntimeArray)
+					first = last = 2;
+				else if (op == OpTypeFunction)
+					last = wordCount - 1;
+				for (u32 w = first; w <= last && w < wordCount; ++w)
+				{
+					const auto other = replaced.find(out[start + w]);
+					if (other != replaced.end())
+						out[start + w] = other->second;
+				}
+			}
+			return out;
 		}
 
 		VkBufferView createVulkanTexelView(const SVulkanContext& context, VkBuffer buffer,

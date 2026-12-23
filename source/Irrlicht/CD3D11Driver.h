@@ -29,6 +29,7 @@
 #include"CMeshBuffer.h"
 
 #include <queue>
+#include <deque>
 #include <map>
 #include <d3d11_3.h>	// ID3D11Device1..3 / ID3D11DeviceContext1..3: logic ops, tiled resources, conservative raster
 #include <sal.h>
@@ -225,6 +226,10 @@ namespace irr
 
 			virtual bool tryReadComputeBuffer(scene::IComputeBuffer* buffer, u32 slot, void* dst, u32 bytes, bool wait) override;
 
+			virtual bool drawMeshBufferRange(const scene::IMeshBuffer* mb, const SDrawRange& range) override;
+
+			virtual bool drawMeshBufferIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw) override;
+
 			virtual void drawMeshBufferInstancedIndirect(const scene::IMeshBuffer* mb,
 				scene::IComputeBuffer* instanceBuffer, u32 instanceStride,
 				scene::IComputeBuffer* argBuffer, u32 byteOffset) override;
@@ -315,6 +320,7 @@ namespace irr
 			virtual void setViewPorts(const core::array<core::rect<s32> >& areas) _IRR_OVERRIDE_;
 			virtual bool setViewPortRanges(const core::array<SViewport>& viewports) _IRR_OVERRIDE_;
 			virtual bool setScissorRects(const core::array<core::rect<s32> >& rects) _IRR_OVERRIDE_;
+			virtual bool queryTextureFormat(ECOLOR_FORMAT format, u32 usage = EFU_SAMPLE) const _IRR_OVERRIDE_;
 
 			//! GPU timers by id and per-frame pipeline statistics, in the ring of the named timers.
 			virtual void beginTimer(u32 id) _IRR_OVERRIDE_;
@@ -574,6 +580,10 @@ namespace irr
 			//! Set hardware buffer for stream output stage
 			virtual bool setStreamOutputBuffer(scene::IVertexBuffer* buffer) _IRR_OVERRIDE_;
 
+			virtual bool setStreamOutputBuffers(const core::array<scene::IVertexBuffer*>& buffers) override;
+
+			virtual bool getStreamOutputResult(SStreamOutputResult& out, u32 stream = 0, bool wait = false) override;
+
 			//! Returns a pointer to the IVideoDriver interface. (Implementation for
 			//! IMaterialRendererServices)
 			virtual IVideoDriver* getVideoDriver();
@@ -791,6 +801,10 @@ namespace irr
 			//! To call after each OMSetRenderTargets(): makes the bridge bind these and the previous outputs
 			//! again, and binds the pixel-stage UAVs that call dropped.
 			void noteOutputTextures(ITexture* const* colors, u32 count, ITexture* depth);
+			//! One bit per bound render target of an integer format.
+			u32 IntegerOutputMask = 0;
+			//! BlendDesc to the context, with blending off on those.
+			void sendBlendState();
 
 			// Buffers for dynamic data
 			ID3D11Buffer* DynVertexBuffer;
@@ -825,8 +839,29 @@ namespace irr
 			core::array<core::plane3df> ClipPlanes;
 			bool ClipPlaneEnabled[3];
 
-			ID3D11Buffer* SSBObuffers[4] = { nullptr ,nullptr,nullptr,nullptr };
-			UINT SSBOoffset[4] = { 0,0,0,0 };
+			//! The counts of one setStreamOutputBuffers(), a query for each stream.
+			struct SStreamCapture
+			{
+				ID3D11Query* Queries[4] = {};
+				void release()
+				{
+					for (ID3D11Query*& query : Queries)
+					{
+						if (query)
+							query->Release();
+						query = NULL;
+					}
+				}
+			};
+			std::deque<SStreamCapture> StreamCaptures; // the last one is open while CountingStreamOutput
+			bool CountingStreamOutput = false;
+			bool HasStreamCounts = false;
+			SStreamOutputResult StreamCounts[4];
+
+			//! Ends the last capture. A count of 0 leaves nothing bound.
+			bool bindStreamOutput(scene::IVertexBuffer* const* buffers, u32 count);
+			//! Takes the counts of the captures that the GPU is done with.
+			void readStreamCaptures(bool wait);
 
 			core::rect<s32>* SceneSourceRect;
 
@@ -1029,6 +1064,16 @@ namespace irr
 
 			void createMaterialRenderers();
 
+			//! The buffers of a mesh buffer, its input layout and the material. instances replaces the per-instance buffers.
+			bool bindMeshBuffer(const scene::IMeshBuffer* mb, CD3D11HardwareBuffer* instances = NULL, u32 instanceStride = 0);
+			void unbindVertexBuffers(u32 count);
+
+			//! Depth, blend and rasterizer state and the topology, right before a draw. False when it cannot be drawn.
+			bool bindDrawStates(scene::E_PRIMITIVE_TYPE pType);
+
+			//! The arguments are checked already.
+			bool drawIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw);
+
 			void renderArray(u32 vertexCount, u32 indexCount, scene::E_PRIMITIVE_TYPE pType, u32 numInstances = 0, bool streamOutput = false);
 
 			D3D11_TEXTURE_ADDRESS_MODE getTextureWrapMode(const u8 clamp);
@@ -1040,6 +1085,9 @@ namespace irr
 
 			//! Uploads/refreshes buffer's hardware buffer, then returns it. 0 on failure.
 			CD3D11HardwareBuffer* prepareComputeBuffer(scene::IComputeBuffer* buffer);
+			//! What a draw reads at t<slot> where its shader declares a buffer, null for zeros.
+			ID3D11ShaderResourceView* getGraphicsBufferView(u32 slot, bool typed);
+			friend class CD3D11CallBridge;
 
 			// Multi-slot compute bindings, valid until unbindComputeResources().
 			ID3D11ShaderResourceView* ComputeSRV[EMCS_MAX_COMPUTE_SRV_SLOTS] = {};
@@ -1050,6 +1098,7 @@ namespace irr
 			u32 ComputeUAVInitialCounts[EMCS_MAX_COMPUTE_UAV_SLOTS] = {};
 			u32 ComputeSRVCount = 0;
 			u32 ComputeUAVCount = 0;
+			u32 ComputeUAVBoundCount = 0;	//!< slots the last dispatch left filled on the context
 
 			//! Pixel-stage UAVs, valid until unbindPixelShaderResources(). They share the slots of the
 			//! render targets: a slot below the bound target count is refused.

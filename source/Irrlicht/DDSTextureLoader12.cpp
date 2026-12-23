@@ -14,6 +14,7 @@
 
 #include "CD3D12Driver.h"
 #include "CDriverProfile.h"
+#include "CDXGIFormats.h"
 #include <vector>
 #include <algorithm>
 
@@ -146,7 +147,11 @@ namespace irr
 			case DXGI_FORMAT_BC7_UNORM_SRGB:
 				return 8;
 			default:
-				return 0;
+			{
+				// The other uncompressed formats the engine has.
+				const ECOLOR_FORMAT format = getColorFormatOfDXGI(fmt);
+				return format == ECF_UNKNOWN || IImage::isCompressedFormat(format) ? 0 : IImage::getBitsPerPixelFromFormat(format);
+			}
 			}
 		}
 

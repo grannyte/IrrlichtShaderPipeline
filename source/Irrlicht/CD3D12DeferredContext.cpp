@@ -212,6 +212,7 @@ namespace irr
 			Recording = std::make_shared<std::atomic<u64>>(0);
 			PredicationActive = false;
 			PixelUAVWritten = false;
+			StreamOutputCounterState = D3D12_RESOURCE_STATE_COMMON;
 
 			// Clears on every (re)start of recording -- makes an execute() reproducible even
 			// with no draw calls (useful for tests), and resets the target to a clean state
@@ -370,7 +371,7 @@ namespace irr
 				return;
 			}
 
-			if (SceneOpen && CurrentStreamOutputBuffer)
+			if (SceneOpen && StreamOutputCount)
 				setStreamOutputBuffer(nullptr); // readable for whoever draws it next
 			if (SceneOpen)
 				finishPixelUAVs();

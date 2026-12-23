@@ -553,6 +553,34 @@ static void transferChecks(video::E_DRIVER_TYPE type, bool multithreaded)
 		{ "BC1 of 12x20 with mips", transferBlocks(device, "transferOdd.dds", 12, 20, 5), 12, 20, 1, 5, 1, 4, 8, 'c' },
 		{ "2 MB", d->addTexture(core::dimension2d<u32>(1024, 512), "transferLarge", ECF_A8R8G8B8), 1024, 512, 1, 1, 1, 1, 4, 'b' },
 	};
+	// Every other format, as a texture and as a render target.
+	static const struct { ECOLOR_FORMAT Format; const char* Name; } formats[] =
+	{
+		{ ECF_R8_UINT, "R8_UINT" }, { ECF_R8G8_UINT, "R8G8_UINT" }, { ECF_R8G8B8A8_UINT, "R8G8B8A8_UINT" }, { ECF_R16_UINT, "R16_UINT" },
+		{ ECF_R16G16_UINT, "R16G16_UINT" }, { ECF_R16G16B16A16_UINT, "R16G16B16A16_UINT" }, { ECF_R32_UINT, "R32_UINT" },
+		{ ECF_R32G32_UINT, "R32G32_UINT" }, { ECF_R32G32B32A32_UINT, "R32G32B32A32_UINT" }, { ECF_R8_SINT, "R8_SINT" },
+		{ ECF_R8G8_SINT, "R8G8_SINT" }, { ECF_R8G8B8A8_SINT, "R8G8B8A8_SINT" }, { ECF_R16_SINT, "R16_SINT" }, { ECF_R16G16_SINT, "R16G16_SINT" },
+		{ ECF_R16G16B16A16_SINT, "R16G16B16A16_SINT" }, { ECF_R32_SINT, "R32_SINT" }, { ECF_R32G32_SINT, "R32G32_SINT" },
+		{ ECF_R32G32B32A32_SINT, "R32G32B32A32_SINT" }, { ECF_R10G10B10A2, "R10G10B10A2" }, { ECF_R11G11B10F, "R11G11B10F" },
+		{ ECF_R9G9B9E5, "R9G9B9E5" }, { ECF_R16G16B16A16, "R16G16B16A16" }, { ECF_R16G16B16A16S, "R16G16B16A16S" },
+		{ ECF_A8R8G8B8_SRGB, "A8R8G8B8_SRGB" }, { ECF_R5G6B5, "R5G6B5" }, { ECF_A1R5G5B5, "A1R5G5B5" },
+	};
+	const u32 formatCount = sizeof(formats) / sizeof(formats[0]);
+	static char names[formatCount][2][48];
+	for (u32 i = 0; i < formatCount; ++i)
+		for (u32 asTarget = 0; asTarget < 2; ++asTarget)
+		{
+			char* const name = names[i][asTarget];
+			sprintf_s(name, sizeof(names[0][0]), "%s%s", formats[i].Name, asTarget ? ", render target" : "");
+			if (!d->queryTextureFormat(formats[i].Format, asTarget ? EFU_RENDER_TARGET : EFU_SAMPLE))
+			{
+				printf("SKIPPED: %s, not on this device\n", name);
+				continue;
+			}
+			const bool ordered = asTarget && formats[i].Format == ECF_A8R8G8B8_SRGB; // RGBA against BGRA
+			textures.push_back({ name, asTarget ? d->addRenderTargetTexture(size, name, formats[i].Format) : d->addTexture(size, name, formats[i].Format),
+				32, 32, 1, 1, 1, 1, IImage::getBitsPerPixelFromFormat(formats[i].Format) / 8, char(-1 - (int)(ordered ? formatCount : i)) });
+		}
 	for (size_t i = 0; i < textures.size(); ++i)
 		if (!textures[i].Texture)
 		{

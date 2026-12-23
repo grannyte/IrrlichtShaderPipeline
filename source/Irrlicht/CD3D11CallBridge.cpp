@@ -185,14 +185,56 @@ namespace irr
 			if (Device)
 				Device->Release();
 		}
-		void CD3D11CallBridge::bindResources(E_SHADER_TYPE stage, u32 textures, u32 samplers)
+		typedef void (STDMETHODCALLTYPE ID3D11DeviceContext::*SetTextures)(UINT, UINT, ID3D11ShaderResourceView* const*);
+		static const SetTextures setTextures[] = { &ID3D11DeviceContext::VSSetShaderResources,
+			&ID3D11DeviceContext::GSSetShaderResources, &ID3D11DeviceContext::PSSetShaderResources,
+			&ID3D11DeviceContext::HSSetShaderResources, &ID3D11DeviceContext::DSSetShaderResources,
+			&ID3D11DeviceContext::CSSetShaderResources };
+
+		void CD3D11CallBridge::bindBuffers(E_SHADER_TYPE stage, const SShader* shader)
 		{
-			typedef void (STDMETHODCALLTYPE ID3D11DeviceContext::*SetTextures)(UINT, UINT, ID3D11ShaderResourceView* const*);
+			for (u32 i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
+			{
+				if (!(shader->buffersUsed & (1u << i)))
+					continue;
+				ID3D11ShaderResourceView* view = NULL;
+				// A dispatch sets its own buffers afterwards; only a texture must not stay there.
+				if (stage != EST_COMPUTE_SHADER)
+					view = Driver->getGraphicsBufferView(i, (shader->typedBuffersUsed & (1u << i)) != 0);
+				else if (StageTextures[stage][i] == UnknownTexture)
+					continue;
+				if (!view && !StageTextures[stage][i])
+					continue;
+				(Context->*setTextures[stage])(i, 1, &view);
+				StageTextures[stage][i] = view ? UnknownTexture : NULL;
+				HoldsBuffers = HoldsBuffers || view;
+			}
+		}
+
+		void CD3D11CallBridge::unbindBuffers()
+		{
+			if (!HoldsBuffers)
+				return;
+			HoldsBuffers = false;
+			ID3D11ShaderResourceView* const none = NULL;
+			for (u32 stage = 0; stage < EST_COMPUTE_SHADER; ++stage)
+				for (u32 i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
+					if (StageTextures[stage][i] == UnknownTexture)
+					{
+						(Context->*setTextures[stage])(i, 1, &none);
+						StageTextures[stage][i] = NULL;
+					}
+		}
+
+		void CD3D11CallBridge::bindResources(E_SHADER_TYPE stage, const SShader* shader, u32 textures, u32 samplers)
+		{
+			if (shader->buffersUsed)
+			{
+				bindBuffers(stage, shader);
+				textures &= ~shader->buffersUsed;
+			}
+
 			typedef void (STDMETHODCALLTYPE ID3D11DeviceContext::*SetSamplers)(UINT, UINT, ID3D11SamplerState* const*);
-			static const SetTextures setTextures[] = { &ID3D11DeviceContext::VSSetShaderResources,
-				&ID3D11DeviceContext::GSSetShaderResources, &ID3D11DeviceContext::PSSetShaderResources,
-				&ID3D11DeviceContext::HSSetShaderResources, &ID3D11DeviceContext::DSSetShaderResources,
-				&ID3D11DeviceContext::CSSetShaderResources };
 			static const SetSamplers setSamplers[] = { &ID3D11DeviceContext::VSSetSamplers,
 				&ID3D11DeviceContext::GSSetSamplers, &ID3D11DeviceContext::PSSetSamplers,
 				&ID3D11DeviceContext::HSSetSamplers, &ID3D11DeviceContext::DSSetSamplers,
@@ -205,7 +247,7 @@ namespace irr
 				const u32 first = i;
 				for (; i < MATERIAL_MAX_TEXTURES && (textures & (1u << i)) && StageTextures[stage][i] != CurrentTextures[i]; ++i)
 				{
-					views[i] = CurrentTextures[i] ? static_cast<CD3D11Texture*>(CurrentTextures[i])->getShaderResourceView() : NULL;
+					views[i] = CurrentTextures[i] ? static_cast<CD3D11Texture*>(CurrentTextures[i])->getShaderResourceView(Context) : NULL;
 					StageTextures[stage][i] = CurrentTextures[i];
 				}
 				if (i > first)
@@ -254,7 +296,7 @@ namespace irr
 				}
 			}
 			if (shader)
-				bindResources(EST_VERTEX_SHADER, ~0u, shader->samplersUsed);
+				bindResources(EST_VERTEX_SHADER, shader, ~0u, shader->samplersUsed);
 		}
 
 		void CD3D11CallBridge::setPixelShader(SShader* shader)
@@ -283,7 +325,7 @@ namespace irr
 			}
 
 			if (shader)
-				bindResources(EST_PIXEL_SHADER, ~0u, ~0u);
+				bindResources(EST_PIXEL_SHADER, shader, ~0u, ~0u);
 		}
 
 		void CD3D11CallBridge::setGeometryShader(SShader* shader)
@@ -315,7 +357,7 @@ namespace irr
 			}
 
 			if (shader)
-				bindResources(EST_GEOMETRY_SHADER, shader->texturesUsed, shader->samplersUsed);
+				bindResources(EST_GEOMETRY_SHADER, shader, shader->texturesUsed, shader->samplersUsed);
 		}
 
 		void CD3D11CallBridge::setHullShader(SShader* shader)
@@ -341,7 +383,7 @@ namespace irr
 			}
 
 			if (shader)
-				bindResources(EST_HULL_SHADER, shader->texturesUsed, shader->samplersUsed);
+				bindResources(EST_HULL_SHADER, shader, shader->texturesUsed, shader->samplersUsed);
 		}
 
 		void CD3D11CallBridge::setDomainShader(SShader* shader)
@@ -367,7 +409,7 @@ namespace irr
 			}
 
 			if (shader)
-				bindResources(EST_DOMAIN_SHADER, shader->texturesUsed, shader->samplersUsed);
+				bindResources(EST_DOMAIN_SHADER, shader, shader->texturesUsed, shader->samplersUsed);
 		}
 
 		void CD3D11CallBridge::setComputeShader(SShader* shader)
@@ -394,7 +436,7 @@ namespace irr
 			}
 
 			if (shader)
-				bindResources(EST_COMPUTE_SHADER, shader->texturesUsed, shader->samplersUsed);
+				bindResources(EST_COMPUTE_SHADER, shader, shader->texturesUsed, shader->samplersUsed);
 		}
 
 		void CD3D11CallBridge::setDepthStencilState(const SD3D11_DEPTH_STENCIL_DESC& depthStencilDesc, u8 stencilRef)
@@ -623,15 +665,17 @@ namespace irr
 		{
 			CD3D11MaterialRenderer* renderer = (CD3D11MaterialRenderer*)r;
 
-			if (VtxDescriptor != vtxDescriptor || renderer->getShaderByteCode() != ShaderByteCode || renderer->getShaderByteCodeSize() != ShaderByteCodeSize)
+			const size_t stepRates = vtxDescriptor ? static_cast<CD3D11VertexDescriptor*>(vtxDescriptor)->getStepRateHash() : 0;
+			if (VtxDescriptor != vtxDescriptor || StepRateHash != stepRates || renderer->getShaderByteCode() != ShaderByteCode || renderer->getShaderByteCodeSize() != ShaderByteCodeSize)
 			{
 				VtxDescriptor = vtxDescriptor;
+				StepRateHash = stepRates;
 				ShaderByteCode = renderer->getShaderByteCode();
 				ShaderByteCodeSize = renderer->getShaderByteCodeSize();
 
 				ID3D11InputLayout* state = NULL;
 
-				const std::pair<IVertexDescriptor*, void*> signature(vtxDescriptor, ShaderByteCode);
+				const std::tuple<IVertexDescriptor*, size_t, void*> signature(vtxDescriptor, stepRates, ShaderByteCode);
 				auto layIt = LayoutMap.find(signature);
 				if (layIt != LayoutMap.end())
 				{
@@ -724,6 +768,7 @@ namespace irr
 			ZeroMemory(SamplerStates, sizeof(SamplerStates[0]) * MATERIAL_MAX_TEXTURES);
 			ZeroMemory(StageTextures, sizeof(StageTextures));
 			ZeroMemory(StageSamplers, sizeof(StageSamplers));
+			HoldsBuffers = false;
 
 			InputLayout = NULL;
 			VtxDescriptor = NULL;
@@ -765,7 +810,7 @@ namespace irr
 			// Re-derive setInputLayout()'s signature -- no IMaterialRenderer* here.
 			if (ShaderByteCode)
 			{
-				auto layIt = LayoutMap.find(std::make_pair(VtxDescriptor, ShaderByteCode));
+				auto layIt = LayoutMap.find(std::make_tuple(VtxDescriptor, StepRateHash, ShaderByteCode));
 				if (layIt != LayoutMap.end())
 					Context->IASetInputLayout(layIt->second);
 			}

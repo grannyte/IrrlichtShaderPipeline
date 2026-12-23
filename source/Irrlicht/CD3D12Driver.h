@@ -13,6 +13,7 @@
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <vector>
+#include <deque>
 #include <array>
 #include <mutex>
 #include <functional>
@@ -363,6 +364,10 @@ namespace irr
 			//! list; the per-instance stream comes from `instanceBuffer`. Both buffers are put back
 			//! into UNORDERED_ACCESS right after, so the compute dispatches (which run on their own
 			//! list, ahead of this frame's) keep seeing the resting state they track.
+			virtual bool drawMeshBufferRange(const scene::IMeshBuffer* mb, const SDrawRange& range) override;
+
+			virtual bool drawMeshBufferIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw) override;
+
 			virtual void drawMeshBufferInstancedIndirect(const scene::IMeshBuffer* mb,
 				scene::IComputeBuffer* instanceBuffer, u32 instanceStride,
 				scene::IComputeBuffer* argBuffer, u32 byteOffset) _IRR_OVERRIDE_;
@@ -570,6 +575,10 @@ namespace irr
 			//! later draw can read it as a normal vertex buffer (see CD3D12MaterialRenderer.h for the
 			//! rest of the GS support).
 			virtual bool setStreamOutputBuffer(scene::IVertexBuffer* buffer) _IRR_OVERRIDE_;
+
+			virtual bool setStreamOutputBuffers(const core::array<scene::IVertexBuffer*>& buffers) override;
+
+			virtual bool getStreamOutputResult(SStreamOutputResult& out, u32 stream = 0, bool wait = false) override;
 			//! The registry itself (name + IMaterialRenderer*, grab/drop) is CNullDriver::
 			//! MaterialRenderers -- only the D3D12 counterpart of each entry (CD3D12MaterialRenderer*,
 			//! carrying the blobs/reflection getPSOForMaterial() needs) is stored alongside, in
@@ -730,13 +739,6 @@ namespace irr
 			virtual ITexture* createDeviceDependentTexture(const core::array<ITexture*>& surfaces,
 				const E_TEXTURE_TYPE Type, const io::path& name, void* mipmapData = 0) _IRR_OVERRIDE_;
 
-			//! Declaring one addTexture() overload hides all the base class's others for name
-			//! resolution on a CD3D12Driver* (name hiding) -- re-expose them.
-			using CNullDriver::addTexture;
-			//! Same as CNullDriver::addTexture(), minus the IImage::isRenderTargetOnlyFormat() guard --
-			//! see CD3D12Driver.cpp for why it doesn't apply to this driver.
-			virtual ITexture* addTexture(const core::dimension2d<u32>& size, const io::path& name,
-				ECOLOR_FORMAT format = ECF_A8R8G8B8) _IRR_OVERRIDE_;
 			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
 				const io::path& name = "rt", const ECOLOR_FORMAT format = ECF_UNKNOWN) _IRR_OVERRIDE_;
 			//! arraySlices > 1 creates a true render-target-texture array (see CD3D12Texture.h) -- a
@@ -1319,6 +1321,13 @@ namespace irr
 			//! CD3D11Driver::prepareComputeBuffer(). Must be called OUTSIDE an UploadScope: creating
 			//! or updating a buffer opens one of its own and UploadMutex is not recursive.
 			CD3D12HardwareBuffer* prepareComputeBuffer(scene::IComputeBuffer* buffer);
+			//! Brings the graphics buffers up to date that `material` reads. Before a draw takes anything of
+			//! the scene's command list: an upload can submit it and start another one.
+			void prepareGraphicsBuffers(const SMaterial& material);
+			//! What a draw with `renderer` reads at t<slot>, null for zeros.
+			CD3D12HardwareBuffer* getGraphicsBuffer(u32 slot, const CD3D12MaterialRenderer& renderer);
+			//! PIXEL and NON_PIXEL_SHADER_RESOURCE when `material` reads the buffer at a graphics slot, else 0.
+			D3D12_RESOURCE_STATES getGraphicsReadState(const scene::IComputeBuffer* buffer, const SMaterial& material);
 
 			//! The shared tail of every compute dispatch: prepares the slots' buffers, transitions
 			//! them, fills the three descriptor tables (16 SRV, 16 UAV, 8 CBV) from
@@ -1333,6 +1342,11 @@ namespace irr
 			bool ensureComputeDescriptorHeap();
 			//! Creates the two ID3D12CommandSignatures (dispatch, draw-indexed) on first use.
 			bool ensureCommandSignatures();
+
+			ID3D12CommandSignature* getDrawSignature(bool indexed, u32 stride);
+
+			//! The arguments are checked already.
+			bool drawIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw);
 
 			//! Copies a CPU-only descriptor (SRV or UAV, same CBV/SRV/UAV heap as the CBVs -- see
 			//! allocateUserCBVTable()) into the next free slot of the current frame's shader-visible
@@ -1374,10 +1388,10 @@ namespace irr
 			//! createRootSignature()/createBuiltInMaterialRenderers().
 			bool createFrameDrawResources();
 
-			//! Creates the pair of 8-byte resources used as the "buffer filled size" counter for
+			//! Creates the pair of resources, with 8 bytes per target, used as the "buffer filled size" counter for
 			//! SOSetTargets -- StreamOutputCounter (default heap, D3D12_RESOURCE_STATE_STREAM_OUT at
 			//! rest, the only valid state for BufferFilledSizeLocation) and StreamOutputCounterUpload
-			//! (upload heap, permanently holding a UINT64 = 0, the source for the reset copied in
+			//! (upload heap, permanently holding zeros, the source for the reset copied in
 			//! resetStreamOutputCounter() before each new SO target). Called once at init, like
 			//! createFrameDrawResources()/createNullTexture().
 			bool createStreamOutputResources();
@@ -1539,6 +1553,10 @@ namespace irr
 			//! replacement keep resolving against the old heap (the one bound when they were emitted).
 			void rebindShaderVisibleHeaps();
 
+			//! Uploads and binds the buffers of a mesh buffer, and the state of the current material.
+			//! instances replaces the per-instance buffers.
+			bool bindMeshBuffer(const scene::IMeshBuffer* mb, const D3D12_VERTEX_BUFFER_VIEW* instances = nullptr);
+
 			//! Binds PSO/root signature/CBV b0-b1/SRV t0 table for this material and these transforms
 			//! (transposed before upload, see drawMeshBuffer()). Shared by drawMeshBuffer() and all
 			//! immediate 2D/3D draw functions -- touches neither topology nor vertex/index buffers, left
@@ -1649,6 +1667,7 @@ namespace irr
 			virtual const core::rect<s32>& getViewPort() const _IRR_OVERRIDE_;
 			virtual bool setViewPortRanges(const core::array<SViewport>& viewports) _IRR_OVERRIDE_;
 			virtual bool setScissorRects(const core::array<core::rect<s32> >& rects) _IRR_OVERRIDE_;
+			virtual bool queryTextureFormat(ECOLOR_FORMAT format, u32 usage = EFU_SAMPLE) const _IRR_OVERRIDE_;
 
 		protected:
 			//! The state behind the setViewPort() family. Takes the scissor away; false when no area is on the target.
@@ -2025,10 +2044,40 @@ namespace irr
 			ComPtr<ID3D12Resource> StreamOutputCounter;
 			ComPtr<ID3D12Resource> StreamOutputCounterUpload;
 			D3D12_RESOURCE_STATES StreamOutputCounterState = D3D12_RESOURCE_STATE_COMMON;
-			//! Buffer currently bound as the SO target (nullptr if none) -- transitioned back to
-			//! VERTEX_AND_CONSTANT_BUFFER by setStreamOutputBuffer() as soon as it's replaced or
-			//! detached, so a later draw can read it back.
-			CD3D12HardwareBuffer* CurrentStreamOutputBuffer = nullptr;
+			//! Buffers currently bound as SO targets -- transitioned back to
+			//! VERTEX_AND_CONSTANT_BUFFER by bindStreamOutput() as soon as they're replaced or
+			//! detached, so a later draw can read them back.
+			CD3D12HardwareBuffer* StreamOutputBuffers[D3D12_SO_BUFFER_SLOT_COUNT] = {};
+			u32 StreamOutputCount = 0;
+
+			//! The counts of one setStreamOutputBuffers(). A query lives on one command list, so every list of
+			//! the capture has its own piece: a query for each stream, at 4 * piece.
+			struct SStreamCapture
+			{
+				std::vector<UINT> Pieces;
+				UINT64 FenceValue = 0;
+			};
+			static const UINT MaxStreamPieces = 64;
+			ComPtr<ID3D12QueryHeap> StreamCountHeap;
+			ComPtr<ID3D12Resource> StreamCountReadback;
+			const D3D12_QUERY_DATA_SO_STATISTICS* StreamCountResults = nullptr;
+			std::vector<UINT> FreeStreamPieces;
+			std::deque<SStreamCapture> StreamCaptures; // the last one is open while CountingStreamOutput
+			bool CountingStreamOutput = false;
+			bool StreamPieceOpen = false;
+			bool StreamCountsFailed = false;
+			bool HasStreamCounts = false;
+			SStreamOutputResult StreamCounts[4];
+
+			//! Ends the last capture. A count of 0 leaves nothing bound.
+			bool bindStreamOutput(scene::IVertexBuffer* const* buffers, u32 count);
+			//! SOSetTargets() on the open list; restart fills the buffers from their beginning again.
+			void recordStreamOutput(bool restart);
+			bool createStreamCountResources();
+			void beginStreamPiece();
+			void endStreamPiece();
+			//! Takes the counts of the captures that the GPU is done with.
+			void readStreamCaptures(bool wait);
 
 			// --- Compute (see createComputeRootSignature()/getOrCreateComputePSO()/
 			// dispatchComputeShader()) -- root signature and PSO cache separate from the graphics
@@ -2133,7 +2182,8 @@ namespace irr
 			CD3DX12_CPU_DESCRIPTOR_HANDLE NullBufferUAV;
 
 			ComPtr<ID3D12CommandSignature> DispatchIndirectSignature;
-			ComPtr<ID3D12CommandSignature> DrawIndexedIndirectSignature;
+			//! By indexed and stride.
+			std::map<std::pair<bool, u32>, ComPtr<ID3D12CommandSignature>> DrawSignatures;
 
 			// --- Material registry (built-in types + user shaders) ---
 			// Each CD3D12MaterialRenderer compiles its own blobs (see createBuiltInMaterialRenderers()/

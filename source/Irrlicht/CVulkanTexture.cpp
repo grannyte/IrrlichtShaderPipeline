@@ -44,13 +44,21 @@ namespace irr
 			}
 		}
 
-		VkFormat CVulkanTexture::getVulkanFormat(ECOLOR_FORMAT format)
+		VkFormat CVulkanTexture::getVulkanFormat(ECOLOR_FORMAT format, bool written)
 		{
+			// D3D11 keeps what the GPU writes R8G8B8A8 and plain textures B8G8R8A8; lock() bytes and
+			// shader channels follow. Few devices can store to B8G8R8A8 either.
+			if (written && format == ECF_A8R8G8B8)
+				return VK_FORMAT_R8G8B8A8_UNORM;
+			if (written && format == ECF_A8R8G8B8_SRGB)
+				return VK_FORMAT_R8G8B8A8_SRGB;
+
 			switch (format)
 			{
 			// ECF_A8R8G8B8 is 0xAARRGGBB, i.e. B,G,R,A in memory: B8G8R8A8 reads byte 0
 			// as blue and needs no shader swizzle.
 			case ECF_A8R8G8B8:      return VK_FORMAT_B8G8R8A8_UNORM;
+			case ECF_A8R8G8B8_SRGB: return VK_FORMAT_B8G8R8A8_SRGB;
 			case ECF_A8R8G8B8S:     return VK_FORMAT_R8G8B8A8_SNORM;
 			// No unpacked 24 bit format is guaranteed to be sampleable, so ECF_R8G8B8 is promoted to
 			// A8R8G8B8 (alpha forced to 0xFF, bytes reordered on upload) and the caller updates ColorFormat.
@@ -62,6 +70,11 @@ namespace irr
 			case ECF_R8G8:          return VK_FORMAT_R8G8_UNORM;
 			case ECF_R16:           return VK_FORMAT_R16_UNORM;
 			case ECF_R16G16:        return VK_FORMAT_R16G16_UNORM;
+			case ECF_R16G16B16A16:  return VK_FORMAT_R16G16B16A16_UNORM;
+			case ECF_R16G16B16A16S: return VK_FORMAT_R16G16B16A16_SNORM;
+			case ECF_R10G10B10A2:   return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+			case ECF_R11G11B10F:    return VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+			case ECF_R9G9B9E5:      return VK_FORMAT_E5B9G9R9_UFLOAT_PACK32;
 			case ECF_R16F:          return VK_FORMAT_R16_SFLOAT;
 			case ECF_G16R16F:       return VK_FORMAT_R16G16_SFLOAT;
 			case ECF_A16B16G16R16F: return VK_FORMAT_R16G16B16A16_SFLOAT;
@@ -69,6 +82,24 @@ namespace irr
 			case ECF_G32R32F:       return VK_FORMAT_R32G32_SFLOAT;
 			case ECF_B32G32R32F:    return VK_FORMAT_R32G32B32_SFLOAT;
 			case ECF_A32B32G32R32F: return VK_FORMAT_R32G32B32A32_SFLOAT;
+			case ECF_R8_UINT:           return VK_FORMAT_R8_UINT;
+			case ECF_R8G8_UINT:         return VK_FORMAT_R8G8_UINT;
+			case ECF_R8G8B8A8_UINT:     return VK_FORMAT_R8G8B8A8_UINT;
+			case ECF_R16_UINT:          return VK_FORMAT_R16_UINT;
+			case ECF_R16G16_UINT:       return VK_FORMAT_R16G16_UINT;
+			case ECF_R16G16B16A16_UINT: return VK_FORMAT_R16G16B16A16_UINT;
+			case ECF_R32_UINT:          return VK_FORMAT_R32_UINT;
+			case ECF_R32G32_UINT:       return VK_FORMAT_R32G32_UINT;
+			case ECF_R32G32B32A32_UINT: return VK_FORMAT_R32G32B32A32_UINT;
+			case ECF_R8_SINT:           return VK_FORMAT_R8_SINT;
+			case ECF_R8G8_SINT:         return VK_FORMAT_R8G8_SINT;
+			case ECF_R8G8B8A8_SINT:     return VK_FORMAT_R8G8B8A8_SINT;
+			case ECF_R16_SINT:          return VK_FORMAT_R16_SINT;
+			case ECF_R16G16_SINT:       return VK_FORMAT_R16G16_SINT;
+			case ECF_R16G16B16A16_SINT: return VK_FORMAT_R16G16B16A16_SINT;
+			case ECF_R32_SINT:          return VK_FORMAT_R32_SINT;
+			case ECF_R32G32_SINT:       return VK_FORMAT_R32G32_SINT;
+			case ECF_R32G32B32A32_SINT: return VK_FORMAT_R32G32B32A32_SINT;
 			// Block-compressed. ECF_DXT2/4 (premultiplied alpha) share the BC2/BC3 block
 			// layout, there is no dedicated VkFormat for them.
 			case ECF_DXT1:          return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
@@ -95,6 +126,20 @@ namespace irr
 				os::Printer::log("CVulkanTexture: unsupported ECOLOR_FORMAT", ELL_ERROR);
 				return VK_FORMAT_UNDEFINED;
 			}
+		}
+
+		VkFormat CVulkanTexture::getCreatedFormat(const SVulkanContext& context, ECOLOR_FORMAT format, bool written)
+		{
+			const VkFormat result = getVulkanFormat(format, written);
+			// AMD has no 24 bit depth. lock() still hands out D24S8 texels.
+			if (result == VK_FORMAT_D24_UNORM_S8_UINT)
+			{
+				VkFormatProperties properties = {};
+				vk::GetPhysicalDeviceFormatProperties(context.PhysicalDevice, result, &properties);
+				if (!(properties.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT))
+					return VK_FORMAT_D32_SFLOAT_S8_UINT;
+			}
+			return result;
 		}
 
 		bool CVulkanTexture::isDepthFormat(VkFormat format)
@@ -217,26 +262,12 @@ namespace irr
 			OriginalSize = Size = size;
 			// ECF_UNKNOWN is what addRenderTargetTexture() passes when it does not care.
 			ColorFormat = (format == ECF_UNKNOWN) ? ECF_A8R8G8B8 : format;
-			Format = getVulkanFormat(ColorFormat);
+			Format = getCreatedFormat(Context, ColorFormat, renderTarget || storage);
 			if (Format == VK_FORMAT_UNDEFINED)
 				return;
-			// AMD has no 24 bit depth. lock() still hands out D24S8 texels.
-			if (Format == VK_FORMAT_D24_UNORM_S8_UINT)
-			{
-				VkFormatProperties properties = {};
-				vk::GetPhysicalDeviceFormatProperties(Context.PhysicalDevice, Format, &properties);
-				if (!(properties.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT))
-					Format = VK_FORMAT_D32_SFLOAT_S8_UINT;
-			}
-			// D3D11 keeps what the GPU writes R8G8B8A8 and plain textures B8G8R8A8; lock() bytes and
-			// shader channels follow. Few devices can store to B8G8R8A8 either.
-			if ((renderTarget || storage) && ColorFormat == ECF_A8R8G8B8)
-				Format = VK_FORMAT_R8G8B8A8_UNORM;
-
 			IsDepthStencil = isDepthFormat(Format);
 			IsRenderTarget = renderTarget;
-			HasAlpha = (ColorFormat == ECF_A8R8G8B8 || ColorFormat == ECF_A16B16G16R16F ||
-				ColorFormat == ECF_A32B32G32R32F);
+			HasAlpha = IImage::hasAlphaFormat(ColorFormat);
 			Pitch = size.Width * getBytesPerPixel();
 
 			// A depth format can never be a color attachment, and only the combined
@@ -252,7 +283,8 @@ namespace irr
 			}
 			else
 			{
-				usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+				if (renderTarget)
+					usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 				Aspect = VK_IMAGE_ASPECT_COLOR_BIT;
 			}
 
@@ -305,7 +337,7 @@ namespace irr
 			OriginalSize = Size = core::dimension2d<u32>(size.X, size.Y);
 			Depth = size.Z;
 			ColorFormat = (format == ECF_UNKNOWN) ? ECF_A8R8G8B8 : format;
-			Format = (ColorFormat == ECF_A8R8G8B8) ? VK_FORMAT_R8G8B8A8_UNORM : getVulkanFormat(ColorFormat);
+			Format = getVulkanFormat(ColorFormat, true);
 			if (Format == VK_FORMAT_UNDEFINED || isDepthFormat(Format) || !supportsStorage())
 				return;
 			HasAlpha = IImage::hasAlphaFormat(ColorFormat);
@@ -479,12 +511,9 @@ namespace irr
 			Source = ETS_UNKNOWN;
 			OriginalSize = Size = size;
 			ColorFormat = (format == ECF_UNKNOWN) ? ECF_A8R8G8B8 : format;
-			Format = getVulkanFormat(ColorFormat);
+			Format = getVulkanFormat(ColorFormat, renderTarget);
 			if (Format == VK_FORMAT_UNDEFINED || isDepthFormat(Format))
 				return;
-			// The channel order of any other render target, see above.
-			if (renderTarget && ColorFormat == ECF_A8R8G8B8)
-				Format = VK_FORMAT_R8G8B8A8_UNORM;
 			IsRenderTarget = renderTarget;
 			HasAlpha = IImage::hasAlphaFormat(ColorFormat);
 			Pitch = size.Width * getBytesPerPixel();
@@ -1245,14 +1274,7 @@ namespace irr
 		{
 			if (IImage::isCompressedFormat(ColorFormat))
 				return 0;
-			// IImage reports 0 bits for these three.
-			switch (ColorFormat)
-			{
-			case ECF_R8S:           return 1;
-			case ECF_A8R8G8B8S:     return 4;
-			case ECF_B32G32R32F:    return 12;
-			default:                return IImage::getBitsPerPixelFromFormat(ColorFormat) / 8;
-			}
+			return IImage::getBitsPerPixelFromFormat(ColorFormat) / 8;
 		}
 
 		STextureShape CVulkanTexture::getShape() const

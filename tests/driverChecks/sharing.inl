@@ -270,6 +270,8 @@ static void sharedTextureChecks(video::E_DRIVER_TYPE makerType, video::E_DRIVER_
 	// Other formats, two textures at once, one of them sent while the other is on its way.
 	const struct { ECOLOR_FORMAT Format; const char* Name; bool Always; } formats[] =
 	{
+		{ ECF_A8R8G8B8_SRGB, "sRGB", false }, { ECF_R32_UINT, "one integer", false }, { ECF_R10G10B10A2, "10:10:10:2", false },
+		{ ECF_R11G11B10F, "11:11:10", false }, { ECF_R16G16B16A16, "four times 16 bit", false },
 		{ ECF_A16B16G16R16F, "four halves", true }, { ECF_R32F, "one float", true }, { ECF_R8, "one byte", false },
 		{ ECF_G16R16F, "two halves", false }, { ECF_A32B32G32R32F, "four floats", false },
 	};
@@ -287,13 +289,17 @@ static void sharedTextureChecks(video::E_DRIVER_TYPE makerType, video::E_DRIVER_
 		}
 		else
 		{
-			maker->draw(SColor(255, 150, 90, 40), 3);
+			std::vector<u8> texels(65 * 33 * IImage::getBitsPerPixelFromFormat(f.Format) / 8);
+			for (size_t i = 0; i < texels.size(); ++i)
+				texels[i] = (u8)(i % 50 + 1);
+			STextureRegion all(0, 0, 65, 33);
+			check(maker->D->updateTextureRegion(maker->Texture, all, texels.data()), "filled");
 			ticket = maker->D->sendSharedTexture(firstMade, ticket);
 			const u64 mine = maker->D->sendSharedTexture(maker->Texture);
 			user.D->receiveSharedTexture(user.Texture, mine);
 			ticket = user.D->receiveSharedTexture(firstOpened, ticket);
 			const std::vector<u8> got = user.bytes();
-			check(!got.empty() && got == maker->bytes() && got[0] + got[1] != 0, f.Name);
+			check(got == texels && got == maker->bytes(), f.Name);
 			user.D->removeTexture(user.Texture);
 		}
 		if (maker->Texture)
