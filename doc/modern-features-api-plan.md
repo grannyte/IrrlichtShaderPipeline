@@ -3,7 +3,7 @@
 Proposal of 2026-12-22. Phases 0 and 1 are implemented. So are section 3 except the view mask and the shading rate
 image, which are refused, the draws of section 4 (`SDrawRange`, `SIndirectDraw`, step rates, primitives and stream
 output) and its buffers (`bindGraphicsBuffer()` and `setElementFormat()`), the texture views and multisampled textures
-of section 5, shader model 6 on Vulkan, sample positions, and all of section 6. The rest is not. It says how the
+of section 5, shader model 6 on Vulkan, sample positions, all of section 6, mesh shaders and ray queries. The rest is not. It says how the
 public headers would grow to cover the gaps listed in `unexposed-features.md`. The conventions of
 `d3d11-feature-api.md` stay in force; the signatures below are drafts to be settled when each phase starts.
 
@@ -431,12 +431,20 @@ virtual s32 addMeshShaderMaterial(const SMeshShaderDesc& desc) { return -1; }
 virtual bool dispatchMesh(const core::vector3d<u32>& groupCount) { return false; }
 virtual bool dispatchMeshIndirect(const SIndirectDraw& draw) { return false; }
 
-// Ray tracing, inline queries only
-struct SRayInstance { IAccelerationStructure* Mesh; core::matrix4 Transform; u32 Id = 0; u8 Mask = 0xff; };
+// Ray tracing (done), inline queries only
+struct SRayGeometry { const scene::IMeshBuffer* MeshBuffer = 0; scene::IComputeBuffer* Positions = 0; };
+struct SRayInstance
+{
+	IAccelerationStructure* Mesh = 0;
+	core::matrix4 Transform;
+	u32 Id = 0;
+	u8 Mask = 0xff;
+	bool Opaque = true, BackfaceCulling = true;
+};
 virtual IAccelerationStructure* createMeshAccelerationStructure(
-	const core::array<const scene::IMeshBuffer*>& buffers, bool allowUpdate) { return 0; }
+	const core::array<SRayGeometry>& parts, bool allowUpdate = false) { return 0; }
 virtual IAccelerationStructure* createSceneAccelerationStructure(u32 maxInstances) { return 0; }
-virtual bool updateAccelerationStructure(IAccelerationStructure* mesh) { return false; }
+virtual bool updateAccelerationStructure(IAccelerationStructure* mesh, bool rebuild = false) { return false; }
 virtual bool buildSceneAccelerationStructure(IAccelerationStructure* scene,
 	const SRayInstance* instances, u32 count) { return false; }
 virtual bool bindAccelerationStructure(u32 slot, IAccelerationStructure* scene) { return false; }
@@ -460,6 +468,19 @@ virtual bool bindAccelerationStructure(u32 slot, IAccelerationStructure* scene) 
   for the targets with `count` samples that are set from then on, until the next call. Both APIs tie the depth in a
   buffer to the positions it was drawn with, so each depth buffer keeps those it was cleared with, and a target set
   without a clear follows them.
+- **Ray queries** (done, `EVDF_RAY_QUERY`). A shader declares `RaytracingAccelerationStructure Scene : register(t5);`. The
+  slot is that of textures and buffers, and what the shader declares there decides which of them it gets.
+  - Positions are 3 or 4 `EVAT_FLOAT`, 4 `EVAT_HALF` or 4 `EVAT_SHORT_NORM`, which both APIs promise, with 16 or 32 bit
+    indices or none. Skinned vertices come from a buffer of type `EBT_STREAM`, or from a compute buffer in
+    `SRayGeometry::Positions`. Indices are checked against the number of vertices, since the GPU does not.
+  - A mesh is built when it is made, also on a loader thread and on a deferred context. Updates and scenes take their place
+    among draws and dispatches. An update refits, unless `rebuild` is set or the indices changed.
+  - A mesh without `allowUpdate` moves to less memory when the immediate driver builds a scene with it after the GPU has
+    told the size. Scenes built before hold on to the old memory.
+  - What is front is the same as for the rasterizer, mirrored instances included. An instance whose matrix has no inverse is
+    left out.
+  - On Vulkan every vertex, index and compute buffer gets the usage bits for it: they cannot be added later, and the
+    specification names no price. D3D12 needs none.
 - **Full ray tracing pipelines** wait until inline queries prove insufficient.
 
 ## 8. Capabilities
@@ -485,7 +506,7 @@ Appended before `EVDF_COUNT`:
 | 2 | Integer and packed formats (done), buffers in graphics shaders, draw ranges (done), texture updates and readback | 1 |
 | 3 (done) | Render passes, texture views, multisampled textures, layered rendering on Vulkan, read-only depth | 1 |
 | 4 | Vulkan shader model 6, tickets and async compute, multi-draw indirect (done), bindless | 2 |
-| 5 | Multiview, variable rate shading (per draw: done), mesh shaders (done), ray queries | 3 and 4 |
+| 5 | Multiview, variable rate shading (per draw: done), mesh shaders (done), ray queries (done) | 3 and 4 |
 
 Vertex formats, adjacency, larger patches, stream output, frame latency, HDR metadata, the memory budget and transient
 targets are done.
