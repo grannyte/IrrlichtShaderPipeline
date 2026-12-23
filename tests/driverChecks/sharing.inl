@@ -185,6 +185,25 @@ static void sharedTextureRefusals(SShareSide& s, const video::IVideoDriver::SSha
 	}
 }
 
+//! Tells whether a handle still is what it was: once closed, its number may soon stand for another object.
+struct SHandleWatch
+{
+	SHandleWatch(HANDLE handle) : Handle(handle)
+	{
+		DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &Copy, 0, FALSE, DUPLICATE_SAME_ACCESS);
+	}
+	~SHandleWatch() { CloseHandle(Copy); }
+	bool isOpen() const
+	{
+		typedef BOOL (WINAPI *Compare)(HANDLE, HANDLE);
+		static const Compare compare = (Compare)GetProcAddress(GetModuleHandleA("kernelbase.dll"), "CompareObjectHandles");
+		DWORD flags = 0;
+		return GetHandleInformation(Handle, &flags) && (!compare || compare(Handle, Copy));
+	}
+	const HANDLE Handle;
+	HANDLE Copy = 0;
+};
+
 static void sharedTextureChecks(video::E_DRIVER_TYPE makerType, video::E_DRIVER_TYPE userType)
 {
 	using namespace video;
@@ -313,11 +332,14 @@ static void sharedTextureChecks(video::E_DRIVER_TYPE makerType, video::E_DRIVER_
 	const std::vector<u8> last = maker->bytes();
 	maker->draw(SColor(255, 77, 88, 99), heavy);
 	ticket = maker->D->sendSharedTexture(maker->Texture, ticket);
-	maker->D->removeTexture(maker->Texture);
-	ticket = user.D->receiveSharedTexture(user.Texture, ticket);
-	check(user.bytes() == last, "the texture was removed right after it was sent");
-	DWORD flags = 0;
-	check(!GetHandleInformation(shared.Memory, &flags) && !GetHandleInformation(shared.Fence, &flags), "which closed its handles");
+	{
+		const SHandleWatch memory(shared.Memory), fence(shared.Fence);
+		check(memory.isOpen() && fence.isOpen(), "the handles are open while there is the texture");
+		maker->D->removeTexture(maker->Texture);
+		ticket = user.D->receiveSharedTexture(user.Texture, ticket);
+		check(user.bytes() == last, "the texture was removed right after it was sent");
+		check(!memory.isOpen() && !fence.isOpen(), "which closed its handles");
+	}
 	maker.reset();
 	user.draw(SColor(255, 5, 6, 7), 3);
 	ticket = user.D->receiveSharedTexture(user.Texture, ticket);
