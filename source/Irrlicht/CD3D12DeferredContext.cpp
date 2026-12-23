@@ -358,6 +358,7 @@ namespace irr
 				return;
 			}
 
+			target->wantAllAsync();
 			// What the target recorded before this call runs before it, as on D3D11.
 			if (target->canSplitScene())
 			{
@@ -373,6 +374,7 @@ namespace irr
 				target->flushPendingCompute();
 			}
 			ID3D12CommandList* lists[] = { CommandList.Get() };
+			target->waitForAsync();
 			target->DirectQueue->ExecuteCommandLists(1, lists);
 			ResourceOwner->closeRecordedStates(RecorderSlot, true);
 

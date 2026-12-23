@@ -121,6 +121,9 @@ namespace irr
 
 			if (CompletionQuery)
 				CompletionQuery->Release();
+			FreeTicketQueries.insert(FreeTicketQueries.end(), TicketQueries.begin(), TicketQueries.end());
+			for (ID3D11Query* query : FreeTicketQueries)
+				query->Release();
 
 			// Defensive: shouldn't happen in correct usage (execute() should
 			// always be called to close out a recording before the driver is
@@ -639,6 +642,7 @@ namespace irr
 			DriverAttributes->setAttribute("MaxTextureLODBias", (s32)SamplerDesc->MipLODBias);
 			DriverAttributes->setAttribute("Version", Params.DriverType == EDT_DIRECT3D11 ? 110 : 101);
 			DriverAttributes->setAttribute("ShaderLanguageVersion", Params.DriverType == EDT_DIRECT3D11 ? 50 : 40);
+			DriverAttributes->setAttribute("ShaderModel", queryFeature(EVDF_PIXEL_SHADER_5_0) ? 50 : (queryFeature(EVDF_PIXEL_SHADER_4_1) ? 41 : 40));
 			// The D3D11.x additions, see doc/d3d11-feature-api.md.
 			DriverAttributes->setAttribute("LogicOpOnUnorm", queryFeature(EVDF_LOGIC_OP) && formatSupportsLogicOp(D3DColorFormat));
 			D3D11_FEATURE_DATA_DOUBLES doubles = {};
@@ -1416,6 +1420,7 @@ namespace irr
 			case EVDF_SCISSOR:
 			case EVDF_TEXTURE_REGIONS:
 			case EVDF_VIDEO_MEMORY_INFO:
+			case EVDF_FENCES:
 			case EVDF_RENDER_PASS:
 			case EVDF_TEXTURE_VIEWS:
 			case EVDF_LAYERED_RENDERING:
@@ -2193,6 +2198,53 @@ namespace irr
 			// Not prepareComputeBuffer(): a poll must never trigger an upload of a dirty CPU copy.
 			CD3D11HardwareBuffer* hw = std::static_pointer_cast<CD3D11HardwareBuffer>(buffer->getHardwareBuffer()).get();
 			return hw->tryAsyncReadback(slot, dst, bytes, wait);
+		}
+
+		u64 CD3D11Driver::insertFence()
+		{
+			// The ones nobody asks about.
+			while (!TicketQueries.empty() && Context->GetData(TicketQueries.front(), NULL, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_FALSE)
+			{
+				FreeTicketQueries.push_back(TicketQueries.front());
+				TicketQueries.pop_front();
+			}
+			ID3D11Query* query = NULL;
+			if (!FreeTicketQueries.empty())
+			{
+				query = FreeTicketQueries.back();
+				FreeTicketQueries.pop_back();
+			}
+			else
+			{
+				const D3D11_QUERY_DESC desc = { D3D11_QUERY_EVENT, 0 };
+				if (FAILED(Device->CreateQuery(&desc, &query)))
+				{
+					os::Printer::log("CD3D11Driver::insertFence: no event query", ELL_ERROR);
+					return 0;
+				}
+			}
+			Context->End(query);
+			TicketQueries.push_back(query);
+			return ++LastTicket;
+		}
+
+		bool CD3D11Driver::reachTicket(u64 ticket, bool wait)
+		{
+			if (ticket > LastTicket)
+				return false;
+			while (LastTicket - TicketQueries.size() < ticket)
+			{
+				// Submits what the query is behind. An error is a lost device: nothing runs any more.
+				while (Context->GetData(TicketQueries.front(), NULL, 0, 0) == S_FALSE)
+				{
+					if (!wait)
+						return false;
+					Sleep(0);
+				}
+				FreeTicketQueries.push_back(TicketQueries.front());
+				TicketQueries.pop_front();
+			}
+			return true;
 		}
 
 		void CD3D11Driver::drawMeshBufferInstancedIndirect(const scene::IMeshBuffer* mb,

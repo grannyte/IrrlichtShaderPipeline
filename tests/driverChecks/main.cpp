@@ -212,6 +212,7 @@ static bool close(long a, long b) { return a >= b - 1 && a <= b + 1; }
 #include "formats.inl"
 #include "draws.inl"
 #include "buffers.inl"
+#include "queues.inl"
 #include "transfers.inl"
 #include "presentation.inl"
 #include "sharing.inl"
@@ -276,6 +277,12 @@ int main(int argc, char** argv)
 		bufferChecks(params.DriverType, false);
 		bufferChecks(params.DriverType, true);
 		printf("%s BUFFER CHECK %s (%d failures)\n", name, failures ? "FAILED" : "PASSED", failures);
+		return failures ? 1 : 0;
+	}
+	if (argc > 2 && !strcmp(argv[2], "queues"))
+	{
+		queueChecks(params.DriverType);
+		printf("%s QUEUE CHECK %s (%d failures)\n", name, failures ? "FAILED" : "PASSED", failures);
 		return failures ? 1 : 0;
 	}
 	if (argc > 2 && !strcmp(argv[2], "transfers"))

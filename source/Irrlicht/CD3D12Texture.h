@@ -235,9 +235,13 @@ namespace irr
 			//! lock()/getResource()/a draw's binding end up operating on a null Resource.
 			bool hasDeviceResource() const { return Resource != nullptr; }
 
-			//! Records the barriers that bring the range to newState. No-op if it is there already.
+			//! Records the barriers that bring the range to newState. No-op if it is there already, among other
+			//! read states as well unless `exactly`.
 			void transitionTo(ID3D12GraphicsCommandList* cmdList, D3D12_RESOURCE_STATES newState,
-				const SSubresourceRange& range = SSubresourceRange());
+				const SSubresourceRange& range = SSubresourceRange(), bool exactly = false);
+
+			//! Whether some of the range is in a state that `state` is not part of.
+			bool needsTransition(D3D12_RESOURCE_STATES state, const SSubresourceRange& range = SSubresourceRange()) const;
 
 			//! To call before a pending or upload scope that moves this to `newState`: submits what the
 			//! open scene recorded with it when that has to run first (see CD3D12Driver::orderAfterScene()).

@@ -21,6 +21,7 @@
 #include "IrrCompileConfig.h"
 #ifdef _IRR_COMPILE_WITH_VULKAN_
 
+#include <atomic>
 #include <set>
 #include <vector>
 #include "irrTypes.h"
@@ -117,6 +118,8 @@ namespace irr
 			extern PFN_vkGetFenceStatus GetFenceStatus;
 			extern PFN_vkCreateSemaphore CreateSemaphore;
 			extern PFN_vkDestroySemaphore DestroySemaphore;
+			extern PFN_vkGetSemaphoreCounterValue GetSemaphoreCounterValue; //!< null without timeline semaphores
+			extern PFN_vkWaitSemaphores WaitSemaphores;
 
 			// --- Device: memory and resources ---
 			extern PFN_vkAllocateMemory AllocateMemory;
@@ -275,6 +278,17 @@ namespace irr
 		u32 findMemoryTypeIndex(const VkPhysicalDeviceMemoryProperties& memProps,
 			u32 typeBits, VkMemoryPropertyFlags required);
 
+		//! What HLSL user shaders are compiled for, see SIrrlichtCreationParameters::PreferShaderModel6.
+		//! The default is what every Vulkan device takes.
+		struct SVulkanHlslTarget
+		{
+			u32 Environment = 10;	//!< Vulkan version, 11 = 1.1
+			u32 Model = 0;		//!< minor version of the shader model 6 profile
+			bool Waves = false;	//!< wave intrinsics
+			bool Native16Bit = false;	//!< float16_t and friends
+			bool StageIO16 = false;	//!< and between two stages
+		};
+
 		//! The device-level state every CVulkan* class needs. Passed by const reference instead of
 		//! a CVulkanDriver back-pointer so textures, buffers and the pipeline cache do not have to
 		//! see the driver's full definition -- the same reason CD3D12Texture only keeps what it
@@ -287,6 +301,21 @@ namespace irr
 			VkPhysicalDeviceProperties DeviceProperties = {};
 			VkQueue GraphicsQueue = VK_NULL_HANDLE;
 			u32 GraphicsQueueFamily = 0;
+			enum { NoQueueFamily = 0xffffffff };
+			u32 ComputeQueueFamily = NoQueueFamily;	//!< One without graphics.
+			u32 CopyQueueFamily = NoQueueFamily;	//!< One without graphics and compute.
+			//! Those of them there are, the graphics queue's first.
+			u32 QueueFamilies[3] = {};
+			u32 QueueFamilyCount = 1;
+			//! For what several queues may use: a buffer, or an image nothing is rendered to.
+			template <class T> void shareBetweenQueues(T& createInfo) const
+			{
+				if (QueueFamilyCount < 2)
+					return;
+				createInfo.sharingMode = VK_SHARING_MODE_CONCURRENT;
+				createInfo.queueFamilyIndexCount = QueueFamilyCount;
+				createInfo.pQueueFamilyIndices = QueueFamilies;
+			}
 			//! What the implementation compiled so far, shared by every pipeline of the device and kept
 			//! between two runs, see CVulkanDriver::loadPipelineCache(). Null is a valid value.
 			VkPipelineCache PipelineCache = VK_NULL_HANDLE;
@@ -336,6 +365,7 @@ namespace irr
 			bool HasFragmentStores = false;		//!< fragmentStoresAndAtomics feature: pixel-stage UAVs
 			bool HasFormatlessStorage = false;	//!< storage images read and written without a format in the shader
 			bool HasScalarBlockLayout = false;	//!< scalarBlockLayout: buffers may be packed as D3D packs them
+			SVulkanHlslTarget HlslTarget;
 			bool HasMirrorClamp = false;		//!< VK_KHR_sampler_mirror_clamp_to_edge: ETC_MIRROR_CLAMP*
 			//! VK_EXT_custom_border_color: samplers that may still use a SMaterialLayer::BorderColor of
 			//! their own, 0 without it.
@@ -375,6 +405,16 @@ namespace irr
 		{
 			u64 Upload = 0; //!< Serial of a one-shot submission, 0 if it went into a frame.
 			u64 Record = 0; //!< Serial of the frame recording it went into, 0 if it did not.
+			u32 Slice = 0;  //!< Which of the frame's command buffers.
+			u64 Compute = 0; //!< Serial of a batch of the compute queue, 0 if it went to the graphics queue.
+		};
+
+		//! The last batches of the compute queue that used and that wrote a resource, see
+		//! IVulkanUploadContext::noteUse(). Contexts on other threads read it.
+		struct SVulkanComputeUse
+		{
+			std::atomic<u64> Used{ 0 };
+			std::atomic<u64> Written{ 0 };
 		};
 
 		//! Command recording for the resource classes. Two kinds of scope:
@@ -397,12 +437,25 @@ namespace irr
 			//! Submits and blocks until this submission (not the whole queue) has completed.
 			virtual void endUploadAndWait(VkCommandBuffer commandBuffer) = 0;
 
+			//! For filling a new image of `bytes` from a staging buffer without delaying the frames: a command
+			//! buffer of the copy queue. VK_NULL_HANDLE where beginUpload() is to be used, because there is no
+			//! such queue, the caller is the rendering thread (which would wait for it), or it is not worth it.
+			//! Holds a lock until endCopyAndWait().
+			virtual VkCommandBuffer beginCopy(VkDeviceSize bytes) = 0;
+			//! Returns when the copy is done, so that what follows on the other queues has nothing to wait for.
+			virtual bool endCopyAndWait(VkCommandBuffer commandBuffer) = 0;
+
 			//! Outside any rendering instance; VK_NULL_HANDLE on failure (already logged).
 			virtual VkCommandBuffer beginOrdered() = 0;
 			virtual void endOrdered(VkCommandBuffer commandBuffer, const SVulkanStaging* staging = nullptr,
 				SVulkanTicket* ticket = nullptr) = 0;
 			//! For a CPU readback: submits everything recorded so far and waits for it.
 			virtual void endOrderedAndWait(VkCommandBuffer commandBuffer) = 0;
+
+			//! beginOrdered(), on the compute queue between beginQueue() and endQueue(). Closed by endOrdered().
+			virtual VkCommandBuffer beginCompute() = 0;
+			//! Orders `commandBuffer` with the compute queue; called for whatever that queue may use too.
+			virtual void noteUse(VkCommandBuffer commandBuffer, SVulkanComputeUse& use, bool writes) = 0;
 
 			//! Whether the commands behind `ticket` have executed; `wait` blocks (and submits the open
 			//! frame's commands when they are still in it) until they have.

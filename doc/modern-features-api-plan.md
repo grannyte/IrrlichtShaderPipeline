@@ -2,9 +2,10 @@
 
 Proposal of 2026-12-22. Phases 0 and 1 are implemented. So are the draws of section 4 (`SDrawRange`, `SIndirectDraw`, step rates, primitives and stream output)
 and its buffers (`bindGraphicsBuffer()` and `setElementFormat()`), section 3 except the view mask and the shading rate
-image, which are refused, and the texture views and multisampled textures of section 5. The rest is not. It says how the public headers
-would grow to cover the gaps listed in `unexposed-features.md`. The conventions of `d3d11-feature-api.md` stay in
-force; the signatures below are drafts to be settled when each phase starts.
+image, which are refused, the texture views and multisampled textures of section 5, and of phase 4 shader model 6 on
+Vulkan and the tickets and queues of section 6. The rest is not. It says how the public headers would grow to cover
+the gaps listed in `unexposed-features.md`. The conventions of `d3d11-feature-api.md` stay in force; the signatures
+below are drafts to be settled when each phase starts.
 
 Pixel-stage UAVs, predication, timers by id, pipeline statistics and tiled resources were ported to the
 three drivers separately and are not planned here.
@@ -302,17 +303,16 @@ virtual bool queryTextureFormat(ECOLOR_FORMAT format, u32 usage = EFU_SAMPLE) co
 ## 6. Queues, presentation and memory
 
 ```cpp
-enum E_GPU_QUEUE { EGQ_GRAPHICS = 0, EGQ_COMPUTE, EGQ_COPY };
+enum E_GPU_QUEUE { EGQ_GRAPHICS = 0, EGQ_COMPUTE };
 
-//! Compute calls go to this queue until endQueue(). Draws are refused in between.
+//! Compute calls go to this queue until endQueue(). Draws stay on the graphics queue.
 virtual bool beginQueue(E_GPU_QUEUE queue) { return false; }
 //! Submits, and returns a ticket for the end of that work. 0: failed.
 virtual u64 endQueue() { return 0; }
 //! A ticket for everything recorded so far on the graphics queue.
 virtual u64 insertFence() { return 0; }
-virtual bool isTicketDone(u64 ticket) const { return true; }
-//! The queue waits on the GPU, the CPU does not.
-virtual void queueWait(E_GPU_QUEUE queue, u64 ticket) {}
+virtual bool isTicketDone(u64 ticket) { return ticket == 0; }
+virtual bool waitForTicket(u64 ticket) { return ticket == 0; }
 
 virtual bool setMaxFrameLatency(u32 frames) { return false; }
 virtual void waitForNextFrame() {}
@@ -329,15 +329,26 @@ virtual u64 sendSharedTexture(ITexture* texture, u64 after = 0) { return 0; }
 virtual u64 receiveSharedTexture(ITexture* texture, u64 after) { return 0; }
 ```
 
+- **Tickets** (done, `EVDF_FENCES`). A ticket is a number rather than an object, so there is nothing to release.
+  Asking about one submits what is still being recorded, or a poll inside a scene would never end.
+  Tickets are ordered within a queue, not between the two.
+- **Queues** (done, `EVDF_ASYNC_COMPUTE`). On D3D11, or without the hardware queue, `beginQueue()` succeeds and the
+  work runs on the main queue in call order. The application has one code path, and the flag tells whether it runs in
+  parallel.
+- There is no call that makes one queue wait for the other. The drivers know which buffers and textures a job uses and
+  add the waits themselves, so the result never depends on the queue; the application decides when it looks at one.
+- **Uploads** stay internal to the drivers. On Vulkan the copy into a new texture of 1 MB or more goes through the copy
+  queue, where the device has one, if another thread than the rendering one loads it. That thread waits for the copy,
+  so no frame has to; when `addTexture()` returns, the texture can be drawn. Measured with uncompressed 4096 x 4096
+  textures (64 MB each) loaded beside frames of 5 to 9 ms on a Radeon Pro V620: the median of the longest frame around
+  an upload was 18.0 ms against 11.2 ms without one, and with the copy queue 9.5 ms against 8.3 ms. On D3D12 the direct
+  queue showed no longer frames (10.7 ms against 14.4 ms), so it has no copy queue. The machine was not quiet, the
+  numbers are of one run each.
 - `setMaxFrameLatency()` and `waitForNextFrame()` are done (`EVDF_FRAME_LATENCY`). The wait is part of `beginScene()`, so an
   application calls `waitForNextFrame()` only to read its input later. A waitable swapchain has to be created as one, which
   is why the D3D drivers replace theirs on the first limit instead of always having one: without a limit nothing changes.
 - `setHDRMetadata()` is done (`EVDF_HDR_METADATA`). It is refused on a SDR swapchain and with values out of range.
 - `getVideoMemoryInfo()` is done (`EVDF_VIDEO_MEMORY_INFO`), for the memory of the card only.
-- A ticket is a number rather than an object, so there is nothing to release.
-- On D3D11, or without the hardware queue, `beginQueue()` succeeds and the work runs on the main queue in
-  call order. The application has one code path, and `EVDF_ASYNC_COMPUTE` tells whether it runs in parallel.
-- Uploads through the copy queue stay internal to the drivers.
 - Uploads through CPU-visible video memory were measured and left out. On a Radeon Pro V620 with the whole memory
   visible, medians of a Release build, dynamic vertex buffers and the rings for constants and immediate draws moved there:
 
@@ -359,7 +370,8 @@ virtual u64 receiveSharedTexture(ITexture* texture, u64 after) { return 0; }
   receiving copy between that and the shared memory. The copy is what keeps the rest of the drivers out of it: a
   Direct3D 12 texture that Direct3D 11 can open falls back to the common state after every submission, which the state
   tracking of ordinary textures does not know. It also lets both sides keep their picture. The tickets are values of one
-  fence that both devices wait for and signal on the GPU.
+  fence that both devices wait for and signal on the GPU. They belong to that texture: `isTicketDone()` and
+  `waitForTicket()` know those of `insertFence()` and `endQueue()` only, and neither kind can stand in for the other.
 - Transient targets are designed in their phase, when there is a first user.
 
 ## 7. Features of D3D12 and Vulkan
@@ -400,7 +412,9 @@ virtual bool bindAccelerationStructure(u32 slot, IAccelerationStructure* scene) 
   space100)`), with the space mapped to its own descriptor set on Vulkan. `ResourceDescriptorHeap` would be
   shorter to write, but it needs shader model 6.6 and, on Vulkan, another descriptor extension. The engine
   provides the declarations as an HLSL include.
-- **Shader models.** `getDriverAttributes()` gains `"ShaderModel"` (66 = 6.6), next to `EVDF_SHADER_MODEL_6`.
+- **Shader models** (done). `getDriverAttributes()` has `"ShaderModel"` (66 = 6.6), next to `EVDF_SHADER_MODEL_6`, and
+  `EVDF_SHADER_16BIT_TYPES` tells about native 16-bit types. `PreferShaderModel6` turns all of it on, on Vulkan as on D3D12:
+  without it user shaders compile exactly as before.
 - **Variable rate shading, multiview and depth bounds** need no call of their own: they are fields of the
   material and the render pass.
 - **Sample positions** have `setSamplePositions(positions, count)`, on the driver: offsets from the center in pixels,
@@ -419,7 +433,7 @@ Appended before `EVDF_COUNT`:
 | 2 | `EVDF_GRAPHICS_BUFFERS`, `EVDF_TYPED_BUFFERS`, `EVDF_DRAW_RANGE`, `EVDF_INSTANCE_STEP_RATE`, `EVDF_TEXTURE_REGIONS` |
 | 3 | `EVDF_RENDER_PASS`, `EVDF_READ_ONLY_DEPTH`, `EVDF_TEXTURE_VIEWS`, `EVDF_MULTISAMPLE_TEXTURES`, `EVDF_LAYERED_RENDERING`, `EVDF_LAYER_FROM_VERTEX_SHADER` |
 | any | `EVDF_FRAME_LATENCY`, `EVDF_HDR_METADATA`, `EVDF_VIDEO_MEMORY_INFO`, `EVDF_SHARED_TEXTURES` |
-| 4 | `EVDF_MULTI_DRAW_INDIRECT`, `EVDF_INDIRECT_COUNT`, `EVDF_ASYNC_COMPUTE`, `EVDF_BINDLESS` |
+| 4 | `EVDF_MULTI_DRAW_INDIRECT`, `EVDF_INDIRECT_COUNT`, `EVDF_FENCES`, `EVDF_ASYNC_COMPUTE`, `EVDF_BINDLESS` |
 | any | `EVDF_TESSELLATION`, `EVDF_STREAM_OUTPUT_BUFFERS` |
 | 5 | `EVDF_MESH_SHADER`, `EVDF_RAY_QUERY`, `EVDF_VARIABLE_RATE_SHADING`, `EVDF_MULTIVIEW`, `EVDF_DEPTH_BOUNDS`, `EVDF_SAMPLE_POSITIONS` |
 
@@ -451,6 +465,4 @@ frame latency and most of phase 5 have to be measured on the real one.
 - **The packed blend factors** are read in many places. The old bits keep their meaning, so none of them changes.
 - **State tracking per subresource** touches every barrier of the D3D12 and Vulkan drivers. It goes in as
   its own change, before `setRenderPass()`.
-- **Shader caches.** A new Vulkan target environment changes the compiled code, so the cache version has to
-  change with it.
 - **`SMaterial` size.** It grows by roughly 80 bytes. Most of its size is the 16 texture layers.

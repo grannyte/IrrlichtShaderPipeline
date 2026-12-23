@@ -113,10 +113,19 @@ namespace irr
 			CVulkanComputeArena* ComputeArena = nullptr; //!< Null until a dispatch goes in.
 			u64 Serial = 0;
 			VkDeviceSize StagingBytes = 0;
+			u64 ComputeWait = 0; //!< The batch of the compute queue it runs behind.
 			std::vector<SVulkanRetired> Retired;
 			//! Timeline semaphore of a shared texture the submission waits for and signals, 0 for no wait.
 			VkSemaphore Timeline = VK_NULL_HANDLE;
 			u64 WaitFor = 0, SignalAs = 0;
+		};
+
+		//! One command buffer of the compute queue.
+		struct SVulkanComputeBatch
+		{
+			VkCommandBuffer CommandBuffer = VK_NULL_HANDLE;
+			CVulkanComputeArena* Arena = nullptr;
+			u64 Serial = 0; //!< The value ComputeTimeline gets at its end.
 		};
 
 		class CVulkanDriver : public CNullDriver, public IVulkanUploadContext,
@@ -420,6 +429,11 @@ namespace irr
 				u32 bytes, bool wait) _IRR_OVERRIDE_;
 			virtual bool drawMeshBufferRange(const scene::IMeshBuffer* mb, const SDrawRange& range) _IRR_OVERRIDE_;
 			virtual bool drawMeshBufferIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw) _IRR_OVERRIDE_;
+			virtual bool beginQueue(E_GPU_QUEUE queue) _IRR_OVERRIDE_;
+			virtual u64 endQueue() _IRR_OVERRIDE_;
+			virtual u64 insertFence() _IRR_OVERRIDE_;
+			virtual bool isTicketDone(u64 ticket) _IRR_OVERRIDE_ { return reachTicket(ticket, false); }
+			virtual bool waitForTicket(u64 ticket) _IRR_OVERRIDE_ { return reachTicket(ticket, true); }
 			virtual void drawMeshBufferInstancedIndirect(const scene::IMeshBuffer* mb,
 				scene::IComputeBuffer* instanceBuffer, u32 instanceStride,
 				scene::IComputeBuffer* argBuffer, u32 byteOffset) _IRR_OVERRIDE_;
@@ -660,10 +674,14 @@ namespace irr
 			virtual void endUpload(VkCommandBuffer commandBuffer, const SVulkanStaging* staging = nullptr,
 				SVulkanTicket* ticket = nullptr) _IRR_OVERRIDE_;
 			virtual void endUploadAndWait(VkCommandBuffer commandBuffer) _IRR_OVERRIDE_;
+			virtual VkCommandBuffer beginCopy(VkDeviceSize bytes) _IRR_OVERRIDE_;
+			virtual bool endCopyAndWait(VkCommandBuffer commandBuffer) _IRR_OVERRIDE_;
 			virtual VkCommandBuffer beginOrdered() _IRR_OVERRIDE_;
 			virtual void endOrdered(VkCommandBuffer commandBuffer, const SVulkanStaging* staging = nullptr,
 				SVulkanTicket* ticket = nullptr) _IRR_OVERRIDE_;
 			virtual void endOrderedAndWait(VkCommandBuffer commandBuffer) _IRR_OVERRIDE_;
+			virtual VkCommandBuffer beginCompute() _IRR_OVERRIDE_;
+			virtual void noteUse(VkCommandBuffer commandBuffer, SVulkanComputeUse& use, bool writes) _IRR_OVERRIDE_;
 			virtual bool isComplete(const SVulkanTicket& ticket, bool wait) _IRR_OVERRIDE_;
 			virtual void retire(const SVulkanRetired& retired) _IRR_OVERRIDE_;
 			virtual bool bindSparse(const VkBindSparseInfo& bindInfo) _IRR_OVERRIDE_;
@@ -702,6 +720,15 @@ namespace irr
 			//! Frees everything the one-shot submissions and retire() still hold; the device is idle.
 			void destroyUploads();
 
+			// --- the copy queue, the ResourceOwner's only, guarded by its CopyMutex; null without one ---
+			std::mutex CopyMutex;
+			VkQueue CopyQueue = VK_NULL_HANDLE;
+			VkCommandPool CopyPool = VK_NULL_HANDLE;
+			VkCommandBuffer CopyCommands = VK_NULL_HANDLE;	//!< One at a time, its thread waits for it.
+			VkFence CopyFence = VK_NULL_HANDLE;
+			void createCopyQueue();
+			void destroyCopyQueue();
+
 			// --- deferred destruction, the ResourceOwner's only, guarded by its RetireMutex ---
 			//! A retired handle may be used by any recording that was open when it was retired. It
 			//! moves to a submission's list once all of those have been submitted.
@@ -731,11 +758,50 @@ namespace irr
 			SRecordingToken Recording;
 
 			// --- the frame's position on the GPU timeline, per driver object ---
+			// --- the compute queue, the ResourceOwner's only; null without EVDF_ASYNC_COMPUTE ---
+			//! Work between beginQueue() and endQueue() is recorded into a batch. A batch runs behind all the
+			//! graphics work submitted before it; graphics work waits for a batch only if noteUse() finds a
+			//! resource both use. Batches are recorded and submitted by the thread that opened the queue.
+			VkQueue ComputeQueue = VK_NULL_HANDLE;
+			VkCommandPool ComputePool = VK_NULL_HANDLE;
+			VkSemaphore ComputeTimeline = VK_NULL_HANDLE;	//!< Signalled by each batch with its serial.
+			VkSemaphore OrderTimeline = VK_NULL_HANDLE;		//!< Signalled by the graphics queue for a batch to wait on.
+			u64 OrderSerial = 0;
+			std::atomic<u64> ComputeSerial{ 0 };			//!< Last batch submitted.
+			std::atomic<u64> CompletedCompute{ 0 };
+			std::atomic<std::thread::id> ComputeThread;		//!< The thread whose work goes to the queue now.
+			SVulkanComputeBatch OpenBatch;
+			std::deque<SVulkanComputeBatch> PendingBatches;	//!< Submitted, oldest first.
+			std::vector<SVulkanComputeBatch> FreeBatches;
+			bool FrameTouched = false;	//!< The open frame has commands that a new batch has to follow.
+			u64 FrameComputeWait = 0;	//!< The batch those commands have to follow.
+			void createComputeQueue();
+			void destroyComputeQueue();
+			bool onComputeQueue() const { return ComputeQueue && ComputeThread.load() == std::this_thread::get_id(); }
+			//! Makes OpenBatch one that runs behind everything issued so far.
+			bool openBatch();
+			//! Submits OpenBatch if there is one. The open frame is left alone.
+			bool submitCompute();
+			//! Whether the compute queue is past a batch.
+			bool reachCompute(u64 serial, bool wait);
+			void reclaimCompute();
+			//! vkQueueSubmit() on the graphics queue behind a batch, 0 for none. Under the QueueMutex;
+			//! `submit` waits for one more semaphore at most; its pNext can only be the values of a timeline.
+			VkResult submitGraphics(VkSubmitInfo submit, u64 computeWait, VkFence fence);
+
 			u64 RecordSerial = 1;			//!< Of the commands being recorded now.
 			u64 CompletedRecordSerial = 0;
 			//! The thread that called beginScene(): the only one allowed to touch the open frame.
 			std::atomic<std::thread::id> RecordThread;
 			VkFence FlushFence = VK_NULL_HANDLE;
+			//! insertFence(): where each ticket the GPU has not been seen to reach yet stands, oldest first.
+			std::deque<SVulkanTicket> Tickets;
+			u64 LastTicket = 0;
+			bool reachTicket(u64 ticket, bool wait);
+			//! A one-shot submission behind everything submitted so far, 0 on failure.
+			u64 markSubmitted();
+			//! The slices of a frame below `Slice` are done with `Upload`, ahead of the frame's own fence.
+			SVulkanTicket SliceMark;
 			//! Whether the calling thread may record into the open frame.
 			bool canRecordIntoFrame() const
 			{

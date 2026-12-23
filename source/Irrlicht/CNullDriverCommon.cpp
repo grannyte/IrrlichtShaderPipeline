@@ -156,6 +156,44 @@ bool CNullDriverCommon::resolveStreamOutput(const core::array<scene::IVertexBuff
 	return true;
 }
 
+// Text and pointer in common, so that it is logged once.
+static const c8* const NoFences = "it needs EVDF_FENCES, and the driver itself rather than a deferred context";
+
+u64 CNullDriverCommon::insertFence()
+{
+	refuse("insertFence", NoFences);
+	return 0;
+}
+
+bool CNullDriverCommon::isTicketDone(u64 ticket)
+{
+	return ticket == 0 || refuse("isTicketDone", NoFences);
+}
+
+bool CNullDriverCommon::waitForTicket(u64 ticket)
+{
+	return ticket == 0 || refuse("waitForTicket", NoFences);
+}
+
+bool CNullDriverCommon::beginQueue(E_GPU_QUEUE)
+{
+	return refuse("beginQueue", NoFences);
+}
+
+u64 CNullDriverCommon::endQueue()
+{
+	refuse("endQueue", NoFences);
+	return 0;
+}
+
+bool CNullDriverCommon::openQueue(bool open)
+{
+	if (QueueOpen == open)
+		return open ? refuse("beginQueue", "a queue is open already") : refuse("endQueue", "no queue is open");
+	QueueOpen = open;
+	return true;
+}
+
 } // end namespace video
 } // end namespace irr
 

@@ -55,7 +55,7 @@ namespace irr
 			// A runtime older than the model asked about answers E_INVALIDARG instead of its own maximum.
 			D3D12_FEATURE_DATA_SHADER_MODEL model = {};
 			HRESULT hr = E_INVALIDARG;
-			for (u32 asked = 0x66; asked >= 0x60 && hr == E_INVALIDARG; --asked)
+			for (u32 asked = 0x6f; asked >= 0x60 && hr == E_INVALIDARG; --asked)
 			{
 				model.HighestShaderModel = static_cast<D3D_SHADER_MODEL>(asked);
 				hr = device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &model, sizeof(model));
@@ -74,17 +74,18 @@ namespace irr
 			support.Int64 = options1.Int64ShaderOps != 0;
 			support.Model = model.HighestShaderModel - 0x60 + 1;
 
-			// An older dxcompiler.dll may not know the newest models.
+			// An older dxcompiler.dll may not know the newest models, or not sign what is a preview to it.
 			ComPtr<ID3DBlob> code;
 			for (; support.Model; --support.Model)
-				if (compile(support, "[numthreads(1, 1, 1)] void main() {}", "main", EST_COMPUTE_SHADER, 0, 0, code, outReason))
-					break;
-			support.Native16Bit = support.Native16Bit && support.Model > 2;
-			if (support.Model && !isSigned(code.Get()))
 			{
+				if (!compile(support, "[numthreads(1, 1, 1)] void main() {}", "main", EST_COMPUTE_SHADER, 0, 0, code, outReason))
+					continue;
+				if (isSigned(code.Get()))
+					break;
 				outReason = "dxcompiler.dll cannot sign its shaders, is dxil.dll missing beside it?";
-				support = SD3D12DxilSupport();
 			}
+			support.Native16Bit = support.Native16Bit && support.Model > 2;
+			support.Int64 = support.Int64 && support.isEnabled();
 #else
 			(void)device;
 			outReason = "built without _IRR_COMPILE_WITH_D3D12_DXC_";

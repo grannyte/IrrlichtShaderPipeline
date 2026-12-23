@@ -953,9 +953,9 @@ static void passViews(SStateTest& t, const SPassMaterials& mat)
 	});
 	t.expect(t.P.at(2, 2), 120, "view, volume: a mip sampled while another is drawn to");
 	t.expect(t.P.at(12, 2), 80, "view, volume: which keeps the rest");
-	ITexture* above[2] = { view(written, viewOf(ETT_3D, 0, 1)), view(written, viewOf(ETT_3D, 1, 1)) };
-	t.frame(0, [&]
+	const auto computeMips = [&](ITexture* written)
 	{
+		ITexture* above[2] = { view(written, viewOf(ETT_3D, 0, 1)), view(written, viewOf(ETT_3D, 1, 1)) };
 		t.On->setMaterial(flat(mat.FillVolume));
 		t.On->bindComputeTexture(0, written, true, 0);
 		t.On->dispatchComputeShaderBound(core::vector3d<u32>(1, 1, 1));
@@ -968,11 +968,28 @@ static void passViews(SStateTest& t, const SPassMaterials& mat)
 			t.On->dispatchComputeShaderBound(core::vector3d<u32>(4 >> mip, 4 >> mip, 4 >> mip));
 		}
 		t.On->unbindComputeResources();
+	};
+	t.frame(0, [&]
+	{
+		computeMips(written);
 		show(mat.ShowVolume, written, 2);
 	});
 	t.expect(t.P.at(0, 0), 100, "view, volume: each mip computed from the one above it");
 	t.frame(0, [&] { show(mat.ShowVolume, written, 16 + 1); });
 	t.expect(t.P.at(1, 1), 140, "view, volume: the mip in between");
+	if (ITexture* queued = t.Control ? 0 : t.D->addUAVTexture3D(core::vector3d<u32>(4, 4, 4), "viewQueued", ECF_A8R8G8B8, 3))
+	{
+		t.frame(0, [&]
+		{
+			check(t.D->beginQueue(EGQ_COMPUTE), "view, volume: a compute queue");
+			computeMips(queued);
+			check(t.D->endQueue() != 0, "view, volume: its ticket");
+			show(mat.ShowVolume, queued, 2);
+			show(mat.ShowVolume, queued, 16 + 1, -.9375f, 1); // all but the first column
+		});
+		t.expect(t.P.at(0, 0), 100, "view, volume: each mip computed on the compute queue");
+		t.expect(t.P.at(1, 1), 140, "view, volume: the mip in between, on the compute queue");
+	}
 
 	// ---- the same bits as sRGB
 	STextureViewDesc encoded = viewOf(ETT_2D);

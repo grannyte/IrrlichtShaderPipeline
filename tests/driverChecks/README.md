@@ -14,6 +14,7 @@ driverChecks.exe <driver> state               stencil, blend equations, depth bi
 driverChecks.exe <driver> formats             integer, packed, 16 bit and sRGB textures and render targets, compact vertices
 driverChecks.exe <driver> draws               draw ranges, step rates, indirect draws, patches, adjacency, stream output
 driverChecks.exe <driver> buffers             buffers read by graphics shaders, typed buffers
+driverChecks.exe <driver> queues              tickets for the progress of the GPU, compute work beside the frames
 driverChecks.exe <driver> transfers           parts of textures updated, copied and read back, slices through lock()
 driverChecks.exe <driver> presentation        frame latency and HDR metadata
 driverChecks.exe <driver> sharing             video memory in use, textures shared between two devices
@@ -26,7 +27,8 @@ All but the last may run side by side, and so may the three drivers.
 
 - `layout.inl`: C++ structs in constant and structured buffers, packed as Direct3D packs them
 - `deferred.inl`, `draw2d.inl`, `limits.inl`, `samplers.inl`, `shapes.inl`: what their names say
-- `cache.inl`, `adapter.inl`, `sm6.inl`: checks that create devices of their own
+- `cache.inl`, `adapter.inl`: checks that create devices of their own
+- `sm6.inl`: the same, for `PreferShaderModel6`: wave intrinsics, 16 and 64 bit types, newer shader models
 - `features.inl`: pixel-stage UAVs, predication, timers, statistics and tiled resources, most of them across a
   submission in the middle of a scene
 - `materials.inl`: textures, samplers, blending, vertex layouts and constants across changes of material
@@ -39,6 +41,9 @@ All but the last may run side by side, and so may the three drivers.
   on the driver and in a deferred context
 - `buffers.inl`: `bindGraphicsBuffer()` in every stage, between dispatches, beside textures, on the driver and in a
   deferred context; `IComputeBuffer::setElementFormat()`; prints what a draw costs with and without a buffer
+- `queues.inl`: `insertFence()` and what goes with it, while the GPU is busy; `beginQueue()` and what the two queues
+  share; textures that another thread loads. The Direct3D 12 debug layer runs one queue at a time, so a debug build
+  skips the checks for the overlap there
 - `transfers.inl`: random boxes in every kind of texture against a copy in system memory, their order against draws,
   refusals, and textures that go away with a readback on its way
 - `presentation.inl`: how many frames may wait for the GPU, over changes of vsync, size and colour space, and what
@@ -54,7 +59,8 @@ All but the last may run side by side, and so may the three drivers.
 
 Environment:
 
-- `IRR_TEST_SM6=1`: Direct3D 12 compiles every user shader of the main run as shader model 6
+- `IRR_TEST_SM6=1`: Direct3D 12 and Vulkan compile every user shader of the main run, `state`, `draws` and
+  `buffers` as shader model 6 (`PARITY_SM6=1` for `tests/vulkanParity`)
 - `IRR_D3D12_NO_BREAK=1`: a debug build logs a Direct3D 12 error instead of breaking. A validation
   message fails the run
 - `VK_DRIVER_FILES`: the manifest of a software Vulkan driver, on a machine without another

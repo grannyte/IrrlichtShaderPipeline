@@ -267,6 +267,7 @@ namespace irr
 				ComPtr<ID3D12Resource> Resource;
 				UINT64 Size = 0;
 				UINT64 FenceValue = 0;	//!< upload-fence value the copy completes at; 0 once reached
+				bool Async = false;	//!< of the compute queue's fence instead
 				bool Ready = false;
 			};
 			SReadbackSlot Readback[ReadbackSlotCount];

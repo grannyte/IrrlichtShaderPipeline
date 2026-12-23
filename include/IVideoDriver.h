@@ -235,6 +235,15 @@ namespace irr
 			ERT_AUX_BUFFER4
 		};
 
+		//! For IVideoDriver::beginQueue()
+		enum E_GPU_QUEUE
+		{
+			//! Draws and everything else
+			EGQ_GRAPHICS = 0,
+			//! Compute work beside the graphics, with EVDF_ASYNC_COMPUTE
+			EGQ_COMPUTE
+		};
+
 		//! Enum for the types of fog distributions to choose from
 		enum E_FOG_TYPE
 		{
@@ -550,6 +559,7 @@ namespace irr
 			Version (int) Version of the driver. Should be Major*100+Minor
 			ShaderLanguageVersion (int) Version of the high level shader language. Should be Major*100+Minor.
 			AntiAlias (int) Number of Samples the driver uses for each pixel. 0 and 1 means anti aliasing is off, typical values are 2,4,8,16,32
+			ShaderModel (int) Highest HLSL shader model user shaders are compiled for, 10*Major+Minor: 66 is 6.6. 60 and more goes with EVDF_SHADER_MODEL_6. Only Direct3D 11, Direct3D 12 and Vulkan.
 			ShadingRates (int) Bit n is set when SMaterial::ShadingRate may be E_SHADING_RATE n. 0 or missing without EVDF_VARIABLE_RATE_SHADING.
 			ShadingRateTileSize (int) Width and height in pixels of what one texel of a shading rate image covers. 0 or missing when the device has no such images.
 			*/
@@ -2179,7 +2189,9 @@ namespace irr
 			\param after Ticket of the last send or receive on the other device: the copy waits until that one is
 			done, so nothing is overwritten that is still being read. 0 when there was none. A number that is not
 			such a ticket may stop the GPU for good.
-			\return Ticket for the other device, 0 on failure. */
+			\return Ticket for the other device, 0 on failure. It counts for this texture only and has nothing to do
+			with the tickets of insertFence() and endQueue(). To know when the copy is done, call insertFence()
+			behind it. */
 			virtual u64 sendSharedTexture(ITexture* texture, u64 after = 0) { return 0; }
 
 			//! Copies the shared memory to a shared texture.
@@ -2187,15 +2199,57 @@ namespace irr
 			\return Ticket for the next send of the other device, 0 on failure. */
 			virtual u64 receiveSharedTexture(ITexture* texture, u64 after) { return 0; }
 
+			//! A ticket for the end of everything issued so far on the graphics queue: draws, dispatches, copies. EVDF_FENCES.
+			/** Neither submits nor waits. Inside a scene the ticket may only be reached with the scene's end.
+			It is a number, with nothing to release. The tickets of one queue are reached in the order they were
+			given out, those of endQueue() in an order of their own.
+			This and the calls below belong to the thread that renders and to the driver itself: a deferred
+			context refuses them, its commands count from executeDeferredContext() on.
+			\return 0 when refused. */
+			virtual u64 insertFence() { return 0; }
+
+			//! Whether the GPU is past a ticket of insertFence() or endQueue(). Never waits.
+			/** Submits what is still only recorded, so that polling comes to an end, inside a scene as well.
+			\return true for the ticket 0 and after the loss of the device; false for a ticket this driver
+			never gave out. */
+			virtual bool isTicketDone(u64 ticket) { return ticket == 0; }
+
+			//! Blocks until the GPU is past a ticket.
+			/** \return false when that can not happen, see isTicketDone(). */
+			virtual bool waitForTicket(u64 ticket) { return ticket == 0; }
+
+			//! Compute work goes to this queue from here to endQueue(). EVDF_FENCES.
+			/** That is dispatchComputeShaderBound() and its indirect form, copyStructureCount(),
+			resetStructureCount(), beginComputeReadback() and the update of a changed compute buffer, on this
+			thread. Everything else, draws included, stays on the graphics queue.
+
+			With EVDF_ASYNC_COMPUTE the work of EGQ_COMPUTE starts behind the graphics work issued before it and
+			runs beside what follows. The driver keeps the order where both use the same buffer or texture: the
+			graphics queue waits for the job when it needs its results or changes what the job reads, and then
+			all of it waits. So keep a result apart from the frames until isTicketDone() says yes, and read
+			buffers back inside the queue. A dispatch that binds a multisampled texture or, on Vulkan, a
+			render target runs on the graphics queue. GPU timers and statistics leave the queue's work out.
+
+			On D3D11 tryReadComputeBuffer() may still say no for a moment after the ticket behind the readback is done.
+
+			Without EVDF_ASYNC_COMPUTE the same calls work, on the graphics queue and in order.
+			\return false when a queue is open already, or refused as in insertFence(). */
+			virtual bool beginQueue(E_GPU_QUEUE queue) { return false; }
+
+			//! Submits what was issued since beginQueue().
+			/** \return a ticket for the end of it, 0 when no queue was open. */
+			virtual u64 endQueue() { return 0; }
+
 			//! Where the samples of a multisampled target lie within each pixel. EVDF_SAMPLE_POSITIONS.
 			/** For targets with exactly `count` samples; the others keep the standard pattern. Takes effect with
 			the next beginScene() or call that sets a render target, not on the one that is set, and lasts over
 			the frames until the next call.
 
 			A depth buffer is only valid with the positions it was cleared with. So a change needs a target that
-			is set with clearZBuffer, or a render pass that clears depth and stencil. Without, the target goes on with the positions of its depth buffer, and the
-			driver says so once. That includes the depth buffer which targets of one size share, and a depth
-			texture; do not change the positions of one that a deferred context is using.
+			is set with clearZBuffer, or a render pass that clears depth and stencil. Without, the target goes on
+			with the positions of its depth buffer, and the driver says so once. That includes the depth buffer
+			which targets of one size share, and a depth texture; do not change the positions of one that a
+			deferred context is using.
 
 			A shader does not learn of the positions: GetSamplePosition() and EvaluateAttributeAtSample() are
 			undefined with them, and what a shader reads from a multisampled depth texture may be the depth at the

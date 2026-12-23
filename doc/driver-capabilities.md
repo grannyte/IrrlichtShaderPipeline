@@ -71,7 +71,7 @@ marked "probed", fails when the answer differs from what the driver does.
 | `PIXEL_SHADER_STENCIL_REF` | device | device | device |  |
 | `PREDICATION` | yes | yes | device |  |
 | `TIMER_QUERY` | immediate driver | immediate driver, device | immediate driver, device |  |
-| `SHADER_MODEL_6` | no | if `PreferShaderModel6` was asked for | no |  |
+| `SHADER_MODEL_6` | no | if `PreferShaderModel6` was asked for, device | if `PreferShaderModel6` was asked for, device | by the `devices` run |
 | `MULTIPLE_VIEWPORTS` | level 10.0 | yes | device |  |
 | `MINMAX_FILTER` | device | yes | device |  |
 | `TILED_RESOURCES` | device | device | device | yes |
@@ -93,6 +93,9 @@ marked "probed", fails when the answer differs from what the driver does.
 | `SHARED_TEXTURES` | immediate driver, Windows 10 | immediate driver | immediate driver, device | by the `sharing` run |
 | `HDR_METADATA` | immediate driver | immediate driver | immediate driver, device | by the `presentation` run |
 | `FRAME_LATENCY` | immediate driver | immediate driver | immediate driver | by the `presentation` run |
+| `SHADER_16BIT_TYPES` | no | with `SHADER_MODEL_6`, device | with `SHADER_MODEL_6`, device | by the `devices` run |
+| `FENCES` | yes | yes | yes | by the `queues` run |
+| `ASYNC_COMPUTE` | no | yes | device | by the `queues` run |
 | `DEPTH_BOUNDS` | no | device | device | yes, and by the `raster` run |
 | `VARIABLE_RATE_SHADING` | no | device | device | by the `raster` run |
 | `SAMPLE_POSITIONS` | no | device | device | by the `raster` run |
@@ -110,8 +113,7 @@ marked "probed", fails when the answer differs from what the driver does.
 - `TEXTURE_MATRIX`: none of the built-in shaders applies the texture matrix of a material.
 - `INDIRECT_COUNT` on D3D11: the API has no draw that reads its count from a buffer.
 - `DEPTH_BOUNDS`, `VARIABLE_RATE_SHADING`, `SAMPLE_POSITIONS` on D3D11: only through vendor extensions.
-- `SHADER_MODEL_6` on D3D11: the API stops at 5.0. On Vulkan, HLSL is compiled for `vulkan1.0`, which has no
-  wave intrinsics.
+- `SHADER_MODEL_6` on D3D11: the API stops at 5.0.
 
 ## What some flags mean
 
@@ -165,6 +167,23 @@ marked "probed", fails when the answer differs from what the driver does.
 - `FRAME_LATENCY`: `setMaxFrameLatency()` and `waitForNextFrame()`. The D3D drivers replace the swapchain with a waitable
   one, which counts a frame until it is shown. Vulkan waits for the GPU to finish the frame; frames that wait for the display
   after that are not counted, as neither driver at hand has `VK_KHR_present_wait`. It never has more than two frames under way.
+- `SHADER_MODEL_6`: wave intrinsics in compute and pixel shaders. Without `PreferShaderModel6` HLSL compiles as before:
+  FXC on D3D12, DXC for `vulkan1.0` on Vulkan. With it Vulkan compiles for 1.2, or 1.1 on such a device.
+  The driver attribute `ShaderModel` is the model used: 66 is 6.6. D3D12 takes the newest one that the device, the
+  runtime and `dxcompiler.dll` know. Vulkan stops at 6.4 (6.2 without `shaderIntegerDotProduct`): 6.5 and later
+  want operations that few Vulkan devices have.
+- `SHADER_16BIT_TYPES`: a source that names `float16_t`, `int16_t` or `uint16_t` gets the native types, also in
+  structured and constant buffers, and a `half` of 16 bits. Passing them from one stage to the next needs
+  `storageInputOutput16` on Vulkan; without it such a shader is refused with an error.
+- `FENCES`: `insertFence()`, `isTicketDone()` and `waitForTicket()`, on the immediate driver. Behind them are the fences
+  the driver has for its frames and submissions, and an event query on D3D11: asking costs no submission of its own,
+  except when the ticket is still in the command list being recorded.
+- `ASYNC_COMPUTE`: what `beginQueue(EGQ_COMPUTE)` and `endQueue()` enclose runs on a compute queue. The calls work
+  wherever `FENCES` is set; without the flag the work runs on the graphics queue, in order. Vulkan needs a queue
+  family with compute and without graphics, and timeline semaphores. Buffers and images are shared between the two
+  families, except for render targets: a dispatch that binds one runs on the graphics queue. The graphics queue waits
+  for a job when a command of its own uses what the job writes or writes what it reads; executing a deferred context
+  waits for every job.
 - `DEPTH_BOUNDS`: `SMaterial::DepthBoundsMin` and `DepthBoundsMax`, compared with the depth in the buffer, which is
   reversed: 0 is far and cleared.
 - `VARIABLE_RATE_SHADING`: `SMaterial::ShadingRate`, a rate per draw. 1x1, 1x2, 2x1 and 2x2 are common; the

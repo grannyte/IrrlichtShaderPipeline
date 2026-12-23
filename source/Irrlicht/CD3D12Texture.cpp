@@ -766,10 +766,10 @@ namespace irr
 
 			cmdList->ResolveSubresource(ResolvedResource.Get(), 0, Resource.Get(), 0, DxgiFormat);
 
+			ResolvedState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 			CD3DX12_RESOURCE_BARRIER toShaderResource = CD3DX12_RESOURCE_BARRIER::Transition(
-				ResolvedResource.Get(), D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+				ResolvedResource.Get(), D3D12_RESOURCE_STATE_RESOLVE_DEST, ResolvedState);
 			cmdList->ResourceBarrier(1, &toShaderResource);
-			ResolvedState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 
 			// Falls back to RENDER_TARGET, the state CD3D12Driver::setRenderTarget()
 			// expects when this texture is bound again.
@@ -874,16 +874,17 @@ namespace irr
 		}
 
 		void CD3D12Texture::transitionTo(ID3D12GraphicsCommandList* cmdList, D3D12_RESOURCE_STATES newState,
-			const SSubresourceRange& range)
+			const SSubresourceRange& range, bool exactly)
 		{
 			if (!cmdList || !Resource)
 				return;
 			if (Owner)
 			{
-				Owner->transitionTo(cmdList, newState, getOwnerRange(range));
+				Owner->transitionTo(cmdList, newState, getOwnerRange(range), exactly);
 				return;
 			}
-			Driver->noteSceneUse(SceneUse, cmdList, newState);
+			const bool changes = exactly ? !States.is(newState, range) : needsTransition(newState, range);
+			Driver->noteUse(SceneUse, cmdList, newState, changes);
 
 			const auto record = [&](const D3D12_RESOURCE_BARRIER& barrier)
 			{
@@ -928,7 +929,16 @@ namespace irr
 				});
 				return;
 			}
-			States.set(range, newState, barrier);
+			if (changes)
+				States.set(range, newState, barrier);
+		}
+
+		bool CD3D12Texture::needsTransition(D3D12_RESOURCE_STATES state, const SSubresourceRange& range) const
+		{
+			bool needs = false;
+			getOwner()->States.forEach(getOwnerRange(range), [&](D3D12_RESOURCE_STATES current, const SSubresourceRange&)
+				{ needs = needs || CD3D12Driver::needsTransition(current, state); });
+			return needs;
 		}
 
 		STextureShape CD3D12Texture::getShape() const
@@ -957,7 +967,7 @@ namespace irr
 				Owner->orderAfterScene(newState, getOwnerRange(range));
 				return;
 			}
-			Driver->orderAfterScene(SceneUse, !States.is(newState, range),
+			Driver->orderAfterScene(SceneUse, needsTransition(newState, range),
 				(newState & (D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_COPY_DEST)) != 0);
 		}
 
