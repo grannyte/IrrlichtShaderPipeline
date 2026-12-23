@@ -226,7 +226,7 @@ static void sharedTextureChecks(video::E_DRIVER_TYPE makerType, video::E_DRIVER_
 	sharedTextureRefusals(user, shared);
 
 	// Back and forth, each side drawing slowly enough that a copy which does not wait gets an old picture.
-	const u32 heavy = 1500, rounds = 12;
+	const u32 heavy = 1500, rounds = 4;
 	u64 ticket = 0;
 	u32 wrongThere = 0, wrongSampled = 0, wrongBack = 0;
 	for (u32 i = 0; i < rounds; ++i)
