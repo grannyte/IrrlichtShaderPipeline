@@ -459,10 +459,10 @@ static void bufferDrawing(SStateTest& t, const SBufferMaterials& m)
 		bool right = true;
 		for (u32 i = 0; i < 16; ++i)
 			right = right && seen->getElement(i) == ((colors->getElement(i / 4) >> (i % 4 * 8)) & 0xff);
-		t.expect(right, 1, "Buffer<float4> of ECF_A8R8G8B8: every channel in a compute shader");
-		t.expect(seen->getElement(16), 4, "Buffer<float4>: its number of elements");
-		t.expect(target->getElement(3) == 0xff10607f, 1, "RWBuffer<float4> of ECF_A8R8G8B8: packed by the hardware");
-		t.expect(target->getElement(0), 0, "RWBuffer<float4>: its neighbour is untouched");
+		t.expectTrue(right, "Buffer<float4> of ECF_A8R8G8B8: every channel in a compute shader");
+		t.expectTrue(seen->getElement(16) == 4, "Buffer<float4>: its number of elements", seen->getElement(16), 4);
+		t.expectTrue(target->getElement(3) == 0xff10607f, "RWBuffer<float4> of ECF_A8R8G8B8: packed by the hardware", target->getElement(3), 0xff10607f);
+		t.expectTrue(target->getElement(0) == 0, "RWBuffer<float4>: its neighbour is untouched");
 
 		// One element of every size, the shader stays the same: 0.5 in the green channel or, with one channel, in the red.
 		const struct { ECOLOR_FORMAT Format; u32 Data[4]; bool Red; const char* What; } formats[] =
