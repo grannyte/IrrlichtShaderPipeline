@@ -672,7 +672,8 @@ namespace irr
 			ExposedData.D3D12.SwapChain = SwapChain.Get();
 			FrameLatency.open(SwapChain.Get());
 			resizeBackBuffers(size, space);
-			CurrentRTVFormats[0] = getSwapchainViewFormat(SwapchainColorSpace);
+			if (BackBufferBound)
+				CurrentRTVFormats[0] = getSwapchainViewFormat(SwapchainColorSpace);
 			CurrentFrameIndex = SwapChain->GetCurrentBackBufferIndex();
 			return true;
 		}
