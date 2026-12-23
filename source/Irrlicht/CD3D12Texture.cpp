@@ -510,6 +510,10 @@ namespace irr
 				break;
 			}
 
+			// Only a depth texture, the others are sampled from ResolvedResource.
+			if (SampleCount > 1)
+				srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+
 			device->CreateShaderResourceView(Resource.Get(), &srvDesc, handle);
 			SRVHandle = handle;
 			HasSRV = true;

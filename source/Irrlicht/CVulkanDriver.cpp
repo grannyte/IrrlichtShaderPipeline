@@ -2774,7 +2774,11 @@ namespace irr
 				return;
 			}
 			if (Swapchain && size.Width == SwapchainExtent.width && size.Height == SwapchainExtent.height)
+			{
+				// The first swapchain already had the size of the window, which need not be the one asked for.
+				CNullDriver::OnResize(size);
 				return;
+			}
 			if (recreateSwapchain(size))
 				resetViewPorts(core::dimension2d<u32>(SwapchainExtent.width, SwapchainExtent.height));
 		}

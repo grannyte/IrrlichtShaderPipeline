@@ -533,9 +533,18 @@ static void stateShadows(SStateTest& t, s32 flatMat)
 			t.D->drawStencilShadowVolume(round == 3 ? inFront : volume, round < 2);
 			const SColor half(128, 0, 0, 0);
 			t.D->drawStencilShadow(true, half, half, half, half);
+			if (round == 0)
+			{
+				SMaterial unmarked = flat(flatMat);
+				unmarked.Stencil.Enable = true;
+				unmarked.Stencil.Front.Func = ECFN_EQUAL;
+				t.rect(unmarked, 60, -1, -.9f); // columns 0 and 1
+			}
 		});
 		seen[round][0] = t.P.at(5, 5);
 		seen[round][1] = t.P.at(26, 5);
+		if (!round)
+			t.expect(t.P.at(0, 5), 60, "stencil shadow: the stencil is cleared behind it");
 		if (!round)
 			t.expect(t.P.alpha(5, 5), 255, "stencil shadow: the alpha of the target");
 	}

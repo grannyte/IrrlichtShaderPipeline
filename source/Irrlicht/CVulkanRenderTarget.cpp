@@ -236,7 +236,8 @@ namespace irr
 			if (!setTargets(&colorTexture, 1, depthTexture, depthPool))
 				return false;
 
-			if (layer != WholeImage)
+			// The only slice of a texture is the whole of it, with its samples.
+			if (layer != WholeImage && (layer > 0 || colorTexture->getLayerCount() > 1))
 			{
 				if (layer >= colorTexture->getLayerCount() || colorTexture->getLayerView(layer) == VK_NULL_HANDLE)
 				{

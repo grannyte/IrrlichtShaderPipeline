@@ -5354,8 +5354,9 @@ namespace irr
 				}
 			}
 
-			if (clearStencilBuffer && HasDepthStencilBuffer)
-				CommandList->ClearDepthStencilView(DSVHandle, D3D12_CLEAR_FLAG_STENCIL, 1.0f, 0, 0, nullptr);
+			if (clearStencilBuffer && CurrentSceneHasDepthStencil &&
+				(CurrentDSVFormat == DXGI_FORMAT_D24_UNORM_S8_UINT || CurrentDSVFormat == DXGI_FORMAT_D32_FLOAT_S8X24_UINT))
+				CommandList->ClearDepthStencilView(CurrentDSVHandle, D3D12_CLEAR_FLAG_STENCIL, 1.0f, 0, 0, nullptr);
 		}
 
 		// ============================ Phase 5: occlusion queries ============================
