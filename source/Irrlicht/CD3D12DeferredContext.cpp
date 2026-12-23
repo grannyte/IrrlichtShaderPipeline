@@ -383,6 +383,7 @@ namespace irr
 			}
 
 			// What the target recorded before this call runs before it, as on D3D11.
+			target->followScene();
 			if (target->canSplitScene())
 			{
 				ResourceOwner->openRecordedStates(RecorderSlot, target->CommandList.Get());

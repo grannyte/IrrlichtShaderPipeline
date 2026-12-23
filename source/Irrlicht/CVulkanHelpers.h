@@ -21,6 +21,7 @@
 #include "IrrCompileConfig.h"
 #ifdef _IRR_COMPILE_WITH_VULKAN_
 
+#include <atomic>
 #include <vector>
 #include "irrTypes.h"
 
@@ -336,6 +337,13 @@ namespace irr
 			u64 Record = 0; //!< Serial of the frame recording it went into, 0 if it did not.
 		};
 
+		//! The last frame that used a resource, by the serial of its recording.
+		struct SVulkanFrameUse
+		{
+			static const u64 AnyFrame = ~0ull;
+			std::atomic<u64> Frame{ 0 }; //!< AnyFrame once a deferred context used it.
+		};
+
 		//! Command recording for the resource classes. Two kinds of scope:
 		//!  - beginUpload() is a one-shot buffer submitted at once, so it executes BEFORE whatever the
 		//!    open frame has recorded. Right for a resource no command references yet.
@@ -356,8 +364,18 @@ namespace irr
 			//! Submits and blocks until this submission (not the whole queue) has completed.
 			virtual void endUploadAndWait(VkCommandBuffer commandBuffer) = 0;
 
+			//! The calling thread records into the open frame from now on, as any thread may in its turn. For
+			//! whatever draws, sets a target, clears, dispatches or copies out of a target, not for what only
+			//! creates or fills a resource: that may run on another thread at the same time.
+			virtual void followScene() = 0;
+			//! The open frame uses the resource.
+			virtual void noteUse(SVulkanFrameUse& use) = 0;
+
 			//! Outside any rendering instance; VK_NULL_HANDLE on failure (already logged).
-			virtual VkCommandBuffer beginOrdered() = 0;
+			/** \param filled Of a resource that is only written, from the CPU. Once the frame has gone over to
+			another thread than that of beginScene(), such a write goes ahead of the frame if the frame has not
+			used the resource: the caller may be a loader that drew before, while others draw now. */
+			virtual VkCommandBuffer beginOrdered(SVulkanFrameUse* filled = nullptr) = 0;
 			virtual void endOrdered(VkCommandBuffer commandBuffer, const SVulkanStaging* staging = nullptr,
 				SVulkanTicket* ticket = nullptr) = 0;
 			//! For a CPU readback: submits everything recorded so far and waits for it.

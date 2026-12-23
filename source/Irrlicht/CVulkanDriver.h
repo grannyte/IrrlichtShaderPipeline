@@ -622,7 +622,19 @@ namespace irr
 			virtual void endUpload(VkCommandBuffer commandBuffer, const SVulkanStaging* staging = nullptr,
 				SVulkanTicket* ticket = nullptr) _IRR_OVERRIDE_;
 			virtual void endUploadAndWait(VkCommandBuffer commandBuffer) _IRR_OVERRIDE_;
-			virtual VkCommandBuffer beginOrdered() _IRR_OVERRIDE_;
+			virtual void followScene() _IRR_OVERRIDE_
+			{
+				if (OwnsDevice && SceneOpen && RecordThread.load() != std::this_thread::get_id())
+					RecordThread = std::this_thread::get_id();
+			}
+			virtual void noteUse(SVulkanFrameUse& use) _IRR_OVERRIDE_
+			{
+				// Read first: this is per resource and draw, and only the first one of a frame has to write.
+				const u64 frame = OwnsDevice ? RecordSerial : SVulkanFrameUse::AnyFrame, marked = use.Frame;
+				if (SceneOpen && marked != frame && marked != SVulkanFrameUse::AnyFrame)
+					use.Frame = frame;
+			}
+			virtual VkCommandBuffer beginOrdered(SVulkanFrameUse* filled = nullptr) _IRR_OVERRIDE_;
 			virtual void endOrdered(VkCommandBuffer commandBuffer, const SVulkanStaging* staging = nullptr,
 				SVulkanTicket* ticket = nullptr) _IRR_OVERRIDE_;
 			virtual void endOrderedAndWait(VkCommandBuffer commandBuffer) _IRR_OVERRIDE_;
@@ -691,12 +703,24 @@ namespace irr
 			u64 RecordSerial = 1;			//!< Of the commands being recorded now.
 			u64 CompletedRecordSerial = 0;
 			//! The thread that called beginScene(): the only one allowed to touch the open frame.
+			//! Moves with the calls, see followScene().
 			std::atomic<std::thread::id> RecordThread;
+			std::atomic<std::thread::id> SceneThread; //!< The one that called beginScene().
 			VkFence FlushFence = VK_NULL_HANDLE;
 			//! Whether the calling thread may record into the open frame.
 			bool canRecordIntoFrame() const
 			{
 				return (!OwnsDevice || RecordThread.load() == std::this_thread::get_id()) && SceneOpen;
+			}
+			//! canRecordIntoFrame() for a write from the CPU, see beginOrdered(). `filled` may be null.
+			bool canFillInFrame(const SVulkanFrameUse* filled) const
+			{
+				if (!canRecordIntoFrame())
+					return false;
+				if (!filled || !OwnsDevice || RecordThread.load() == SceneThread.load())
+					return true;
+				const u64 used = filled->Frame;
+				return used == RecordSerial || used == SVulkanFrameUse::AnyFrame;
 			}
 			//! Submits what the open frame has recorded and carries on in a new command buffer.
 			//! `fence` may be null. The rendering instance is left suspended.

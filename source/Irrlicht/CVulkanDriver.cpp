@@ -1997,6 +1997,7 @@ namespace irr
 					CurrentFrameIndex * MaxStatisticsPieces, MaxStatisticsPieces);
 			beginStatistics();
 
+			SceneThread = std::this_thread::get_id();
 			RecordThread = std::this_thread::get_id();
 			openRecording(this);
 			SceneOpen = true;
@@ -2113,6 +2114,7 @@ namespace irr
 
 		bool CVulkanDriver::endScene()
 		{
+			followScene();
 			// Before the base call below, which is what polls updateAllGpuTimers(false) -- matches
 			// the D3D11 driver's own ordering for GPU_TIMER_WHOLE_FRAME.
 			if (SceneOpen && GpuTimer && GpuTimer->isValid())
@@ -2443,11 +2445,13 @@ namespace irr
 			OpenRecordings.clear();
 		}
 
-		VkCommandBuffer CVulkanDriver::beginOrdered()
+		VkCommandBuffer CVulkanDriver::beginOrdered(SVulkanFrameUse* filled)
 		{
-			// Another thread has no position in the frame's command stream: its commands go ahead.
-			if (!canRecordIntoFrame())
+			// A thread that only loads has no position in the frame's command stream: its commands go ahead.
+			if (!canFillInFrame(filled))
 				return beginUpload();
+			if (filled)
+				noteUse(*filled);
 			openRecording(this);
 			suspendRendering();
 			return Frames[CurrentFrameIndex].CommandBuffer;
@@ -3504,6 +3508,7 @@ namespace irr
 					WarnedSampledWhileBound = true;
 					continue;
 				}
+				noteUse(texture->FrameUse);
 				if (texture->getImageLayout() == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
 					continue;
 				suspendRendering();
@@ -3807,6 +3812,7 @@ namespace irr
 			const SVulkanVertexInputState& vertexInput, VkPrimitiveTopology topology,
 			const SVulkanStencilOverride* stencil)
 		{
+			followScene();
 			// Outside beginScene()/endScene() the command buffer is not recording and swallows
 			// nothing: refuse, and say so once, the way the D3D12 driver does. A suspended pass is
 			// only reopened below, once everything that has to be recorded outside it is.
@@ -3996,6 +4002,7 @@ namespace irr
 
 		bool CVulkanDriver::setStreamOutputBuffer(scene::IVertexBuffer* buffer)
 		{
+			followScene();
 			if (!Context.HasTransformFeedback)
 			{
 				if (!WarnedNoTransformFeedback)
@@ -4065,6 +4072,7 @@ namespace irr
 				native->setCounterValue(0);
 
 			native->setStreamOutputCaptured(false);
+			noteUse(native->FrameUse);
 			StreamOutputTarget = native;
 			StreamOutputHold = hardware;
 			return true;
@@ -4072,6 +4080,7 @@ namespace irr
 
 		void CVulkanDriver::drawMeshBuffer(const scene::IMeshBuffer* mb)
 		{
+			followScene();
 			if (!mb || mb->getVertexBufferCount() == 0)
 				return;
 
@@ -4122,6 +4131,7 @@ namespace irr
 					return;
 
 				CVulkanHardwareBuffer* nativeVb = static_cast<CVulkanHardwareBuffer*>(streamHardware.get());
+				noteUse(nativeVb->FrameUse);
 				vertexBuffers[i] = nativeVb->getBuffer();
 				vertexOffsets[i] = nativeVb->getOffset();
 				if (vertexBuffers[i] == VK_NULL_HANDLE)
@@ -4170,6 +4180,7 @@ namespace irr
 				if (!ibHardware)
 					return;
 				nativeIb = static_cast<CVulkanHardwareBuffer*>(ibHardware.get());
+				noteUse(nativeIb->FrameUse);
 				if (nativeIb->getBuffer() == VK_NULL_HANDLE)
 					return;
 			}
@@ -4639,6 +4650,7 @@ namespace irr
 		bool CVulkanDriver::setRenderTarget(video::ITexture* texture, bool clearBackBuffer,
 			bool clearZBufferFlag, SColor color, video::ITexture* depthStencil)
 		{
+			followScene();
 			if (!SceneOpen)
 			{
 				os::Printer::log("CVulkanDriver::setRenderTarget: only valid between beginScene() "
@@ -4687,6 +4699,7 @@ namespace irr
 			const core::array<bool>& clearBackBuffer, bool clearZBufferFlag, SColor color,
 			video::ITexture* depthStencil)
 		{
+			followScene();
 			// No target: same contract as the single-target overload, back to the swapchain.
 			if (targets.empty())
 				return setRenderTarget(static_cast<video::ITexture*>(nullptr), true, clearZBufferFlag,
@@ -5579,6 +5592,7 @@ namespace irr
 
 		bool CVulkanDriver::ensureRendering()
 		{
+			followScene();
 			if (!SceneOpen)
 				return false;
 			if (RenderingActive || !RenderingSuspended)
@@ -5797,6 +5811,8 @@ namespace irr
 			// before stays available with its old value until the queued reset executes. Blocking on the
 			// scene still being recorded submits it first, as GetData() does on D3D11; a deferred
 			// context cannot, its recording belongs to execute(), and the call degrades to a poll.
+			if (block)
+				followScene();
 			SVulkanTicket ticket;
 			ticket.Record = Occlusion->getPendingRecord(node);
 			if (ticket.Record && isComplete(ticket, block && (OwnsDevice || ticket.Record != RecordSerial)))
@@ -5840,6 +5856,7 @@ namespace irr
 
 		void CVulkanDriver::beginGpuTimer(const core::stringc& name)
 		{
+			followScene();
 			if (!queryFeature(EVDF_GPU_TIMER) || !SceneOpen)
 				return;
 
@@ -5851,6 +5868,7 @@ namespace irr
 
 		void CVulkanDriver::endGpuTimer(const core::stringc& name)
 		{
+			followScene();
 			if (!GpuTimer || !GpuTimer->isValid() || !SceneOpen)
 				return;
 			GpuTimer->endTimer(Frames[CurrentFrameIndex].CommandBuffer, name, CurrentFrameIndex);
@@ -6016,6 +6034,7 @@ namespace irr
 
 		void CVulkanDriver::beginTimer(u32 id)
 		{
+			followScene();
 			if (!SceneOpen || id >= EMCS_MAX_TIMER_QUERIES || !createQueryResources() || !TimestampPool)
 				return;
 			if (TimerUsed[CurrentFrameIndex][id])
@@ -6033,6 +6052,7 @@ namespace irr
 
 		void CVulkanDriver::endTimer(u32 id)
 		{
+			followScene();
 			if (!SceneOpen || id >= EMCS_MAX_TIMER_QUERIES || !TimestampPool ||
 				!TimerUsed[CurrentFrameIndex][id] || TimerEnded[CurrentFrameIndex][id])
 				return;
@@ -6060,6 +6080,7 @@ namespace irr
 
 		void CVulkanDriver::beginPredicatedDraws(std::shared_ptr<scene::ISceneNode> node)
 		{
+			followScene();
 			if (PredicationActive || !SceneOpen || !node || !queryFeature(EVDF_PREDICATION) ||
 				!createQueryResources() || !PredicationBuffer)
 				return;
@@ -6088,6 +6109,7 @@ namespace irr
 
 		void CVulkanDriver::endPredicatedDraws()
 		{
+			followScene();
 			endConditionalBlock();
 			PredicationActive = false;
 		}
@@ -6215,6 +6237,7 @@ namespace irr
 
 		CVulkanHardwareBuffer* CVulkanDriver::prepareComputeBuffer(scene::IComputeBuffer* buffer)
 		{
+			followScene();
 			if (!buffer || buffer->getStructureCount() == 0)
 				return nullptr;
 
@@ -6230,6 +6253,7 @@ namespace irr
 				return nullptr;
 
 			CVulkanHardwareBuffer* native = static_cast<CVulkanHardwareBuffer*>(hardware.get());
+			noteUse(native->FrameUse); // whoever asks is about to record with it
 			return (native->getBuffer() != VK_NULL_HANDLE) ? native : nullptr;
 		}
 
@@ -6418,6 +6442,7 @@ namespace irr
 		void CVulkanDriver::dispatchBoundResources(const core::vector3d<u32>& groupCount,
 			CVulkanHardwareBuffer* indirectArgs, u32 indirectOffset)
 		{
+			followScene();
 			CVulkanComputeMaterial* material = getComputeMaterial(Material.MaterialType);
 			if (!material)
 			{
@@ -6454,7 +6479,11 @@ namespace irr
 					readBuffers.push_back(buffer);
 				}
 				else if (slot.Texture)
-					resources.setTexture(VulkanComputeSrvBindingBase + s, static_cast<CVulkanTexture*>(slot.Texture));
+				{
+					CVulkanTexture* texture = static_cast<CVulkanTexture*>(slot.Texture);
+					noteUse(texture->FrameUse);
+					resources.setTexture(VulkanComputeSrvBindingBase + s, texture);
+				}
 			}
 
 			for (u32 u = 0; u < EMCS_MAX_COMPUTE_UAV_SLOTS; ++u)
@@ -6723,6 +6752,7 @@ namespace irr
 					return;
 
 				CVulkanHardwareBuffer* nativeStream = static_cast<CVulkanHardwareBuffer*>(streamHardware.get());
+				noteUse(nativeStream->FrameUse);
 				vertexBuffers[i] = nativeStream->getBuffer();
 				vertexOffsets[i] = nativeStream->getOffset();
 				if (vertexBuffers[i] == VK_NULL_HANDLE)
@@ -6740,6 +6770,7 @@ namespace irr
 			if (!ibHardware)
 				return;
 			CVulkanHardwareBuffer* nativeIb = static_cast<CVulkanHardwareBuffer*>(ibHardware.get());
+			noteUse(nativeIb->FrameUse);
 			if (nativeIb->getBuffer() == VK_NULL_HANDLE)
 				return;
 
@@ -7118,6 +7149,7 @@ namespace irr
 		bool CVulkanDriver::updateTileMappings(ITexture* texture, const STileRegion* regions, u32 regionCount,
 			ITilePool* pool, const u32* poolTileIndices)
 		{
+			followScene();
 			const c8* const caller = "CVulkanDriver::updateTileMappings";
 			STiledTextureRecord* const record = getTiledRecord(texture, caller);
 			CVulkanTilePool* const vkPool = static_cast<CVulkanTilePool*>(pool);
@@ -7236,13 +7268,13 @@ namespace irr
 					copies.push_back(copy);
 				}
 
-			VkCommandBuffer commandBuffer = beginOrdered();
+			CVulkanTexture* const vkTexture = static_cast<CVulkanTexture*>(texture);
+			VkCommandBuffer commandBuffer = beginOrdered(vkTexture->getFillUse());
 			if (commandBuffer == VK_NULL_HANDLE)
 			{
 				retireBuffer(staging.Buffer, staging.Memory);
 				return false;
 			}
-			CVulkanTexture* const vkTexture = static_cast<CVulkanTexture*>(texture);
 			const VkImageLayout before = vkTexture->getImageLayout();
 			vkTexture->transitionTo(commandBuffer, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 			vk::CmdCopyBufferToImage(commandBuffer, staging.Buffer, vkTexture->getImage(),
@@ -7317,6 +7349,7 @@ namespace irr
 		bool CVulkanDriver::setRenderTargetSlice(video::ITexture* texture, u32 arraySlice,
 			bool clearTarget, SColor color)
 		{
+			followScene();
 			if (!texture || texture->getDriverType() != EDT_VULKAN || !texture->isRenderTarget())
 			{
 				os::Printer::log("CVulkanDriver::setRenderTargetSlice: not a Vulkan render target", ELL_ERROR);
@@ -7390,7 +7423,11 @@ namespace irr
 				return false;
 			}
 
-			// In order with the draws that produced the source.
+			// In order with the draws that produced the source, whichever thread recorded them.
+			if (d->isRenderTarget() || d->isUnorderedAccess() || s->isRenderTarget() || s->isUnorderedAccess())
+				followScene();
+			noteUse(d->FrameUse);
+			noteUse(s->FrameUse);
 			VkCommandBuffer cmd = beginOrdered();
 			if (cmd == VK_NULL_HANDLE)
 				return false;

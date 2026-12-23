@@ -410,6 +410,13 @@ namespace irr
 			\param sourceRect Pointer to a rectangle defining the source
 			rectangle of the area to be presented. Set to null to present
 			everything. Note: not implemented in all devices.
+
+			Several threads may take turns in one scene, up to and including endScene(). The caller sees to it that
+			they never call the driver at the same time. What each of them draws, clears, dispatches and copies out
+			of a render target then runs in the order of the calls. Other threads may create textures and hardware
+			buffers and fill the new ones meanwhile. On D3D12 and Vulkan a change to an existing resource only keeps
+			its place behind earlier draws on the thread that last drew, set a target or dispatched, so a thread that
+			takes over does one of these first.
 			\return False if failed. */
 			virtual bool beginScene(bool backBuffer = true, bool zBuffer = true,
 				SColor color = SColor(255, 0, 0, 0),

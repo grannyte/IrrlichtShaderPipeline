@@ -75,6 +75,8 @@ namespace irr
 			}
 			void setStreamOutputCaptured(bool captured) { StreamOutputCaptured = captured; }
 
+			SVulkanFrameUse FrameUse; //!< Of the content and of the counter.
+
 			VkBuffer getBuffer() const { return Buffer; }
 			//! The buffer as an array of `format` texels, for an HLSL Buffer<T>/RWBuffer<T>. Made on the
 			//! first ask, null when it cannot be (see createVulkanTexelView()).

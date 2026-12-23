@@ -862,6 +862,14 @@ namespace irr
 			//! waiting, when it already used the resource and this work writes it, needs it in another
 			//! state (`changesState`), or reads what the scene wrote.
 			void orderAfterScene(const SD3D12SceneUse& use, bool changesState, bool writes);
+			//! The calling thread records into the open scene from now on, as any thread may in its turn. For
+			//! whatever draws, sets a target, clears, dispatches or copies, not for what only creates or fills
+			//! a resource: that may run on another thread at the same time.
+			void followScene()
+			{
+				if (ResourceOwner == this && SceneOpen && SceneThread != ::GetCurrentThreadId())
+					SceneThread = ::GetCurrentThreadId();
+			}
 			//! Whether the use of `resource` in `state` on `list` needs a barrier, from `before`. Receives and
 			//! updates `current`, the resource's own state, unless a deferred context records `list`.
 			bool changeState(ID3D12GraphicsCommandList* list, const void* resource, CD3D12Texture* texture,
@@ -1919,7 +1927,8 @@ namespace irr
 			//! Segment holding the last GPU timer stamp: a dispatch must not run ahead of it.
 			UINT64 TimerSegment = 0;
 			//! The thread recording the scene, the only one allowed to submit it early.
-			DWORD SceneThread = 0;
+			//! Moves with the calls, see followScene().
+			std::atomic<DWORD> SceneThread{ 0 };
 			//! While set, orderAfterScene() leaves the list alone: a query or a draw's bindings are open on it.
 			u32 SceneSplitLocks = 0;
 			struct SSceneSplitLock

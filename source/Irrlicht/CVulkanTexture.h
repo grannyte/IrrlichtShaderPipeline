@@ -114,6 +114,10 @@ namespace irr
 			VkSampler getSampler() const { return Sampler; }
 			VkFormat getVkFormat() const { return Format; }
 			VkImageLayout getImageLayout() const { return CurrentLayout; }
+
+			SVulkanFrameUse FrameUse;
+			//! For IVulkanUploadContext::beginOrdered(). A target is null, so always in order: a pass leaves no mark.
+			SVulkanFrameUse* getFillUse() { return IsRenderTarget || IsUnorderedAccess ? nullptr : &FrameUse; }
 			VkImageAspectFlags getAspectMask() const { return Aspect; }
 			u32 getMipLevelCount() const { return MipLevelCount; }
 			u32 getLayerCount() const { return LayerCount; }

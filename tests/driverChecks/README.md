@@ -11,10 +11,11 @@ driverChecks.exe <driver> devices             pipeline cache, adapters, multisam
 driverChecks.exe <driver> materials           what one material leaves behind for the next
 driverChecks.exe <driver> capabilities        every EVDF_* flag beside what the driver does
 driverChecks.exe <driver> state               stencil, blend equations, depth bias and clamp, scissors, depth ranges
+driverChecks.exe <driver> threads             a scene that several threads take turns in, loading beside it
 driverChecks.exe <driver> window              window modes; takes the whole screen, run one at a time
 ```
 
-The first five may run side by side, and so may the three drivers.
+All but the last may run side by side, and so may the three drivers.
 
 - `layout.inl`: C++ structs in constant and structured buffers, packed as Direct3D packs them
 - `deferred.inl`, `draw2d.inl`, `limits.inl`, `samplers.inl`, `shapes.inl`: what their names say
@@ -25,6 +26,8 @@ The first five may run side by side, and so may the three drivers.
 - `capabilities.inl`: a probe per flag where there is a cheap one, and the direction of the polygon offset
 - `state.inl`: the material state behind `EVDF_STENCIL_STATE`, `EVDF_BLEND_STATE` and `EVDF_DEPTH_CLAMP`, scissors
   and samplers, on the driver and in a deferred context
+- `threads.inl`: draws, mips, dispatches and copies of one scene from several threads in turn, and a thread that loads
+  textures and buffers meanwhile
 - `windowmode.inl`: `IrrlichtDevice::setWindowMode()` and the size of everything after it
 - `crash.cpp`: prints a stack on a crash, or after 20 seconds without a finished check
 

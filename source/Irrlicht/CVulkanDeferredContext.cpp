@@ -274,6 +274,7 @@ namespace irr
 
 			// The recording executes here, after everything the immediate driver was told before this
 			// call: what its open frame has so far goes first.
+			ImmediateDriver->followScene();
 			ImmediateDriver->submitOpenFrame(VK_NULL_HANDLE);
 			drainRetired(this, frame.Retired);
 			frame.RecordSerial = RecordSerial++;
