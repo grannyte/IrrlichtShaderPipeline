@@ -1106,9 +1106,10 @@ namespace irr
 			friend class CD3D11CallBridge;
 
 			// Multi-slot compute bindings, valid until unbindComputeResources().
-			ID3D11ShaderResourceView* ComputeSRV[EMCS_MAX_COMPUTE_SRV_SLOTS] = {};
-			ID3D11UnorderedAccessView* ComputeUAV[EMCS_MAX_COMPUTE_UAV_SLOTS] = {};
-			scene::IComputeBuffer* ComputeUAVSource[EMCS_MAX_COMPUTE_UAV_SLOTS] = {};
+			SResourceSlot ComputeSRV[EMCS_MAX_COMPUTE_SRV_SLOTS];
+			SResourceSlot ComputeUAV[EMCS_MAX_COMPUTE_UAV_SLOTS];
+			//! Puts them on the context for a dispatch.
+			void applyComputeBindings();
 			// -1 keeps an append buffer's current counter; resetStructureCount() overrides it,
 			// since D3D11 only applies initial counts at CSSetUnorderedAccessViews time.
 			u32 ComputeUAVInitialCounts[EMCS_MAX_COMPUTE_UAV_SLOTS] = {};

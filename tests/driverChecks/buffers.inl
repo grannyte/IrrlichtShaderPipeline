@@ -264,6 +264,79 @@ static void bufferDrawing(SStateTest& t, const SBufferMaterials& m)
 	});
 	t.expect(t.P.at(L, 5), 0, "an empty buffer reads zero");
 	none->drop();
+	t.On->unbindGraphicsBuffers();
+
+	// ---- the same for a dispatch: resized, dropped, and nothing kept afterwards
+	BufU32* grown = bufMake({ 1, 2, 3, 4 });
+	t.frame(0, [&]
+	{
+		t.On->bindComputeBuffer(0, grown, EHBT_COMPUTE);
+		grown->set_used(5000);
+		for (u32 i = 0; i < 5000; ++i)
+			grown->SetElement(i, 20);
+		grown->setDirty();
+		bind(2, grown);
+		t.rect(one, 0, -1, 0); // takes the new content
+		t.On->unbindGraphicsBuffers();
+		gAmount = 3;
+		t.On->setMaterial(flat(m.Add));
+		t.On->dispatchComputeShaderBound(core::vector3d<u32>(5000 / 16, 1, 1));
+		t.On->unbindComputeResources();
+	});
+	grown->downloadFromGPU();
+	t.expect(t.P.at(L, 5), 20, "resized while it is bound for a dispatch, the draw in between");
+	check(grown->getElement(4990) == 23, "resized while it is bound for a dispatch", grown->getElement(4990), 23);
+	if (!t.Control) // D3D12 and Vulkan upload at once, not where the recording has it
+	{
+		t.frame(0, [&]
+		{
+			t.On->bindComputeBuffer(0, grown, EHBT_COMPUTE);
+			t.On->setMaterial(flat(m.Add));
+			t.On->dispatchComputeShaderBound(core::vector3d<u32>(1, 1, 1));
+			grown->SetElement(3, 40);
+			grown->setDirty();
+			t.On->dispatchComputeShaderBound(core::vector3d<u32>(1, 1, 1));
+			t.On->unbindComputeResources();
+		});
+		grown->downloadFromGPU();
+		check(grown->getElement(3) == 43, "changed by the CPU between two dispatches", grown->getElement(3), 43);
+	}
+	check(grown->getReferenceCount() == 1, "unbindComputeResources() releases it", grown->getReferenceCount(), 1);
+	const s32 before = m.Image->getReferenceCount();
+	t.frame(0, [&]
+	{
+		t.On->bindComputeBuffer(1, grown, EHBT_COMPUTE);
+		t.On->bindComputeBuffer(1, grown, EHBT_COMPUTE);
+		t.On->bindComputeBuffer(3, grown, EHBT_SHADER_RESOURCE);
+		t.On->bindComputeTexture(4, m.Image, false);
+		check(grown->getReferenceCount() == 3 && m.Image->getReferenceCount() == before + 1, "a slot of a dispatch has one reference",
+			grown->getReferenceCount() * 10 + m.Image->getReferenceCount() - before, 31);
+		t.On->computeBarrier(grown);
+		check(grown->getReferenceCount() == 2, "computeBarrier() takes it out of the slot it is written through", grown->getReferenceCount(), 2);
+		t.On->bindComputeBuffer(4, grown, EHBT_SHADER_RESOURCE);
+		check(m.Image->getReferenceCount() == before, "a buffer takes the slot of a texture", m.Image->getReferenceCount() - before);
+		t.On->bindComputeBuffer(4, 0, EHBT_SHADER_RESOURCE);
+		check(grown->getReferenceCount() == 2, "a cleared slot keeps nothing", grown->getReferenceCount(), 2);
+		t.On->unbindComputeResources();
+	});
+	check(grown->getReferenceCount() == 1, "unbindComputeResources() clears every slot", grown->getReferenceCount(), 1);
+	grown->drop();
+	if (typed)
+	{
+		BufU32* source = bufMake({ 0x01020304, 0, 0, 0 }, 0, ECF_A8R8G8B8);
+		BufU32* target = bufMake({ 0, 0, 0, 0, 0 }, 0, ECF_A8R8G8B8);
+		BufU32* seen = bufMake({ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+		t.frame(0, [&]
+		{
+			t.On->bindComputeBuffer(0, source, EHBT_SHADER_RESOURCE);
+			source->drop(); // the driver holds the last reference
+			compute(m.TypedCompute, { target, seen });
+		});
+		target->downloadFromGPU();
+		check(target->getElement(1) == 0x01040302, "dropped by the application while it is bound for a dispatch", target->getElement(1), 0x01040302);
+		target->drop();
+		seen->drop();
+	}
 
 	// ---- beside textures
 	SMaterial textured = flat(m.Texture);
@@ -650,6 +723,7 @@ static void bufferChecks(video::E_DRIVER_TYPE type, bool multithreaded)
 
 	bufferDrawing(test, m);
 	d->bindGraphicsBuffer(2, small); // the driver goes with it
+	d->bindComputeBuffer(2, small, video::EHBT_COMPUTE);
 	if (video::IVideoDriver* ctx = d->createDeferredContext())
 	{
 		check(ctx->queryFeature(video::EVDF_GRAPHICS_BUFFERS), "deferred: EVDF_GRAPHICS_BUFFERS");
@@ -658,8 +732,9 @@ static void bufferChecks(video::E_DRIVER_TYPE type, bool multithreaded)
 		test.Prefix = "deferred: ";
 		bufferDrawing(test, m);
 		ctx->bindGraphicsBuffer(2, small);
+		ctx->bindComputeBuffer(2, small, video::EHBT_COMPUTE);
 		ctx->drop();
-		check(small->getReferenceCount() == 2, "a context that goes leaves no reference", small->getReferenceCount(), 2);
+		check(small->getReferenceCount() == 3, "a context that goes leaves no reference", small->getReferenceCount(), 3);
 	}
 
 	// What draws without a buffer cost, and draws with one. Of use in a release build only.

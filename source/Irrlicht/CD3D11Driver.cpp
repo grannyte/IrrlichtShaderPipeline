@@ -164,6 +164,10 @@ namespace irr
 				if (uav.Texture)
 					uav.Texture->drop();
 			}
+			for (SResourceSlot& slot : ComputeSRV)
+				slot.set(0, 0);
+			for (SResourceSlot& slot : ComputeUAV)
+				slot.set(0, 0);
 			unbindGraphicsBuffers();
 			removeAllHardwareBuffers();
 
@@ -1884,22 +1888,17 @@ namespace irr
 			}
 
 			CD3D11HardwareBuffer* hw = prepareComputeBuffer(buffer);
+			(asUAV ? ComputeUAV : ComputeSRV)[slot].set(hw ? buffer : NULL, NULL);
 
 			if (asUAV)
 			{
-				ComputeUAV[slot] = hw ? hw->getUnorderedAccessView() : NULL;
-				ComputeUAVSource[slot] = hw ? buffer : NULL;
 				// Default to "keep the current counter"; resetStructureCount() overrides after bind.
 				ComputeUAVInitialCounts[slot] = (u32)-1;
 				if (hw && slot >= ComputeUAVCount)
 					ComputeUAVCount = slot + 1;
 			}
-			else
-			{
-				ComputeSRV[slot] = hw ? hw->getShaderResourceView() : NULL;
-				if (hw && slot >= ComputeSRVCount)
-					ComputeSRVCount = slot + 1;
-			}
+			else if (hw && slot >= ComputeSRVCount)
+				ComputeSRVCount = slot + 1;
 		}
 
 		void CD3D11Driver::bindComputeTexture(u32 slot, ITexture* texture, bool asUAV, u32 mipSlice)
@@ -1911,23 +1910,21 @@ namespace irr
 				return;
 			}
 
-			CD3D11Texture* tex = static_cast<CD3D11Texture*>(texture);
 			if (asUAV)
 			{
-				if (tex && !texture->isUnorderedAccess())
+				if (texture && !texture->isUnorderedAccess())
 				{
 					os::Printer::log("CD3D11Driver::bindComputeTexture: texture has no UAV - use addUAVTexture()", ELL_ERROR);
 					return;
 				}
-				ComputeUAV[slot] = tex ? tex->getUnorderedAccessView(mipSlice) : NULL;
-				ComputeUAVSource[slot] = NULL;
-				if (tex && slot >= ComputeUAVCount)
+				ComputeUAV[slot].set(NULL, texture, mipSlice);
+				if (texture && slot >= ComputeUAVCount)
 					ComputeUAVCount = slot + 1;
 			}
 			else
 			{
-				ComputeSRV[slot] = tex ? tex->getShaderResourceView(Context) : NULL;
-				if (tex && slot >= ComputeSRVCount)
+				ComputeSRV[slot].set(NULL, texture);
+				if (texture && slot >= ComputeSRVCount)
 					ComputeSRVCount = slot + 1;
 			}
 
@@ -1937,20 +1934,42 @@ namespace irr
 				BridgeCalls->invalidateTextureBinding(texture);
 		}
 
+		void CD3D11Driver::applyComputeBindings()
+		{
+			// The views are asked for again each time: an update of a buffer may have replaced them.
+			ID3D11ShaderResourceView* srvs[EMCS_MAX_COMPUTE_SRV_SLOTS] = {};
+			ID3D11UnorderedAccessView* uavs[EMCS_MAX_COMPUTE_UAV_SLOTS] = {};
+			for (u32 i = 0; i < ComputeSRVCount; ++i)
+			{
+				if (ComputeSRV[i].Texture)
+					srvs[i] = static_cast<CD3D11Texture*>(ComputeSRV[i].Texture)->getShaderResourceView(Context);
+				else if (CD3D11HardwareBuffer* hw = prepareComputeBuffer(ComputeSRV[i].Buffer))
+					srvs[i] = hw->getShaderResourceView();
+			}
+			for (u32 i = 0; i < ComputeUAVCount; ++i)
+			{
+				if (ComputeUAV[i].Texture)
+					uavs[i] = static_cast<CD3D11Texture*>(ComputeUAV[i].Texture)->getUnorderedAccessView(ComputeUAV[i].Mip);
+				else if (CD3D11HardwareBuffer* hw = prepareComputeBuffer(ComputeUAV[i].Buffer))
+					uavs[i] = hw->getUnorderedAccessView();
+			}
+
+			if (ComputeSRVCount)
+			{
+				Context->CSSetShaderResources(0, ComputeSRVCount, srvs);
+				BridgeCalls->forgetComputeTextures(ComputeSRVCount);
+			}
+			if (ComputeUAVCount)
+				Context->CSSetUnorderedAccessViews(0, ComputeUAVCount, uavs, ComputeUAVInitialCounts);
+			ComputeUAVBoundCount = core::max_(ComputeUAVBoundCount, ComputeUAVCount);
+		}
+
 		void CD3D11Driver::dispatchComputeShaderBound(const core::vector3d<u32>& groupCount)
 		{
 			if (!setComputeState())
 				return;
 
-			if (ComputeSRVCount)
-			{
-				Context->CSSetShaderResources(0, ComputeSRVCount, ComputeSRV);
-				BridgeCalls->forgetComputeTextures(ComputeSRVCount);
-			}
-			if (ComputeUAVCount)
-				Context->CSSetUnorderedAccessViews(0, ComputeUAVCount, ComputeUAV, ComputeUAVInitialCounts);
-			ComputeUAVBoundCount = core::max_(ComputeUAVBoundCount, ComputeUAVCount);
-
+			applyComputeBindings();
 			Context->Dispatch(groupCount.X, groupCount.Y, groupCount.Z);
 
 			// Counter resets are one-shot: a later dispatch must not silently re-zero.
@@ -1974,15 +1993,7 @@ namespace irr
 			if (!setComputeState())
 				return;
 
-			if (ComputeSRVCount)
-			{
-				Context->CSSetShaderResources(0, ComputeSRVCount, ComputeSRV);
-				BridgeCalls->forgetComputeTextures(ComputeSRVCount);
-			}
-			if (ComputeUAVCount)
-				Context->CSSetUnorderedAccessViews(0, ComputeUAVCount, ComputeUAV, ComputeUAVInitialCounts);
-			ComputeUAVBoundCount = core::max_(ComputeUAVBoundCount, ComputeUAVCount);
-
+			applyComputeBindings();
 			Context->DispatchIndirect(args->getBuffer(), byteOffset);
 
 			for (u32 i = 0; i < ComputeUAVCount; ++i)
@@ -2019,7 +2030,7 @@ namespace irr
 
 			for (u32 i = 0; i < ComputeUAVCount; ++i)
 			{
-				if (ComputeUAVSource[i] == appendBuffer)
+				if (ComputeUAV[i].Buffer == appendBuffer)
 				{
 					ComputeUAVInitialCounts[i] = value;
 					return;
@@ -2304,9 +2315,10 @@ namespace irr
 				Context->CSSetShaderResources(0, ComputeSRVCount, nullSRV);
 			}
 
-			memset(ComputeSRV, 0, sizeof(ComputeSRV));
-			memset(ComputeUAV, 0, sizeof(ComputeUAV));
-			memset(ComputeUAVSource, 0, sizeof(ComputeUAVSource));
+			for (u32 i = 0; i < ComputeSRVCount; ++i)
+				ComputeSRV[i].set(0, 0);
+			for (u32 i = 0; i < ComputeUAVCount; ++i)
+				ComputeUAV[i].set(0, 0);
 			ComputeSRVCount = 0;
 			ComputeUAVCount = 0;
 		}
@@ -2320,13 +2332,12 @@ namespace irr
 
 			for (u32 i = 0; i < ComputeUAVCount; ++i)
 			{
-				if (ComputeUAVSource[i] != buffer)
+				if (ComputeUAV[i].Buffer != buffer)
 					continue;
 
 				ID3D11UnorderedAccessView* nullUAV[1] = { NULL };
 				Context->CSSetUnorderedAccessViews(i, 1, nullUAV, NULL);
-				ComputeUAV[i] = NULL;
-				ComputeUAVSource[i] = NULL;
+				ComputeUAV[i].set(0, 0);
 			}
 		}
 
@@ -2337,8 +2348,8 @@ namespace irr
 
 			ID3D11UnorderedAccessView* nullUAV[EMCS_MAX_COMPUTE_UAV_SLOTS] = {};
 			Context->CSSetUnorderedAccessViews(0, ComputeUAVCount, nullUAV, NULL);
-			memset(ComputeUAV, 0, sizeof(ComputeUAV));
-			memset(ComputeUAVSource, 0, sizeof(ComputeUAVSource));
+			for (u32 i = 0; i < ComputeUAVCount; ++i)
+				ComputeUAV[i].set(0, 0);
 			ComputeUAVCount = 0;
 		}
 

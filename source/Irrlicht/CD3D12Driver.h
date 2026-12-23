@@ -2158,12 +2158,7 @@ namespace irr
 
 			//! The multi-slot bindings for dispatchComputeShaderBound(), valid until
 			//! unbindComputeResources(). A slot holds a buffer or a texture, never both.
-			struct SD3D12ComputeSlot
-			{
-				scene::IComputeBuffer* Buffer = nullptr;
-				ITexture* Texture = nullptr;
-				u32 Mip = 0;
-			};
+			typedef SResourceSlot SD3D12ComputeSlot;
 			SD3D12ComputeSlot ComputeSRV[EMCS_MAX_COMPUTE_SRV_SLOTS];
 			SD3D12ComputeSlot ComputeUAV[EMCS_MAX_COMPUTE_UAV_SLOTS];
 

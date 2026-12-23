@@ -327,6 +327,7 @@ namespace irr
 				vk::DeviceWaitIdle(Context.Device);
 			for (u32 i = 0; i < MaxPixelUAVSlots; ++i)
 				setPixelUAV(i, nullptr, nullptr, "");
+			CVulkanDriver::unbindComputeResources();
 			unbindGraphicsBuffers();
 
 			// A deferred context shares the device, the loader and the compiler state with the
@@ -7179,16 +7180,7 @@ namespace irr
 				}
 			}
 
-			if (buffer)
-				buffer->grab();
-			if (texture)
-				texture->grab();
-			if (PixelUAV[slot].Buffer)
-				PixelUAV[slot].Buffer->drop();
-			if (PixelUAV[slot].Texture)
-				PixelUAV[slot].Texture->drop();
-			PixelUAV[slot].Buffer = buffer;
-			PixelUAV[slot].Texture = texture;
+			PixelUAV[slot].set(buffer, texture);
 			return true;
 		}
 
@@ -7403,9 +7395,7 @@ namespace irr
 				return;
 			}
 
-			SVulkanComputeSlot& target = asUAV ? ComputeUAV[slot] : ComputeSRV[slot];
-			target.Buffer = buffer;
-			target.Texture = nullptr;
+			(asUAV ? ComputeUAV : ComputeSRV)[slot].set(buffer, nullptr);
 		}
 
 		void CVulkanDriver::bindComputeTexture(u32 slot, ITexture* texture, bool asUAV, u32 mipSlice)
@@ -7428,10 +7418,7 @@ namespace irr
 				return;
 			}
 
-			SVulkanComputeSlot& target = asUAV ? ComputeUAV[slot] : ComputeSRV[slot];
-			target.Buffer = nullptr;
-			target.Texture = texture;
-			target.Mip = mipSlice;
+			(asUAV ? ComputeUAV : ComputeSRV)[slot].set(nullptr, texture, mipSlice);
 		}
 
 		void CVulkanDriver::dispatchComputeShaderBound(const core::vector3d<u32>& groupCount)

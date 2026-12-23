@@ -207,6 +207,7 @@ namespace irr
 			removeAllGpuTimers();
 			for (u32 i = 0; i < MaxPixelUAVSlots; ++i)
 				setPixelUAV(i, nullptr, nullptr, "");
+			CD3D12Driver::unbindComputeResources();
 			unbindGraphicsBuffers();
 
 			deleteAllTextures();
@@ -6325,17 +6326,7 @@ namespace irr
 			}
 
 			finishPixelUAVs();
-			if (buffer)
-				buffer->grab();
-			if (texture)
-				texture->grab();
-			SD3D12ComputeSlot& uav = PixelUAV[slot];
-			if (uav.Buffer)
-				uav.Buffer->drop();
-			if (uav.Texture)
-				uav.Texture->drop();
-			uav.Buffer = buffer;
-			uav.Texture = texture;
+			PixelUAV[slot].set(buffer, texture);
 			return true;
 		}
 
@@ -7886,10 +7877,8 @@ namespace irr
 
 			const SD3D12ComputeSlot savedSRV0 = ComputeSRV[0];
 			const SD3D12ComputeSlot savedUAV0 = ComputeUAV[0];
-			ComputeSRV[0].Buffer = Src;
-			ComputeSRV[0].Texture = nullptr;
-			ComputeUAV[0].Buffer = Dst;
-			ComputeUAV[0].Texture = nullptr;
+			ComputeSRV[0].set(Src, nullptr);
+			ComputeUAV[0].set(Dst, nullptr);
 			dispatchBoundResources(groupCount, nullptr, 0);
 			ComputeSRV[0] = savedSRV0;
 			ComputeUAV[0] = savedUAV0;
@@ -7913,10 +7902,8 @@ namespace irr
 
 			const SD3D12ComputeSlot savedSRV0 = ComputeSRV[0];
 			const SD3D12ComputeSlot savedUAV0 = ComputeUAV[0];
-			ComputeSRV[0].Buffer = Src;
-			ComputeSRV[0].Texture = nullptr;
-			ComputeUAV[0].Buffer = nullptr;
-			ComputeUAV[0].Texture = Dst;
+			ComputeSRV[0].set(Src, nullptr);
+			ComputeUAV[0].set(nullptr, Dst);
 			dispatchBoundResources(groupCount, nullptr, 0);
 			ComputeSRV[0] = savedSRV0;
 			ComputeUAV[0] = savedUAV0;
@@ -8097,9 +8084,7 @@ namespace irr
 				return;
 			}
 
-			SD3D12ComputeSlot& target = asUAV ? ComputeUAV[slot] : ComputeSRV[slot];
-			target.Buffer = buffer;
-			target.Texture = nullptr;
+			(asUAV ? ComputeUAV : ComputeSRV)[slot].set(buffer, nullptr);
 		}
 
 		void CD3D12Driver::bindComputeTexture(u32 slot, ITexture* texture, bool asUAV, u32 mipSlice)
@@ -8121,10 +8106,7 @@ namespace irr
 				return;
 			}
 
-			SD3D12ComputeSlot& target = asUAV ? ComputeUAV[slot] : ComputeSRV[slot];
-			target.Buffer = nullptr;
-			target.Texture = texture;
-			target.Mip = mipSlice;
+			(asUAV ? ComputeUAV : ComputeSRV)[slot].set(nullptr, texture, mipSlice);
 		}
 
 		void CD3D12Driver::dispatchComputeShaderBound(const core::vector3d<u32>& groupCount)
