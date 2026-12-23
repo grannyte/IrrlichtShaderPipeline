@@ -113,6 +113,7 @@ namespace irr
 			u32 Count = 1; //!< Array length of the declaration; 1 when it is not an array.
 			//! For an image, what it is declared as; MAX_ENUM when any view will do.
 			VkImageViewType ViewType = VK_IMAGE_VIEW_TYPE_MAX_ENUM;
+			SVulkanSpirvImage::E_TEXEL_KIND TexelKind = SVulkanSpirvImage::ETK_FLOAT;
 			VkFormat TexelFormat = VK_FORMAT_UNDEFINED; //!< For a texel buffer, as declared.
 			bool AnyTexelFormat = false; //!< See relaxTexelBufferFormats().
 			VkShaderStageFlags StageFlags = 0;

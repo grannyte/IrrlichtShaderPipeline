@@ -398,13 +398,14 @@ namespace irr
 			if (NullTexture)
 				NullTexture->drop();
 			NullTexture = nullptr;
-			for (u32 i = 0; i < SVulkanNullTextures::Count; ++i)
-			{
-				if (NullViews.Sampled[i])
-					NullViews.Sampled[i]->drop();
-				if (NullViews.Storage[i])
-					NullViews.Storage[i]->drop();
-			}
+			for (u32 kind = 0; kind < SVulkanSpirvImage::ETK_COUNT; ++kind)
+				for (u32 i = 0; i < SVulkanNullTextures::Count; ++i)
+				{
+					if (NullViews.Sampled[kind][i])
+						NullViews.Sampled[kind][i]->drop();
+					if (NullViews.Storage[kind][i])
+						NullViews.Storage[kind][i]->drop();
+				}
 			NullViews = SVulkanNullTextures();
 			destroyQueryResources();
 			// What the application still holds: it may well be dropped after this driver.
@@ -693,55 +694,61 @@ namespace irr
 
 			// One texel of zeros per kind of view: a new texture starts out cleared.
 			const core::dimension2d<u32> texel(1, 1);
-			const io::path zero("irr_vulkan_zero");
-			CVulkanTexture** const sampled = NullViews.Sampled;
-			sampled[VK_IMAGE_VIEW_TYPE_2D] = new CVulkanTexture(Context, *this, texel, ECF_A8R8G8B8, false, zero);
-			sampled[VK_IMAGE_VIEW_TYPE_2D_ARRAY] = new CVulkanTexture(Context, *this, texel, ECF_A8R8G8B8,
-				false, zero, 2);
-			sampled[VK_IMAGE_VIEW_TYPE_CUBE] = new CVulkanTexture(Context, *this, texel, ECF_A8R8G8B8,
-				false, zero, 6, false, 1, ETT_CUBE);
-			if (Context.HasCubeArrays)
-				sampled[VK_IMAGE_VIEW_TYPE_CUBE_ARRAY] = new CVulkanTexture(Context, *this, texel, ECF_A8R8G8B8,
-					false, zero, 6, false, 1, ETT_CUBE_ARRAY);
-			sampled[VK_IMAGE_VIEW_TYPE_3D] = new CVulkanTexture(Context, *this, core::vector3d<u32>(1, 1, 1),
-				ECF_A8R8G8B8, zero, 1);
-			sampled[VulkanMultisampledView] = new CVulkanTexture(Context, *this, texel, ECF_A8R8G8B8, true, zero, 1, false, 4, ETT_2D, 1, true);
-			for (u32 i = 0; i < SVulkanNullTextures::Count; ++i)
-				if (sampled[i] && (!sampled[i]->hasDeviceResource() || sampled[i]->getImageView() == VK_NULL_HANDLE))
-				{
-					sampled[i]->drop();
-					sampled[i] = nullptr;
-				}
-			if (!sampled[VK_IMAGE_VIEW_TYPE_2D])
-				return false;
-
-			// Only a shader declaring a UAV texture nobody bound needs these, hence no failure.
-			const io::path discard("irr_vulkan_null_uav");
-			CVulkanTexture** const storage = NullViews.Storage;
-			storage[VK_IMAGE_VIEW_TYPE_2D] = new CVulkanTexture(Context, *this, texel, ECF_A32B32G32R32F,
-				false, discard, 1, true);
-			storage[VK_IMAGE_VIEW_TYPE_2D_ARRAY] = new CVulkanTexture(Context, *this, texel, ECF_A32B32G32R32F,
-				false, discard, 2, true);
-			storage[VK_IMAGE_VIEW_TYPE_3D] = new CVulkanTexture(Context, *this, core::vector3d<u32>(1, 1, 1),
-				ECF_A32B32G32R32F, discard, 1);
-			VkCommandBuffer cmd = beginUpload();
-			for (u32 i = 0; i < SVulkanNullTextures::Count; ++i)
+			const core::vector3d<u32> volume(1, 1, 1);
+			const io::path zero("irr_vulkan_zero"), discard("irr_vulkan_null_uav");
+			VkCommandBuffer cmd = VK_NULL_HANDLE;
+			for (u32 kind = 0; kind < SVulkanSpirvImage::ETK_COUNT; ++kind)
 			{
-				if (!storage[i])
-					continue;
-				if (cmd && storage[i]->hasDeviceResource() && storage[i]->isUnorderedAccess())
+				static const ECOLOR_FORMAT sampledFormats[] = { ECF_A8R8G8B8, ECF_R8G8B8A8_UINT, ECF_R8G8B8A8_SINT };
+				const ECOLOR_FORMAT read = sampledFormats[kind];
+				CVulkanTexture** const sampled = NullViews.Sampled[kind];
+				sampled[VK_IMAGE_VIEW_TYPE_2D] = new CVulkanTexture(Context, *this, texel, read, false, zero);
+				sampled[VK_IMAGE_VIEW_TYPE_2D_ARRAY] = new CVulkanTexture(Context, *this, texel, read, false, zero, 2);
+				sampled[VK_IMAGE_VIEW_TYPE_CUBE] = new CVulkanTexture(Context, *this, texel, read, false, zero, 6, false, 1, ETT_CUBE);
+				if (Context.HasCubeArrays)
+					sampled[VK_IMAGE_VIEW_TYPE_CUBE_ARRAY] = new CVulkanTexture(Context, *this, texel, read,
+						false, zero, 6, false, 1, ETT_CUBE_ARRAY);
+				sampled[VK_IMAGE_VIEW_TYPE_3D] = new CVulkanTexture(Context, *this, volume, read, zero, 1);
+				// Devices need not have multisampled integers; those read the one of floats.
+				if (kind == SVulkanSpirvImage::ETK_FLOAT)
+					sampled[VulkanMultisampledView] = new CVulkanTexture(Context, *this, texel, read, true, zero, 1, false, 4, ETT_2D, 1, true);
+				for (u32 i = 0; i < SVulkanNullTextures::Count; ++i)
+					if (sampled[i] && (!sampled[i]->hasDeviceResource() || sampled[i]->getImageView() == VK_NULL_HANDLE))
+					{
+						sampled[i]->drop();
+						sampled[i] = nullptr;
+					}
+
+				// Only a shader declaring a UAV texture nobody bound needs these, hence no failure. The integers
+				// have a format that atomics work on.
+				static const ECOLOR_FORMAT storageFormats[] = { ECF_A32B32G32R32F, ECF_R32_UINT, ECF_R32_SINT };
+				const ECOLOR_FORMAT written = storageFormats[kind];
+				CVulkanTexture** const storage = NullViews.Storage[kind];
+				storage[VK_IMAGE_VIEW_TYPE_2D] = new CVulkanTexture(Context, *this, texel, written, false, discard, 1, true);
+				storage[VK_IMAGE_VIEW_TYPE_2D_ARRAY] = new CVulkanTexture(Context, *this, texel, written, false, discard, 2, true);
+				storage[VK_IMAGE_VIEW_TYPE_3D] = new CVulkanTexture(Context, *this, volume, written, discard, 1);
+				if (!cmd)
+					cmd = beginUpload();
+				for (u32 i = 0; i < SVulkanNullTextures::Count; ++i)
 				{
-					// Where it stays: contexts on other threads only read the layout.
-					storage[i]->transitionTo(cmd, VK_IMAGE_LAYOUT_GENERAL);
-				}
-				else
-				{
-					storage[i]->drop();
-					storage[i] = nullptr;
+					if (!storage[i])
+						continue;
+					if (cmd && storage[i]->hasDeviceResource() && storage[i]->isUnorderedAccess())
+					{
+						// Where it stays: contexts on other threads only read the layout.
+						storage[i]->transitionTo(cmd, VK_IMAGE_LAYOUT_GENERAL);
+					}
+					else
+					{
+						storage[i]->drop();
+						storage[i] = nullptr;
+					}
 				}
 			}
 			if (cmd)
 				endUploadAndWait(cmd);
+			if (!NullViews.getSampled(VK_IMAGE_VIEW_TYPE_2D, SVulkanSpirvImage::ETK_FLOAT))
+				return false;
 			if (Compute)
 				Compute->setNullTextures(&NullViews);
 			return true;
@@ -4551,12 +4558,13 @@ namespace irr
 			return RenderTargetActive ? RenderTarget->getSampledLayout(texture) : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 		}
 
-		CVulkanTexture* CVulkanDriver::getSampledTexture(ITexture* texture, VkImageViewType declared)
+		CVulkanTexture* CVulkanDriver::getSampledTexture(ITexture* texture, VkImageViewType declared,
+			SVulkanSpirvImage::E_TEXEL_KIND kind)
 		{
-			CVulkanTexture* zero = NullViews.getSampled(declared);
+			CVulkanTexture* zero = NullViews.getSampled(declared, kind);
 			if (!zero)
-				zero = NullViews.getSampled(VK_IMAGE_VIEW_TYPE_2D);
-			CVulkanTexture* const missing =
+				zero = NullViews.getSampled(VK_IMAGE_VIEW_TYPE_2D, SVulkanSpirvImage::ETK_FLOAT);
+			CVulkanTexture* const missing = kind == SVulkanSpirvImage::ETK_FLOAT &&
 				(declared == VK_IMAGE_VIEW_TYPE_2D || declared == VK_IMAGE_VIEW_TYPE_MAX_ENUM) ? NullTexture : zero;
 			if (!texture || texture->getDriverType() != EDT_VULKAN)
 				return missing;
@@ -4857,7 +4865,7 @@ namespace irr
 						for (u32 element = 0; element < binding.Count; ++element)
 						{
 							const u32 slot = binding.Binding - VulkanComputeUavBindingBase + element;
-							CVulkanTexture* const discard = NullViews.getStorage(binding.ViewType);
+							CVulkanTexture* const discard = NullViews.getStorage(binding.ViewType, binding.TexelKind);
 							CVulkanTexture* texture = discard;
 							if (binding.Binding >= VulkanComputeUavBindingBase && slot < MaxPixelUAVSlots && PixelUAV[slot].Texture)
 								texture = static_cast<CVulkanTexture*>(PixelUAV[slot].Texture);
@@ -4894,7 +4902,7 @@ namespace irr
 						{
 							const u32 layer = layerBase + element;
 							CVulkanTexture* texture = getSampledTexture(
-								(layer < MATERIAL_MAX_TEXTURES) ? material.getTexture(layer) : nullptr, binding.ViewType);
+								(layer < MATERIAL_MAX_TEXTURES) ? material.getTexture(layer) : nullptr, binding.ViewType, binding.TexelKind);
 
 							VkDescriptorImageInfo info = {};
 							if (!samplerOnly)

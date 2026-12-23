@@ -160,6 +160,7 @@ namespace irr
 			VkDescriptorType Type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 			//! For an image, what it is declared as; MAX_ENUM when any view will do.
 			VkImageViewType ViewType = VK_IMAGE_VIEW_TYPE_MAX_ENUM;
+			SVulkanSpirvImage::E_TEXEL_KIND TexelKind = SVulkanSpirvImage::ETK_FLOAT;
 			VkFormat TexelFormat = VK_FORMAT_UNDEFINED; //!< For a texel buffer, as declared.
 			bool AnyTexelFormat = false; //!< See relaxTexelBufferFormats().
 			core::stringc Name; //!< Diagnostic only: a binding number says nothing in a log.
@@ -170,21 +171,24 @@ namespace irr
 			core::stringc CounterOf;
 		};
 
-		//! A texture per kind of view, indexed by CVulkanTexture::getViewType(), for descriptors nothing suitable is
-		//! bound to: zeros to sample, a texel to write into. Null where the device has no such view.
+		//! A texture per kind of texel and of view, the latter by CVulkanTexture::getViewType(), for descriptors nothing
+		//! suitable is bound to: zeros to sample, a texel to write into. The one of floats where the device has none
+		//! of integers, null where it has no such view at all.
 		struct SVulkanNullTextures
 		{
 			static const u32 Count = VulkanMultisampledView + 1;
-			CVulkanTexture* Sampled[Count] = {};
-			CVulkanTexture* Storage[Count] = {};
+			CVulkanTexture* Sampled[SVulkanSpirvImage::ETK_COUNT][Count] = {};
+			CVulkanTexture* Storage[SVulkanSpirvImage::ETK_COUNT][Count] = {};
 
-			CVulkanTexture* getSampled(VkImageViewType type) const
+			CVulkanTexture* getSampled(VkImageViewType type, SVulkanSpirvImage::E_TEXEL_KIND kind) const
 			{
-				return Sampled[(u32)type < Count ? type : VK_IMAGE_VIEW_TYPE_2D];
+				const u32 view = (u32)type < Count ? type : VK_IMAGE_VIEW_TYPE_2D;
+				return Sampled[kind][view] ? Sampled[kind][view] : Sampled[SVulkanSpirvImage::ETK_FLOAT][view];
 			}
-			CVulkanTexture* getStorage(VkImageViewType type) const
+			CVulkanTexture* getStorage(VkImageViewType type, SVulkanSpirvImage::E_TEXEL_KIND kind) const
 			{
-				return Storage[(u32)type < Count ? type : VK_IMAGE_VIEW_TYPE_2D];
+				const u32 view = (u32)type < Count ? type : VK_IMAGE_VIEW_TYPE_2D;
+				return Storage[kind][view] ? Storage[kind][view] : Storage[SVulkanSpirvImage::ETK_FLOAT][view];
 			}
 		};
 

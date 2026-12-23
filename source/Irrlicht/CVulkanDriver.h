@@ -1189,8 +1189,9 @@ namespace irr
 			/** The layer's texture, NullTexture when there is none, and a transparent black texel when
 			it is bound for output at the same time: D3D11 unbinds such a view, and it reads zero.
 			`declared` is what the shader expects: a missing or different kind of texture reads zero
-			there unless it is a missing 2D one. MAX_ENUM takes any. */
-			CVulkanTexture* getSampledTexture(ITexture* texture, VkImageViewType declared);
+			there unless it is a missing 2D one of floats. MAX_ENUM takes any. */
+			CVulkanTexture* getSampledTexture(ITexture* texture, VkImageViewType declared,
+				SVulkanSpirvImage::E_TEXEL_KIND kind = SVulkanSpirvImage::ETK_FLOAT);
 			//! The layout a draw has to find it in: that of the attachment for a depth the pass has read only.
 			VkImageLayout getSampledLayout(const CVulkanTexture* texture) const;
 			//! Whether some of what `texture` shows is an attachment, or a pixel-stage UAV.

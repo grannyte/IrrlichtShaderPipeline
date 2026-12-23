@@ -540,6 +540,9 @@ namespace irr
 		struct SVulkanSpirvImage
 		{
 			enum { DimBuffer = 5, SampledStorage = 2, FormatUnknown = 0 };
+			//! What a texel is to the shader. The format of a view has to be of the same kind.
+			enum E_TEXEL_KIND { ETK_FLOAT, ETK_UINT, ETK_SINT, ETK_COUNT };
+			E_TEXEL_KIND Kind = ETK_FLOAT; //!< Not by read(): that takes the type that the instruction refers to.
 			u32 Dim = 1;
 			u32 Arrayed = 0;
 			u32 Multisampled = 0;

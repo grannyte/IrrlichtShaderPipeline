@@ -496,7 +496,10 @@ namespace irr
 			if (image && image->isTexelBuffer())
 				entry.TexelFormat = image->getFormat(VK_FORMAT_R32_SFLOAT);
 			else if (image)
+			{
 				entry.ViewType = image->getViewType();
+				entry.TexelKind = image->Kind;
+			}
 			// DXC's hidden append/consume counter, "counter.var.<buffer>": a one-uint storage buffer on
 			// a binding of its own, which stands for no register.
 			const c8* const counterPrefix = "counter.var.";
@@ -625,6 +628,8 @@ namespace irr
 					{
 						ids[words[1]].Op = opcode;
 						ids[words[1]].Image.read(words);
+						if (words[2] < bound && ids[words[2]].Op == SpvOpTypeInt)
+							ids[words[1]].Image.Kind = ids[words[2]].Word1 ? SVulkanSpirvImage::ETK_SINT : SVulkanSpirvImage::ETK_UINT;
 					}
 					break;
 				case SpvOpTypeInt:

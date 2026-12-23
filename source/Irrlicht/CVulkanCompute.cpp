@@ -435,9 +435,18 @@ namespace irr
 					{
 						ids[words[1]].Op = opcode;
 						ids[words[1]].Image.read(words);
+						if (words[2] < bound && ids[words[2]].Op == SpvOpTypeInt)
+							ids[words[1]].Image.Kind = ids[words[2]].Word1 ? SVulkanSpirvImage::ETK_SINT : SVulkanSpirvImage::ETK_UINT;
 					}
 					break;
-				case SpvOpTypeInt:
+				case SpvOpTypeInt: // width, signedness
+					if (wordCount >= 4 && words[1] < bound)
+					{
+						ids[words[1]].Op = opcode;
+						ids[words[1]].Word0 = words[2];
+						ids[words[1]].Word1 = words[3];
+					}
+					break;
 				case SpvOpTypeFloat:
 				case SpvOpTypeRuntimeArray:
 				case SpvOpTypeSampledImage:
@@ -626,7 +635,10 @@ namespace irr
 					entry.AnyTexelFormat = anyFormat.count(type.Op == SpvOpTypeSampledImage ? type.Word0 : typeId) != 0;
 				}
 				else if (image)
+				{
 					entry.ViewType = image->getViewType();
+					entry.TexelKind = image->Kind;
+				}
 				entry.Name = self.Name.size() ? self.Name : type.Name;
 				if (descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER || descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
 					UsesSamplers = true;
@@ -1416,7 +1428,7 @@ namespace irr
 						if (!texture)
 						{
 							warnUnbound(binding, element);
-							texture = NullTextures ? NullTextures->getStorage(binding.ViewType) : nullptr;
+							texture = NullTextures ? NullTextures->getStorage(binding.ViewType, binding.TexelKind) : nullptr;
 							mip = 0;
 						}
 						if (!texture)
@@ -1449,7 +1461,7 @@ namespace irr
 						if (!texture)
 						{
 							warnUnbound(binding, element);
-							texture = NullTextures ? NullTextures->getSampled(binding.ViewType) : nullptr;
+							texture = NullTextures ? NullTextures->getSampled(binding.ViewType, binding.TexelKind) : nullptr;
 						}
 						if (!texture)
 							return false;
@@ -1479,7 +1491,7 @@ namespace irr
 								info.sampler = resources.ByBinding[slot].Texture->getSampler();
 						}
 						const CVulkanTexture* fallback = NullTextures ?
-							NullTextures->getSampled(VK_IMAGE_VIEW_TYPE_2D) : nullptr;
+							NullTextures->getSampled(VK_IMAGE_VIEW_TYPE_2D, SVulkanSpirvImage::ETK_FLOAT) : nullptr;
 						if (info.sampler == VK_NULL_HANDLE && fallback)
 							info.sampler = fallback->getSampler();
 						if (info.sampler == VK_NULL_HANDLE)
