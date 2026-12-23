@@ -1695,6 +1695,13 @@ namespace irr
 			return (properties.optimalTilingFeatures & needed) == needed;
 		}
 
+		bool CVulkanTexture::supportsMinMaxFilter() const
+		{
+			VkFormatProperties properties = {};
+			vk::GetPhysicalDeviceFormatProperties(Context.PhysicalDevice, Format, &properties);
+			return (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT) != 0;
+		}
+
 		void CVulkanTexture::regenerateMipMapLevels(void* mipmapData)
 		{
 			if (Owner)

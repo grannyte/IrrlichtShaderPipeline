@@ -374,7 +374,7 @@ namespace irr
 			//! VK_EXT_sample_locations: the sample counts that take other positions than the standard ones.
 			VkSampleCountFlags SampleLocationCounts = 0;
 			bool HasDepthBiasClamp = false;		//!< depthBiasClamp feature: SMaterial::PolygonOffsetClamp
-			bool HasSamplerFilterMinmax = false;	//!< samplerFilterMinmax (1.2 core feature / EXT)
+			bool HasSamplerFilterMinmax = false;	//!< VK_EXT_sampler_filter_minmax, see CVulkanTexture::supportsMinMaxFilter()
 			bool HasConditionalRendering = false;	//!< VK_EXT_conditional_rendering: predication
 			bool HasMemoryBudget = false;		//!< VK_EXT_memory_budget: getVideoMemoryInfo()
 			bool HasHdrMetadata = false;		//!< VK_EXT_hdr_metadata: setHDRMetadata()

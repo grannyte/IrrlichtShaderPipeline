@@ -202,6 +202,8 @@ namespace irr
 			VkImageView getStorageView(u32 mip) const;
 			VkSampler getSampler() const { return Sampler; }
 			VkFormat getVkFormat() const { return Format; }
+			//! Whether SMaterialLayer::MinMaxFilter works on this format; some devices have it for one channel only.
+			bool supportsMinMaxFilter() const;
 			//! Whether every mip and layer is in one layout. In the order of recording: a deferred context finds
 			//! and leaves textures in the sampled layout.
 			bool isInLayout(VkImageLayout layout, const SSubresourceRange& range = SSubresourceRange()) const

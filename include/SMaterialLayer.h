@@ -46,6 +46,7 @@ namespace video
 			"texture_clamp_mirror_clamp_to_border", 0};
 
 	//! Reduction mode of a layer's texture filter (SMaterialLayer::MinMaxFilter, EVDF_MINMAX_FILTER).
+	/** Some Vulkan devices have it for formats of one channel only; other textures are averaged there. */
 	enum E_TEXTURE_MINMAX_FILTER
 	{
 		ETMINF_AVERAGE = 0,	//!< the ordinary weighted filter

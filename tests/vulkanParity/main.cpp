@@ -637,6 +637,11 @@ int main(int argc, char** argv)
 		img->drop();
 	}
 	check(checker != 0, "addTexture(2x2 checkerboard image)");
+	// The same in one channel, the only formats that every device with a min/max filter has it for.
+	const u8 blackWhite[4] = { 0, 255, 255, 0 };
+	video::ITexture* checkerRed = driver->addTexture(core::dimension2d<u32>(2, 2), "checker2x2Red", video::ECF_R8);
+	check(checkerRed != 0 && driver->updateTextureRegion(checkerRed, video::STextureRegion(0, 0, 2, 2), blackWhite),
+		"addTexture(2x2 checkerboard of one channel)");
 	video::ITexture* minRt = driver->addRenderTargetTexture(core::dimension2d<u32>(64, 64), "minFilter", video::ECF_A8R8G8B8);
 	video::ITexture* maxRt = driver->addRenderTargetTexture(core::dimension2d<u32>(64, 64), "maxFilter", video::ECF_A8R8G8B8);
 	video::ITexture* lod0Rt = driver->addRenderTargetTexture(core::dimension2d<u32>(64, 64), "minLod0", video::ECF_A8R8G8B8);
@@ -884,13 +889,13 @@ int main(int argc, char** argv)
 		}
 		// Min/max reduction: the checkerboard magnified over the quad, bilinear; the centre texel of
 		// the target sits between the four texels, so the average is ~127, the minimum 0, the maximum 255.
-		if (hasMinMax && checker && minRt && maxRt)
+		if (hasMinMax && checkerRed && minRt && maxRt)
 		{
 			for (u32 pass = 0; pass < 2; ++pass)
 			{
 				driver->setRenderTarget(pass == 0 ? minRt : maxRt, true, true, video::SColor(255, 40, 40, 40));
 				video::SMaterial m = flatMaterial(video::EMT_SOLID);
-				m.setTexture(0, checker);
+				m.setTexture(0, checkerRed);
 				m.TextureLayer[0].BilinearFilter = true;
 				m.TextureLayer[0].TextureWrapU = video::ETC_CLAMP_TO_EDGE;
 				m.TextureLayer[0].TextureWrapV = video::ETC_CLAMP_TO_EDGE;
@@ -1395,8 +1400,8 @@ int main(int argc, char** argv)
 			const video::SColor mx = tilePixel(maxTile);
 			printf("feature pixels: min filter (%u %u %u) max filter (%u %u %u)\n", mn.getRed(), mn.getGreen(), mn.getBlue(),
 				mx.getRed(), mx.getGreen(), mx.getBlue());
-			check(mn.getRed() < 10 && mn.getGreen() < 10, "minimum reduction filter samples the darkest texel of the footprint");
-			check(mx.getRed() > 245 && mx.getGreen() > 245, "maximum reduction filter samples the brightest texel of the footprint");
+			check(mn.getRed() < 10, "minimum reduction filter samples the darkest texel of the footprint");
+			check(mx.getRed() > 245, "maximum reduction filter samples the brightest texel of the footprint");
 		}
 		if (lod0Tile >= 0)
 		{

@@ -1555,20 +1555,19 @@ namespace irr
 				os::Printer::log("CVulkanDriver: PreferShaderModel6 has no effect, the device has no wave intrinsics", ELL_WARNING);
 			DriverAttributes->setAttribute("ShaderModel", Context.HlslTarget.Waves ? (s32)(60 + Context.HlslTarget.Model) : 50);
 
-			// Min/max sampler reduction: a 1.2 property (the extension promoted into core); on a
-			// 1.1 device the EXT extension carries the same structure.
+			// Min/max sampler reduction.
 			if (vk::GetPhysicalDeviceProperties2)
 			{
 				VkPhysicalDeviceProperties2 properties2 = {};
 				properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
 				properties2.pNext = &minmaxProperties;
 				vk::GetPhysicalDeviceProperties2(Context.PhysicalDevice, &properties2);
-				const bool core12 = Context.DeviceProperties.apiVersion >= VK_API_VERSION_1_2;
-				const bool ext = hasExtension(available, VK_EXT_SAMPLER_FILTER_MINMAX_EXTENSION_NAME);
-				if (minmaxProperties.filterMinmaxSingleComponentFormats && (core12 || ext))
+				// Without the extension, 1.2 wants a feature that only VkPhysicalDeviceVulkan12Features holds, and
+				// that one excludes the structures above.
+				if (minmaxProperties.filterMinmaxSingleComponentFormats &&
+					hasExtension(available, VK_EXT_SAMPLER_FILTER_MINMAX_EXTENSION_NAME))
 				{
-					if (!core12)
-						extensions.push_back(VK_EXT_SAMPLER_FILTER_MINMAX_EXTENSION_NAME);
+					extensions.push_back(VK_EXT_SAMPLER_FILTER_MINMAX_EXTENSION_NAME);
 					Context.HasSamplerFilterMinmax = true;
 				}
 			}
@@ -4479,13 +4478,25 @@ namespace irr
 			return true;
 		}
 
-		VkSampler CVulkanDriver::getLayerSampler(const SMaterial& material, u32 i)
+		VkSampler CVulkanDriver::getLayerSampler(const SMaterial& material, u32 i, const CVulkanTexture* texture)
 		{
 			const SMaterialLayer& layer = material.TextureLayer[i];
-			if (layer.BilinearFilter || layer.TrilinearFilter || layer.AnisotropicFilter)
+			const bool reduces = layer.MinMaxFilter != ETMINF_AVERAGE && Context.HasSamplerFilterMinmax && !layer.CompareFunc;
+			const bool averages = reduces && texture && !texture->supportsMinMaxFilter();
+			if (averages && !WarnedMinMaxFormat)
+			{
+				os::Printer::log("CVulkanDriver: this device has no minimum/maximum filter for the format of a texture, "
+					"it is averaged", texture->getName().getPath(), ELL_WARNING);
+				WarnedMinMaxFormat = true;
+			}
+			const bool unfiltered = !layer.BilinearFilter && !layer.TrilinearFilter && !layer.AnisotropicFilter;
+			if (!unfiltered && !averages)
 				return Samplers.getOrCreate(Context, layer, material.UseMipMaps, getAnisotropyLimit());
 			SMaterialLayer filtered(layer);
-			filtered.AnisotropicFilter = 16; // the D3D11 driver's default for a layer that asks for no filter
+			if (unfiltered)
+				filtered.AnisotropicFilter = 16; // the D3D11 driver's default for a layer that asks for no filter
+			if (averages)
+				filtered.MinMaxFilter = ETMINF_AVERAGE;
 			return Samplers.getOrCreate(Context, filtered, material.UseMipMaps, getAnisotropyLimit());
 		}
 
@@ -4507,7 +4518,7 @@ namespace irr
 				images[i].imageLayout = getSampledLayout(texture);
 				images[i].imageView = texture->getImageView();
 				// The layer's own settings (filter, wrap, bias, min/max, min LOD), as on the D3D drivers.
-				images[i].sampler = getLayerSampler(material, i);
+				images[i].sampler = getLayerSampler(material, i, texture);
 				if (images[i].sampler == VK_NULL_HANDLE)
 					images[i].sampler = texture->getSampler();
 
@@ -4894,7 +4905,7 @@ namespace irr
 							if (binding.Type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)
 							{
 								info.sampler = (layer < MATERIAL_MAX_TEXTURES) ?
-									getLayerSampler(material, layer) : VK_NULL_HANDLE;
+									getLayerSampler(material, layer, material.getTexture(layer) ? texture : nullptr) : VK_NULL_HANDLE;
 								if (info.sampler == VK_NULL_HANDLE)
 									info.sampler = texture->getSampler();
 							}
@@ -8111,7 +8122,7 @@ namespace irr
 			if (material->UsesSamplers)
 			{
 				for (u32 i = 0; i < MATERIAL_MAX_TEXTURES && i < VulkanComputeUavBindingBase; ++i)
-					resources.Samplers[i] = getLayerSampler(Material, i);
+					resources.Samplers[i] = getLayerSampler(Material, i, resources.ByBinding[i].Texture);
 			}
 
 			runComputeCallback(material);

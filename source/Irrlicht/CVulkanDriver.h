@@ -1311,7 +1311,8 @@ namespace irr
 			//! the fallback when the cache cannot create one.
 			CVulkanSamplerCache Samplers;
 			//! The sampler of one layer; one that asks for no filter at all gets D3D11's default.
-			VkSampler getLayerSampler(const SMaterial& material, u32 layer);
+			/** \param texture What it samples, null if nothing is known of that. */
+			VkSampler getLayerSampler(const SMaterial& material, u32 layer, const CVulkanTexture* texture);
 			//! Owns the VkShaderModules the material renderers below borrow; outlives them.
 			CVulkanShaderModuleCache ShaderModules;
 			//! Parallel to CNullDriver::MaterialRenderers, so material.MaterialType indexes all
@@ -1499,6 +1500,7 @@ namespace irr
 			//! What a null view of each kind reads and writes, shared with the deferred contexts.
 			SVulkanNullTextures NullViews;
 			bool WarnedViewType = false;
+			bool WarnedMinMaxFormat = false;
 
 			//! Set between beginScene() and endScene(); drawing outside that is ignored with one
 			//! logged warning, as a Vulkan command buffer that is not recording accepts nothing.
