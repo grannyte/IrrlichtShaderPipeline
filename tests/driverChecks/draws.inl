@@ -609,6 +609,53 @@ static void drawPrimitiveTypes(SDrawTest& t)
 	triangles->drop();
 }
 
+static void drawIndexKinds(SDrawTest& t)
+{
+	// ---- the highest index cuts a strip. A quad in the columns 0 and 2, the second at the vertices around 0xffff.
+	for (bool wide : { false, true })
+	{
+		DrawMesh *triangles = new DrawMesh(t.Plain, wide ? video::EIT_32BIT : video::EIT_16BIT), *lines = new DrawMesh(t.Plain, wide ? video::EIT_32BIT : video::EIT_16BIT);
+		const u32 cut = wide ? 0xffffffff : 0xffff, second = wide ? 0xfffe : 4;
+		drawColumns(triangles, 0, 8, 60);
+		drawColumns(lines, 0, 8, 60);
+		const SDrawVertex away = { 0, 0, .5f, 250 };
+		for (u32 i = 4; i < second; ++i)
+		{
+			triangles->getVertexBuffer(0)->addVertex(&away);
+			lines->getVertexBuffer(0)->addVertex(&away);
+		}
+		drawColumns(triangles, 16, 24, 180);
+		drawColumns(lines, 16, 24, 180);
+		for (scene::IMeshBuffer* mesh : { triangles, lines })
+		{
+			for (u32 first : { 0u, second })
+			{
+				if (first)
+					mesh->getIndexBuffer()->addIndex(cut);
+				for (u32 corner : { 0u, 1u, 3u, 2u })
+					mesh->getIndexBuffer()->addIndex(first + corner);
+			}
+		}
+		triangles->setPrimitiveType(scene::EPT_TRIANGLE_STRIP);
+		lines->setPrimitiveType(scene::EPT_LINE_STRIP);
+		const std::string kind = wide ? " strip with 32 bit indices" : " strip with 16 bit indices";
+		t.frame(20, [&] { t.On->setMaterial(flat(t.Value)); t.On->drawMeshBuffer(triangles); });
+		t.columns({ 60, 20, 180, 20 }, ("a cut triangle" + kind).c_str(), 8, 16);
+		t.frame(20, [&] { t.range(triangles, t.Value, 5, 4); });
+		t.columns({ 20, 20, 180, 20 }, ("from the cut on, a triangle" + kind).c_str(), 8, 16);
+		// Up, down to the right, up again: only the diagonals cross the inner columns.
+		t.frame(20, [&] { t.On->setMaterial(flat(t.Value)); t.On->drawMeshBuffer(lines); });
+		long left = 0, between = 0, right = 0;
+		for (u32 y = 0; y < 32; ++y)
+			for (u32 x = 1; x < 31; ++x)
+				(x < 9 ? left : x < 15 ? between : right) += t.P.at(x, y) != 20;
+		t.expectTrue(left > 20 && right > 20, ("both parts of a cut line" + kind).c_str(), left * 1000 + right, 20020);
+		t.expectTrue(between == 0, ("nothing between the parts of a cut line" + kind).c_str(), between, 0);
+		lines->drop();
+		triangles->drop();
+	}
+}
+
 static void drawStreams(SDrawTest& t)
 {
 	if (!t.D->queryFeature(video::EVDF_STREAM_OUTPUT_BUFFERS))
@@ -775,6 +822,7 @@ static void drawAll(SDrawTest& t)
 	drawRanges(t);
 	drawIndirects(t);
 	drawPrimitiveTypes(t);
+	drawIndexKinds(t);
 	drawStreams(t);
 }
 

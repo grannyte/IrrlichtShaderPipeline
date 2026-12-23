@@ -63,6 +63,8 @@ namespace irr
 			D3D12_CULL_MODE CullMode = D3D12_CULL_MODE_BACK;
 			D3D12_FILL_MODE FillMode = D3D12_FILL_MODE_SOLID;
 			D3D12_PRIMITIVE_TOPOLOGY_TYPE TopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+			//! The highest index cuts an indexed strip, as it always does on D3D11.
+			D3D12_INDEX_BUFFER_STRIP_CUT_VALUE StripCut = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
 			//! Up to D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT targets; single-target callers only
 			//! need RTVFormats[0].
 			UINT NumRenderTargets = 1;
@@ -159,7 +161,7 @@ namespace irr
 					DepthWriteEnable == other.DepthWriteEnable &&
 					DepthFunc == other.DepthFunc &&
 					CullMode == other.CullMode && FillMode == other.FillMode &&
-					TopologyType == other.TopologyType &&
+					TopologyType == other.TopologyType && StripCut == other.StripCut &&
 					NumRenderTargets == other.NumRenderTargets &&
 					std::equal(std::begin(RTVFormats), std::end(RTVFormats), std::begin(other.RTVFormats)) &&
 					DSVFormat == other.DSVFormat &&
@@ -201,6 +203,7 @@ namespace irr
 				combine(static_cast<size_t>(CullMode));
 				combine(static_cast<size_t>(FillMode));
 				combine(static_cast<size_t>(TopologyType));
+				combine(static_cast<size_t>(StripCut));
 				combine(static_cast<size_t>(NumRenderTargets));
 				for (UINT i = 0; i < 8; ++i)
 					combine(static_cast<size_t>(RTVFormats[i]));

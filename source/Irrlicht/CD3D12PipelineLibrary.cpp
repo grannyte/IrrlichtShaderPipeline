@@ -16,7 +16,7 @@ namespace irr
 		{
 			//! To be raised whenever SPSOKey or fillD3D12PipelineDesc() change meaning: a saved key
 			//! would otherwise name another pipeline.
-			const u32 PipelineFormat = (4u << 16) | (u32)sizeof(SPSOKey);
+			const u32 PipelineFormat = (5u << 16) | (u32)sizeof(SPSOKey);
 
 			//! A pipeline no run asked for in this many is forgotten.
 			const u32 MaxAge = 20;
@@ -76,6 +76,7 @@ namespace irr
 				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, D3D12_RASTERIZER_DESC> Rasterizer;
 				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, D3D12_DEPTH_STENCIL_DESC1> DepthStencil;
 				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, D3D12_INPUT_LAYOUT_DESC> InputLayout;
+				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE, D3D12_INDEX_BUFFER_STRIP_CUT_VALUE> StripCut;
 				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE> Topology;
 				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, D3D12_RT_FORMAT_ARRAY> Targets;
 				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, DXGI_FORMAT> DepthFormat;
@@ -97,6 +98,7 @@ namespace irr
 					DepthStencil.Value = { depth.DepthEnable, depth.DepthWriteMask, depth.DepthFunc, depth.StencilEnable,
 						depth.StencilReadMask, depth.StencilWriteMask, depth.FrontFace, depth.BackFace, key.DepthBounds };
 					InputLayout.Value = desc.InputLayout;
+					StripCut.Value = desc.IBStripCutValue;
 					Topology.Value = desc.PrimitiveTopologyType;
 					memcpy(Targets.Value.RTFormats, desc.RTVFormats, sizeof(desc.RTVFormats));
 					Targets.Value.NumRenderTargets = desc.NumRenderTargets;

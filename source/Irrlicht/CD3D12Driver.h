@@ -1085,7 +1085,8 @@ namespace irr
 			SPSOKey buildPSOKeyFromMaterial(const SMaterial& material, IVertexDescriptor* descriptor = nullptr,
 				scene::E_PRIMITIVE_TYPE primitiveType = scene::EPT_TRIANGLES) const;
 			ID3D12PipelineState* getPSOForMaterial(const SMaterial& material, IVertexDescriptor* descriptor = nullptr,
-				scene::E_PRIMITIVE_TYPE primitiveType = scene::EPT_TRIANGLES);
+				scene::E_PRIMITIVE_TYPE primitiveType = scene::EPT_TRIANGLES,
+				D3D12_INDEX_BUFFER_STRIP_CUT_VALUE stripCut = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED);
 
 			//! Converts a generic IVertexDescriptor (the same attributes used for the input layout, see
 			//! kS3DVertexInputLayout) into a D3D12_SO_DECLARATION_ENTRY declaration plus per-slot
@@ -1611,7 +1612,8 @@ namespace irr
 			//! EPT_TRIANGLES by default.
 			bool bindDrawState(const SMaterial& material, const core::matrix4& world,
 				const core::matrix4& view, const core::matrix4& proj, IVertexDescriptor* descriptor = nullptr,
-				scene::E_PRIMITIVE_TYPE primitiveType = scene::EPT_TRIANGLES);
+				scene::E_PRIMITIVE_TYPE primitiveType = scene::EPT_TRIANGLES,
+				D3D12_INDEX_BUFFER_STRIP_CUT_VALUE stripCut = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED);
 
 			//! The part of bindDrawState() that doesn't pick a PSO -- just the CBV b0/b1/b2, the SRV t0
 			//! table and the sampler s0 table. Used directly by shadow volumes, which need to force a

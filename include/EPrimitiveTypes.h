@@ -19,6 +19,8 @@ namespace scene
 		EPT_POINTS=0,
 
 		//! All vertices form a single connected line.
+		/** The highest index, 0xFFFF or 0xFFFFFFFF, ends a strip of any type and starts the next one
+		(D3D11, D3D12 and Vulkan). */
 		EPT_LINE_STRIP,
 
 		//! Just as LINE_STRIP, but the last and the first vertex is also connected.

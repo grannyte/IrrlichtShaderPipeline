@@ -2102,9 +2102,10 @@ namespace irr
 		}
 
 		ID3D12PipelineState* CD3D12Driver::getPSOForMaterial(const SMaterial& material, IVertexDescriptor* descriptor,
-			scene::E_PRIMITIVE_TYPE primitiveType)
+			scene::E_PRIMITIVE_TYPE primitiveType, D3D12_INDEX_BUFFER_STRIP_CUT_VALUE stripCut)
 		{
 			SPSOKey key = buildPSOKeyFromMaterial(material, descriptor, primitiveType);
+			key.StripCut = stripCut;
 			const CD3D12MaterialRenderer* renderer = getNativeMaterialRenderer(material);
 			ID3DBlob* gs = (renderer && renderer->GS) ? renderer->GS.Get() : nullptr;
 			ID3DBlob* hs = (renderer && renderer->HS) ? renderer->HS.Get() : nullptr;
@@ -3749,7 +3750,7 @@ namespace irr
 
 		bool CD3D12Driver::bindDrawState(const SMaterial& material, const core::matrix4& world,
 			const core::matrix4& view, const core::matrix4& proj, IVertexDescriptor* descriptor,
-			scene::E_PRIMITIVE_TYPE primitiveType)
+			scene::E_PRIMITIVE_TYPE primitiveType, D3D12_INDEX_BUFFER_STRIP_CUT_VALUE stripCut)
 		{
 			profile::SScopedNs profileScope(profile::Counters.BindDrawStateNs, profile::Counters.Draws);
 			// Outside a scene, CommandList is closed: anything recorded onto it would be purely and
@@ -3773,7 +3774,7 @@ namespace irr
 			const SSceneSplitLock splitLock(SceneSplitLocks);
 			prepareOutputs();
 
-			ID3D12PipelineState* pso = getPSOForMaterial(material, descriptor, primitiveType);
+			ID3D12PipelineState* pso = getPSOForMaterial(material, descriptor, primitiveType, stripCut);
 			if (!pso)
 				return false;
 
@@ -4331,8 +4332,13 @@ namespace irr
 				topology = D3D_PRIMITIVE_TOPOLOGY_POINTLIST;
 			if (topology == D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)
 				return refuse("draw", "unsupported E_PRIMITIVE_TYPE");
+			D3D12_INDEX_BUFFER_STRIP_CUT_VALUE stripCut = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+			if (isIndexed(mb) && (topology == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP || topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP ||
+				topology == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ || topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ))
+				stripCut = mb->getIndexBuffer()->getType() == EIT_32BIT ? D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF :
+					D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF;
 
-			if (!bindDrawState(Material, Matrices[ETS_WORLD], Matrices[ETS_VIEW], Matrices[ETS_PROJECTION], descriptor, type))
+			if (!bindDrawState(Material, Matrices[ETS_WORLD], Matrices[ETS_VIEW], Matrices[ETS_PROJECTION], descriptor, type, stripCut))
 				return false;
 
 			CommandList->IASetPrimitiveTopology(topology);
