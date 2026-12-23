@@ -299,8 +299,8 @@ What the implementation does with it, on the three drivers alike:
   mapping of the resource; the driver now issues NULL ranges against a pool the texture maps into.
 - **Formats.** Any colour format the driver's texture path knows; depth formats are refused.
   `isRenderTarget` needs D3D12 resource heap tier 2 (warned otherwise) and D3D tier 2.
-- **Threading.** Call the five entry points on the driver that created the texture, from its own
-  thread. A deferred context does not record a mapping or an upload: both take effect at once, on
+- **Threading.** Call the five entry points on the driver that created the texture, from the thread
+  whose turn it is in the scene (see `IVideoDriver::beginScene()`). A deferred context does not record a mapping or an upload: both take effect at once, on
   the immediate driver.
 
 The engine-side residency manager (feedback, budget, streaming source) from the plan sits above
@@ -454,7 +454,7 @@ engine keeps compiling.
    of the driver documentation. The rules the three implementations already follow:
 
    - Record from one thread at a time per context; `executeDeferredContext()` from the thread
-     that owns the immediate driver.
+     whose turn it is on the immediate driver.
    - The first thing a recording does is `setRenderTarget(<its RTT>)` (or nothing, to get the
      default target where one exists). This is what production D3D11 code does, and it is the
      only form that behaves identically on the three drivers.
