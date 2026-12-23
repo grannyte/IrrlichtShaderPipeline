@@ -609,6 +609,82 @@ static void drawPrimitiveTypes(SDrawTest& t)
 	triangles->drop();
 }
 
+static void drawIndexKinds(SDrawTest& t)
+{
+	// ---- the highest index cuts a strip. A quad in the columns 0 and 2, the second at the vertices around 0xffff.
+	for (bool wide : { false, true })
+	{
+		DrawMesh *triangles = new DrawMesh(t.Plain, wide ? video::EIT_32BIT : video::EIT_16BIT), *lines = new DrawMesh(t.Plain, wide ? video::EIT_32BIT : video::EIT_16BIT);
+		const u32 cut = wide ? 0xffffffff : 0xffff, second = wide ? 0xfffe : 4;
+		drawColumns(triangles, 0, 8, 60);
+		drawColumns(lines, 0, 8, 60);
+		const SDrawVertex away = { 0, 0, .5f, 250 };
+		for (u32 i = 4; i < second; ++i)
+		{
+			triangles->getVertexBuffer(0)->addVertex(&away);
+			lines->getVertexBuffer(0)->addVertex(&away);
+		}
+		drawColumns(triangles, 16, 24, 180);
+		drawColumns(lines, 16, 24, 180);
+		for (scene::IMeshBuffer* mesh : { triangles, lines })
+		{
+			for (u32 first : { 0u, second })
+			{
+				if (first)
+					mesh->getIndexBuffer()->addIndex(cut);
+				for (u32 corner : { 0u, 1u, 3u, 2u })
+					mesh->getIndexBuffer()->addIndex(first + corner);
+			}
+		}
+		triangles->setPrimitiveType(scene::EPT_TRIANGLE_STRIP);
+		lines->setPrimitiveType(scene::EPT_LINE_STRIP);
+		const std::string kind = wide ? " strip with 32 bit indices" : " strip with 16 bit indices";
+		t.frame(20, [&] { t.On->setMaterial(flat(t.Value)); t.On->drawMeshBuffer(triangles); });
+		t.columns({ 60, 20, 180, 20 }, ("a cut triangle" + kind).c_str(), 8, 16);
+		t.frame(20, [&] { t.range(triangles, t.Value, 5, 4); });
+		t.columns({ 20, 20, 180, 20 }, ("from the cut on, a triangle" + kind).c_str(), 8, 16);
+		// Up, down to the right, up again: only the diagonals cross the inner columns.
+		t.frame(20, [&] { t.On->setMaterial(flat(t.Value)); t.On->drawMeshBuffer(lines); });
+		long left = 0, between = 0, right = 0;
+		for (u32 y = 0; y < 32; ++y)
+			for (u32 x = 1; x < 31; ++x)
+				(x < 9 ? left : x < 15 ? between : right) += t.P.at(x, y) != 20;
+		t.expectTrue(left > 20 && right > 20, ("both parts of a cut line" + kind).c_str(), left * 1000 + right, 20020);
+		t.expectTrue(between == 0, ("nothing between the parts of a cut line" + kind).c_str(), between, 0);
+		lines->drop();
+		triangles->drop();
+	}
+
+	// ---- points through an index buffer
+	DrawMesh *points = new DrawMesh(t.Plain), *instanced = new DrawMesh(t.Instanced);
+	DrawRecords* records = new DrawRecords();
+	for (u32 i = 0; i < 4; ++i)
+	{
+		const SDrawVertex v = { drawX(4 * i + 2.5f), 1 - 5.5f / 16, .5f, 50.f + 50 * i }, first = { drawX(i ? 1.5f : 2.5f), 1 - 5.5f / 16, .5f, 0 };
+		const SDrawRecord r = { i * .25f, 10.f + 20 * i };
+		points->getVertexBuffer(0)->addVertex(&v);
+		instanced->getVertexBuffer(0)->addVertex(&first);
+		records->addVertex(&r);
+	}
+	instanced->addVertexBuffer(records);
+	points->setPrimitiveType(scene::EPT_POINTS);
+	instanced->setPrimitiveType(scene::EPT_POINTS);
+	t.frame(20, [&] { t.On->setMaterial(flat(t.Value)); t.On->drawMeshBuffer(points); });
+	t.columns({ 50, 100, 150, 200, 20 }, "points without indices");
+	points->getIndexBuffer()->addIndex(2);
+	points->getIndexBuffer()->addIndex(0);
+	points->setDirty(scene::EBT_INDEX);
+	instanced->getIndexBuffer()->addIndex(0);
+	t.frame(20, [&] { t.On->setMaterial(flat(t.Value)); t.On->drawMeshBuffer(points); });
+	t.columns({ 50, 20, 150, 20, 20 }, "points by their indices");
+	t.frame(20, [&] { t.On->setMaterial(flat(t.Record)); t.On->drawMeshBuffer(instanced); });
+	t.columns({ 10, 30, 50, 70, 20 }, "instances of an indexed point");
+	t.expect(t.P.at(1, 5), 20, "the vertices that no index names are not drawn");
+	records->drop();
+	instanced->drop();
+	points->drop();
+}
+
 static void drawStreams(SDrawTest& t)
 {
 	if (!t.D->queryFeature(video::EVDF_STREAM_OUTPUT_BUFFERS))
@@ -774,6 +850,27 @@ static void drawStreams(SDrawTest& t)
 	});
 	counted(0, 0, 0, "a capture without a draw");
 
+	// ---- a material without outputs draws as usual and captures nothing
+	DrawMesh* quad = new DrawMesh(t.Plain);
+	drawColumns(quad, 0, 8, 70);
+	drawIndices(quad, 0);
+	t.frame(20, [&]
+	{
+		t.On->setStreamOutputBuffers(buffers({ even->getVertexBuffer(0), odd->getVertexBuffer(0) }));
+		t.On->setMaterial(flat(t.Value));
+		t.On->drawMeshBuffer(quad);
+		t.On->setMaterial(flat(t.TwoStreams));
+		t.On->drawMeshBuffer(points);
+		t.On->setMaterial(flat(t.Value));
+		t.On->drawMeshBuffer(quad);
+		t.On->setStreamOutputBuffers(none);
+		t.On->drawMeshBuffer(odd);
+	});
+	t.columns({ 70, 20 }, "a plain material during a capture", 8, 20);
+	t.expect(t.P.at(28, 8), 109, "the capture between two plain draws");
+	counted(1, 5, 5, "plain draws are not counted");
+	quad->drop();
+
 	// ---- refused, and nothing bound afterwards
 	bool any = false;
 	scene::CVertexBuffer<f32>* more[1] = { stream(new scene::CVertexBuffer<f32>(), 1, 0.f) };
@@ -798,12 +895,101 @@ static void drawStreams(SDrawTest& t)
 	points->drop();
 }
 
+//! Vertices that change with every frame, or several times in one: a draw keeps those of its call, also while the
+//! GPU is behind.
+static void drawUpdates(SDrawTest& t)
+{
+	// Large enough for the memory of the drivers to go round many times.
+	const u32 counts[2] = { 2 * 1024 * 1024 / sizeof(SDrawVertex), 512 };
+	DrawMesh* meshes[2] = { new DrawMesh(t.Plain, video::EIT_16BIT), new DrawMesh(t.Plain, video::EIT_16BIT) };
+	for (DrawMesh* mesh : meshes)
+	{
+		mesh->setHardwareMappingHint(scene::EHM_DYNAMIC, scene::EBT_VERTEX);
+		mesh->getVertexBuffer(0)->set_used(counts[mesh == meshes[1]]);
+		memset(mesh->getVertexBuffer(0)->getVertices(), 0, mesh->getVertexBuffer(0)->getVertexCount() * sizeof(SDrawVertex));
+	}
+	auto column = [&](video::IVideoDriver* on, DrawMesh* mesh, u32 x)
+	{
+		const f32 l = drawX((f32)x), r = drawX(x + 1.f), grey = 40.f + 6 * x;
+		const SDrawVertex quad[6] = { { l, -1, .5f, grey }, { l, 1, .5f, grey }, { r, 1, .5f, grey },
+			{ l, -1, .5f, grey }, { r, 1, .5f, grey }, { r, -1, .5f, grey } };
+		memcpy(mesh->getVertexBuffer(0)->getVertices(), quad, sizeof(quad));
+		mesh->getVertexBuffer(0)->setDirty();
+		on->setMaterial(flat(t.Value));
+		on->drawMeshBuffer(mesh);
+	};
+	auto expectColumns = [&](const char* what)
+	{
+		const u8* p = static_cast<const u8*>(t.Target->lock(video::ETLM_READ_ONLY));
+		for (u32 x = 0; p && x < 32; ++x)
+		{
+			char text[120];
+			sprintf_s(text, "%s, column %u", what, x);
+			t.expect(p[5 * t.Target->getPitch() + 4 * x], 40 + 6 * x, text);
+		}
+		t.Target->unlock();
+	};
+
+	for (u32 perFrame : { 1u, 8u })
+	{
+		DrawMesh* mesh = meshes[perFrame > 1];
+		std::vector<double> times;
+		for (u32 x = 0; x < 32; x += perFrame)
+		{
+			t.Device->run();
+			t.D->beginScene(true, true, video::SColor(255, 0, 0, 0));
+			if (t.Control)
+				t.Control->beginRecording();
+			t.On->setRenderTarget(t.Target, x == 0, true, video::SColor(255, 30, 30, 30));
+			for (u32 i = 0; i < perFrame; ++i)
+			{
+				const auto start = std::chrono::steady_clock::now();
+				column(t.On, mesh, x + i);
+				times.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+			}
+			t.On->setRenderTarget((video::ITexture*)0, false, false, video::SColor(0));
+			if (t.Control)
+				t.D->executeDeferredContext(t.Control);
+			t.D->endScene();
+		}
+		std::sort(times.begin(), times.end());
+		if (perFrame == 1)
+			printf("INFO: %s2 MB of vertices per frame: %.2f ms in the median, %.2f ms in the slowest quarter\n",
+				t.Prefix, times[16], times[24]);
+		expectColumns(perFrame > 1 ? "8 updates a frame" : "an update per frame");
+	}
+
+	if (t.Control)
+	{
+		// The recording stays open over frames that go on updating what it draws.
+		t.Control->beginRecording();
+		t.On->setRenderTarget(t.Target, true, true, video::SColor(255, 30, 30, 30));
+		for (u32 x = 0; x < 32; ++x)
+		{
+			t.D->beginScene(true, true, video::SColor(255, 0, 0, 0));
+			column(t.On, meshes[1], x);
+			column(t.D, meshes[1], 0);
+			if (x == 31)
+			{
+				t.On->setRenderTarget((video::ITexture*)0, false, false, video::SColor(0));
+				t.D->executeDeferredContext(t.Control);
+			}
+			t.D->endScene();
+		}
+		expectColumns("a recording over 32 frames");
+	}
+	for (DrawMesh* mesh : meshes)
+		mesh->drop();
+}
+
 static void drawAll(SDrawTest& t)
 {
 	drawRanges(t);
 	drawIndirects(t);
 	drawPrimitiveTypes(t);
+	drawIndexKinds(t);
 	drawStreams(t);
+	drawUpdates(t);
 }
 
 static void drawChecks(video::E_DRIVER_TYPE type, bool multithreaded)

@@ -164,6 +164,10 @@ namespace irr
 				if (uav.Texture)
 					uav.Texture->drop();
 			}
+			for (SResourceSlot& slot : ComputeSRV)
+				slot.set(0, 0);
+			for (SResourceSlot& slot : ComputeUAV)
+				slot.set(0, 0);
 			unbindGraphicsBuffers();
 			for (u32 i = 0; i < OutputTextures.size(); ++i)
 				OutputTextures[i]->drop();
@@ -1889,23 +1893,17 @@ namespace irr
 			}
 
 			CD3D11HardwareBuffer* hw = prepareComputeBuffer(buffer);
+			(asUAV ? ComputeUAV : ComputeSRV)[slot].set(hw ? buffer : NULL, NULL);
 
 			if (asUAV)
 			{
-				ComputeUAV[slot] = hw ? hw->getUnorderedAccessView() : NULL;
-				ComputeUAVSource[slot] = hw ? buffer : NULL;
 				// Default to "keep the current counter"; resetStructureCount() overrides after bind.
 				ComputeUAVInitialCounts[slot] = (u32)-1;
 				if (hw && slot >= ComputeUAVCount)
 					ComputeUAVCount = slot + 1;
 			}
-			else
-			{
-				ComputeSRV[slot] = hw ? hw->getShaderResourceView() : NULL;
-				ComputeMultisampled &= ~(1u << slot);
-				if (hw && slot >= ComputeSRVCount)
-					ComputeSRVCount = slot + 1;
-			}
+			else if (hw && slot >= ComputeSRVCount)
+				ComputeSRVCount = slot + 1;
 		}
 
 		void CD3D11Driver::bindComputeTexture(u32 slot, ITexture* texture, bool asUAV, u32 mipSlice)
@@ -1917,26 +1915,21 @@ namespace irr
 				return;
 			}
 
-			CD3D11Texture* tex = static_cast<CD3D11Texture*>(texture);
 			if (asUAV)
 			{
-				if (tex && !texture->isUnorderedAccess())
+				if (texture && !texture->isUnorderedAccess())
 				{
 					os::Printer::log("CD3D11Driver::bindComputeTexture: texture has no UAV - use addUAVTexture()", ELL_ERROR);
 					return;
 				}
-				ComputeUAV[slot] = tex ? tex->getUnorderedAccessView(mipSlice) : NULL;
-				ComputeUAVSource[slot] = NULL;
-				if (tex && slot >= ComputeUAVCount)
+				ComputeUAV[slot].set(NULL, texture, mipSlice);
+				if (texture && slot >= ComputeUAVCount)
 					ComputeUAVCount = slot + 1;
 			}
 			else
 			{
-				ComputeSRV[slot] = tex ? tex->getShaderResourceView(Context) : NULL;
-				ComputeMultisampled &= ~(1u << slot);
-				if (tex && tex->getNumMultiSamples())
-					ComputeMultisampled |= 1u << slot;
-				if (tex && slot >= ComputeSRVCount)
+				ComputeSRV[slot].set(NULL, texture);
+				if (texture && slot >= ComputeSRVCount)
 					ComputeSRVCount = slot + 1;
 			}
 
@@ -1946,21 +1939,46 @@ namespace irr
 				BridgeCalls->invalidateTextureBinding(texture);
 		}
 
-		void CD3D11Driver::bindComputeInputs()
+		void CD3D11Driver::applyComputeBindings()
 		{
-			if (!ComputeSRVCount)
-				return;
-			ID3D11ShaderResourceView* views[EMCS_MAX_COMPUTE_SRV_SLOTS];
-			memcpy(views, ComputeSRV, sizeof(views));
-			const u32 wrong = BridgeCalls->getMultisampleMismatch(EST_COMPUTE_SHADER, ComputeMultisampled);
-			for (u32 i = 0; wrong && i < ComputeSRVCount; ++i)
-				if (views[i] && (wrong & (1u << i)))
+			// The views are asked for again each time: an update of a buffer may have replaced them.
+			ID3D11ShaderResourceView* srvs[EMCS_MAX_COMPUTE_SRV_SLOTS] = {};
+			ID3D11UnorderedAccessView* uavs[EMCS_MAX_COMPUTE_UAV_SLOTS] = {};
+			u32 multisampled = 0;
+			for (u32 i = 0; i < ComputeSRVCount; ++i)
+			{
+				if (CD3D11Texture* texture = static_cast<CD3D11Texture*>(ComputeSRV[i].Texture))
 				{
-					warnMultisampleMismatch("in a compute shader");
-					views[i] = NULL;
+					srvs[i] = texture->getShaderResourceView(Context);
+					if (texture->getNumMultiSamples())
+						multisampled |= 1u << i;
 				}
-			Context->CSSetShaderResources(0, ComputeSRVCount, views);
-			BridgeCalls->forgetComputeTextures(ComputeSRVCount);
+				else if (CD3D11HardwareBuffer* hw = prepareComputeBuffer(ComputeSRV[i].Buffer))
+					srvs[i] = hw->getShaderResourceView();
+			}
+			for (u32 i = 0; i < ComputeUAVCount; ++i)
+			{
+				if (ComputeUAV[i].Texture)
+					uavs[i] = static_cast<CD3D11Texture*>(ComputeUAV[i].Texture)->getUnorderedAccessView(ComputeUAV[i].Mip);
+				else if (CD3D11HardwareBuffer* hw = prepareComputeBuffer(ComputeUAV[i].Buffer))
+					uavs[i] = hw->getUnorderedAccessView();
+			}
+
+			if (ComputeSRVCount)
+			{
+				const u32 wrong = BridgeCalls->getMultisampleMismatch(EST_COMPUTE_SHADER, multisampled);
+				for (u32 i = 0; wrong && i < ComputeSRVCount; ++i)
+					if (srvs[i] && (wrong & (1u << i)))
+					{
+						warnMultisampleMismatch("in a compute shader");
+						srvs[i] = NULL;
+					}
+				Context->CSSetShaderResources(0, ComputeSRVCount, srvs);
+				BridgeCalls->forgetComputeTextures(ComputeSRVCount);
+			}
+			if (ComputeUAVCount)
+				Context->CSSetUnorderedAccessViews(0, ComputeUAVCount, uavs, ComputeUAVInitialCounts);
+			ComputeUAVBoundCount = core::max_(ComputeUAVBoundCount, ComputeUAVCount);
 		}
 
 		void CD3D11Driver::dispatchComputeShaderBound(const core::vector3d<u32>& groupCount)
@@ -1968,11 +1986,7 @@ namespace irr
 			if (!setComputeState())
 				return;
 
-			bindComputeInputs();
-			if (ComputeUAVCount)
-				Context->CSSetUnorderedAccessViews(0, ComputeUAVCount, ComputeUAV, ComputeUAVInitialCounts);
-			ComputeUAVBoundCount = core::max_(ComputeUAVBoundCount, ComputeUAVCount);
-
+			applyComputeBindings();
 			Context->Dispatch(groupCount.X, groupCount.Y, groupCount.Z);
 
 			// Counter resets are one-shot: a later dispatch must not silently re-zero.
@@ -1996,11 +2010,7 @@ namespace irr
 			if (!setComputeState())
 				return;
 
-			bindComputeInputs();
-			if (ComputeUAVCount)
-				Context->CSSetUnorderedAccessViews(0, ComputeUAVCount, ComputeUAV, ComputeUAVInitialCounts);
-			ComputeUAVBoundCount = core::max_(ComputeUAVBoundCount, ComputeUAVCount);
-
+			applyComputeBindings();
 			Context->DispatchIndirect(args->getBuffer(), byteOffset);
 
 			for (u32 i = 0; i < ComputeUAVCount; ++i)
@@ -2037,7 +2047,7 @@ namespace irr
 
 			for (u32 i = 0; i < ComputeUAVCount; ++i)
 			{
-				if (ComputeUAVSource[i] == appendBuffer)
+				if (ComputeUAV[i].Buffer == appendBuffer)
 				{
 					ComputeUAVInitialCounts[i] = value;
 					return;
@@ -2322,9 +2332,10 @@ namespace irr
 				Context->CSSetShaderResources(0, ComputeSRVCount, nullSRV);
 			}
 
-			memset(ComputeSRV, 0, sizeof(ComputeSRV));
-			memset(ComputeUAV, 0, sizeof(ComputeUAV));
-			memset(ComputeUAVSource, 0, sizeof(ComputeUAVSource));
+			for (u32 i = 0; i < ComputeSRVCount; ++i)
+				ComputeSRV[i].set(0, 0);
+			for (u32 i = 0; i < ComputeUAVCount; ++i)
+				ComputeUAV[i].set(0, 0);
 			ComputeSRVCount = 0;
 			ComputeUAVCount = 0;
 		}
@@ -2338,13 +2349,12 @@ namespace irr
 
 			for (u32 i = 0; i < ComputeUAVCount; ++i)
 			{
-				if (ComputeUAVSource[i] != buffer)
+				if (ComputeUAV[i].Buffer != buffer)
 					continue;
 
 				ID3D11UnorderedAccessView* nullUAV[1] = { NULL };
 				Context->CSSetUnorderedAccessViews(i, 1, nullUAV, NULL);
-				ComputeUAV[i] = NULL;
-				ComputeUAVSource[i] = NULL;
+				ComputeUAV[i].set(0, 0);
 			}
 		}
 
@@ -2355,8 +2365,8 @@ namespace irr
 
 			ID3D11UnorderedAccessView* nullUAV[EMCS_MAX_COMPUTE_UAV_SLOTS] = {};
 			Context->CSSetUnorderedAccessViews(0, ComputeUAVCount, nullUAV, NULL);
-			memset(ComputeUAV, 0, sizeof(ComputeUAV));
-			memset(ComputeUAVSource, 0, sizeof(ComputeUAVSource));
+			for (u32 i = 0; i < ComputeUAVCount; ++i)
+				ComputeUAV[i].set(0, 0);
 			ComputeUAVCount = 0;
 		}
 
@@ -2418,9 +2428,8 @@ namespace irr
 
 		// The depth buffer of a target set: the texture the caller passed, or one of the pool, which has a
 		// single slice and so does not go with a layered target. D3D11 wants as many slices as the target has.
-		void CD3D11Driver::attachDepth(SD3D11Pass& pass, ITexture* target, ITexture* depthStencil)
+		void CD3D11Driver::attachDepth(SD3D11Pass& pass, ITexture* target, u32 slices, ITexture* depthStencil)
 		{
-			const u32 slices = static_cast<CD3D11Texture*>(target)->getNumberOfArraySlices();
 			if (!depthStencil && slices == 1)
 				depthStencil = checkDepthBuffer(target);
 			if (depthStencil && static_cast<CD3D11Texture*>(depthStencil)->getNumberOfArraySlices() >= slices)
@@ -2594,8 +2603,9 @@ namespace irr
 			if (texture)
 			{
 				pass.Size = texture->getSize();
-				attachPart(pass.Color[0], texture, 0, 0, static_cast<CD3D11Texture*>(texture)->getNumberOfArraySlices());
-				attachDepth(pass, texture, depthStencil);
+				const u32 slices = static_cast<CD3D11Texture*>(texture)->getNumberOfArraySlices();
+				attachPart(pass.Color[0], texture, 0, 0, slices);
+				attachDepth(pass, texture, slices, depthStencil);
 			}
 			else
 			{
@@ -2696,14 +2706,17 @@ namespace irr
 			SD3D11Pass pass;
 			pass.ColorCount = maxMultipleRTTs;
 			pass.Size = targets[0].RenderTexture->getSize();
+			// Views that differ in slices do not go together: the ones all targets have.
+			u32 slices = ~0u;
+			for (i = 0; i < maxMultipleRTTs; ++i)
+				slices = core::min_(slices, static_cast<CD3D11Texture*>(targets[i].RenderTexture)->getNumberOfArraySlices());
 			for (i = 0; i < maxMultipleRTTs; ++i)
 			{
-				attachPart(pass.Color[i], targets[i].RenderTexture, 0, 0,
-					static_cast<CD3D11Texture*>(targets[i].RenderTexture)->getNumberOfArraySlices());
+				attachPart(pass.Color[i], targets[i].RenderTexture, 0, 0, slices);
 				if (clearBackBuffer.empty() || clearBackBuffer[min(i, clearBackBuffer.size() - 1)])
 					pass.Color[i].clear(getTargetClearColor(targets[i].RenderTexture, color, true)); // as for a single texture
 			}
-			attachDepth(pass, targets[0].RenderTexture, depthStencil);
+			attachDepth(pass, targets[0].RenderTexture, slices, depthStencil);
 			if (clearZBuffer)
 				pass.ClearDepth = D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL;
 			bindPass(pass);
@@ -2893,13 +2906,11 @@ namespace irr
 			// finally, draw
 			if (!numInstances)
 			{
-				if (pType == scene::EPT_POINTS || pType == scene::EPT_POINT_SPRITES)
-					Context->Draw(vertexCount, 0);
-				else if (indexCount == 0)
+				if (indexCount == 0)
 				{
 					// DrawAuto() takes its count from what stream output wrote: on any other buffer it is
 					// invalid, and some drivers answer by removing the device.
-					if (streamOutput)
+					if (streamOutput && pType != scene::EPT_POINTS && pType != scene::EPT_POINT_SPRITES)
 						Context->DrawAuto();
 					else
 						Context->Draw(vertexCount, 0);
@@ -2910,9 +2921,7 @@ namespace irr
 			}
 			else
 			{
-				if (pType == scene::EPT_POINTS || pType == scene::EPT_POINT_SPRITES)
-					Context->DrawInstanced(vertexCount, numInstances, 0, 0);
-				else if (indexCount == 0)
+				if (indexCount == 0)
 					Context->DrawInstanced(vertexCount, numInstances, 0, 0);
 				else
 					Context->DrawIndexedInstanced(indexCount, numInstances, 0, 0, 0);
@@ -3976,10 +3985,10 @@ namespace irr
 						os::Printer::log("CD3D11Driver: SMaterial::LogicOp needs EVDF_LOGIC_OP, ignored", ELL_WARNING);
 					WarnedNoLogicOp = true;
 				}
-				else if (!formatSupportsLogicOp(currentRenderTargetFormat()))
+				else if (!targetsSupportLogicOp())
 				{
 					if (!WarnedLogicOpFormat)
-						os::Printer::log("CD3D11Driver: the bound render target format does not support "
+						os::Printer::log("CD3D11Driver: the format of a bound render target does not support "
 							"logic ops (use an integer format), SMaterial::LogicOp ignored", ELL_WARNING);
 					WarnedLogicOpFormat = true;
 				}
@@ -4362,15 +4371,21 @@ namespace irr
 			return ok;
 		}
 
-		DXGI_FORMAT CD3D11Driver::currentRenderTargetFormat() const
+		bool CD3D11Driver::targetsSupportLogicOp()
 		{
-			if (CurrentBackBuffer)
+			ID3D11RenderTargetView* views[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+			Context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, views, NULL);
+			bool supported = true;
+			for (ID3D11RenderTargetView* view : views)
 			{
+				if (!view)
+					continue;
 				D3D11_RENDER_TARGET_VIEW_DESC desc = {};
-				CurrentBackBuffer->GetDesc(&desc);
-				return desc.Format;
+				view->GetDesc(&desc);
+				supported = supported && formatSupportsLogicOp(desc.Format);
+				view->Release();
 			}
-			return D3DColorFormat;
+			return supported;
 		}
 
 		E_DRIVER_TYPE CD3D11Driver::getDriverType() const

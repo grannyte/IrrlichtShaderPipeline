@@ -990,6 +990,10 @@ namespace irr
 				SColor color = video::SColor(0, 0, 0, 0)) = 0;
 
 			//! set StreamOutput buffer 
+			/** How many vertices drawMeshBuffer() takes from a captured buffer differs: what was captured on
+			D3D11 (not points, nor indexed or instanced) and Vulkan, else IVertexBuffer::getVertexCount(). Where
+			it matters, capture with setStreamOutputBuffers() and draw the count of getStreamOutputResult() with
+			drawMeshBufferRange(). */
 			virtual bool setStreamOutputBuffer(scene::IVertexBuffer* buffer) = 0;
 
 			//! Sets a new viewport.
@@ -1624,7 +1628,7 @@ namespace irr
 				const core::dimension2d<u32>& size) = 0;
 
 			//! Creates a software image from a part of a texture.
-			/**
+			/** 0 for a block compressed texture: an image has no rows of blocks. ITexture::lock() reads those.
 			\param texture Texture to copy to the new image in part.
 			\param pos Position of rectangle to copy.
 			\param size Extents of rectangle to copy.

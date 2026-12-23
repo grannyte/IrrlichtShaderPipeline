@@ -61,6 +61,7 @@ namespace irr
 			SVulkanRTTDepthBuffer* checkDepthBuffer(u32 width, u32 height,
 				VkSampleCountFlagBits sampleCount = VK_SAMPLE_COUNT_1_BIT);
 
+			//! Nothing is refcounted and nothing waits here: the device has to be idle, as in ~CVulkanDriver().
 			void clear();
 
 			VkFormat getDepthFormat() const { return DepthFormat; }

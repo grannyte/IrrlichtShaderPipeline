@@ -48,8 +48,9 @@ namespace video
 	};
 
 	//! Logic operation applied in place of blending (SMaterial::LogicOp, EVDF_LOGIC_OP).
-	/** Integer and UNORM render targets only; a driver refuses it on a float target. The names
-	follow D3D12_LOGIC_OP / VkLogicOp: s = source, d = destination. */
+	/** Integer and UNORM render targets only: the D3D drivers ignore it when one of the bound targets
+	has another format, Vulkan leaves such a target out. The names follow D3D12_LOGIC_OP / VkLogicOp:
+	s = source, d = destination. */
 	enum E_LOGIC_OP
 	{
 		ELO_NONE = 0,		//!< blend as the material says

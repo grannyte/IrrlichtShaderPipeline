@@ -177,10 +177,6 @@ namespace irr
 				return;
 			}
 
-			// A pass that used one of these may still be in flight; nothing here is refcounted,
-			// so the only safe point to destroy is an idle device.
-			vk::DeviceWaitIdle(Context.Device);
-
 			for (size_t i = 0; i < Buffers.size(); ++i)
 			{
 				SVulkanRTTDepthBuffer* depth = Buffers[i];

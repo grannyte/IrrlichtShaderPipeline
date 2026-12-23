@@ -110,6 +110,7 @@ namespace irr
 					D3D12_SO_NO_RASTERIZED_STREAM : 0;
 			}
 			desc.PrimitiveTopologyType = key.TopologyType;
+			desc.IBStripCutValue = key.StripCut;
 			// Up to 8 simultaneous render targets, see SPSOKey::NumRenderTargets/RTVFormats.
 			desc.NumRenderTargets = key.NumRenderTargets;
 			for (UINT i = 0; i < key.NumRenderTargets && i < 8; ++i)

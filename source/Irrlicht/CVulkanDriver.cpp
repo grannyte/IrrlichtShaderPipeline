@@ -324,9 +324,14 @@ namespace irr
 		CVulkanDriver::~CVulkanDriver()
 		{
 			if (Context.Device)
+			{
+				// Waiting for the device counts as a use of its queues: a loader thread may submit.
+				std::lock_guard<std::mutex> queueLock(ResourceOwner->QueueMutex);
 				vk::DeviceWaitIdle(Context.Device);
+			}
 			for (u32 i = 0; i < MaxPixelUAVSlots; ++i)
 				setPixelUAV(i, nullptr, nullptr, "");
+			CVulkanDriver::unbindComputeResources();
 			unbindGraphicsBuffers();
 
 			// A deferred context shares the device, the loader and the compiler state with the
@@ -3280,8 +3285,8 @@ namespace irr
 
 		void CVulkanDriver::retire(const SVulkanRetired& retired)
 		{
-			if (!retired.Buffer && !retired.Image && !retired.View && !retired.Sampler && !retired.Memory &&
-				!retired.Semaphore)
+			if (!retired.Buffer && !retired.Image && !retired.View && !retired.TexelView && !retired.Sampler &&
+				!retired.Memory && !retired.Semaphore && !retired.Held)
 				return;
 			CVulkanDriver& owner = *ResourceOwner;
 			std::lock_guard<std::mutex> lock(owner.RetireMutex);
@@ -4913,7 +4918,8 @@ namespace irr
 
 			// Last, once nothing can fail any more: the draw site that follows ends it, and a begin
 			// without its end would leave transform feedback active into the next pipeline bind.
-			if (bound)
+			// Only a pipeline that captures may be drawn with it.
+			if (bound && shader && shader->StreamOutput)
 				beginTransformFeedbackForDraw();
 			return bound;
 		}
@@ -7418,16 +7424,7 @@ namespace irr
 				}
 			}
 
-			if (buffer)
-				buffer->grab();
-			if (texture)
-				texture->grab();
-			if (PixelUAV[slot].Buffer)
-				PixelUAV[slot].Buffer->drop();
-			if (PixelUAV[slot].Texture)
-				PixelUAV[slot].Texture->drop();
-			PixelUAV[slot].Buffer = buffer;
-			PixelUAV[slot].Texture = texture;
+			PixelUAV[slot].set(buffer, texture);
 			return true;
 		}
 
@@ -7510,6 +7507,9 @@ namespace irr
 			auto hardware = buffer->getHardwareBuffer();
 			if (!hardware || hardware->getDriverType() != EDT_VULKAN)
 				hardware = createHardwareBuffer(buffer);
+			else if (hardware->isRangedUpdate())
+				hardware->updateRange(buffer->getHardwareMappingHint(),
+					buffer->getStructureCount() * buffer->getStructureStride(), buffer->getBufferPointer());
 			else if (hardware->isRequiredUpdate())
 				hardware->update(buffer->getHardwareMappingHint(),
 					buffer->getStructureCount() * buffer->getStructureStride(), buffer->getBufferPointer());
@@ -7642,9 +7642,7 @@ namespace irr
 				return;
 			}
 
-			SVulkanComputeSlot& target = asUAV ? ComputeUAV[slot] : ComputeSRV[slot];
-			target.Buffer = buffer;
-			target.Texture = nullptr;
+			(asUAV ? ComputeUAV : ComputeSRV)[slot].set(buffer, nullptr);
 		}
 
 		void CVulkanDriver::bindComputeTexture(u32 slot, ITexture* texture, bool asUAV, u32 mipSlice)
@@ -7667,10 +7665,7 @@ namespace irr
 				return;
 			}
 
-			SVulkanComputeSlot& target = asUAV ? ComputeUAV[slot] : ComputeSRV[slot];
-			target.Buffer = nullptr;
-			target.Texture = texture;
-			target.Mip = mipSlice;
+			(asUAV ? ComputeUAV : ComputeSRV)[slot].set(nullptr, texture, mipSlice);
 		}
 
 		void CVulkanDriver::dispatchComputeShaderBound(const core::vector3d<u32>& groupCount)
