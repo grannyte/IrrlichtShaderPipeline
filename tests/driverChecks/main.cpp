@@ -223,6 +223,7 @@ static bool close(long a, long b) { return a >= b - 1 && a <= b + 1; }
 #include "views.inl"
 #include "bindless.inl"
 #include "ray.inl"
+#include "raypipe.inl"
 #include "threads.inl"
 
 int main(int argc, char** argv)
@@ -356,6 +357,12 @@ int main(int argc, char** argv)
 	{
 		rayChecks(params.DriverType);
 		printf("%s RAY CHECK %s (%d failures)\n", name, failures ? "FAILED" : "PASSED", failures);
+		return failures ? 1 : 0;
+	}
+	if (argc > 2 && !strcmp(argv[2], "raypipe"))
+	{
+		pipeChecks(params.DriverType);
+		printf("%s RAY PIPELINE CHECK %s (%d failures)\n", name, failures ? "FAILED" : "PASSED", failures);
 		return failures ? 1 : 0;
 	}
 	if (argc > 2 && !strcmp(argv[2], "threads"))
