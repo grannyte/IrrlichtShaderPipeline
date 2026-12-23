@@ -105,6 +105,7 @@ marked "probed", fails when the answer differs from what the driver does.
 | `READ_ONLY_DEPTH` | level 11.0 | yes | yes | by the `renderpass` run |
 | `TEXTURE_VIEWS` | yes | yes | yes | by the `renderpass` run |
 | `MULTISAMPLE_TEXTURES` | level 10.1 | yes | yes | by the `renderpass` run |
+| `BINDLESS` | no | device | device | yes, and by the `bindless` run |
 
 ## Why a flag is "no"
 
@@ -114,6 +115,7 @@ marked "probed", fails when the answer differs from what the driver does.
 - `INDIRECT_COUNT` on D3D11: the API has no draw that reads its count from a buffer.
 - `DEPTH_BOUNDS`, `VARIABLE_RATE_SHADING`, `SAMPLE_POSITIONS` on D3D11: only through vendor extensions.
 - `SHADER_MODEL_6` on D3D11: the API stops at 5.0.
+- `BINDLESS` on D3D11: a shader has 128 texture registers and the draw says what is in them.
 
 ## What some flags mean
 
@@ -202,6 +204,10 @@ marked "probed", fails when the answer differs from what the driver does.
   feature for that one, which every current driver has.
 - `TEXTURE_MULTISAMPLING` is the averaged kind, `MULTISAMPLE_TEXTURES` the one that a shader reads as `Texture2DMS`:
   `addRenderTargetTexture()` with `sampleCount` or with `multiSamples`. A depth texture is always the second kind.
+- `BINDLESS`: `getBindlessIndex()` and `#include "IrrBindless.hlsl"`. D3D12 needs resource binding tier 2. Vulkan needs
+  descriptor indexing: arrays without a size, with holes, indexed differently from pixel to pixel and updated while they are
+  bound. HLSL only, on both. A draw with such a shader costs more than one without, as the driver checks that nothing in the
+  arrays is still in the state of an output; other draws cost what they did.
 
 ## Formats
 
