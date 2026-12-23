@@ -21,9 +21,9 @@ Several capability flags did not match the drivers either. They have been correc
 `tests/driverChecks` compares them with what each driver does. The current values and the reason behind
 every "no" are in `driver-capabilities.md`.
 
-Stencil state, a constant blend factor, blending per render target, free depth bias, depth clamp, scissors, depth ranges, the
+Stencil state, a constant blend factor, blending and color mask per render target, free depth bias, depth clamp, scissors, depth ranges, the
 W address mode and the highest mip of a sampler have been added since: `SMaterial::Stencil`,
-`BlendConstant`, `setTargetBlend()`, `PolygonOffsetDepthBias` and its companions, `DepthClamp`, `SMaterialLayer::TextureWrapW` and
+`BlendConstant`, `setTargetBlend()`, `setTargetColorMask()`, `PolygonOffsetDepthBias` and its companions, `DepthClamp`, `SMaterialLayer::TextureWrapW` and
 `MaxLod`, `setScissorRects()` and `setViewPortRanges()`. So have buffers read by graphics shaders and typed buffers:
 `bindGraphicsBuffer()` and `IComputeBuffer::setElementFormat()`.
 

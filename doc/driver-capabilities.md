@@ -136,6 +136,8 @@ marked "probed", fails when the answer differs from what the driver does.
 - `MRT_BLEND`, `MRT_BLEND_FUNC`: `SMaterial::setTargetBlend()`, so that materials drawn into the same targets
   can each blend differently. A target the material doesn't set follows target 0, or its `IRenderTarget` entry
   after `setPerTargetBlend(true)`. `LogicOp` replaces all blending.
+- `MRT_COLOR_MASK`: `SMaterial::setTargetColorMask()`, on top of `ColorMask` and the mask of the render pass. On D3D11
+  and D3D12 a material with different masks for the bound targets can't have a `LogicOp`: it is ignored.
 - `DEPTH_CLAMP`: `SMaterial::DepthClamp`.
 - `GRAPHICS_BUFFERS`: `bindGraphicsBuffer()`, for `StructuredBuffer`, `ByteAddressBuffer` and `Buffer<T>` in the
   five graphics stages.

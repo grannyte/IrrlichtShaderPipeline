@@ -2427,6 +2427,7 @@ namespace irr
 			attr->addBool("UseMipMaps", material.UseMipMaps);
 			attr->addInt("AntiAliasing", material.AntiAliasing);
 			attr->addInt("ColorMask", material.ColorMask);
+			attr->addInt("TargetColorMask", (s32)material.TargetColorMask);
 			attr->addInt("ColorMaterial", material.ColorMaterial);
 			attr->addInt("PolygonOffsetFactor", material.PolygonOffsetFactor);
 			attr->addEnum("PolygonOffsetDirection", material.PolygonOffsetDirection, video::PolygonOffsetDirectionNames);
@@ -2547,6 +2548,8 @@ namespace irr
 			outMaterial.AntiAliasing = attr->getAttributeAsInt("AntiAliasing");
 			if (attr->existsAttribute("ColorMask"))
 				outMaterial.ColorMask = attr->getAttributeAsInt("ColorMask");
+			if (attr->existsAttribute("TargetColorMask"))
+				outMaterial.TargetColorMask = (u32)attr->getAttributeAsInt("TargetColorMask");
 			if (attr->existsAttribute("ColorMaterial"))
 				outMaterial.ColorMaterial = attr->getAttributeAsInt("ColorMaterial");
 			if (attr->existsAttribute("PolygonOffsetFactor"))
