@@ -114,6 +114,7 @@ namespace irr
 				CommandList = nullptr;
 				return;
 			}
+			CommandList.As(&CommandList5);
 			ResourceOwner->RecordedStates[RecorderSlot].List = CommandList.Get();
 			++ResourceOwner->RecordedListCount;
 			// An ID3D12GraphicsCommandList is created already open (ready to record) --
@@ -232,7 +233,10 @@ namespace irr
 			if (clearColor)
 				pass.Color[0].clear(SColorf(color));
 			if (HasDepthStencilBuffer)
+			{
 				pass.Depth.View = DSVHandle;
+				pass.Depth.SamplePositions = &DepthSamplePositions;
+			}
 			pass.Depth.Format = DepthStencilFormat;
 			if (clearDepth)
 				pass.ClearDepth = D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL; // reversed-Z: far = 0
@@ -320,6 +324,7 @@ namespace irr
 			frame.CommandAllocator->Reset();
 			frame.Keep.clear();
 			CommandList->Reset(frame.CommandAllocator.Get(), nullptr);
+			forgetListState();
 			prepareRecordingState();
 		}
 

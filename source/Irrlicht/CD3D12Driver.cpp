@@ -155,6 +155,9 @@ namespace irr
 			if (sharedResources)
 			{
 				FeatureOptions = sharedResources->FeatureOptions; // same device, and draws depend on it
+				FeatureOptions2 = sharedResources->FeatureOptions2;
+				ShadingRates = sharedResources->ShadingRates;
+				SamplePositionCounts = sharedResources->SamplePositionCounts;
 				FeatureOptions3 = sharedResources->FeatureOptions3;
 			}
 
@@ -313,6 +316,7 @@ namespace irr
 				os::Printer::log("CD3D12Driver: CreateCommandList a echoue", ELL_ERROR);
 				return false;
 			}
+			CommandList.As(&CommandList5);
 			CommandList->Close();
 
 			hr = Device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&UploadAllocator));
@@ -508,6 +512,16 @@ namespace irr
 			}
 			if (FAILED(Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &FeatureOptions, sizeof(FeatureOptions))))
 				::ZeroMemory(&FeatureOptions, sizeof(FeatureOptions));
+			if (FAILED(Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS2, &FeatureOptions2, sizeof(FeatureOptions2))))
+				FeatureOptions2 = {};
+			if (FeatureOptions2.ProgrammableSamplePositionsTier != D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED)
+				SamplePositionCounts = 2 | 4 | 8 | 16;
+			D3D12_FEATURE_DATA_D3D12_OPTIONS6 options6 = {};
+			if (SUCCEEDED(Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, &options6, sizeof(options6))) &&
+				options6.VariableShadingRateTier != D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED)
+				ShadingRates = options6.AdditionalShadingRatesSupported ? 0x7f : 0x0f;
+			DriverAttributes->setAttribute("ShadingRates", (s32)ShadingRates);
+			DriverAttributes->setAttribute("ShadingRateTileSize", (s32)options6.ShadingRateImageTileSize);
 			if (FAILED(Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &FeatureOptions3, sizeof(FeatureOptions3))))
 				::ZeroMemory(&FeatureOptions3, sizeof(FeatureOptions3));
 			// The D3D11.x additions, see doc/d3d11-feature-api.md.
@@ -840,6 +854,7 @@ namespace irr
 			// (called from OnResize()) -- the DSV view is rewritten at the same heap slot
 			// below, no need for free()/allocate() on every resize.
 			DepthStencilBuffer.Reset();
+			DepthSamplePositions = SSamplePositions();
 
 			HRESULT hr = Device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc,
 				D3D12_RESOURCE_STATE_DEPTH_WRITE, &clearValue, IID_PPV_ARGS(&DepthStencilBuffer));
@@ -1961,11 +1976,12 @@ namespace irr
 			// CurrentDSVFormat, not DepthStencilFormat: the bound depth target isn't
 			// necessarily the driver's depth buffer (see CurrentDSVFormat).
 			key.DSVFormat = CurrentSceneHasDepthStencil ? CurrentDSVFormat : DXGI_FORMAT_UNKNOWN;
+			key.DepthBounds = usesDepthBounds(material) && key.DSVFormat != DXGI_FORMAT_UNKNOWN;
 
 			// Without a stencil plane the pipeline would be refused.
 			if (material.Stencil.Enable && queryFeature(EVDF_STENCIL_STATE))
 			{
-				if (key.DSVFormat == DXGI_FORMAT_D24_UNORM_S8_UINT || key.DSVFormat == DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
+				if (hasStencil(key.DSVFormat))
 				{
 					key.StencilEnable = true;
 					key.StencilReadMask = material.Stencil.ReadMask;
@@ -3753,6 +3769,8 @@ namespace irr
 				}
 				return false;
 			}
+			if (usesDepthBounds(material) && material.DepthBoundsMin > material.DepthBoundsMax)
+				return false; // nothing would pass, and the runtime refuses such limits
 			const SSceneSplitLock splitLock(SceneSplitLocks);
 			prepareOutputs();
 
@@ -3820,6 +3838,10 @@ namespace irr
 					material.BlendConstant.b, material.BlendConstant.a };
 				CommandList->OMSetBlendFactor(constant);
 			}
+			if (usesDepthBounds(material))
+				CommandList5->OMSetDepthBounds(core::clamp(material.DepthBoundsMin, 0.f, 1.f),
+					core::clamp(material.DepthBoundsMax, 0.f, 1.f));
+			setShadingRate(getShadingRate(material, ShadingRates));
 
 			if (activeRenderer && activeRenderer->CallBack)
 			{
@@ -3893,6 +3915,49 @@ namespace irr
 			}
 
 			return true;
+		}
+
+		void CD3D12Driver::setShadingRate(u8 rate)
+		{
+			static const D3D12_SHADING_RATE rates[] = { D3D12_SHADING_RATE_1X1, D3D12_SHADING_RATE_1X2, D3D12_SHADING_RATE_2X1,
+				D3D12_SHADING_RATE_2X2, D3D12_SHADING_RATE_2X4, D3D12_SHADING_RATE_4X2, D3D12_SHADING_RATE_4X4 };
+			if (rate == CurrentShadingRate)
+				return;
+			CommandList5->RSSetShadingRate(rates[rate], nullptr);
+			CurrentShadingRate = rate;
+		}
+
+		void CD3D12Driver::useSamplePositions(const SSamplePositions& positions)
+		{
+			if (positions == CurrentSamplePositions)
+				return;
+			recordSamplePositions(CommandList.Get(), positions);
+			CurrentSamplePositions = positions;
+		}
+
+		void CD3D12Driver::forgetListState()
+		{
+			CurrentShadingRate = ESR_1X1;
+			if (CurrentSamplePositions.Count)
+				recordSamplePositions(CommandList.Get(), SSamplePositions()); // for what is kept outside of the list itself
+			CurrentSamplePositions = SSamplePositions();
+		}
+
+		void CD3D12Driver::bindDepth(ID3D12GraphicsCommandList* cmd, D3D12_CPU_DESCRIPTOR_HANDLE view, DXGI_FORMAT format,
+			SSamplePositions* ofDepth, D3D12_CLEAR_FLAGS clear)
+		{
+			CurrentDSVHandle = view;
+			// The PSO's format must match this buffer, which need not have the driver's DepthStencilFormat.
+			CurrentDSVFormat = format;
+			// Other positions are for a buffer that keeps nothing, neither depth nor stencil.
+			const bool clearsAll = (clear & D3D12_CLEAR_FLAG_DEPTH) && ((clear & D3D12_CLEAR_FLAG_STENCIL) || !hasStencil(format));
+			const SSamplePositions positions = pickSamplePositions(CurrentRTVSampleCount, ofDepth, clearsAll);
+			if (cmd == CommandList.Get())
+				useSamplePositions(positions);
+			else
+				CurrentSamplePositions = positions; // the next Reset() drops it, a clearZBuffer() before needs it
+			if (ofDepth && clear)
+				clearDepthPlanes(cmd, clear);
 		}
 
 		SPSOKey CD3D12Driver::buildShadowVolumeStencilKey(D3D12_CULL_MODE cullMode, D3D12_STENCIL_OP op, bool useDepthFailOp) const
@@ -4507,6 +4572,8 @@ namespace irr
 			// is a no-op when the resource already rests in the state asked for.
 			d->transitionTo(cmd, D3D12_RESOURCE_STATE_COPY_DEST);
 			s->transitionTo(cmd, D3D12_RESOURCE_STATE_COPY_SOURCE);
+			const SD3D12SamplePositionScope scope(cmd, s->getSamplePositions());
+			d->getSamplePositions() = s->getSamplePositions(); // a depth copy takes them along
 			if (destSlice == 0 && d->getArraySliceCount() == 1)
 			{
 				cmd->CopyResource(d->getResource(), s->getResource());
@@ -4538,7 +4605,10 @@ namespace irr
 						f(Outputs[i]);
 			};
 			each([&](const SOutput& plane) { plane.Texture->transitionTo(cmd, D3D12_RESOURCE_STATE_DEPTH_WRITE, plane.Range); });
-			cmd->ClearDepthStencilView(CurrentDSVHandle, planes, 0.0f, 0, 0, nullptr);
+			{
+				const SD3D12SamplePositionScope scope(cmd, CurrentSamplePositions);
+				cmd->ClearDepthStencilView(CurrentDSVHandle, planes, 0.0f, 0, 0, nullptr);
+			}
 			each([&](const SOutput& plane) { plane.Texture->transitionTo(cmd, plane.State, plane.Range); });
 		}
 
@@ -4928,6 +4998,7 @@ namespace irr
 			attachment.Range = texture->getTargetRange(mip, firstSlice, sliceCount);
 			attachment.View = texture->getTargetView(mip, firstSlice, sliceCount, readOnly);
 			attachment.Format = texture->getDxgiFormat();
+			attachment.SamplePositions = &texture->getSamplePositions();
 		}
 
 		// The depth buffer that comes with a target set without one of its own: the texture the caller
@@ -4949,10 +5020,11 @@ namespace irr
 					" buffer auto-gere", ELL_WARNING);
 				WarnedDepthStencilWithoutDSV = true;
 			}
-			if (const SD3D12RTTDepthBuffer* pooled = slices > 1 ? nullptr : checkRTTDepthBuffer(pass.Size, pass.SampleCount))
+			if (SD3D12RTTDepthBuffer* pooled = slices > 1 ? nullptr : checkRTTDepthBuffer(pass.Size, pass.SampleCount))
 			{
 				pass.Depth.View = pooled->DSVHandle;
 				pass.Depth.Format = DepthStencilFormat; // the pool is always created in this format
+				pass.Depth.SamplePositions = &pooled->SamplePositions;
 			}
 		}
 
@@ -4978,8 +5050,6 @@ namespace irr
 				addOutput(pass.Color[i].Texture, pass.Color[i].Range, D3D12_RESOURCE_STATE_RENDER_TARGET);
 			}
 			// The pipelines declare the format of the depth buffer that is bound, and none without one.
-			CurrentDSVHandle = pass.Depth.View;
-			CurrentDSVFormat = pass.Depth.Format;
 			CurrentSceneHasDepthStencil = pass.Depth.View.ptr != 0;
 			ReadOnlyDepth = pass.ReadOnlyDepth;
 			ReadOnlyStencil = pass.ReadOnlyStencil;
@@ -5000,8 +5070,8 @@ namespace irr
 			for (u32 i = 0; i < pass.ColorCount; ++i)
 				if (pass.Color[i].Clear && (!pass.BackBuffer || SceneOpen))
 					cmd->ClearRenderTargetView(pass.Color[i].View, pass.Color[i].ClearColor, 0, nullptr);
-			if (CurrentSceneHasDepthStencil && pass.ClearDepth)
-				clearDepthPlanes(cmd, pass.ClearDepth);
+			// Behind the barriers, which want the positions the buffer has so far.
+			bindDepth(cmd, pass.Depth.View, pass.Depth.Format, pass.Depth.SamplePositions, pass.ClearDepth);
 
 			if (SceneOpen)
 				cmd->OMSetRenderTargets(CurrentRTVCount, CurrentRTVHandles, FALSE,
@@ -5030,7 +5100,10 @@ namespace irr
 				pass.Color[0].View = getBackBufferRTV();
 				pass.Color[0].Format = getSwapchainViewFormat(SwapchainColorSpace);
 				if (HasDepthStencilBuffer)
+				{
 					pass.Depth.View = DSVHandle;
+					pass.Depth.SamplePositions = &DepthSamplePositions;
+				}
 				pass.Depth.Format = DepthStencilFormat;
 			}
 			else
@@ -5609,6 +5682,7 @@ namespace irr
 				CommandList->SetGraphicsRootSignature(RootSignature.Get());
 				CommandList->SetPipelineState(psoIncr);
 				CommandList->OMSetStencilRef(0);
+				setShadingRate(ESR_1X1);
 				bindTransformsAndTexture(Matrices[ETS_WORLD], Matrices[ETS_VIEW], Matrices[ETS_PROJECTION], nullptr);
 				CommandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 				CommandList->IASetVertexBuffers(0, 1, &vbView);
@@ -5625,6 +5699,7 @@ namespace irr
 				CommandList->SetGraphicsRootSignature(RootSignature.Get());
 				CommandList->SetPipelineState(psoDecr);
 				CommandList->OMSetStencilRef(0);
+				setShadingRate(ESR_1X1);
 				bindTransformsAndTexture(Matrices[ETS_WORLD], Matrices[ETS_VIEW], Matrices[ETS_PROJECTION], nullptr);
 				CommandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 				CommandList->IASetVertexBuffers(0, 1, &vbView);
@@ -5671,6 +5746,7 @@ namespace irr
 					CommandList->SetGraphicsRootSignature(RootSignature.Get());
 					CommandList->SetPipelineState(pso);
 					CommandList->OMSetStencilRef(0);
+					setShadingRate(ESR_1X1);
 					bindTransformsAndTexture(core::IdentityMatrix, core::IdentityMatrix, build2DProjection(), NullTexture);
 					// Or the lights and the fog of the last draw color the shadow.
 					SMaterial plain;
@@ -7021,6 +7097,9 @@ namespace irr
 			// d'executer, et la frame n'est pas finie -- il continue simplement d'accumuler. Seule la
 			// command list est rouverte. (Reset de l'allocateur = beginScene(), une fois par frame.)
 			CommandList->Reset(frame.CommandAllocator.Get(), nullptr);
+			const SSamplePositions samplePositions = CurrentSamplePositions;
+			forgetListState();
+			useSamplePositions(samplePositions);
 			beginStatistics();
 			if (PredicationActive)
 			{
@@ -7087,13 +7166,12 @@ namespace irr
 			CurrentRTVCount = 1;
 			CurrentRTVFormats[0] = getSwapchainViewFormat(SwapchainColorSpace);
 			CurrentRTVSampleCount = BackBufferSamples;
-			CurrentDSVHandle = DSVHandle;
-			CurrentDSVFormat = DepthStencilFormat; // une frame reprend sur le depth buffer du back buffer
 
 			SD3D12FrameContext& frame = Frames[CurrentFrameIndex];
 			frame.CommandAllocator->Reset();
 			frame.Keep.clear();
 			CommandList->Reset(frame.CommandAllocator.Get(), nullptr);
+			forgetListState();
 
 			// Stamped ahead of the clears, as CD3D11Driver does. The ring is longer than the frames in
 			// flight, so waitForFrame() already retired this slot and the call does not block.
@@ -7133,15 +7211,12 @@ namespace irr
 
 			D3D12_CPU_DESCRIPTOR_HANDLE* dsvPtr = nullptr;
 			CurrentSceneHasDepthStencil = zBuffer && HasDepthStencilBuffer;
+			// une frame reprend sur le depth buffer du back buffer
+			bindDepth(CommandList.Get(), DSVHandle, DepthStencilFormat, HasDepthStencilBuffer ? &DepthSamplePositions : nullptr,
+				zBuffer ? D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL : D3D12_CLEAR_FLAGS());
 			if (CurrentSceneHasDepthStencil)
 			{
-				// STENCIL en plus de DEPTH depuis la Phase 5 (DepthStencilFormat a maintenant un
-				// plan stencil, voir CD3D12Driver.h) : sans ca, le stencil garderait les valeurs
-				// de la frame precedente et corromprait drawStencilShadowVolume()/
-				// drawStencilShadow().
-				CommandList->ClearDepthStencilView(DSVHandle,
-					D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0.0f, 0, 0, nullptr);
-				dsvPtr = &static_cast<D3D12_CPU_DESCRIPTOR_HANDLE&>(DSVHandle);
+				dsvPtr = &CurrentDSVHandle;
 			}
 
 			CurrentSceneHasBackBuffer = backBuffer;
@@ -7404,6 +7479,12 @@ namespace irr
 				return FeatureOptions.ConservativeRasterizationTier != D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;
 			case EVDF_PIXEL_SHADER_STENCIL_REF:
 				return FeatureOptions.PSSpecifiedStencilRefSupported != 0;
+			case EVDF_SAMPLE_POSITIONS:
+				return SamplePositionCounts != 0;
+			case EVDF_VARIABLE_RATE_SHADING:
+				return ShadingRates != 0 && CommandList5;
+			case EVDF_DEPTH_BOUNDS:
+				return FeatureOptions2.DepthBoundsTestSupported != 0 && CommandList5;
 			case EVDF_RASTERIZER_ORDERED_VIEWS:
 				return FeatureOptions.ROVsSupported != 0 && queryFeature(EVDF_PIXEL_SHADER_UAV);
 			case EVDF_FRAME_LATENCY:

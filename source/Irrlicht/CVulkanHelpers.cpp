@@ -39,6 +39,7 @@ namespace irr
 			PFN_vkGetPhysicalDeviceProperties2 GetPhysicalDeviceProperties2 = nullptr;
 			PFN_vkGetPhysicalDeviceMemoryProperties2 GetPhysicalDeviceMemoryProperties2 = nullptr;
 			PFN_vkGetPhysicalDeviceImageFormatProperties2 GetPhysicalDeviceImageFormatProperties2 = nullptr;
+			PFN_vkGetPhysicalDeviceFragmentShadingRatesKHR GetPhysicalDeviceFragmentShadingRatesKHR = nullptr;
 			PFN_vkGetPhysicalDeviceSparseImageFormatProperties GetPhysicalDeviceSparseImageFormatProperties = nullptr;
 			PFN_vkCreateDevice CreateDevice = nullptr;
 			PFN_vkGetDeviceProcAddr GetDeviceProcAddr = nullptr;
@@ -155,6 +156,9 @@ namespace irr
 			PFN_vkCmdSetScissor CmdSetScissor = nullptr;
 			PFN_vkCmdSetStencilReference CmdSetStencilReference = nullptr;
 			PFN_vkCmdSetBlendConstants CmdSetBlendConstants = nullptr;
+			PFN_vkCmdSetDepthBounds CmdSetDepthBounds = nullptr;
+			PFN_vkCmdSetFragmentShadingRateKHR CmdSetFragmentShadingRateKHR = nullptr;
+			PFN_vkCmdSetSampleLocationsEXT CmdSetSampleLocationsEXT = nullptr;
 			PFN_vkCmdPushConstants CmdPushConstants = nullptr;
 			PFN_vkCmdPipelineBarrier CmdPipelineBarrier = nullptr;
 			PFN_vkCmdCopyBuffer CmdCopyBuffer = nullptr;
@@ -297,6 +301,7 @@ namespace irr
 			vk::GetPhysicalDeviceProperties2 = nullptr;
 			vk::GetPhysicalDeviceMemoryProperties2 = nullptr;
 			vk::GetPhysicalDeviceImageFormatProperties2 = nullptr;
+			vk::GetPhysicalDeviceFragmentShadingRatesKHR = nullptr;
 			vk::GetPhysicalDeviceSparseImageFormatProperties = nullptr;
 			vk::CreateDevice = nullptr;
 			vk::GetDeviceProcAddr = nullptr;
@@ -404,6 +409,9 @@ namespace irr
 			vk::CmdSetScissor = nullptr;
 			vk::CmdSetStencilReference = nullptr;
 			vk::CmdSetBlendConstants = nullptr;
+			vk::CmdSetDepthBounds = nullptr;
+			vk::CmdSetFragmentShadingRateKHR = nullptr;
+			vk::CmdSetSampleLocationsEXT = nullptr;
 			vk::CmdPushConstants = nullptr;
 			vk::CmdPipelineBarrier = nullptr;
 			vk::CmdCopyBuffer = nullptr;
@@ -501,6 +509,8 @@ namespace irr
 			if (!vk::GetPhysicalDeviceProperties2)
 				vk::GetPhysicalDeviceProperties2 = (PFN_vkGetPhysicalDeviceProperties2)
 					vk::GetInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties2KHR");
+			vk::GetPhysicalDeviceFragmentShadingRatesKHR = (PFN_vkGetPhysicalDeviceFragmentShadingRatesKHR)
+				vk::GetInstanceProcAddr(instance, "vkGetPhysicalDeviceFragmentShadingRatesKHR");
 			// Core 1.0, but only the tiled-texture path needs it; tolerated null like the two above.
 			vk::GetPhysicalDeviceSparseImageFormatProperties = (PFN_vkGetPhysicalDeviceSparseImageFormatProperties)
 				vk::GetInstanceProcAddr(instance, "vkGetPhysicalDeviceSparseImageFormatProperties");
@@ -617,6 +627,7 @@ namespace irr
 			IRR_VK_DEVICE_PROC(CmdSetScissor)
 			IRR_VK_DEVICE_PROC(CmdSetStencilReference)
 			IRR_VK_DEVICE_PROC(CmdSetBlendConstants)
+			IRR_VK_DEVICE_PROC(CmdSetDepthBounds)
 			IRR_VK_DEVICE_PROC(CmdPushConstants)
 			IRR_VK_DEVICE_PROC(CmdPipelineBarrier)
 			IRR_VK_DEVICE_PROC(CmdCopyBuffer)
@@ -675,6 +686,11 @@ namespace irr
 			// VK_KHR_draw_indirect_count: null without the extension.
 			IRR_VK_OPTIONAL_DEVICE_PROC(CmdDrawIndirectCountKHR)
 			IRR_VK_OPTIONAL_DEVICE_PROC(CmdDrawIndexedIndirectCountKHR)
+
+			// VK_KHR_fragment_shading_rate: null without the extension.
+			IRR_VK_OPTIONAL_DEVICE_PROC(CmdSetFragmentShadingRateKHR)
+			// VK_EXT_sample_locations: the same.
+			IRR_VK_OPTIONAL_DEVICE_PROC(CmdSetSampleLocationsEXT)
 
 			return ok;
 		}
@@ -1069,9 +1085,32 @@ namespace irr
 				VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
 		}
 
+		SVulkanSampleLocations::SVulkanSampleLocations(const SSamplePositions& positions, VkSampleCountFlagBits samples)
+		{
+			// VkPhysicalDeviceLimits::standardSampleLocations, in the units of SSamplePositions.
+			static const s8 two[][2] = { { 4, 4 }, { -4, -4 } };
+			static const s8 four[][2] = { { -2, -6 }, { 6, -2 }, { -6, 2 }, { 2, 6 } };
+			static const s8 eight[][2] = { { 1, -3 }, { -1, 3 }, { 5, 1 }, { -3, -5 }, { -5, 5 }, { -7, -1 }, { 3, 7 }, { 7, -7 } };
+			static const s8 sixteen[][2] = { { 1, 1 }, { -1, -3 }, { -3, 2 }, { 4, -1 }, { -5, -2 }, { 2, 5 }, { 5, 3 }, { 3, -5 },
+				{ -2, 6 }, { 0, -7 }, { -4, -6 }, { -6, 4 }, { -8, 0 }, { 7, -4 }, { 6, 7 }, { -7, -8 } };
+			const u32 count = core::min_((u32)samples, 16u);
+			const s8 (*const at)[2] = positions.Count == count ? positions.At :
+				count == 2 ? two : count == 4 ? four : count == 8 ? eight : sixteen;
+			for (u32 i = 0; i < count; ++i)
+			{
+				At[i].x = at[i][0] / 16.f + .5f;
+				At[i].y = at[i][1] / 16.f + .5f;
+			}
+			Info.sType = VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT;
+			Info.sampleLocationsPerPixel = samples;
+			Info.sampleLocationGridSize = { 1, 1 };
+			Info.sampleLocationsCount = count;
+			Info.pSampleLocations = At;
+		}
+
 		void transitionImageLayout(VkCommandBuffer commandBuffer, VkImage image,
 			VkImageLayout oldLayout, VkImageLayout newLayout,
-			VkImageAspectFlags aspect, u32 mipLevels, u32 layerCount, u32 firstMip, u32 firstLayer)
+			VkImageAspectFlags aspect, u32 mipLevels, u32 layerCount, u32 firstMip, u32 firstLayer, const void* next)
 		{
 			// A same-layout barrier is legal but still costs a stall, and callers hit this often.
 			if (oldLayout == newLayout)
@@ -1079,6 +1118,7 @@ namespace irr
 
 			VkImageMemoryBarrier barrier = {};
 			barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+			barrier.pNext = next;
 			barrier.oldLayout = oldLayout;
 			barrier.newLayout = newLayout;
 			barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;

@@ -1520,6 +1520,9 @@
     <ClInclude Include="CCommandBufferDriver.h">
       <Filter>Irrlicht\video\Null</Filter>
     </ClInclude>
+    <ClInclude Include="SSamplePositions.h">
+      <Filter>Irrlicht\video\Null</Filter>
+    </ClInclude>
     <ClInclude Include="CNullDriverCommon.h">
       <Filter>Irrlicht\video\Null</Filter>
     </ClInclude>

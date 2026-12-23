@@ -531,6 +531,8 @@ namespace irr
 			DriverAttributes->setAttribute("TiledResourcesTier", Context.HasSparseResidency ?
 				(Context.HasSparseResidencyStrict && Context.HasShaderResourceResidency ? 2 : 1) : 0);
 			DriverAttributes->setAttribute("ConservativeRasterizationTier", Context.HasConservativeRaster ? 1 : 0);
+			DriverAttributes->setAttribute("ShadingRates", (s32)Context.ShadingRates);
+			DriverAttributes->setAttribute("ShadingRateTileSize", (s32)ShadingRateTileSize);
 
 			// Depth images for render targets created without one of their own; the swapchain keeps
 			// the dedicated DepthImage above instead.
@@ -1085,6 +1087,8 @@ namespace irr
 			Context.HasDepthBiasClamp = supported.depthBiasClamp == VK_TRUE;
 			features.depthClamp = supported.depthClamp;
 			Context.HasDepthClamp = supported.depthClamp == VK_TRUE;
+			features.depthBounds = supported.depthBounds;
+			Context.HasDepthBounds = supported.depthBounds == VK_TRUE;
 			// Both are user-shader territory: no built-in material declares either stage.
 			features.geometryShader = supported.geometryShader;
 			features.tessellationShader = supported.tessellationShader;
@@ -1205,6 +1209,20 @@ namespace irr
 				extensions.push_back(VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME);
 				Context.HasConservativeRaster = true;
 			}
+			if (hasExtension(available, VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME) && vk::GetPhysicalDeviceProperties2 &&
+				Context.DeviceProperties.limits.standardSampleLocations)
+			{
+				extensions.push_back(VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME);
+				VkPhysicalDeviceSampleLocationsPropertiesEXT locations = {};
+				locations.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLE_LOCATIONS_PROPERTIES_EXT;
+				VkPhysicalDeviceProperties2 properties2 = {};
+				properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+				properties2.pNext = &locations;
+				vk::GetPhysicalDeviceProperties2(Context.PhysicalDevice, &properties2);
+				Context.SampleLocationCounts = locations.sampleLocationSampleCounts &
+					(VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT | VK_SAMPLE_COUNT_8_BIT | VK_SAMPLE_COUNT_16_BIT);
+				SamplePositionCounts = Context.SampleLocationCounts;
+			}
 			if (hasExtension(available, VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME))
 			{
 				extensions.push_back(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME);
@@ -1271,6 +1289,8 @@ namespace irr
 			conditional.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT;
 			VkPhysicalDeviceScalarBlockLayoutFeatures scalarLayout = {};
 			scalarLayout.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES;
+			VkPhysicalDeviceFragmentShadingRateFeaturesKHR shadingRate = {};
+			shadingRate.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR;
 			VkPhysicalDeviceSamplerFilterMinmaxProperties minmaxProperties = {};
 			minmaxProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_FILTER_MINMAX_PROPERTIES;
 			if (vk::GetPhysicalDeviceFeatures2)
@@ -1292,6 +1312,9 @@ namespace irr
 				VkPhysicalDeviceShaderDrawParametersFeatures drawParametersQuery = {};
 				drawParametersQuery.sType = drawParameters.sType;
 				divisorQuery.pNext = &drawParametersQuery;
+				VkPhysicalDeviceFragmentShadingRateFeaturesKHR shadingRateQuery = {};
+				shadingRateQuery.sType = shadingRate.sType;
+				drawParametersQuery.pNext = &shadingRateQuery;
 				VkPhysicalDeviceFeatures2 features2 = {};
 				features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
 				features2.pNext = &interlockQuery;
@@ -1310,6 +1333,15 @@ namespace irr
 					drawParameters.shaderDrawParameters = VK_TRUE;
 					chain(&drawParameters, &drawParameters.pNext);
 					Context.HasDrawParameters = true;
+				}
+				// On a 1.1 device it would need VK_KHR_create_renderpass2 as well.
+				if (hasExtension(available, VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME) && Context.DeviceProperties.apiVersion >= VK_API_VERSION_1_2 &&
+					shadingRateQuery.pipelineFragmentShadingRate && vk::GetPhysicalDeviceFragmentShadingRatesKHR && vk::GetPhysicalDeviceProperties2)
+				{
+					shadingRate.pipelineFragmentShadingRate = VK_TRUE;
+					extensions.push_back(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
+					chain(&shadingRate, &shadingRate.pNext);
+					readShadingRates();
 				}
 				// ROVs: pixel interlock is what RasterizerOrdered* compile to.
 				if (hasExtension(available, VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME) &&
@@ -1392,6 +1424,34 @@ namespace irr
 				vk::CreateDevice(Context.PhysicalDevice, &info, nullptr, &Context.Device));
 		}
 
+		void CVulkanDriver::readShadingRates()
+		{
+			u32 count = 0;
+			vk::GetPhysicalDeviceFragmentShadingRatesKHR(Context.PhysicalDevice, &count, nullptr);
+			VkPhysicalDeviceFragmentShadingRateKHR empty = {};
+			empty.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR;
+			std::vector<VkPhysicalDeviceFragmentShadingRateKHR> rates(count, empty);
+			vk::GetPhysicalDeviceFragmentShadingRatesKHR(Context.PhysicalDevice, &count, rates.data());
+			for (u32 i = 0; i < count; ++i)
+				for (u8 rate = ESR_1X1; rate <= ESR_4X4; ++rate)
+				{
+					const core::dimension2d<u32> size = getShadingRateSize(rate);
+					if (rates[i].fragmentSize.width == size.Width && rates[i].fragmentSize.height == size.Height &&
+						(rates[i].sampleCounts & VK_SAMPLE_COUNT_1_BIT))
+						Context.ShadingRates |= 1u << rate;
+				}
+
+			VkPhysicalDeviceFragmentShadingRatePropertiesKHR properties = {};
+			properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_PROPERTIES_KHR;
+			VkPhysicalDeviceProperties2 properties2 = {};
+			properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+			properties2.pNext = &properties;
+			vk::GetPhysicalDeviceProperties2(Context.PhysicalDevice, &properties2);
+			// The smallest square one. A device without such images says 0.
+			ShadingRateTileSize = core::max_(properties.minFragmentShadingRateAttachmentTexelSize.width,
+				properties.minFragmentShadingRateAttachmentTexelSize.height);
+		}
+
 		bool CVulkanDriver::pickSurfaceFormat(E_SWAPCHAIN_COLOR_SPACE space, VkSurfaceFormatKHR& out) const
 		{
 			u32 count = 0;
@@ -1466,6 +1526,7 @@ namespace irr
 			info.mipLevels = 1;
 			info.arrayLayers = 1;
 			info.samples = samples;
+			info.flags = (aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? getSampleLocationFlag(Context, samples) : 0;
 			info.tiling = VK_IMAGE_TILING_OPTIMAL;
 			info.usage = usage;
 			info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -1593,6 +1654,7 @@ namespace irr
 			if (!createSwapchainSizedImage(DepthFormat, SwapchainSamples, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
 				depthAspectOf(DepthFormat), DepthImage, DepthMemory, &DepthImageView))
 				return false;
+			DepthSamplePositions = SSamplePositions();
 			if (SwapchainSamples > VK_SAMPLE_COUNT_1_BIT && !createSwapchainSizedImage(SwapchainFormat, SwapchainSamples,
 				VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT, SwapchainMsaaImage, SwapchainMsaaMemory,
 				&SwapchainMsaaView))
@@ -2165,6 +2227,10 @@ namespace irr
 		{
 			SVulkanFrameContext& frame = Frames[CurrentFrameIndex];
 			RenderingSuspended = false;
+			if (!resume)
+				CurrentSamplePositions = RenderTargetActive ?
+					pickSamplePositions(RenderTarget->getPass().Samples, RenderTarget->getDepthSamplePositions(), RenderTarget->getPass().clearsDepth()) :
+					pickSamplePositions(SwapchainSamples, &DepthSamplePositions, clearDepth);
 
 			// Two instances on the same attachments are not ordered by themselves: this one may load
 			// what an earlier one wrote, and the depth buffers are shared by the frames in flight.
@@ -2850,7 +2916,11 @@ namespace irr
 				return;
 			}
 			if (Swapchain && size.Width == SwapchainExtent.width && size.Height == SwapchainExtent.height)
+			{
+				// The first swapchain already had the size of the window, which need not be the one asked for.
+				CNullDriver::OnResize(size);
 				return;
+			}
 			if (recreateSwapchain(size))
 				resetViewPorts(core::dimension2d<u32>(SwapchainExtent.width, SwapchainExtent.height));
 		}
@@ -3043,6 +3113,12 @@ namespace irr
 				return Context.HasFragmentShaderInterlock && queryFeature(EVDF_PIXEL_SHADER_UAV);
 			case EVDF_DEPTH_CLAMP:
 				return Context.HasDepthClamp;
+			case EVDF_SAMPLE_POSITIONS:
+				return SamplePositionCounts != 0;
+			case EVDF_VARIABLE_RATE_SHADING:
+				return Context.ShadingRates != 0;
+			case EVDF_DEPTH_BOUNDS:
+				return Context.HasDepthBounds;
 			case EVDF_MULTIPLE_VIEWPORTS:
 				return Context.HasMultiViewport;
 			case EVDF_MINMAX_FILTER:
@@ -3476,6 +3552,9 @@ namespace irr
 			key.DepthBiasSlope = offset.Slope;
 			key.DepthBiasClamp = Context.HasDepthBiasClamp ? offset.Clamp : 0.0f;
 			key.DepthClamp = material.DepthClamp && Context.HasDepthClamp;
+			key.DepthBounds = hasDepth && usesDepthBounds(material);
+			key.ShadingRate = getShadingRate(material, Context.ShadingRates) != ESR_1X1;
+			key.SampleLocations = CurrentSamplePositions.Count != 0;
 
 			// A stencil state against a depth-only attachment is refused by the pipeline, so it is
 			// dropped rather than baked when the target carries none.
@@ -4142,6 +4221,8 @@ namespace irr
 			if (program.Layout == VK_NULL_HANDLE)
 				return false;
 
+			if (usesDepthBounds(material) && material.DepthBoundsMin > material.DepthBoundsMax)
+				return false; // as on D3D12, which refuses such limits
 			SVulkanPipelineKey key = buildPipelineKeyFromMaterial(material, program,
 				*input, topology, stencil);
 			if (key.Topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST)
@@ -4198,6 +4279,22 @@ namespace irr
 				const float constants[4] = { material.BlendConstant.r, material.BlendConstant.g,
 					material.BlendConstant.b, material.BlendConstant.a };
 				vk::CmdSetBlendConstants(Frames[CurrentFrameIndex].CommandBuffer, constants);
+			}
+			if (key.DepthBounds)
+				vk::CmdSetDepthBounds(Frames[CurrentFrameIndex].CommandBuffer, core::clamp(material.DepthBoundsMin, 0.f, 1.f),
+					core::clamp(material.DepthBoundsMax, 0.f, 1.f));
+			if (key.SampleLocations)
+			{
+				const SVulkanSampleLocations locations(CurrentSamplePositions, key.SampleCount);
+				vk::CmdSetSampleLocationsEXT(Frames[CurrentFrameIndex].CommandBuffer, &locations.Info);
+			}
+			if (key.ShadingRate)
+			{
+				const core::dimension2d<u32> rate = getShadingRateSize(getShadingRate(material, Context.ShadingRates));
+				const VkExtent2D size = { rate.Width, rate.Height };
+				const VkFragmentShadingRateCombinerOpKHR keep[2] = { VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
+					VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR };
+				vk::CmdSetFragmentShadingRateKHR(Frames[CurrentFrameIndex].CommandBuffer, &size, keep);
 			}
 
 			if (!bindDriverUniforms(material, world, view, proj, program.Layout))
@@ -7967,6 +8064,7 @@ namespace irr
 			}
 			vk::CmdCopyImage(cmd, s->getImage(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
 				d->getImage(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, levels, regions.data());
+			d->getSamplePositions() = s->getSamplePositions(); // a depth copy takes them along
 
 			// A bound target goes back to its attachment layout with the next draw.
 			s->transitionTo(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);

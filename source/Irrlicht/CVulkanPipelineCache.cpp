@@ -277,13 +277,19 @@ namespace irr
 			viewportState.viewportCount = key.ViewportCount ? key.ViewportCount : 1;
 			viewportState.scissorCount = viewportState.viewportCount;
 
-			VkDynamicState dynamicStates[4] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+			VkDynamicState dynamicStates[7] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
 			u32 dynamicStateCount = 2;
 			// Only where they are read, since a draw has to set every state its pipeline declares.
 			if (key.StencilTestEnable)
 				dynamicStates[dynamicStateCount++] = VK_DYNAMIC_STATE_STENCIL_REFERENCE;
 			if (key.usesBlendConstants())
 				dynamicStates[dynamicStateCount++] = VK_DYNAMIC_STATE_BLEND_CONSTANTS;
+			if (key.DepthBounds)
+				dynamicStates[dynamicStateCount++] = VK_DYNAMIC_STATE_DEPTH_BOUNDS;
+			if (key.ShadingRate)
+				dynamicStates[dynamicStateCount++] = VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR;
+			if (key.SampleLocations)
+				dynamicStates[dynamicStateCount++] = VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_EXT;
 			VkPipelineDynamicStateCreateInfo dynamicState = {};
 			dynamicState.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
 			dynamicState.dynamicStateCount = dynamicStateCount;
@@ -323,13 +329,20 @@ namespace irr
 			// SMaterial::SampleMask; one 32-bit word covers every sample count the driver creates.
 			const VkSampleMask sampleMask = key.SampleMask;
 			multisample.pSampleMask = &sampleMask;
+			const SVulkanSampleLocations locations(SSamplePositions(), key.SampleCount); // the draws replace them
+			VkPipelineSampleLocationsStateCreateInfoEXT sampleLocations = {};
+			sampleLocations.sType = VK_STRUCTURE_TYPE_PIPELINE_SAMPLE_LOCATIONS_STATE_CREATE_INFO_EXT;
+			sampleLocations.sampleLocationsEnable = VK_TRUE;
+			sampleLocations.sampleLocationsInfo = locations.Info;
+			if (key.SampleLocations)
+				multisample.pNext = &sampleLocations;
 
 			VkPipelineDepthStencilStateCreateInfo depthStencil = {};
 			depthStencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
 			depthStencil.depthTestEnable = key.DepthTestEnable ? VK_TRUE : VK_FALSE;
 			depthStencil.depthWriteEnable = key.DepthWriteEnable ? VK_TRUE : VK_FALSE;
 			depthStencil.depthCompareOp = key.DepthCompareOp;
-			depthStencil.depthBoundsTestEnable = VK_FALSE;
+			depthStencil.depthBoundsTestEnable = key.DepthBounds ? VK_TRUE : VK_FALSE;
 			depthStencil.stencilTestEnable = key.StencilTestEnable ? VK_TRUE : VK_FALSE;
 			depthStencil.front.failOp = key.StencilFailOp;
 			depthStencil.front.passOp = key.StencilPassOp;

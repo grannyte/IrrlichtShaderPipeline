@@ -267,6 +267,15 @@ namespace video
 		//! addSharedTexture(), openSharedTexture(), sendSharedTexture() and receiveSharedTexture().
 		EVDF_SHARED_TEXTURES,
 
+		//! SMaterial::DepthBoundsMin and DepthBoundsMax.
+		EVDF_DEPTH_BOUNDS,
+
+		//! SMaterial::ShadingRate. The allowed rates are getDriverAttributes() "ShadingRates".
+		EVDF_VARIABLE_RATE_SHADING,
+
+		//! IVideoDriver::setSamplePositions(), for at least one sample count.
+		EVDF_SAMPLE_POSITIONS,
+
 		//! setRenderPass().
 		EVDF_RENDER_PASS,
 

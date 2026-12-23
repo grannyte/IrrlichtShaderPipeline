@@ -819,7 +819,7 @@ namespace irr
 			imageInfo.samples = ImageSamples;
 			imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
 			imageInfo.usage = usage;
-			imageInfo.flags = flags;
+			imageInfo.flags = flags | (IsDepthStencil ? getSampleLocationFlag(Context, ImageSamples) : 0);
 			imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 			imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 			// A cube view can only be created over an image that was declared cube compatible.
@@ -1335,10 +1335,19 @@ namespace irr
 		{
 			if (Image == VK_NULL_HANDLE)
 				return;
+			// A multisampled depth image needs the positions it was drawn with.
+			const bool located = IsDepthStencil && getSampleLocationFlag(Context, ImageSamples);
 			changeLayout(newLayout, range, [&](VkImageLayout before, const SSubresourceRange& part)
 			{
-				transitionImageLayout(commandBuffer, Image, before, newLayout, Aspect, part.MipCount, part.SliceCount,
-					part.FirstMip, part.FirstSlice);
+				if (located)
+				{
+					const SVulkanSampleLocations locations(getSamplePositions(), ImageSamples);
+					transitionImageLayout(commandBuffer, Image, before, newLayout, Aspect, part.MipCount, part.SliceCount,
+						part.FirstMip, part.FirstSlice, &locations.Info);
+				}
+				else
+					transitionImageLayout(commandBuffer, Image, before, newLayout, Aspect, part.MipCount, part.SliceCount,
+						part.FirstMip, part.FirstSlice);
 			});
 		}
 

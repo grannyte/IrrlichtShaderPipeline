@@ -100,6 +100,7 @@ namespace irr
 			imageInfo.mipLevels = 1;
 			imageInfo.arrayLayers = 1;
 			imageInfo.samples = depth.SampleCount;
+			imageInfo.flags = getSampleLocationFlag(Context, depth.SampleCount);
 			imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
 			// Never sampled: a caller that wants to read its depth back passes an explicit
 			// CVulkanTexture instead, which carries VK_IMAGE_USAGE_SAMPLED_BIT.
@@ -229,6 +230,12 @@ namespace irr
 				Pass.getDepthLayout() : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 		}
 
+		SSamplePositions* CVulkanRenderTarget::getDepthSamplePositions() const
+		{
+			return Pass.Depth.Texture ? &Pass.Depth.Texture->getSamplePositions() :
+				Pass.PooledDepth ? &Pass.PooledDepth->SamplePositions : nullptr;
+		}
+
 		void CVulkanRenderTarget::bind(VkCommandBuffer commandBuffer)
 		{
 			if (commandBuffer == VK_NULL_HANDLE)
@@ -340,8 +347,7 @@ namespace irr
 			RenderingInfo.pDepthAttachment = hasDepth ? &DepthAttachment : nullptr;
 			// Stencil is described only when the format actually carries one; pointing a
 			// stencil attachment at a depth-only format is invalid.
-			const bool stencil = Pass.Depth.Format == VK_FORMAT_D24_UNORM_S8_UINT || Pass.Depth.Format == VK_FORMAT_D32_SFLOAT_S8_UINT;
-			RenderingInfo.pStencilAttachment = (hasDepth && stencil) ? &StencilAttachment : nullptr;
+			RenderingInfo.pStencilAttachment = (hasDepth && Pass.hasStencil()) ? &StencilAttachment : nullptr;
 
 			return RenderingInfo;
 		}

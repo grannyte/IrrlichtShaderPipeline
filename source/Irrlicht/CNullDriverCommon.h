@@ -17,6 +17,7 @@
 #include "S3DVertex.h"
 #include "SLight.h"
 #include "SExposedVideoData.h"
+#include "SSamplePositions.h"
 
 #ifdef _MSC_VER
 #pragma warning( disable: 4996)
@@ -160,6 +161,8 @@ namespace irr
 				//! Close a capture-tool event group. No-op here.
 				virtual void endDebugEvent() override {}
 
+				virtual bool setSamplePositions(const core::vector2df* positions, u32 count) override;
+
 				//! No capture tool can attach to this driver.
 				virtual bool areDebugEventsActive() const override { return false; }
 		protected:
@@ -178,9 +181,17 @@ namespace irr
 			}
 
 			//! Logs why a call does nothing, each reason once. Always false.
-			bool refuse(const c8* call, const c8* reason);
+			bool refuse(const c8* call, const c8* reason) const;
 
-			std::vector<const c8*> LoggedRefusals;
+			//! Bit values as the counts themselves: 4 for 4 samples. 0 without EVDF_SAMPLE_POSITIONS.
+			u32 SamplePositionCounts = 0;
+			//! As set by the application.
+			SSamplePositions SamplePositions;
+			//! The positions of a target with `samples` samples that is being set. `ofDepth` are those its depth
+			//! buffer was cleared with, 0 without one.
+			SSamplePositions pickSamplePositions(u32 samples, SSamplePositions* ofDepth, bool clearDepth) const;
+
+			mutable std::vector<const c8*> LoggedRefusals;
 
 			core::rect<s32> ViewPort;
 			core::matrix4 TransformationMatrix;

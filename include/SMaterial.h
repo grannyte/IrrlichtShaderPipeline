@@ -700,8 +700,11 @@ namespace video
 		/** Positive limits an offset away from the viewer, negative one towards the viewer. */
 		f32 PolygonOffsetClamp;
 
-		//! Draw only where the depth already stored is in this range. Default: 0 to 1, off
-		/** Not honoured by any driver yet. */
+		//! Draw only where the depth already stored is in this range, limits included. Default: 0 to 1, off
+		/** Compared is the depth in the buffer, not that of the pixel drawn, whatever ZBuffer says, also ECFN_DISABLED.
+		With the engine's projections depth is reversed: 0 is the far plane and a cleared buffer, 1 the near plane. The
+		limits are clamped to 0..1. A draw with DepthBoundsMin above DepthBoundsMax is skipped. Without a depth buffer the
+		test passes everywhere. Needs EVDF_DEPTH_BOUNDS, ignored with a warning elsewhere. */
 		f32 DepthBoundsMin;
 		f32 DepthBoundsMax;
 
@@ -710,7 +713,11 @@ namespace video
 		bool DepthClamp;
 
 		//! Pixels shaded together, values from E_SHADING_RATE. Default: ESR_1X1
-		/** Not honoured by any driver yet. */
+		/** The pixel shader runs once for that many pixels; coverage and depth stay per pixel. Of a rate the
+		device lacks, the largest allowed one that is neither wider nor taller is used. Bit n of
+		IVideoDriver::getDriverAttributes() "ShadingRates" says that E_SHADING_RATE n is allowed. Fewer pixels may be
+		shaded together, down to one, on a multisampled target and with a shader that writes depth or runs per
+		sample. Needs EVDF_VARIABLE_RATE_SHADING, ignored with a warning elsewhere. */
 		u8 ShadingRate;
 
 		//! Gets the texture transformation matrix for level i

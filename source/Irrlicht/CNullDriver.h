@@ -854,6 +854,36 @@ namespace irr
 				return offset;
 			}
 
+			//! Whether a draw with this material tests the depth bounds. Says so once when the driver cannot.
+			bool usesDepthBounds(const SMaterial& material) const
+			{
+				return (material.DepthBoundsMin > 0.f || material.DepthBoundsMax < 1.f) &&
+					(queryFeature(EVDF_DEPTH_BOUNDS) || refuse("SMaterial::DepthBoundsMin", "EVDF_DEPTH_BOUNDS is absent"));
+			}
+
+			//! The E_SHADING_RATE a draw with this material gets. Bit n of `allowed`: the device has rate n.
+			u8 getShadingRate(const SMaterial& material, u32 allowed) const
+			{
+				if (material.ShadingRate == ESR_1X1 || material.ShadingRate > ESR_4X4 ||
+					(!queryFeature(EVDF_VARIABLE_RATE_SHADING) && !refuse("SMaterial::ShadingRate", "EVDF_VARIABLE_RATE_SHADING is absent")))
+					return ESR_1X1;
+				const core::dimension2d<u32> wanted = getShadingRateSize(material.ShadingRate);
+				u8 best = ESR_1X1;
+				for (u8 rate = ESR_1X2; rate <= material.ShadingRate; ++rate)
+				{
+					const core::dimension2d<u32> size = getShadingRateSize(rate);
+					if ((allowed & (1u << rate)) && size.Width <= wanted.Width && size.Height <= wanted.Height &&
+						size.getArea() >= getShadingRateSize(best).getArea())
+						best = rate;
+				}
+				return best;
+			}
+			static core::dimension2d<u32> getShadingRateSize(u8 rate)
+			{
+				static const u8 sizes[ESR_4X4 + 1][2] = { { 1, 1 }, { 1, 2 }, { 2, 1 }, { 2, 2 }, { 2, 4 }, { 4, 2 }, { 4, 4 } };
+				return core::dimension2d<u32>(sizes[rate][0], sizes[rate][1]);
+			}
+
 			//! For getPrimitiveCountDrawn(), with the counts resolveDrawRange() filled in.
 			void countPrimitives(const scene::IMeshBuffer* mb, const SDrawRange& range);
 

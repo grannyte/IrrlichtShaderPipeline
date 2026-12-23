@@ -449,9 +449,8 @@ namespace irr
 
 			const D3D12_RESOURCE_STATES state = IsDepth ? D3D12_RESOURCE_STATE_DEPTH_WRITE :
 				(asRenderTarget ? D3D12_RESOURCE_STATE_RENDER_TARGET : D3D12_RESOURCE_STATE_COPY_DEST);
-			const bool hasStencil = DxgiFormat == DXGI_FORMAT_D24_UNORM_S8_UINT || DxgiFormat == DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
 			States.reset(state, MipLevelCount,
-				(desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? 1 : NumberOfArraySlices, hasStencil ? 2 : 1);
+				(desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? 1 : NumberOfArraySlices, hasStencil(DxgiFormat) ? 2 : 1);
 
 			HRESULT hr = Tiled ?
 				device->CreateReservedResource(&desc, state, pClearValue, IID_PPV_ARGS(&Resource)) :
@@ -886,22 +885,28 @@ namespace irr
 			}
 			Driver->noteSceneUse(SceneUse, cmdList, newState);
 
+			const auto record = [&](const D3D12_RESOURCE_BARRIER& barrier)
+			{
+				if (IsDepth)
+				{
+					const SD3D12SamplePositionScope scope(cmdList, SamplePositions);
+					cmdList->ResourceBarrier(1, &barrier);
+				}
+				else
+					cmdList->ResourceBarrier(1, &barrier);
+			};
 			const auto barrier = [&](D3D12_RESOURCE_STATES before, const SSubresourceRange& part)
 			{
 				const SSubresourceRange& whole = States.whole();
 				if (States.isWhole(part))
 				{
-					CD3DX12_RESOURCE_BARRIER all = CD3DX12_RESOURCE_BARRIER::Transition(Resource.Get(), before, newState);
-					cmdList->ResourceBarrier(1, &all);
+					record(CD3DX12_RESOURCE_BARRIER::Transition(Resource.Get(), before, newState));
 				}
 				else for (u32 plane = part.FirstPlane; plane < part.FirstPlane + part.PlaneCount; ++plane)
 					for (u32 slice = part.FirstSlice; slice < part.FirstSlice + part.SliceCount; ++slice)
 						for (u32 mip = part.FirstMip; mip < part.FirstMip + part.MipCount; ++mip)
-						{
-							CD3DX12_RESOURCE_BARRIER one = CD3DX12_RESOURCE_BARRIER::Transition(Resource.Get(), before,
-								newState, mip + (slice + plane * whole.SliceCount) * whole.MipCount);
-							cmdList->ResourceBarrier(1, &one);
-						}
+							record(CD3DX12_RESOURCE_BARRIER::Transition(Resource.Get(), before,
+								newState, mip + (slice + plane * whole.SliceCount) * whole.MipCount));
 				if (profile::on())
 					profile::add(profile::Counters.Barriers, 1);
 			};

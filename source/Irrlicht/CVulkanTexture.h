@@ -166,6 +166,9 @@ namespace irr
 			//! Samples a pass rendering into this texture rasterizes at; 1 for everything but a
 			//! multisampled render target.
 			VkSampleCountFlagBits getSampleCount() const { return SampleCount; }
+
+			//! A multisampled depth texture was cleared with these.
+			SSamplePositions& getSamplePositions() { return (Owner ? Owner : this)->SamplePositions; }
 			//! Layout barrier on the multisampled companion image, a no-op when there is none.
 			void transitionMultisampleTo(VkCommandBuffer commandBuffer, VkImageLayout newLayout);
 			//! One mip of a storage texture, what a UAV binding writes; null past the last one.
@@ -280,6 +283,7 @@ namespace irr
 
 			//! Sample count of the attachment a pass renders into (see getSampleCount()).
 			VkSampleCountFlagBits SampleCount = VK_SAMPLE_COUNT_1_BIT;
+			SSamplePositions SamplePositions;
 			//! Samples of Image itself: SampleCount for a depth texture and one whose samples are read, 1 otherwise --
 			//! a multisampled colour target keeps Image single-sample as the resolve destination.
 			VkSampleCountFlagBits ImageSamples = VK_SAMPLE_COUNT_1_BIT;

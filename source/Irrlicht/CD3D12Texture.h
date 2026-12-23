@@ -308,6 +308,9 @@ namespace irr
 			//! checkRTTDepthBuffer() to match the depth buffer.
 			UINT getSampleCount() const { return SampleCount; }
 
+			//! A depth texture was cleared with these. What reads or moves its depth needs them on the command list.
+			SSamplePositions& getSamplePositions() { return (Owner ? Owner : this)->SamplePositions; }
+
 			virtual u32 getNumMultiSamples() const _IRR_OVERRIDE_ { return ReadSamples ? SampleCount : 0; }
 
 			//! If SampleCount > 1, resolves Resource (multisampled, never directly
@@ -418,6 +421,7 @@ namespace irr
 			//! on it, see createResource()); ResolvedResource (single-sample) carries the
 			//! SRV and is filled by resolveIfNeeded().
 			UINT SampleCount = 1;
+			SSamplePositions SamplePositions;
 			bool ReadSamples = false;	//!< See getNumMultiSamples(): the SRV is on Resource all the same.
 			UINT SampleQuality = 0;
 			ComPtr<ID3D12Resource> ResolvedResource;

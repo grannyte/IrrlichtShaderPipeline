@@ -55,7 +55,7 @@ namespace irr
 
 			//! Reads the file of the previous run, if any. Without a directory only the sharing between
 			//! contexts is left.
-			void init(ID3D12Device* device, const DXGI_ADAPTER_DESC1& adapter, const io::path& directory);
+			void init(ID3D12Device2* device, const DXGI_ADAPTER_DESC1& adapter, const io::path& directory);
 
 			//! Stops the background threads, writes the file and releases every pipeline.
 			void shutdown();
@@ -137,7 +137,7 @@ namespace irr
 			void load(const std::vector<u8>& content);
 			void save();
 
-			ComPtr<ID3D12Device> Device;
+			ComPtr<ID3D12Device2> Device;
 			CPipelineCacheFile File;
 			//! What Library reads from: it does not copy.
 			std::vector<u8> LibraryBlob;
