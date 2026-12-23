@@ -324,7 +324,11 @@ namespace irr
 		CVulkanDriver::~CVulkanDriver()
 		{
 			if (Context.Device)
+			{
+				// Waiting for the device counts as a use of its queues: a loader thread may submit.
+				std::lock_guard<std::mutex> queueLock(ResourceOwner->QueueMutex);
 				vk::DeviceWaitIdle(Context.Device);
+			}
 			for (u32 i = 0; i < MaxPixelUAVSlots; ++i)
 				setPixelUAV(i, nullptr, nullptr, "");
 			CVulkanDriver::unbindComputeResources();
