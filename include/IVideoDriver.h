@@ -2494,7 +2494,7 @@ namespace irr
 			bindComputeTexture() and bindAccelerationStructure() bound, and the same order with draws and dispatches.
 
 			Refused while a scene the shaders read has an instance whose SRayInstance::HitGroup is not one of the material:
-			the GPU would run whatever is behind the last. What TraceRay() adds to it is not checked, nor its MissShaderIndex.
+			the GPU would run whatever is behind the last. A material without hit groups takes 0. What TraceRay() adds to it is not checked, nor its MissShaderIndex.
 			\param size DispatchRaysDimensions(): the ray generation shader runs X * Y * Z times, at most 2^30.
 			\return false when nothing was traced. */
 			virtual bool dispatchRays(const core::vector3d<u32>& size) { return false; }
