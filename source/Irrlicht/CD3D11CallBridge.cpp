@@ -244,14 +244,15 @@ namespace irr
 				&ID3D11DeviceContext::CSSetSamplers };
 
 			// The runtime does not compare the kind of a texture with its declaration, and what is read then is anybody's guess.
-			const u32 wrong = (CurrentMultisampled ^ shader->multisampledUsed) & shader->texturesUsed;
+			const u32 wrong = (CurrentMultisampled ^ shader->multisampledUsed) & textures;
 			ITexture* current[MATERIAL_MAX_TEXTURES];
 			for (u32 i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
 			{
 				current[i] = CurrentTextures[i];
 				if (current[i] && (wrong & (1u << i)))
 				{
-					Driver->warnMultisampleMismatch(current[i]->getName().getPath());
+					if (shader->texturesUsed & (1u << i))
+						Driver->warnMultisampleMismatch(current[i]->getName().getPath());
 					current[i] = NULL;
 				}
 			}
