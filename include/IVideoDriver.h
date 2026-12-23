@@ -2398,7 +2398,8 @@ namespace irr
 			/** For new positions in the same buffers: dirty, filled by stream output or written by a shader. The number of
 			vertices and triangles has to stay. A scene with the mesh has to be built again before the next trace.
 			\param rebuild false refits the structure, which is fast, but rays get slower the further the triangles move
-			from where they were at the last full build. true builds it anew, and the indices may be other ones. */
+			from where they were at the last full build. true builds it anew, and the indices may be other ones. Only then
+			may triangles come or go whose corners have NaN for X, which nothing hits. */
 			virtual bool updateAccelerationStructure(IAccelerationStructure* mesh, bool rebuild = false) { return false; }
 
 			//! Fills a scene with these meshes, instead of those it had. EVDF_RAY_QUERY.

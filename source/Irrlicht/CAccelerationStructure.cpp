@@ -203,7 +203,7 @@ bool CNullDriverCommon::resolveRayUpdate(const c8* call, const CAccelerationStru
 			!now.Indices != !then.Indices || now.Index32 != then.Index32)
 			return refuse(call, "the mesh has other counts or formats than when it was made");
 		// A refit with other indices is an error in both APIs.
-		if (now.Indices && now.Indices->getChangedID() != mesh.IndexStates[i])
+		if (now.Indices != then.Indices || (now.Indices && now.Indices->getChangedID() != mesh.IndexStates[i]))
 			rebuild = true;
 	}
 	return true;
