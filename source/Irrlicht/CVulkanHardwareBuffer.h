@@ -5,6 +5,8 @@
 #ifndef __C_VULKAN_HARDWARE_BUFFER_H_INCLUDED__
 #define __C_VULKAN_HARDWARE_BUFFER_H_INCLUDED__
 
+#include <deque>
+#include <memory>
 #include <mutex>
 #include <vector>
 #include "IrrCompileConfig.h"
@@ -43,6 +45,8 @@ namespace irr
 
 			//! Copies data in, growing (destroy + recreate) past the current allocation.
 			bool update(const scene::E_HARDWARE_MAPPING mapping, const u32 size, const void* data) _IRR_OVERRIDE_;
+			//! The pending range alone of a compute buffer, everything of any other.
+			bool updateRange(const scene::E_HARDWARE_MAPPING mapping, const u32 size, const void* data) _IRR_OVERRIDE_;
 
 			//! The persistent pointer, or a staging buffer (read back first when readOnly).
 			void* lock(bool readOnly = false) _IRR_OVERRIDE_;
@@ -101,14 +105,14 @@ namespace irr
 
 			//! Device-local path: pushes size bytes through a throwaway staging buffer. `fresh`: the
 			//! buffer was just created, nothing recorded can use it yet.
-			bool uploadThroughStaging(const void* data, u32 size, bool fresh);
+			bool uploadThroughStaging(const void* data, u32 size, bool fresh, u32 offset = 0);
 			void releaseStagingBuffer();
 
 			void recordBarrier(VkCommandBuffer commandBuffer, VkBuffer buffer,
 				VkAccessFlags srcAccess, VkPipelineStageFlags srcStage,
 				VkAccessFlags dstAccess, VkPipelineStageFlags dstStage);
 			//! Both copies come with the barriers against whatever used Buffer before and uses it next.
-			void recordCopyFromStaging(VkCommandBuffer commandBuffer, VkBuffer staging, VkDeviceSize size);
+			void recordCopyFromStaging(VkCommandBuffer commandBuffer, VkBuffer staging, VkDeviceSize size, VkDeviceSize offset = 0);
 			void recordCopyToHost(VkCommandBuffer commandBuffer, VkBuffer destination);
 
 			//! Bind points implied by Type plus the extras asked for through Flags. The transfer
@@ -126,12 +130,20 @@ namespace irr
 			void* MappedData = 0;
 			bool DeviceLocal = false;
 
-			//! Dynamic vertex/index buffers rename on update() like D3D11 WRITE_DISCARD: each call takes a
-			//! fresh region of the mapped arena, and a full arena is retired to the frame's list.
+			//! Dynamic vertex/index buffers rename on update() like D3D11 WRITE_DISCARD: each call takes another
+			//! region of the mapped arena, a ring. The region it replaces goes through retire() and is free
+			//! again once the GPU is past it; an arena without room is retired for a larger one.
+			struct SRegion
+			{
+				VkDeviceSize Begin, End;
+				std::weak_ptr<void> InUse;
+			};
 			bool Renames = false;
 			VkDeviceSize ArenaCapacity = 0;
-			VkDeviceSize ArenaNext = 0;
+			std::deque<SRegion> Regions;		//!< Oldest first, the last one is the content.
+			std::shared_ptr<void> RegionHold;	//!< InUse of the last region.
 			VkDeviceSize RegionOffset = 0;
+			void useRegion(VkDeviceSize begin, VkDeviceSize bytes);
 			bool renameOnUpdate(u32 size, const void* data);
 
 			//! Scratch for lock()/unlock() on the device-local path, rebuilt on each lock.

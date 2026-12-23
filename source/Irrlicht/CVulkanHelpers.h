@@ -393,6 +393,7 @@ namespace irr
 			VkDescriptorPool DescriptorPool = VK_NULL_HANDLE;
 			//! A bindless index of a texture or a buffer, for CVulkanDriver::destroyRetired().
 			u32 BindlessTexture = ~0u, BindlessBuffer = ~0u;
+			std::shared_ptr<void> Held; //!< Let go with the rest: a weak_ptr to it expires once the GPU is done.
 		};
 
 		//! Destroys what `retired` holds; the caller has proved the GPU is done with it.

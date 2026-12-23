@@ -128,6 +128,9 @@ namespace irr
 			virtual void unbindGraphicsBuffers() override;
 			virtual u32 getBindlessIndex(ITexture* texture) override;
 			virtual u32 getBindlessIndex(scene::IComputeBuffer* buffer) override;
+			virtual bool bindPixelShaderBuffer(u32 slot, scene::IComputeBuffer* buffer) override;
+			virtual bool bindPixelShaderTexture(u32 slot, ITexture* texture) override;
+			virtual void unbindPixelShaderResources() override;
 			virtual bool setSamplePositions(const core::vector2df* positions, u32 count) override;
 			virtual bool queryTextureFormat(ECOLOR_FORMAT format, u32 usage = EFU_SAMPLE) const override;
 			virtual bool updateTextureRegion(ITexture* texture, const STextureRegion& region, const void* data,
@@ -448,6 +451,12 @@ namespace irr
 			void computeBarrier(scene::IComputeBuffer* buffer) override;
 
 			void computeBarrierAll() override;
+
+			void dispatchComputeShaderIndirect(scene::IComputeBuffer* argBuffer, u32 byteOffset) override;
+
+			void copyStructureCount(scene::IComputeBuffer* dst, u32 dstByteOffset, scene::IComputeBuffer* appendBuffer) override;
+
+			void resetStructureCount(scene::IComputeBuffer* appendBuffer, u32 value) override;
 
 			// Deferred: the copy is recorded in order with the dispatches that fill the buffer.
 			bool beginComputeReadback(scene::IComputeBuffer* buffer, u32 slot) override;

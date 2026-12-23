@@ -44,6 +44,9 @@ static const char* kPixelAtomic = VS_FLAT
 static const char* kColorAndId = VS_FLAT
 	"struct Out { float4 color : SV_Target0; uint id : SV_Target1; };\n"
 	"Out psMain(VSOut i) { Out o; o.color = i.col; o.id = 3000000000u + (uint)i.pos.x; return o; }\n";
+static const char* kIdAndFloat = VS_FLAT
+	"struct Out { uint id : SV_Target0; float value : SV_Target1; };\n"
+	"Out psMain(VSOut i) { Out o; o.id = 9; o.value = i.col.r; return o; }\n";
 // Three gradients and an alpha.
 static const char* kGradient = VS_FLAT
 	"float4 psMain(VSOut i) : SV_Target { return float4(i.pos.x / 32.0, i.pos.y / 32.0, 1.0 - i.pos.x / 32.0, i.pos.y < 16.0 ? 1.0 : 1.0 / 3.0); }\n";
@@ -68,7 +71,7 @@ struct SFormatTest
 	const char* Prefix;
 	Mesh* Quad;
 	FormatBuffer* Data;
-	s32 FlatMat, AddMat, TexturedMat, GradientMat, SignedMat, ColorIdMat, MipMat;
+	s32 FlatMat, AddMat, TexturedMat, GradientMat, SignedMat, ColorIdMat, IdFloatMat, MipMat;
 	s32 IntegerMat[6]; // unsigned and signed, by size of a channel
 	std::vector<u8> Bytes; // read back, without padding
 	u32 Texel; // bytes
@@ -288,6 +291,14 @@ static void formatLockChecks(video::IVideoDriver* d)
 	image->setPixel(0, 0, SColor(1, 2, 3, 4));
 	check(image->getPixel(0, 0) == SColor(0), "an integer image has no colors");
 	image->drop();
+	u32 blocks[8] = { 1, 2, 3, 4, 5, 6, 7, 8 }; // 8x8 texels of BC1
+	image = d->createImageFromData(ECF_DXT1, core::dimension2d<u32>(8, 8), blocks, true, false);
+	ITexture* compressed = d->addTexture("blocks", image);
+	image->drop();
+	image = compressed ? d->createImage(compressed, core::position2di(0, 0), core::dimension2d<u32>(8, 8)) : 0;
+	check(compressed && !image, "createImage() refuses a block compressed texture");
+	if (image)
+		image->drop();
 }
 
 //! Everything rendered, on the driver or in a deferred context.
@@ -370,6 +381,33 @@ static void formatDrawing(SFormatTest& t)
 		t.read(ids);
 	});
 	t.expect(close(red, 150) && t.packed(4, 4) == 2, "clearing only the integer target of two", red, 150);
+
+	// ---- a logic op with a target in the second place that no device has it for
+	if (d->queryFeature(EVDF_LOGIC_OP))
+	{
+		ITexture* numbers = d->addRenderTargetTexture(size, "numbers", ECF_R32F);
+		core::array<IRenderTarget> mixed;
+		mixed.push_back(IRenderTarget(ids));
+		mixed.push_back(IRenderTarget(numbers));
+		SMaterial op = flat(t.IdFloatMat);
+		op.LogicOp = ELO_COPY; // the same picture with and without it
+		t.frame([&]
+		{
+			t.On->setRenderTarget(mixed, clears, true, SColor(0), 0);
+			t.quad(op, SColor(255, 255, 255, 255));
+		}, [&]
+		{
+			t.read(ids);
+			first = (long)t.packed(4, 4);
+			t.read(numbers);
+			last = (long)t.packed(4, 4);
+		});
+		t.expect(first == 9, "a logic op beside a float target, the integer target is drawn", first, 9);
+		t.expect(last == 0x3f800000, "a logic op beside a float target, the float target is drawn", last, 0x3f800000);
+		d->removeTexture(numbers);
+	}
+	else
+		printf("SKIP: %sa logic op beside a float target, no EVDF_LOGIC_OP\n", t.Prefix);
 
 	// ---- one slice of an integer array
 	ITexture* array = d->addRenderTargetTexture(size, "integerArray", ECF_R16_UINT, 1, 0, 3, ETT_2D_ARRAY);
@@ -1044,6 +1082,7 @@ static void formatChecks(video::E_DRIVER_TYPE type, bool multithreaded)
 	t.GradientMat = material(kGradient);
 	t.SignedMat = material(kSignedGradient);
 	t.ColorIdMat = material(kColorAndId, video::EMT_TRANSPARENT_ADD_COLOR);
+	t.IdFloatMat = material(kIdAndFloat);
 	t.MipMat = material(kMipLevel);
 	const char* scales[3] = { "1", "0x101", "0x1010101" };
 	for (u32 i = 0; i < 6; ++i)

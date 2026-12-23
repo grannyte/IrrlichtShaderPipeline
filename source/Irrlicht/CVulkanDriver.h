@@ -1243,13 +1243,7 @@ namespace irr
 			CVulkanCompute* Compute = nullptr;
 			//! The multi-slot bindings for dispatchComputeShaderBound(), valid until
 			//! unbindComputeResources(). A slot holds a buffer or a texture, never both.
-			struct SVulkanComputeSlot
-			{
-				scene::IComputeBuffer* Buffer = nullptr;
-				ITexture* Texture = nullptr;
-				u32 Mip = 0; //!< the level of Texture a UAV slot writes
-				bool empty() const { return !Buffer && !Texture; }
-			};
+			typedef SResourceSlot SVulkanComputeSlot;
 			SVulkanComputeSlot ComputeSRV[EMCS_MAX_COMPUTE_SRV_SLOTS];
 			SVulkanComputeSlot ComputeUAV[EMCS_MAX_COMPUTE_UAV_SLOTS];
 

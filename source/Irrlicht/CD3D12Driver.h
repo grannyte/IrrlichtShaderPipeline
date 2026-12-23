@@ -1121,7 +1121,8 @@ namespace irr
 			SPSOKey buildPSOKeyFromMaterial(const SMaterial& material, IVertexDescriptor* descriptor = nullptr,
 				scene::E_PRIMITIVE_TYPE primitiveType = scene::EPT_TRIANGLES) const;
 			ID3D12PipelineState* getPSOForMaterial(const SMaterial& material, IVertexDescriptor* descriptor = nullptr,
-				scene::E_PRIMITIVE_TYPE primitiveType = scene::EPT_TRIANGLES);
+				scene::E_PRIMITIVE_TYPE primitiveType = scene::EPT_TRIANGLES,
+				D3D12_INDEX_BUFFER_STRIP_CUT_VALUE stripCut = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED);
 
 			//! Converts a generic IVertexDescriptor (the same attributes used for the input layout, see
 			//! kS3DVertexInputLayout) into a D3D12_SO_DECLARATION_ENTRY declaration plus per-slot
@@ -1649,7 +1650,8 @@ namespace irr
 			//! EPT_TRIANGLES by default.
 			bool bindDrawState(const SMaterial& material, const core::matrix4& world,
 				const core::matrix4& view, const core::matrix4& proj, IVertexDescriptor* descriptor = nullptr,
-				scene::E_PRIMITIVE_TYPE primitiveType = scene::EPT_TRIANGLES);
+				scene::E_PRIMITIVE_TYPE primitiveType = scene::EPT_TRIANGLES,
+				D3D12_INDEX_BUFFER_STRIP_CUT_VALUE stripCut = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED);
 
 			//! The part of bindDrawState() that doesn't pick a PSO -- just the CBV b0/b1/b2, the SRV t0
 			//! table and the sampler s0 table. Used directly by shadow volumes, which need to force a
@@ -1803,6 +1805,8 @@ namespace irr
 			//! logic op on a format without it is refused by the runtime, so the key builder drops it.
 			mutable std::map<DXGI_FORMAT, bool> LogicOpFormatSupport;
 			bool formatSupportsLogicOp(DXGI_FORMAT format) const;
+			//! Every render target of the draw.
+			bool targetsSupportLogicOp() const;
 
 			ComPtr<ID3D12CommandQueue> DirectQueue;
 			ComPtr<IDXGISwapChain4> SwapChain;
@@ -2240,12 +2244,7 @@ namespace irr
 
 			//! The multi-slot bindings for dispatchComputeShaderBound(), valid until
 			//! unbindComputeResources(). A slot holds a buffer or a texture, never both.
-			struct SD3D12ComputeSlot
-			{
-				scene::IComputeBuffer* Buffer = nullptr;
-				ITexture* Texture = nullptr;
-				u32 Mip = 0;
-			};
+			typedef SResourceSlot SD3D12ComputeSlot;
 			SD3D12ComputeSlot ComputeSRV[EMCS_MAX_COMPUTE_SRV_SLOTS];
 			SD3D12ComputeSlot ComputeUAV[EMCS_MAX_COMPUTE_UAV_SLOTS];
 
