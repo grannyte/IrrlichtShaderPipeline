@@ -7318,14 +7318,23 @@ namespace irr
 
 		void CVulkanDriver::updateGpuTimer(const core::stringc& name, bool block)
 		{
-			if (GpuTimer)
-				GpuTimer->updateResult(name, block, CurrentFrameIndex);
+			updateAllGpuTimers(block); // the frame's fence covers every timer in it
 		}
 
 		void CVulkanDriver::updateAllGpuTimers(bool block)
 		{
-			if (GpuTimer)
-				GpuTimer->updateAllResults(block, CurrentFrameIndex);
+			if (!GpuTimer || !GpuTimer->isValid())
+				return;
+			// Oldest first, so the latest frame's result stays. The scene being recorded has none yet.
+			for (u32 i = SceneOpen ? 1 : 0; i < FrameCount; ++i)
+			{
+				const u32 frame = (CurrentFrameIndex + i) % FrameCount;
+				SVulkanTicket ticket;
+				ticket.Record = Frames[frame].RecordSerial;
+				if (!isComplete(ticket, block))
+					return;
+				GpuTimer->harvestFrame(frame);
+			}
 		}
 
 		f32 CVulkanDriver::getGpuTimerResult(const core::stringc& name) const

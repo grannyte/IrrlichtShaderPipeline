@@ -148,68 +148,23 @@ namespace irr
 			timer->EndIssued[frameIndex] = true;
 		}
 
-		void CVulkanGpuTimer::readFrame(SVulkanGpuTimer& timer, u32 frameIndex, bool block)
-		{
-			if (!vk::GetQueryPoolResults)
-				return;
-
-			const u32 base = frameIndex * QueryCapacity * 2 + timer.Slot * 2;
-			u64 stamps[2] = { 0, 0 };
-			VkQueryResultFlags flags = VK_QUERY_RESULT_64_BIT;
-			if (block)
-				flags |= VK_QUERY_RESULT_WAIT_BIT;
-
-			VkResult result = vk::GetQueryPoolResults(Context.Device, QueryPool, base, 2,
-				sizeof(stamps), stamps, sizeof(u64), flags);
-
-			// Not ready without WAIT_BIT: stays pending, previous Result untouched.
-			if (result == VK_NOT_READY)
-				return;
-			if (!vulkanFailed("CVulkanGpuTimer: vkGetQueryPoolResults", result) && stamps[1] >= stamps[0])
-				timer.Result = static_cast<f32>((stamps[1] - stamps[0]) * TimestampPeriodNs / 1000000.0);
-
-			timer.BeginIssued[frameIndex] = false;
-			timer.EndIssued[frameIndex] = false;
-		}
-
 		void CVulkanGpuTimer::harvestFrame(u32 frameIndex)
 		{
-			if (QueryPool == VK_NULL_HANDLE || frameIndex >= FrameCount)
+			if (QueryPool == VK_NULL_HANDLE || frameIndex >= FrameCount || !vk::GetQueryPoolResults)
 				return;
-			// Fence already waited by the caller, so WAIT_BIT here returns immediately.
 			for (size_t i = 0; i < Timers.size(); ++i)
 			{
-				if (Timers[i].BeginIssued[frameIndex] && Timers[i].EndIssued[frameIndex])
-					readFrame(Timers[i], frameIndex, true);
-			}
-		}
-
-		void CVulkanGpuTimer::updateResult(const core::stringc& name, bool block, u32 currentFrameIndex)
-		{
-			SVulkanGpuTimer* timer = find(name);
-			if (!timer)
-				return;
-			for (u32 i = 0; i < FrameCount; ++i)
-			{
-				if (!timer->BeginIssued[i] || !timer->EndIssued[i])
+				SVulkanGpuTimer& timer = Timers[i];
+				if (!timer.BeginIssued[frameIndex] || !timer.EndIssued[frameIndex])
 					continue;
-				// currentFrameIndex's range is not yet submitted -- waiting on it would hang.
-				const bool submitted = (i != currentFrameIndex);
-				readFrame(*timer, i, block && submitted);
-			}
-		}
-
-		void CVulkanGpuTimer::updateAllResults(bool block, u32 currentFrameIndex)
-		{
-			for (size_t i = 0; i < Timers.size(); ++i)
-			{
-				for (u32 f = 0; f < FrameCount; ++f)
-				{
-					if (!Timers[i].BeginIssued[f] || !Timers[i].EndIssued[f])
-						continue;
-					const bool submitted = (f != currentFrameIndex);
-					readFrame(Timers[i], f, block && submitted);
-				}
+				// Never waiting: a frame whose submission failed has no result to wait for.
+				u64 stamps[2] = { 0, 0 };
+				const VkResult result = vk::GetQueryPoolResults(Context.Device, QueryPool,
+					frameIndex * QueryCapacity * 2 + timer.Slot * 2, 2, sizeof(stamps), stamps, sizeof(u64), VK_QUERY_RESULT_64_BIT);
+				if (result != VK_NOT_READY && !vulkanFailed("CVulkanGpuTimer: vkGetQueryPoolResults", result) && stamps[1] >= stamps[0])
+					timer.Result = static_cast<f32>((stamps[1] - stamps[0]) * TimestampPeriodNs / 1000000.0);
+				timer.BeginIssued[frameIndex] = false;
+				timer.EndIssued[frameIndex] = false;
 			}
 		}
 

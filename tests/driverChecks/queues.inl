@@ -838,8 +838,8 @@ static void computeQueueChecks(SQueueTest& test)
 
 	// ---- the frame's timers, and a change of size with a job in flight
 	d->addGpuTimer("queueTimer");
-	f32 timed = -1;
-	for (u32 i = 0; i < 40 && timed < 0; ++i)
+	f32 timed = 0;
+	for (u32 i = 0; i < 40 && timed <= 0; ++i)
 	{
 		test.Device->run();
 		d->beginScene(true, true, grey(0));
@@ -852,7 +852,7 @@ static void computeQueueChecks(SQueueTest& test)
 		d->endScene();
 		timed = d->getGpuTimerResult("queueTimer");
 	}
-	check(timed >= 0, "a GPU timer around a queue");
+	check(timed > 0, "a GPU timer around a queue");
 	test.fillTexture(image, 10);
 	d->beginQueue(video::EGQ_COMPUTE);
 	test.slowStart();
