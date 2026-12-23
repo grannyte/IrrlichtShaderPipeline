@@ -62,6 +62,8 @@ namespace irr
 			//! Core in 1.1 (KHR alias otherwise); may stay null on a 1.0 loader, callers check.
 			extern PFN_vkGetPhysicalDeviceFeatures2 GetPhysicalDeviceFeatures2;
 			extern PFN_vkGetPhysicalDeviceProperties2 GetPhysicalDeviceProperties2;
+			extern PFN_vkGetPhysicalDeviceMemoryProperties2 GetPhysicalDeviceMemoryProperties2;
+			extern PFN_vkGetPhysicalDeviceImageFormatProperties2 GetPhysicalDeviceImageFormatProperties2;
 			extern PFN_vkGetPhysicalDeviceFragmentShadingRatesKHR GetPhysicalDeviceFragmentShadingRatesKHR;	// null without the extension
 			extern PFN_vkGetPhysicalDeviceSparseImageFormatProperties GetPhysicalDeviceSparseImageFormatProperties;
 			extern PFN_vkCreateDevice CreateDevice;
@@ -217,6 +219,17 @@ namespace irr
 			extern PFN_vkCmdBeginConditionalRenderingEXT CmdBeginConditionalRenderingEXT;
 			extern PFN_vkCmdEndConditionalRenderingEXT CmdEndConditionalRenderingEXT;
 
+			// --- Device: VK_EXT_hdr_metadata. Optional, null without it.
+			extern PFN_vkSetHdrMetadataEXT SetHdrMetadataEXT;
+
+#ifdef VK_USE_PLATFORM_WIN32_KHR
+			// --- Device: VK_KHR_external_memory_win32 and VK_KHR_external_semaphore_win32. Optional, null without them.
+			extern PFN_vkGetMemoryWin32HandleKHR GetMemoryWin32HandleKHR;
+			extern PFN_vkGetMemoryWin32HandlePropertiesKHR GetMemoryWin32HandlePropertiesKHR;
+			extern PFN_vkGetSemaphoreWin32HandleKHR GetSemaphoreWin32HandleKHR;
+			extern PFN_vkImportSemaphoreWin32HandleKHR ImportSemaphoreWin32HandleKHR;
+#endif
+
 			// --- Device: dynamic rendering (core in 1.3, else VK_KHR_dynamic_rendering) ---
 			extern PFN_vkCmdBeginRendering CmdBeginRendering;
 			extern PFN_vkCmdEndRendering CmdEndRendering;
@@ -315,6 +328,9 @@ namespace irr
 			bool HasDepthBiasClamp = false;		//!< depthBiasClamp feature: SMaterial::PolygonOffsetClamp
 			bool HasSamplerFilterMinmax = false;	//!< samplerFilterMinmax (1.2 core feature / EXT)
 			bool HasConditionalRendering = false;	//!< VK_EXT_conditional_rendering: predication
+			bool HasMemoryBudget = false;		//!< VK_EXT_memory_budget: getVideoMemoryInfo()
+			bool HasHdrMetadata = false;		//!< VK_EXT_hdr_metadata: setHDRMetadata()
+			bool HasSharedTextures = false;		//!< memory and timeline semaphores as NT handles: addSharedTexture()
 			bool HasPipelineStatistics = false;	//!< pipelineStatisticsQuery feature
 			bool HasFragmentStores = false;		//!< fragmentStoresAndAtomics feature: pixel-stage UAVs
 			bool HasFormatlessStorage = false;	//!< storage images read and written without a format in the shader
@@ -339,6 +355,7 @@ namespace irr
 			VkBufferView TexelView = VK_NULL_HANDLE;
 			VkSampler Sampler = VK_NULL_HANDLE;
 			VkDeviceMemory Memory = VK_NULL_HANDLE;
+			VkSemaphore Semaphore = VK_NULL_HANDLE;
 		};
 
 		//! Destroys what `retired` holds; the caller has proved the GPU is done with it.

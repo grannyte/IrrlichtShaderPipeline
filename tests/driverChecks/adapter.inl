@@ -56,13 +56,34 @@ static void adapterChecks(video::E_DRIVER_TYPE type)
 // A multisampled default target through a resize and an sRGB back buffer.
 #include <d3d12.h>
 #include <d3d12sdklayers.h>
-static void validationCheck(video::IVideoDriver* d)
+//! A process has one ID3D12Device per graphics card, and AMD's Vulkan driver presents through it: with a Vulkan
+//! device beside this one, its complaints come here too. `vulkanBeside` leaves out those about back buffers that
+//! belong to another swapchain.
+static void validationCheck(video::IVideoDriver* d, bool vulkanBeside = false)
 {
 	ID3D12InfoQueue* queue = 0;
 	if (d->getDriverType() != video::EDT_DIRECT3D12 ||
 		FAILED(static_cast<ID3D12Device*>(d->getExposedVideoData().D3D12.D3DDev12)->QueryInterface(__uuidof(ID3D12InfoQueue), (void**)&queue)))
 		return;
-	u32 errors = 0;
+	u32 errors = 0, foreign = 0;
+	std::vector<std::string> ours, others;
+	IDXGISwapChain* const swapChain = d->getExposedVideoData().D3D12.SwapChain;
+	ID3D12Resource* buffer = 0;
+	for (UINT i = 0; vulkanBeside && swapChain && SUCCEEDED(swapChain->GetBuffer(i, __uuidof(ID3D12Resource), (void**)&buffer)); ++i)
+	{
+		char address[32];
+		sprintf_s(address, "(0x%p", (void*)buffer);
+		ours.push_back(address);
+		buffer->Release();
+	}
+	auto names = [](const char* text, const std::vector<std::string>& addresses)
+	{
+		for (const std::string& address : addresses)
+			if (strstr(text, address.c_str()))
+				return true;
+		return false;
+	};
+	for (u32 pass = vulkanBeside ? 0 : 1; pass < 2; ++pass)
 	for (UINT64 i = 0; i < queue->GetNumStoredMessages(); ++i)
 	{
 		SIZE_T bytes = 0;
@@ -71,9 +92,20 @@ static void validationCheck(video::IVideoDriver* d)
 		D3D12_MESSAGE* message = (D3D12_MESSAGE*)storage.data();
 		if (FAILED(queue->GetMessage(i, message, &bytes)) || message->Severity > D3D12_MESSAGE_SEVERITY_WARNING || strstr(message->pDescription, "Ignoring InitialState"))
 			continue;
-		if (++errors <= 10)
+		if (pass == 0)
+		{
+			const char* const presented = strstr(message->pDescription, "Using IDXGISwapChain::Present") ? strstr(message->pDescription, "of resource (0x") : 0;
+			if (presented && !names(message->pDescription, ours))
+				others.push_back(std::string(presented + 12, 19));
+			continue;
+		}
+		if (names(message->pDescription, others))
+			++foreign;
+		else if (++errors <= 10)
 			printf("D3D12 validation: %s\n", message->pDescription);
 	}
+	if (foreign)
+		printf("SKIPPED: %u messages about the swapchain of the Vulkan driver\n", foreign);
 	check(!errors, "no D3D12 validation message", errors, 0);
 	queue->Release();
 }

@@ -5,6 +5,7 @@
 #define __C_DXGI_SWAPCHAIN_COLOR_SPACE_H_INCLUDED__
 
 #include "SIrrCreationParameters.h"
+#include "SDisplayColorInfo.h"
 #include "irrString.h"
 #include "os.h"
 
@@ -62,6 +63,30 @@ namespace video
 			SUCCEEDED(swapChain3->SetColorSpace1(type));
 		swapChain3->Release();
 		return done;
+	}
+
+	//! IVideoDriver::setHDRMetadata(), on a swapchain that isHDRColorSpace().
+	inline bool setSwapchainHDRMetadata(IDXGISwapChain* swapChain, const SHDRMetadata& metadata)
+	{
+		IDXGISwapChain4* swapChain4 = NULL;
+		if (FAILED(swapChain->QueryInterface(__uuidof(IDXGISwapChain4), reinterpret_cast<void**>(&swapChain4))))
+			return false;
+		// Coordinates in 1/50000, the lowest luminance in 1/10000 nits, the others in nits.
+		DXGI_HDR_METADATA_HDR10 hdr10 = {};
+		const core::vector2df* const points[4] = { &metadata.RedPrimary, &metadata.GreenPrimary, &metadata.BluePrimary, &metadata.WhitePoint };
+		UINT16* const targets[4] = { hdr10.RedPrimary, hdr10.GreenPrimary, hdr10.BluePrimary, hdr10.WhitePoint };
+		for (u32 i = 0; i < 4; ++i)
+		{
+			targets[i][0] = static_cast<UINT16>(points[i]->X * 50000.f + 0.5f);
+			targets[i][1] = static_cast<UINT16>(points[i]->Y * 50000.f + 0.5f);
+		}
+		hdr10.MaxMasteringLuminance = static_cast<UINT>(metadata.MaxLuminance + 0.5f);
+		hdr10.MinMasteringLuminance = static_cast<UINT>(metadata.MinLuminance * 10000.f + 0.5f);
+		hdr10.MaxContentLightLevel = static_cast<UINT16>(metadata.MaxContentLight + 0.5f);
+		hdr10.MaxFrameAverageLightLevel = static_cast<UINT16>(metadata.MaxFrameAverageLight + 0.5f);
+		const HRESULT hr = swapChain4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(hdr10), &hdr10);
+		swapChain4->Release();
+		return SUCCEEDED(hr);
 	}
 
 	//! ResizeBuffers() to the format of a colour space, then declares that space.

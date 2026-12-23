@@ -26,6 +26,7 @@
 #include "CNullDriver.h"
 #include "SIrrCreationParameters.h"
 #include "CDisplayHDRInfo.h"
+#include "CDXGIFrameLatency.h"
 #include "IMaterialRendererServices.h"
 #include "IMaterialRenderer.h"
 #include "IShaderConstantSetCallBack.h"
@@ -184,6 +185,10 @@ namespace irr
 			//! CD3D12Driver::growVertexRing()); initialized to VertexRingSizePerFrame in
 			//! createFrameDrawResources().
 			UINT64 VertexRingCapacity = 0;
+
+			//! Named by the frame's commands, released when its allocator is reset. Also right for a
+			//! deferred context's recording, which may run many of the owner's fence values later.
+			std::vector<ComPtr<ID3D12DeviceChild>> Keep;
 		};
 
 		//! Depth/stencil buffer dedicated to a render-target-texture (see
@@ -296,6 +301,17 @@ namespace irr
 			virtual E_SWAPCHAIN_COLOR_SPACE getSwapchainColorSpace() const _IRR_OVERRIDE_ { return SwapchainColorSpace; }
 			virtual bool setVsync(bool enabled) _IRR_OVERRIDE_ { Params.Vsync = enabled; return true; }
 			virtual bool getVsync() const _IRR_OVERRIDE_ { return Params.Vsync; }
+			virtual bool setMaxFrameLatency(u32 frames) _IRR_OVERRIDE_;
+			virtual void waitForNextFrame() _IRR_OVERRIDE_ { FrameLatency.wait(); }
+			virtual bool setHDRMetadata(const SHDRMetadata& metadata) _IRR_OVERRIDE_;
+			virtual bool getVideoMemoryInfo(SVideoMemoryInfo& out) const _IRR_OVERRIDE_;
+			virtual ITexture* addSharedTexture(const core::dimension2d<u32>& size, const io::path& name,
+				ECOLOR_FORMAT format, SSharedTexture& out) _IRR_OVERRIDE_;
+			virtual ITexture* openSharedTexture(const SSharedTexture& shared, const io::path& name) _IRR_OVERRIDE_;
+			virtual u64 sendSharedTexture(ITexture* texture, u64 after = 0) _IRR_OVERRIDE_ { return copySharedTexture(texture, after, true); }
+			virtual u64 receiveSharedTexture(ITexture* texture, u64 after) _IRR_OVERRIDE_ { return copySharedTexture(texture, after, false); }
+			//! Between the texture and the memory other devices see; the ticket, 0 on failure.
+			u64 copySharedTexture(ITexture* texture, u64 after, bool send);
 			virtual bool getDisplayColorInfo(SDisplayColorInfo& out) const _IRR_OVERRIDE_;
 
 			// --- IVideoDriver: vertex/index buffers ---
@@ -520,6 +536,14 @@ namespace irr
 			virtual bool updateTileMappings(ITexture* texture, const STileRegion* regions, u32 regionCount,
 				ITilePool* pool, const u32* poolTileIndices) _IRR_OVERRIDE_;
 			virtual bool updateTiles(ITexture* texture, const STileRegion& region, const void* data) _IRR_OVERRIDE_;
+
+			// Regions of textures
+			virtual bool updateTextureRegion(ITexture* texture, const STextureRegion& region, const void* data,
+				u32 rowPitch = 0, u32 slicePitch = 0) _IRR_OVERRIDE_;
+			virtual bool copyTextureRegion(ITexture* dst, const STextureRegion& dstRegion,
+				ITexture* src, const STextureRegion& srcRegion) _IRR_OVERRIDE_;
+			virtual bool beginTextureReadback(ITexture* texture, const STextureRegion& region, u32 slot) _IRR_OVERRIDE_;
+			virtual bool tryReadTexture(ITexture* texture, u32 slot, void* dst, u32 bytes, bool wait = false) _IRR_OVERRIDE_;
 
 			//! Open a capture-tool event group (PIX/RenderDoc) on the frame's command list.
 			virtual void beginDebugEvent(const core::stringc& name) _IRR_OVERRIDE_;
@@ -849,7 +873,15 @@ namespace irr
 				//! nullptr if no list could be opened: record nothing.
 				ID3D12GraphicsCommandList* commandList() const { return List; }
 
+				//! Keeps a resource alive until the GPU has run what is recorded here.
+				void keep(ComPtr<ID3D12Resource> resource);
+				//! Memory to copy a texture from, valid for this list. False on failure (logged).
+				bool allocateUpload(UINT64 bytes, ID3D12Resource*& resource, UINT64& offset, u8*& mapped);
+				//! Notes when what is recorded here will have run.
+				void stamp(CD3D12Texture::SReadbackSlot& readback) const;
+
 			private:
+				CD3D12Driver* Driver;
 				std::unique_ptr<PendingComputeScope> Scope;
 				ID3D12GraphicsCommandList* List;
 			};
@@ -902,6 +934,8 @@ namespace irr
 			//! Textures and buffers register here, see CLiveDeviceObjects.
 			const std::shared_ptr<CLiveDeviceObjects>& getLiveObjects() const { return LiveObjects; }
 			CD3D12DescriptorHeapAllocator& getRTVHeap() { return RTVHeap; }
+			//! A texture of this driver, or null (logged).
+			static CD3D12Texture* checkRegionTexture(ITexture* texture, const c8* caller);
 			CD3D12DescriptorHeapAllocator& getSRVHeap() { return CBVSRVUAVHeap; }
 			//! Needed by CD3D12Texture for the DSV of a depth render-target-texture
 			//! (addRenderTargetTexture(ECF_D32/D24S8/...)).
@@ -1116,13 +1150,13 @@ namespace irr
 
 		private:
 			bool createDeviceAndQueue();
-			bool createSwapChain(HWND hwnd, uint32_t width, uint32_t height);
+			bool createSwapChain(HWND hwnd, const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space);
 			bool createDescriptorHeaps();
 			void updateRenderTargetViews();
 			/** @brief Waits for the GPU, resizes the swap chain and rebuilds back-buffer RTVs and depth.
 			 *  @param size New client size; never called with a scene open.
 			 *  @param space Colour space to change to, or SwapchainColorSpace. */
-			void applyResize(const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space);
+			void applyResize(const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space, s32 newFrameLatency = -1);
 			bool createDepthStencilBuffer(UINT width, UINT height);
 			//! Depth/stencil buffer dedicated to a render-target-texture, cached by size (same pooling
 			//! strategy -- "one buffer per distinct size, reused across calls" -- as
@@ -1937,6 +1971,12 @@ namespace irr
 			//! Same for setSwapchainColorSpace().
 			bool ColorSpacePending = false;
 			E_SWAPCHAIN_COLOR_SPACE PendingColorSpace = ESCS_SRGB_NONLINEAR;
+			CDXGIFrameLatency FrameLatency;
+			//! Of the last setHDRMetadata(), for swapchains made after it.
+			std::unique_ptr<SHDRMetadata> HDRMetadata;
+			s32 PendingFrameLatency = -1;
+			//! Creation flags; ResizeBuffers() must repeat them.
+			UINT getSwapChainFlags() const { return (TearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0) | FrameLatency.getSwapchainFlags(); }
 			//! Back-buffer RTVs live in these slots for the driver's lifetime; a resize rewrites them.
 			bool BackBufferRTVsAllocated = false;
 
@@ -1961,6 +2001,8 @@ namespace irr
 			//! beginScene(), must be rejected here rather than taking down the whole device -- see
 			//! endScene().
 			bool SceneOpen = false;
+			//! Set in a deferred context, to be filled with the fence value of the recording.
+			SRecordingToken Recording;
 
 			//! Id of the part of the scene being recorded: a new one each time the list is submitted.
 			UINT64 SceneSegment = 1;

@@ -25,7 +25,7 @@ Stencil state, a constant blend factor, blending per render target, free depth b
 W address mode and the highest mip of a sampler have been added since: `SMaterial::Stencil`,
 `BlendConstant`, `setTargetBlend()`, `PolygonOffsetDepthBias` and its companions, `DepthClamp`, `SMaterialLayer::TextureWrapW` and
 `MaxLod`, `setScissorRects()` and `setViewPortRanges()`. So have buffers read by graphics shaders and typed buffers:
-`bindGraphicsBuffer()` and `IComputeBuffer::setElementFormat()`. They are no longer listed below.
+`bindGraphicsBuffer()` and `IComputeBuffer::setElementFormat()`.
 
 So have draws of a part of a mesh buffer, indirect draws without indices, many at a time and with a count from the GPU,
 instance step rates, patches of 1 to 32 control points, adjacency, and stream output into several buffers with its
@@ -34,6 +34,10 @@ statistics: `drawMeshBufferRange()`, `drawMeshBufferIndirect()`, `setInstanceDat
 
 And so have the integer, packed, 16 bit normalized and sRGB texture formats, `queryTextureFormat()`, and the vertex
 attributes with half floats, 10:10:10:2, normalized 16 bit and integer 8 bit values.
+
+Updates, copies and readbacks of a part of a texture, `ITexture::lock()` of a given slice, `setMaxFrameLatency()`,
+`setHDRMetadata()`, `getVideoMemoryInfo()` and textures shared with another device came last. None of these are listed
+below any more.
 
 One gap remains behind the flags:
 
@@ -72,9 +76,6 @@ Partly exposed, or different from one driver to the next:
 | Rendering into a 3D texture | yes | yes | yes | 3D textures are load or compute-write only |
 | Views of a mip or slice range, or in another format | yes | yes | yes | A texture has one view |
 | Reading single samples of a multisampled target (`Texture2DMS`) | yes | yes | yes | Only the resolved copy can be sampled |
-| Updating or copying a rectangle | yes | yes | yes | `lock()` maps a whole level, `copyTexture()` copies a whole texture |
-| Locking a given array slice | yes | yes | yes | `lock()` has no slice parameter |
-| Texture readback without a stall | yes | yes | yes | Compute buffers only (`beginComputeReadback`) |
 | 1D textures | yes | yes | yes | `ETT_1D` exists, no driver creates one |
 | More than 16 textures per material | yes | yes | yes | `_IRR_MATERIAL_MAX_TEXTURES_` |
 
@@ -82,10 +83,7 @@ Partly exposed, or different from one driver to the next:
 
 | Feature | D3D11 | D3D12 | Vulkan | Today |
 |---|---|---|---|---|
-| HDR metadata of the content | yes | yes | opt | Color space only |
-| Frame latency limit / waitable swapchain | yes | yes | opt | Tearing with vsync off is handled |
 | Stereo swapchain | yes | yes | opt | `Stereobuffer` is ignored |
-| Sharing textures with another device or process | yes | yes | opt | None |
 
 ## 3. Missing from the interface, D3D12 and Vulkan only
 
@@ -98,9 +96,9 @@ Partly exposed, or different from one driver to the next:
 | Shading rate per primitive or from an image | opt | opt | `SMaterial::ShadingRate` sets it per draw |
 | Sample positions that differ within 2x2 pixels | opt | opt | `setSamplePositions()` has one pattern for all pixels |
 | Rendering several views in one draw (view instancing, multiview) | opt | opt | Shadow cascades, cube maps, VR |
-| Memory budget and residency priority | yes | opt | |
+| Residency priority | yes | opt | The memory budget is reported by `getVideoMemoryInfo()` |
 | Resource aliasing (transient targets sharing memory) | yes | yes | |
-| CPU-visible video memory for uploads | opt | opt | |
+| CPU-visible video memory for uploads | opt | opt | Measured and left out, see section 6 of `modern-features-api-plan.md` |
 | Application-visible fences / timeline semaphores | yes | opt | |
 | Cooperative vectors / matrices | opt | opt | |
 | 16-bit types in user shaders | opt | opt | Works on D3D12 with `PreferShaderModel6`; Vulkan enables `shaderInt16` only |
@@ -130,6 +128,6 @@ Video decode/encode and protected content exist in all three families and are no
 3. Stencil state, scissor, read-only depth and free depth bias: small, on every API, and common in
    ordinary rendering code.
 4. UINT/SINT and packed formats, starting with `R32_UINT`: done.
-5. Mip and slice targets, Vulkan layered rendering, partial texture updates and async texture readback.
+5. Mip and slice targets, Vulkan layered rendering.
 6. Async compute. Draw ranges and multi-draw indirect: done.
 7. Bindless, mesh shaders and ray tracing: large, and they need a use first.

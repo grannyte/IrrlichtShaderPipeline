@@ -1,6 +1,6 @@
 // Command ordering check: every result has to be what an immediate context would give, i.e. each
 // upload, dispatch, copy and readback takes effect exactly where it was issued.
-//   driverChecks.exe [vulkan|d3d11|d3d12] [devices|materials|capabilities|state|formats|draws|buffers|window], see README.md
+//   driverChecks.exe [vulkan|d3d11|d3d12] [devices|materials|capabilities|state|formats|draws|buffers|transfers|presentation|sharing|window], see README.md
 #include <irrlicht.h>
 #include <IDeferredContext.h>
 #include <ComputeBuffer.h>
@@ -9,6 +9,7 @@
 #include <chrono>
 #include <stdio.h>
 #include <string.h>
+#include <string>
 #include <thread>
 #include <vector>
 #include <functional>
@@ -17,7 +18,7 @@ using namespace irr;
 
 static int failures = 0;
 extern volatile long gProgress;
-#include <dxgi.h>
+#include <dxgi1_3.h>
 #include <d3d12.h>
 #include <d3d12sdklayers.h>
 #undef small
@@ -211,6 +212,9 @@ static bool close(long a, long b) { return a >= b - 1 && a <= b + 1; }
 #include "formats.inl"
 #include "draws.inl"
 #include "buffers.inl"
+#include "transfers.inl"
+#include "presentation.inl"
+#include "sharing.inl"
 #include "raster.inl"
 
 int main(int argc, char** argv)
@@ -271,6 +275,25 @@ int main(int argc, char** argv)
 		bufferChecks(params.DriverType, false);
 		bufferChecks(params.DriverType, true);
 		printf("%s BUFFER CHECK %s (%d failures)\n", name, failures ? "FAILED" : "PASSED", failures);
+		return failures ? 1 : 0;
+	}
+	if (argc > 2 && !strcmp(argv[2], "transfers"))
+	{
+		transferChecks(params.DriverType, false);
+		transferChecks(params.DriverType, true);
+		printf("%s TRANSFER CHECK %s (%d failures)\n", name, failures ? "FAILED" : "PASSED", failures);
+		return failures ? 1 : 0;
+	}
+	if (argc > 2 && !strcmp(argv[2], "presentation"))
+	{
+		presentationChecks(params.DriverType);
+		printf("%s PRESENTATION CHECK %s (%d failures)\n", name, failures ? "FAILED" : "PASSED", failures);
+		return failures ? 1 : 0;
+	}
+	if (argc > 2 && !strcmp(argv[2], "sharing"))
+	{
+		sharingChecks(params.DriverType);
+		printf("%s SHARING CHECK %s (%d failures)\n", name, failures ? "FAILED" : "PASSED", failures);
 		return failures ? 1 : 0;
 	}
 	if (argc > 2 && !strcmp(argv[2], "raster"))
