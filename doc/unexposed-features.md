@@ -91,9 +91,8 @@ Partly exposed, or different from one driver to the next:
 | Bindless resources | opt | opt | Needs a new root signature / descriptor indexing |
 | Mesh and amplification/task shaders | opt | opt | |
 | Ray tracing: pipelines and inline ray queries | opt | opt | |
-| Shading rate per primitive or from an image | opt | opt | `SMaterial::ShadingRate` sets it per draw |
+| Shading rate per primitive | opt | opt | `SMaterial::ShadingRate` sets it per draw, `SRenderPassDesc::ShadingRateImage` per tile |
 | Sample positions that differ within 2x2 pixels | opt | opt | `setSamplePositions()` has one pattern for all pixels |
-| Rendering several views in one draw (view instancing, multiview) | opt | opt | Shadow cascades, cube maps, VR |
 | Residency priority | yes | opt | The memory budget is reported by `getVideoMemoryInfo()` |
 | Resource aliasing (transient targets sharing memory) | yes | yes | |
 | CPU-visible video memory for uploads | opt | opt | Measured and left out, see section 6 of `modern-features-api-plan.md` |
