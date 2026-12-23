@@ -822,6 +822,27 @@ static void drawStreams(SDrawTest& t)
 	});
 	counted(0, 0, 0, "a capture without a draw");
 
+	// ---- a material without outputs draws as usual and captures nothing
+	DrawMesh* quad = new DrawMesh(t.Plain);
+	drawColumns(quad, 0, 8, 70);
+	drawIndices(quad, 0);
+	t.frame(20, [&]
+	{
+		t.On->setStreamOutputBuffers(buffers({ even->getVertexBuffer(0), odd->getVertexBuffer(0) }));
+		t.On->setMaterial(flat(t.Value));
+		t.On->drawMeshBuffer(quad);
+		t.On->setMaterial(flat(t.TwoStreams));
+		t.On->drawMeshBuffer(points);
+		t.On->setMaterial(flat(t.Value));
+		t.On->drawMeshBuffer(quad);
+		t.On->setStreamOutputBuffers(none);
+		t.On->drawMeshBuffer(odd);
+	});
+	t.columns({ 70, 20 }, "a plain material during a capture", 8, 20);
+	t.expect(t.P.at(28, 8), 109, "the capture between two plain draws");
+	counted(1, 5, 5, "plain draws are not counted");
+	quad->drop();
+
 	// ---- refused, and nothing bound afterwards
 	bool any = false;
 	scene::CVertexBuffer<f32>* more[1] = { stream(new scene::CVertexBuffer<f32>(), 1, 0.f) };

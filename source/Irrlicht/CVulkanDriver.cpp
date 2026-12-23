@@ -4794,7 +4794,8 @@ namespace irr
 
 			// Last, once nothing can fail any more: the draw site that follows ends it, and a begin
 			// without its end would leave transform feedback active into the next pipeline bind.
-			if (bound)
+			// Only a pipeline that captures may be drawn with it.
+			if (bound && shader && shader->StreamOutput)
 				beginTransformFeedbackForDraw();
 			return bound;
 		}
