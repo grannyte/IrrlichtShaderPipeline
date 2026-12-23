@@ -654,6 +654,35 @@ static void drawIndexKinds(SDrawTest& t)
 		lines->drop();
 		triangles->drop();
 	}
+
+	// ---- points through an index buffer
+	DrawMesh *points = new DrawMesh(t.Plain), *instanced = new DrawMesh(t.Instanced);
+	DrawRecords* records = new DrawRecords();
+	for (u32 i = 0; i < 4; ++i)
+	{
+		const SDrawVertex v = { drawX(4 * i + 2.5f), 1 - 5.5f / 16, .5f, 50.f + 50 * i }, first = { drawX(i ? 1.5f : 2.5f), 1 - 5.5f / 16, .5f, 0 };
+		const SDrawRecord r = { i * .25f, 10.f + 20 * i };
+		points->getVertexBuffer(0)->addVertex(&v);
+		instanced->getVertexBuffer(0)->addVertex(&first);
+		records->addVertex(&r);
+	}
+	instanced->addVertexBuffer(records);
+	points->setPrimitiveType(scene::EPT_POINTS);
+	instanced->setPrimitiveType(scene::EPT_POINTS);
+	t.frame(20, [&] { t.On->setMaterial(flat(t.Value)); t.On->drawMeshBuffer(points); });
+	t.columns({ 50, 100, 150, 200, 20 }, "points without indices");
+	points->getIndexBuffer()->addIndex(2);
+	points->getIndexBuffer()->addIndex(0);
+	points->setDirty(scene::EBT_INDEX);
+	instanced->getIndexBuffer()->addIndex(0);
+	t.frame(20, [&] { t.On->setMaterial(flat(t.Value)); t.On->drawMeshBuffer(points); });
+	t.columns({ 50, 20, 150, 20, 20 }, "points by their indices");
+	t.frame(20, [&] { t.On->setMaterial(flat(t.Record)); t.On->drawMeshBuffer(instanced); });
+	t.columns({ 10, 30, 50, 70, 20 }, "instances of an indexed point");
+	t.expect(t.P.at(1, 5), 20, "the vertices that no index names are not drawn");
+	records->drop();
+	instanced->drop();
+	points->drop();
 }
 
 static void drawStreams(SDrawTest& t)

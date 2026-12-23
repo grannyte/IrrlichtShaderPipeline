@@ -2813,13 +2813,11 @@ namespace irr
 			// finally, draw
 			if (!numInstances)
 			{
-				if (pType == scene::EPT_POINTS || pType == scene::EPT_POINT_SPRITES)
-					Context->Draw(vertexCount, 0);
-				else if (indexCount == 0)
+				if (indexCount == 0)
 				{
 					// DrawAuto() takes its count from what stream output wrote: on any other buffer it is
 					// invalid, and some drivers answer by removing the device.
-					if (streamOutput)
+					if (streamOutput && pType != scene::EPT_POINTS && pType != scene::EPT_POINT_SPRITES)
 						Context->DrawAuto();
 					else
 						Context->Draw(vertexCount, 0);
@@ -2830,9 +2828,7 @@ namespace irr
 			}
 			else
 			{
-				if (pType == scene::EPT_POINTS || pType == scene::EPT_POINT_SPRITES)
-					Context->DrawInstanced(vertexCount, numInstances, 0, 0);
-				else if (indexCount == 0)
+				if (indexCount == 0)
 					Context->DrawInstanced(vertexCount, numInstances, 0, 0);
 				else
 					Context->DrawIndexedInstanced(indexCount, numInstances, 0, 0, 0);
