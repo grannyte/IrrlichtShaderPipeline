@@ -162,6 +162,7 @@ namespace irr
 			SceneOpen = false;
 			if (DepthPool)
 				DepthPool->forgetLayouts();
+			finishRecordedRayScenes(false);
 			// Its queries never reach the GPU: nothing may wait for them.
 			if (Occlusion)
 				Occlusion->cancelPending(RecordSerial);
@@ -291,6 +292,7 @@ namespace irr
 				vk::EndCommandBuffer(frame.CommandBuffer)))
 			{
 				SceneOpen = false;
+				finishRecordedRayScenes(false);
 				if (Occlusion)
 					Occlusion->cancelPending(RecordSerial);
 				closeRecording(this);
@@ -329,6 +331,7 @@ namespace irr
 					ImmediateDriver->submitGraphics(submit, ImmediateDriver->ComputeSerial, frame.Fence)))
 					Submitted[CurrentFrameIndex] = true;
 			}
+			finishRecordedRayScenes(Submitted[CurrentFrameIndex]);
 			closeRecording(this);
 			SceneOpen = false;
 			if (Submitted[CurrentFrameIndex] && Recording.use_count() > 1)

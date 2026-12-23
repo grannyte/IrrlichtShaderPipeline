@@ -331,6 +331,7 @@ namespace irr
 					case 246: case 251: case 252: // OpLoopMerge, OpSwitch, OpKill
 					case 4416: case 5364: case 5365: case 5380: // terminate, interlock, demote
 					case 5294: case 5295: // OpEmitMeshTasksEXT, OpSetMeshOutputsEXT
+					case 4473: case 4474: case 4475: case 4476: case 4477: // ray query
 						fixed = true;
 						break;
 					case 247: // OpSelectionMerge
@@ -493,9 +494,14 @@ namespace irr
 					return false;
 				}
 				// What shader model 6.5 adds and the device was not asked for.
-				if (compiled && target.Model >= 5 && (declaresCapability(outSpirv, 5297) || declaresCapability(outSpirv, 4472)))
+				if (compiled && target.Model >= 5 && declaresCapability(outSpirv, 5297))
 				{
-					outError = "WaveMultiPrefix*() and ray queries are not supported";
+					outError = "WaveMultiPrefix*() is not supported";
+					return false;
+				}
+				if (compiled && !target.RayQuery && declaresCapability(outSpirv, 4472))
+				{
+					outError = "ray queries need EVDF_RAY_QUERY";
 					return false;
 				}
 #ifndef _DEBUG

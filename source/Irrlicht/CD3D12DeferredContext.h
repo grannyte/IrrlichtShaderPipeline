@@ -157,6 +157,12 @@ namespace irr
 			}
 			virtual bool addTransientTargets(const core::array<STransientTarget>& wanted, core::array<ITexture*>& targets,
 				STransientMemory* memory = 0) _IRR_OVERRIDE_ { return ImmediateDriver->addTransientTargets(wanted, targets, memory); }
+			virtual IAccelerationStructure* createMeshAccelerationStructure(const core::array<SRayGeometry>& parts, bool allowUpdate = false) _IRR_OVERRIDE_
+			{
+				return ImmediateDriver->createMeshAccelerationStructure(parts, allowUpdate);
+			}
+			virtual IAccelerationStructure* createSceneAccelerationStructure(u32 maxInstances) _IRR_OVERRIDE_ { return ImmediateDriver->createSceneAccelerationStructure(maxInstances); }
+			virtual const CNullDriverCommon* getRayOwner() const _IRR_OVERRIDE_ { return ImmediateDriver; }
 			virtual void removeTexture(ITexture* texture) _IRR_OVERRIDE_ { ImmediateDriver->removeTexture(texture); }
 			virtual void removeAllTextures() _IRR_OVERRIDE_ { ImmediateDriver->removeAllTextures(); }
 

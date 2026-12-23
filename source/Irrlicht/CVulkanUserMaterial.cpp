@@ -37,7 +37,7 @@ namespace irr
 				SpvOpTypeStruct = 30, SpvOpTypePointer = 32, SpvOpConstant = 43, SpvOpFunctionCall = 57,
 				SpvOpVariable = 59, SpvOpImageTexelPointer = 60, SpvOpLoad = 61, SpvOpAccessChain = 65,
 				SpvOpInBoundsAccessChain = 66, SpvOpArrayLength = 68, SpvOpCopyObject = 83,
-				SpvOpDecorate = 71, SpvOpMemberDecorate = 72
+				SpvOpDecorate = 71, SpvOpMemberDecorate = 72, SpvOpTypeAccelerationStructureKHR = 5341
 			};
 
 			enum
@@ -460,6 +460,8 @@ namespace irr
 				kind = CNullDriver::ESRK_TYPED_BUFFER;
 			else if (type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
 				kind = CNullDriver::ESRK_BUFFER;
+			else if (type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR)
+				kind = CNullDriver::ESRK_ACCELERATION_STRUCTURE;
 			for (u32 slot = binding; kind && set == 0 && slot < binding + count && slot < MATERIAL_MAX_TEXTURES; ++slot)
 				if (!CNullDriver::mergeResourceKind(ResourceKinds, slot, kind))
 					return false;
@@ -510,6 +512,8 @@ namespace irr
 				UsesUnorderedAccess = true;
 			else if (type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER)
 				ReadsStorageBuffers = true;
+			else if (type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR)
+				ReadsAccelerationStructures = true;
 
 			DescriptorBindings.push_back(entry);
 			UsedSetMask |= (1u << set);
@@ -611,6 +615,7 @@ namespace irr
 					break;
 				case SpvOpTypeBool:
 				case SpvOpTypeSampler:
+				case SpvOpTypeAccelerationStructureKHR:
 					if (wordCount >= 2 && words[1] < bound)
 						ids[words[1]].Op = opcode;
 					break;
@@ -919,6 +924,8 @@ namespace irr
 					const SVulkanSpirvImage* image = nullptr;
 					if (type.Op == SpvOpTypeSampler)
 						descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+					else if (type.Op == SpvOpTypeAccelerationStructureKHR)
+						descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
 					else if (type.Op == SpvOpTypeImage)
 					{
 						image = &type.Image;

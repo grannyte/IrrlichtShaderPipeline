@@ -91,6 +91,11 @@ namespace irr
 			D3D12_VERTEX_BUFFER_VIEW getVertexBufferView(const CD3D12Driver* recorder);
 			D3D12_INDEX_BUFFER_VIEW getIndexBufferView(const CD3D12Driver* recorder);
 
+			//! Where the build of an acceleration structure reads the current version, recorded on `list`: the one of
+			//! `recorder`, or the pending one for null. endBuildInput() after it, with the state from before.
+			D3D12_GPU_VIRTUAL_ADDRESS getBuildInput(ID3D12GraphicsCommandList* list, const CD3D12Driver* recorder);
+			void endBuildInput(ID3D12GraphicsCommandList* list, D3D12_RESOURCE_STATES before);
+
 			//! Compute buffer views (EHBT_COMPUTE only, otherwise return false / a null handle).
 			//! Always created together, see the file header comment. Their shape follows the
 			//! E_HARDWARE_BUFFER_FLAGS the IComputeBuffer was created with, as on D3D11: raw

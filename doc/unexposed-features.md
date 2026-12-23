@@ -91,7 +91,7 @@ Partly exposed, or different from one driver to the next:
 |---|---|---|---|
 | Copy queue for the uploads of D3D12 | yes | done | Vulkan uses it for the textures of loader threads. On D3D12 their uploads made no frame longer |
 | Bindless samplers, UAVs, integer textures and cube arrays | opt | opt | `getBindlessIndex()` has 2D, 2D array, cube and 3D textures that read as float, and buffers |
-| Ray tracing: pipelines and inline ray queries | opt | opt | |
+| Ray tracing pipelines, with shader tables | opt | opt | Inline ray queries: done, `EVDF_RAY_QUERY` |
 | Shading rate per primitive | opt | opt | `SMaterial::ShadingRate` sets it per draw, `SRenderPassDesc::ShadingRateImage` per tile |
 | Sample positions that differ within 2x2 pixels | opt | opt | `setSamplePositions()` has one pattern for all pixels |
 | Residency priority | yes | opt | The memory budget is reported by `getVideoMemoryInfo()` |
@@ -125,4 +125,4 @@ Video decode/encode and protected content exist in all three families and are no
 4. UINT/SINT and packed formats, starting with `R32_UINT`: done.
 5. Mip and slice targets, Vulkan layered rendering.
 6. Async compute, draw ranges and multi-draw indirect: done.
-7. Bindless and mesh shaders: done. Ray tracing: large, and it needs a use first.
+7. Bindless, mesh shaders and ray queries: done.

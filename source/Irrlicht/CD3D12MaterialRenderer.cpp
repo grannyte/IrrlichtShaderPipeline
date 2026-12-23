@@ -438,10 +438,11 @@ namespace irr
 					break;
 				}
 				UsesBindless = UsesBindless || (bindDesc.Space >= BindlessFirstSpace && bindDesc.Space <= BindlessFirstSpace + BindlessTextureKinds);
+				const bool rays = bindDesc.Type == D3D_SIT_RTACCELERATIONSTRUCTURE;
 				const bool untyped = bindDesc.Type == D3D_SIT_STRUCTURED || bindDesc.Type == D3D_SIT_BYTEADDRESS;
-				if ((bindDesc.Type != D3D_SIT_TEXTURE && bindDesc.Type != D3D_SIT_UAV_RWTYPED && !untyped) || bindDesc.Space != 0)
+				if ((bindDesc.Type != D3D_SIT_TEXTURE && bindDesc.Type != D3D_SIT_UAV_RWTYPED && !untyped && !rays) || bindDesc.Space != 0)
 					continue;
-				const bool buffer = untyped || bindDesc.Dimension == D3D_SRV_DIMENSION_BUFFER;
+				const bool buffer = !rays && (untyped || bindDesc.Dimension == D3D_SRV_DIMENSION_BUFFER);
 
 				// A Texture2D arr[N] declaration occupies BindCount consecutive registers (0 = unbounded).
 				const UINT count = bindDesc.BindCount ? bindDesc.BindCount : static_cast<UINT>(TextureDimensions.size());
@@ -456,12 +457,13 @@ namespace irr
 					else
 					{
 						if (!CNullDriver::mergeResourceKind(ResourceKinds, r, untyped ? CNullDriver::ESRK_BUFFER :
-							buffer ? CNullDriver::ESRK_TYPED_BUFFER : CNullDriver::ESRK_TEXTURE))
+							rays ? CNullDriver::ESRK_ACCELERATION_STRUCTURE : buffer ? CNullDriver::ESRK_TYPED_BUFFER : CNullDriver::ESRK_TEXTURE))
 							return false;
 						if (buffer)
 							BuffersUsed |= 1u << r;
 						if (TextureDimensions[r] == D3D12_SRV_DIMENSION_UNKNOWN)
-							TextureDimensions[r] = buffer ? D3D12_SRV_DIMENSION_BUFFER : static_cast<D3D12_SRV_DIMENSION>(bindDesc.Dimension);
+							TextureDimensions[r] = rays ? D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE :
+								buffer ? D3D12_SRV_DIMENSION_BUFFER : static_cast<D3D12_SRV_DIMENSION>(bindDesc.Dimension);
 					}
 				}
 			}

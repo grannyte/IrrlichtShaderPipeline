@@ -105,7 +105,8 @@ namespace irr
 				ESRK_NONE = 0,
 				ESRK_TEXTURE,
 				ESRK_BUFFER,		//!< StructuredBuffer, ByteAddressBuffer
-				ESRK_TYPED_BUFFER
+				ESRK_TYPED_BUFFER,
+				ESRK_ACCELERATION_STRUCTURE
 			};
 			//! Merges what a stage declares at t<slot> into `kinds`, one entry per slot for all graphics stages.
 			/** \return false, logged, when another stage declares something else there. */

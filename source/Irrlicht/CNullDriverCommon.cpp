@@ -2,6 +2,7 @@
 #include "CCommandBufferDriver.h"
 #include "os.h"
 #include <algorithm>
+#include <mutex>
 irr::video::IVideoDriver* irr::video::CNullDriverCommon::createDeferredContext()
 {
 	return new CCommandBufferDriver(this);
@@ -19,6 +20,8 @@ namespace video
 
 bool CNullDriverCommon::refuse(const c8* call, const c8* reason) const
 {
+	static std::mutex logging; // loader threads create things
+	std::lock_guard<std::mutex> lock(logging);
 	if (std::find(LoggedRefusals.begin(), LoggedRefusals.end(), reason) == LoggedRefusals.end())
 	{
 		LoggedRefusals.push_back(reason);

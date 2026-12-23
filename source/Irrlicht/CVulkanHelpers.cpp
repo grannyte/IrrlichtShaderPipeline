@@ -152,6 +152,14 @@ namespace irr
 			PFN_vkCmdDrawIndexedIndirect CmdDrawIndexedIndirect = nullptr;
 			PFN_vkCmdDrawIndirectCountKHR CmdDrawIndirectCountKHR = nullptr;
 			PFN_vkCmdDrawIndexedIndirectCountKHR CmdDrawIndexedIndirectCountKHR = nullptr;
+			PFN_vkGetBufferDeviceAddress GetBufferDeviceAddress = nullptr;
+			PFN_vkCreateAccelerationStructureKHR CreateAccelerationStructureKHR = nullptr;
+			PFN_vkDestroyAccelerationStructureKHR DestroyAccelerationStructureKHR = nullptr;
+			PFN_vkGetAccelerationStructureBuildSizesKHR GetAccelerationStructureBuildSizesKHR = nullptr;
+			PFN_vkGetAccelerationStructureDeviceAddressKHR GetAccelerationStructureDeviceAddressKHR = nullptr;
+			PFN_vkCmdBuildAccelerationStructuresKHR CmdBuildAccelerationStructuresKHR = nullptr;
+			PFN_vkCmdCopyAccelerationStructureKHR CmdCopyAccelerationStructureKHR = nullptr;
+			PFN_vkCmdWriteAccelerationStructuresPropertiesKHR CmdWriteAccelerationStructuresPropertiesKHR = nullptr;
 			PFN_vkCmdDrawMeshTasksEXT CmdDrawMeshTasksEXT = nullptr;
 			PFN_vkCmdDrawMeshTasksIndirectEXT CmdDrawMeshTasksIndirectEXT = nullptr;
 			PFN_vkCmdDrawMeshTasksIndirectCountEXT CmdDrawMeshTasksIndirectCountEXT = nullptr;
@@ -410,6 +418,14 @@ namespace irr
 			vk::CmdDrawIndexedIndirect = nullptr;
 			vk::CmdDrawIndirectCountKHR = nullptr;
 			vk::CmdDrawIndexedIndirectCountKHR = nullptr;
+			vk::GetBufferDeviceAddress = nullptr;
+			vk::CreateAccelerationStructureKHR = nullptr;
+			vk::DestroyAccelerationStructureKHR = nullptr;
+			vk::GetAccelerationStructureBuildSizesKHR = nullptr;
+			vk::GetAccelerationStructureDeviceAddressKHR = nullptr;
+			vk::CmdBuildAccelerationStructuresKHR = nullptr;
+			vk::CmdCopyAccelerationStructureKHR = nullptr;
+			vk::CmdWriteAccelerationStructuresPropertiesKHR = nullptr;
 			vk::CmdDrawMeshTasksEXT = nullptr;
 			vk::CmdDrawMeshTasksIndirectEXT = nullptr;
 			vk::CmdDrawMeshTasksIndirectCountEXT = nullptr;
@@ -709,6 +725,16 @@ namespace irr
 			IRR_VK_OPTIONAL_DEVICE_PROC(CmdDrawMeshTasksEXT)
 			IRR_VK_OPTIONAL_DEVICE_PROC(CmdDrawMeshTasksIndirectEXT)
 			IRR_VK_OPTIONAL_DEVICE_PROC(CmdDrawMeshTasksIndirectCountEXT)
+
+			// VK_KHR_acceleration_structure and what it needs: null without.
+			IRR_VK_OPTIONAL_DEVICE_PROC(GetBufferDeviceAddress)
+			IRR_VK_OPTIONAL_DEVICE_PROC(CreateAccelerationStructureKHR)
+			IRR_VK_OPTIONAL_DEVICE_PROC(DestroyAccelerationStructureKHR)
+			IRR_VK_OPTIONAL_DEVICE_PROC(GetAccelerationStructureBuildSizesKHR)
+			IRR_VK_OPTIONAL_DEVICE_PROC(GetAccelerationStructureDeviceAddressKHR)
+			IRR_VK_OPTIONAL_DEVICE_PROC(CmdBuildAccelerationStructuresKHR)
+			IRR_VK_OPTIONAL_DEVICE_PROC(CmdCopyAccelerationStructureKHR)
+			IRR_VK_OPTIONAL_DEVICE_PROC(CmdWriteAccelerationStructuresPropertiesKHR)
 
 			// VK_KHR_fragment_shading_rate: null without the extension.
 			IRR_VK_OPTIONAL_DEVICE_PROC(CmdSetFragmentShadingRateKHR)
@@ -1037,6 +1063,11 @@ namespace irr
 			// requirements.size, not size: alignment padding can push the real cost higher.
 			allocInfo.allocationSize = requirements.size;
 			allocInfo.memoryTypeIndex = typeIndex;
+			VkMemoryAllocateFlagsInfo addressable = {};
+			addressable.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+			addressable.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+			if (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)
+				allocInfo.pNext = &addressable;
 
 			VkDeviceMemory memory = VK_NULL_HANDLE;
 			if (vulkanFailed("Could not allocate Vulkan buffer memory", vk::AllocateMemory(context.Device, &allocInfo, 0, &memory)))
@@ -1092,6 +1123,8 @@ namespace irr
 				vk::DestroyBufferView(device, retired.TexelView, 0);
 			if (retired.Image != VK_NULL_HANDLE)
 				vk::DestroyImage(device, retired.Image, 0);
+			if (retired.Structure != VK_NULL_HANDLE)
+				vk::DestroyAccelerationStructureKHR(device, retired.Structure, 0);
 			if (retired.Buffer != VK_NULL_HANDLE)
 				vk::DestroyBuffer(device, retired.Buffer, 0);
 			if (retired.Memory != VK_NULL_HANDLE)

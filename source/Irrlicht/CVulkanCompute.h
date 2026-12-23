@@ -147,6 +147,8 @@ namespace irr
 		struct SVulkanComputeConstants
 		{
 			std::vector<std::vector<u8>> Blocks;
+			//! For a material with ReadsAccelerationStructures, by t# slot. All of them valid.
+			VkAccelerationStructureKHR RayScenes[VulkanComputeUavBindingBase] = {};
 		};
 
 		//! One descriptor the shader declares, the unit the per-material layout is built from.
@@ -263,6 +265,7 @@ namespace irr
 			u32 PushConstantSize = 0; //!< Bytes, 0 without a push constant block.
 			bool UsesSamplers = false; //!< Declares a sampler of its own or a combined one.
 			bool UsesBindless = false; //!< Reads the arrays of IrrBindless.hlsl.
+			bool ReadsAccelerationStructures = false;
 
 			//! Built lazily by CVulkanCompute::ensurePipeline() from Bindings; owned here so they die
 			//! with the module they were built for.

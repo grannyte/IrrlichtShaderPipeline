@@ -101,6 +101,7 @@ static const char* const kFeatureNames[] =
 	"MULTIVIEW",
 	"SHADING_RATE_IMAGE",
 	"BINDLESS",
+	"RAY_QUERY",
 };
 static_assert(sizeof(kFeatureNames) / sizeof(kFeatureNames[0]) == video::EVDF_COUNT, "a name for every EVDF_* flag");
 

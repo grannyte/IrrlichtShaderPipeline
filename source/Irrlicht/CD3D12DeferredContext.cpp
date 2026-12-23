@@ -149,6 +149,7 @@ namespace irr
 
 		CD3D12DeferredContext::~CD3D12DeferredContext()
 		{
+			finishRecordedRayScenes(false);
 			// No explicit cleanup here: ImmediateDriver is not owned (no drop()), and waiting for
 			// the GPU to finish the last submission before freeing resources (allocator/rings/
 			// heaps) is already handled by ~CD3D12Driver() -- its `if (DirectQueue && Fence)`
@@ -316,6 +317,7 @@ namespace irr
 				// Never executed: discarded, and its queries with it.
 				CommandList->Close();
 				ResourceOwner->closeRecordedStates(RecorderSlot, false);
+				finishRecordedRayScenes(false);
 				for (auto& query : OcclusionQueries)
 					if (query.second.PendingFenceValue > FenceValue)
 					{
@@ -357,6 +359,7 @@ namespace irr
 			{
 				os::Printer::log("CD3D12DeferredContext::execute: Close failed", ELL_ERROR);
 				ResourceOwner->closeRecordedStates(RecorderSlot, false);
+				finishRecordedRayScenes(false);
 				return;
 			}
 
@@ -384,6 +387,7 @@ namespace irr
 			target->waitForAsync();
 			target->DirectQueue->ExecuteCommandLists(1, lists);
 			ResourceOwner->closeRecordedStates(RecorderSlot, true);
+			finishRecordedRayScenes(true);
 
 			if (Fence)
 			{

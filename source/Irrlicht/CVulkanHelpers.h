@@ -182,6 +182,14 @@ namespace irr
 			extern PFN_vkCmdDrawIndexedIndirect CmdDrawIndexedIndirect;
 			extern PFN_vkCmdDrawIndirectCountKHR CmdDrawIndirectCountKHR;	// null without VK_KHR_draw_indirect_count
 			extern PFN_vkCmdDrawIndexedIndirectCountKHR CmdDrawIndexedIndirectCountKHR;
+			extern PFN_vkGetBufferDeviceAddress GetBufferDeviceAddress;	// core in 1.2, null before
+			extern PFN_vkCreateAccelerationStructureKHR CreateAccelerationStructureKHR;	// null without VK_KHR_acceleration_structure
+			extern PFN_vkDestroyAccelerationStructureKHR DestroyAccelerationStructureKHR;
+			extern PFN_vkGetAccelerationStructureBuildSizesKHR GetAccelerationStructureBuildSizesKHR;
+			extern PFN_vkGetAccelerationStructureDeviceAddressKHR GetAccelerationStructureDeviceAddressKHR;
+			extern PFN_vkCmdBuildAccelerationStructuresKHR CmdBuildAccelerationStructuresKHR;
+			extern PFN_vkCmdCopyAccelerationStructureKHR CmdCopyAccelerationStructureKHR;
+			extern PFN_vkCmdWriteAccelerationStructuresPropertiesKHR CmdWriteAccelerationStructuresPropertiesKHR;
 			extern PFN_vkCmdDrawMeshTasksEXT CmdDrawMeshTasksEXT;	// null without VK_EXT_mesh_shader
 			extern PFN_vkCmdDrawMeshTasksIndirectEXT CmdDrawMeshTasksIndirectEXT;
 			extern PFN_vkCmdDrawMeshTasksIndirectCountEXT CmdDrawMeshTasksIndirectCountEXT;	// needs VK_KHR_draw_indirect_count too
@@ -290,6 +298,7 @@ namespace irr
 			bool Waves = false;	//!< wave intrinsics
 			bool Native16Bit = false;	//!< float16_t and friends
 			bool StageIO16 = false;	//!< and between two stages
+			bool RayQuery = false;	//!< SVulkanContext::HasRayQuery
 		};
 
 		//! The device-level state every CVulkan* class needs. Passed by const reference instead of
@@ -350,6 +359,10 @@ namespace irr
 			bool HasConservativeRaster = false;	//!< VK_EXT_conservative_rasterization
 			bool HasFragmentShaderInterlock = false;	//!< VK_EXT_fragment_shader_interlock (ROV capability)
 			bool HasMeshShader = false;			//!< VK_EXT_mesh_shader with meshShader and taskShader
+			//! VK_KHR_ray_query, VK_KHR_acceleration_structure and buffer addresses. Buffers with vertices, indices or
+			//! compute data then all have the usage a build wants, see CVulkanHardwareBuffer::bufferUsageFlags().
+			bool HasRayQuery = false;
+			VkDeviceSize RayScratchAlignment = 1;	//!< of the scratch memory for a build
 			bool HasStencilExport = false;		//!< VK_EXT_shader_stencil_export (SV_StencilRef capability)
 			bool HasLayerFromVertexShader = false;	//!< VK_EXT_shader_viewport_index_layer
 			bool HasMultiViewport = false;		//!< multiViewport feature: setViewPorts()
@@ -398,6 +411,7 @@ namespace irr
 			VkDescriptorPool DescriptorPool = VK_NULL_HANDLE;
 			//! A bindless index of a texture or a buffer, for CVulkanDriver::destroyRetired().
 			u32 BindlessTexture = ~0u, BindlessBuffer = ~0u;
+			VkAccelerationStructureKHR Structure = VK_NULL_HANDLE;
 			std::shared_ptr<void> Held; //!< Let go with the rest: a weak_ptr to it expires once the GPU is done.
 		};
 

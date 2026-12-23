@@ -10,6 +10,7 @@
 
 #include "CVulkanTexture.h"
 #include "CVulkanHardwareBuffer.h"
+#include "CVulkanAccelerationStructure.h"
 #include "CVulkanShaderCompiler.h"
 #include "IComputebuffer.h"
 #include "CImage.h"
@@ -366,6 +367,7 @@ namespace irr
 				return;
 			}
 
+			clearRayQuery();
 			// The texture cache belongs to CNullDriver, whose destructor runs after this body -- by
 			// which point vkDestroyDevice below has already been called and every CVulkanTexture
 			// would free its image against a dead device. Emptied here instead, and so is the
@@ -573,6 +575,8 @@ namespace irr
 				Context.HlslTarget = SVulkanHlslTarget();
 				DriverAttributes->setAttribute("ShaderModel", 50);
 			}
+			if (Context.HlslTarget.RayQuery && !initRayQuery())
+				Context.HlslTarget.RayQuery = false;
 
 			VendorInfo = "Vulkan (native) - ";
 			VendorInfo += Context.DeviceProperties.deviceName;
@@ -1400,6 +1404,12 @@ namespace irr
 			SViewSupport views;
 			VkPhysicalDeviceDescriptorIndexingFeatures indexing = {};
 			indexing.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
+			VkPhysicalDeviceAccelerationStructureFeaturesKHR accelerationStructure = {};
+			accelerationStructure.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
+			VkPhysicalDeviceRayQueryFeaturesKHR rayQuery = {};
+			rayQuery.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+			VkPhysicalDeviceBufferDeviceAddressFeatures bufferAddress = {};
+			bufferAddress.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
 			if (apiVersion >= VK_API_VERSION_1_1 && vk::GetPhysicalDeviceFeatures2 && vk::GetPhysicalDeviceProperties2)
 			{
 				// A structure is only known to the device with the extension that brought it.
@@ -1493,6 +1503,42 @@ namespace irr
 						extensions.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
 						chain(&meshShader, &meshShader.pNext);
 						Context.HasMeshShader = true;
+					}
+				}
+				// Ray queries want shader model 6.5 as well, but in any stage: user shaders then all compile for it.
+				if (target.Environment == 12 && target.Model == 4 &&
+					hasExtension(available, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) && hasExtension(available, VK_KHR_RAY_QUERY_EXTENSION_NAME) &&
+					hasExtension(available, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) &&
+					!strcmp(CVulkanShaderCompiler::getLanguageName(EGSL_DEFAULT), "HLSL"))
+				{
+					VkPhysicalDeviceAccelerationStructureFeaturesKHR structureQuery = {};
+					structureQuery.sType = accelerationStructure.sType;
+					VkPhysicalDeviceRayQueryFeaturesKHR rayQueryQuery = {};
+					rayQueryQuery.sType = rayQuery.sType;
+					rayQueryQuery.pNext = &structureQuery;
+					VkPhysicalDeviceBufferDeviceAddressFeatures addressQuery = {};
+					addressQuery.sType = bufferAddress.sType;
+					addressQuery.pNext = &rayQueryQuery;
+					features2.pNext = &addressQuery;
+					vk::GetPhysicalDeviceFeatures2(Context.PhysicalDevice, &features2);
+					if (structureQuery.accelerationStructure && rayQueryQuery.rayQuery && addressQuery.bufferDeviceAddress)
+					{
+						accelerationStructure.accelerationStructure = VK_TRUE;
+						rayQuery.rayQuery = VK_TRUE;
+						bufferAddress.bufferDeviceAddress = VK_TRUE;
+						extensions.push_back(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+						extensions.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+						extensions.push_back(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+						chain(&accelerationStructure, &accelerationStructure.pNext);
+						chain(&rayQuery, &rayQuery.pNext);
+						chain(&bufferAddress, &bufferAddress.pNext);
+						VkPhysicalDeviceAccelerationStructurePropertiesKHR limits = {};
+						limits.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR;
+						properties2.pNext = &limits;
+						vk::GetPhysicalDeviceProperties2(Context.PhysicalDevice, &properties2);
+						Context.RayScratchAlignment = limits.minAccelerationStructureScratchOffsetAlignment;
+						Context.HasRayQuery = target.RayQuery = true;
+						target.Model = 5;
 					}
 				}
 			}
@@ -2150,7 +2196,7 @@ namespace irr
 			// declares set 4 with that type, and a pool has to carry the types its sets ask for.
 			// One draw takes one set of each kind, hence the two multipliers.
 			// HLSL user materials add separate images and samplers, t# and s# each a binding of its own.
-			VkDescriptorPoolSize sizes[8] = {};
+			VkDescriptorPoolSize sizes[9] = {};
 			sizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
 			sizes[0].descriptorCount = kDescriptorSetsPerFrame * EVDU_COUNT;
 			sizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -2167,11 +2213,13 @@ namespace irr
 			sizes[6].descriptorCount = kDescriptorSetsPerFrame / 4;
 			sizes[7].type = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
 			sizes[7].descriptorCount = kDescriptorSetsPerFrame / 8;
+			sizes[8].type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+			sizes[8].descriptorCount = kDescriptorSetsPerFrame / 8;
 
 			VkDescriptorPoolCreateInfo dpInfo = {};
 			dpInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
 			dpInfo.maxSets = kDescriptorSetsPerFrame;
-			dpInfo.poolSizeCount = 8;
+			dpInfo.poolSizeCount = Context.HasRayQuery ? 9 : 8;
 			dpInfo.pPoolSizes = sizes;
 
 			VkDescriptorPool pool = VK_NULL_HANDLE;
@@ -3351,8 +3399,8 @@ namespace irr
 
 		void CVulkanDriver::retire(const SVulkanRetired& retired)
 		{
-			if (!retired.Buffer && !retired.Image && !retired.View && !retired.Sampler && !retired.Memory &&
-				!retired.Semaphore && !retired.TexelView && !retired.DescriptorPool &&
+			if (!retired.Buffer && !retired.Image && !retired.View && !retired.TexelView && !retired.Sampler &&
+				!retired.Memory && !retired.Semaphore && !retired.DescriptorPool && !retired.Structure &&
 				retired.BindlessTexture == ~0u && retired.BindlessBuffer == ~0u && !retired.Held)
 				return;
 			CVulkanDriver& owner = *ResourceOwner;
@@ -3728,6 +3776,8 @@ namespace irr
 				return Context.HlslTarget.Waves;
 			case EVDF_MESH_SHADER:
 				return Context.HasMeshShader && Context.HlslTarget.Waves && vk::CmdDrawMeshTasksEXT && vk::CmdDrawMeshTasksIndirectEXT;
+			case EVDF_RAY_QUERY:
+				return ResourceOwner->Context.HlslTarget.RayQuery && Compute && Compute->isReady();
 			case EVDF_SHADER_16BIT_TYPES:
 				return Context.HlslTarget.Native16Bit;
 			case EVDF_MULTIVIEW:
@@ -4546,6 +4596,9 @@ namespace irr
 					texture->transitionTo(frame.CommandBuffer, VK_IMAGE_LAYOUT_GENERAL);
 				}
 
+			if (shader && shader->ReadsAccelerationStructures)
+				noteUse(frame.CommandBuffer, ResourceOwner->RayUse, false);
+
 			// Left by a dispatch or a pixel-stage UAV in GENERAL, by a copy in a transfer layout, or
 			// never written at all.
 			const u32 layers = shader ? (u32)MATERIAL_MAX_TEXTURES : (u32)VulkanMaterialTextureBindingCount;
@@ -4608,6 +4661,10 @@ namespace irr
 				images.reserve(elementCount);
 				std::vector<VkBufferView> texelViews;
 				texelViews.reserve(elementCount);
+				std::vector<VkAccelerationStructureKHR> scenes;
+				scenes.reserve(elementCount);
+				std::vector<VkWriteDescriptorSetAccelerationStructureKHR> sceneWrites;
+				sceneWrites.reserve(bindingCount);
 				writes.reserve(bindingCount);
 
 				// Same reason as bindDriverUniforms(): every uniform binding in this set has to end
@@ -4718,6 +4775,23 @@ namespace irr
 							texelViews.push_back(view);
 						}
 						PixelUavWritten = PixelUavWritten || unorderedAccess;
+					}
+					else if (binding.Type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR)
+					{
+						VkAccelerationStructureKHR bound[EMCS_MAX_COMPUTE_SRV_SLOTS];
+						getRayScenes(bound);
+						VkWriteDescriptorSetAccelerationStructureKHR sceneWrite = {};
+						sceneWrite.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR;
+						sceneWrite.accelerationStructureCount = write.descriptorCount = binding.Count;
+						sceneWrite.pAccelerationStructures = scenes.data() + scenes.size();
+						for (u32 element = 0; element < binding.Count; ++element)
+						{
+							if (binding.Binding + element >= EMCS_MAX_COMPUTE_SRV_SLOTS)
+								return false;
+							scenes.push_back(bound[binding.Binding + element]);
+						}
+						sceneWrites.push_back(sceneWrite);
+						write.pNext = &sceneWrites.back();
 					}
 					else if (binding.Type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
 					{
@@ -5318,6 +5392,30 @@ namespace irr
 			return HasStreamCounts;
 		}
 
+		CVulkanHardwareBuffer* CVulkanDriver::updateMeshBuffer(scene::IVertexBuffer* buffer)
+		{
+			auto hardware = buffer->getHardwareBuffer();
+			if (!hardware || hardware->getDriverType() != EDT_VULKAN)
+				hardware = createHardwareBuffer(buffer);
+			else if (hardware->isRequiredUpdate())
+				hardware->update(buffer->getHardwareMappingHint(),
+					buffer->getVertexCount() * buffer->getVertexSize(), buffer->getVertices());
+			CVulkanHardwareBuffer* const native = static_cast<CVulkanHardwareBuffer*>(hardware.get());
+			return native && native->getBuffer() != VK_NULL_HANDLE ? native : nullptr;
+		}
+
+		CVulkanHardwareBuffer* CVulkanDriver::updateMeshBuffer(scene::IIndexBuffer* buffer)
+		{
+			auto hardware = buffer->getHardwareBuffer();
+			if (!hardware || hardware->getDriverType() != EDT_VULKAN)
+				hardware = createHardwareBuffer(buffer);
+			else if (hardware->isRequiredUpdate())
+				hardware->update(buffer->getHardwareMappingHint(),
+					buffer->getIndexCount() * (buffer->getType() == EIT_32BIT ? 4 : 2), buffer->getIndices());
+			CVulkanHardwareBuffer* const native = static_cast<CVulkanHardwareBuffer*>(hardware.get());
+			return native && native->getBuffer() != VK_NULL_HANDLE ? native : nullptr;
+		}
+
 		bool CVulkanDriver::bindMeshBuffer(const scene::IMeshBuffer* mb, CVulkanHardwareBuffer* instances)
 		{
 			followScene();
@@ -5347,16 +5445,10 @@ namespace irr
 					auto streamHardware = streamVb ? streamVb->getHardwareBuffer() : nullptr;
 					const bool created = streamHardware && streamHardware->getDriverType() == EDT_VULKAN;
 					if (streamVb && streamVb->getVertexCount() > 0)
-					{
-						if (!created)
-							streamHardware = createHardwareBuffer(streamVb);
-						else if (streamHardware->isRequiredUpdate())
-							streamHardware->update(streamVb->getHardwareMappingHint(),
-								streamVb->getVertexCount() * streamVb->getVertexSize(), streamVb->getVertices());
-						if (!streamHardware)
-							return false;
-					}
-					else if (!created)
+						native = updateMeshBuffer(streamVb);
+					else if (created)
+						native = static_cast<CVulkanHardwareBuffer*>(streamHardware.get());
+					else
 					{
 						// An indirect draw whose shader makes the vertices: something valid has to be bound.
 						static const u8 zeros[64] = {};
@@ -5367,12 +5459,11 @@ namespace irr
 							return false;
 						continue;
 					}
-					native = static_cast<CVulkanHardwareBuffer*>(streamHardware.get());
 				}
+				if (!native || native->getBuffer() == VK_NULL_HANDLE)
+					return false;
 				vertexBuffers[i] = native->getBuffer();
 				vertexOffsets[i] = native->getOffset();
-				if (vertexBuffers[i] == VK_NULL_HANDLE)
-					return false;
 				noteUse(Frames[CurrentFrameIndex].CommandBuffer, native->ComputeUse, false);
 			}
 
@@ -5380,17 +5471,8 @@ namespace irr
 			scene::IIndexBuffer* ib = mb->getIndexBuffer();
 			if (isIndexed(mb))
 			{
-				auto ibHardware = ib->getHardwareBuffer();
-				if (!ibHardware || ibHardware->getDriverType() != EDT_VULKAN)
-					ibHardware = createHardwareBuffer(ib);
-				else if (ibHardware->isRequiredUpdate())
-				{
-					const u32 indexSize = (ib->getType() == EIT_32BIT) ? 4 : 2;
-					ibHardware->update(ib->getHardwareMappingHint(),
-						ib->getIndexCount() * indexSize, ib->getIndices());
-				}
-				nativeIb = static_cast<CVulkanHardwareBuffer*>(ibHardware.get());
-				if (!nativeIb || nativeIb->getBuffer() == VK_NULL_HANDLE)
+				nativeIb = updateMeshBuffer(ib);
+				if (!nativeIb)
 					return false;
 				noteUse(Frames[CurrentFrameIndex].CommandBuffer, nativeIb->ComputeUse, false);
 			}
@@ -7811,6 +7893,7 @@ namespace irr
 			{
 				noteUse(cmd, src->ComputeUse, false);
 				noteUse(cmd, dst->ComputeUse, true);
+				prepareRayScenes(cmd, *material);
 				CVulkanCompute::barrierBeforeDispatch(cmd, src->getBuffer(), dst->getBuffer());
 				if (Compute->dispatch(cmd, getComputeArena(cmd), material, getConstants(*material),
 					src, dst, groupCount, material->UsesBindless ? prepareBindless(cmd) : nullptr))
@@ -7863,6 +7946,7 @@ namespace irr
 			{
 				noteUse(cmd, src->ComputeUse, false);
 				noteUse(cmd, dstTexture->getComputeUse(), true);
+				prepareRayScenes(cmd, *material);
 				CVulkanCompute::barrierBeforeDispatch(cmd, src->getBuffer(), VK_NULL_HANDLE);
 				Compute->dispatchToTexture(cmd, getComputeArena(cmd), material, getConstants(*material),
 					src, dstTexture, groupCount, material->UsesBindless ? prepareBindless(cmd) : nullptr);
@@ -8040,6 +8124,7 @@ namespace irr
 					noteUse(cmd, writeBuffers[i]->ComputeUse, true);
 				if (indirectArgs)
 					noteUse(cmd, indirectArgs->ComputeUse, false);
+				prepareRayScenes(cmd, *material);
 
 				// Whatever produced each buffer -- an upload, a previous dispatch, the host -- is made
 				// visible to this one; the argument buffer of an indirect dispatch as well.

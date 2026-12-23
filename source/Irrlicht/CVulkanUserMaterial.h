@@ -148,6 +148,7 @@ namespace irr
 			//! Whether a stage reads a storage buffer in the t# range, or declares anything in the
 			//! u# range: only then does a draw have to look at the buffers bound to those slots.
 			bool ReadsStorageBuffers = false;
+			bool ReadsAccelerationStructures = false;
 			bool UsesUnorderedAccess = false;
 			//! A stage has SV_RenderTargetArrayIndex or gl_Layer, which a pass with a view mask rules out.
 			bool NamesSlice = false;

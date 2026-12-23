@@ -55,6 +55,7 @@
 #include "ETerrainElements.h"
 #include "fast_atof.h"
 #include "heapsort.h"
+#include "IAccelerationStructure.h"
 #include "IAnimatedMesh.h"
 #include "IAnimatedMeshMD2.h"
 #include "IAnimatedMeshMD3.h"

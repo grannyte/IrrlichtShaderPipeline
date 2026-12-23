@@ -323,6 +323,10 @@ namespace video
 		//! IVideoDriver::getBindlessIndex() and the shader include "IrrBindless.hlsl".
 		EVDF_BINDLESS,
 
+		//! RayQuery in shaders and the acceleration structures for it, IVideoDriver::createMeshAccelerationStructure().
+		/** Needs EVDF_SHADER_MODEL_6. */
+		EVDF_RAY_QUERY,
+
 		//! Only used for counting the elements of this enum
 		EVDF_COUNT
 	};

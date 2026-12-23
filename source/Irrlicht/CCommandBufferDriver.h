@@ -163,6 +163,11 @@ namespace irr
 			virtual bool drawMeshBufferIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw) override;
 			virtual bool dispatchMesh(const core::vector3d<u32>& groupCount) override;
 			virtual bool dispatchMeshIndirect(const SIndirectDraw& draw) override;
+			virtual IAccelerationStructure* createMeshAccelerationStructure(const core::array<SRayGeometry>& parts, bool allowUpdate = false) override;
+			virtual IAccelerationStructure* createSceneAccelerationStructure(u32 maxInstances) override;
+			virtual bool updateAccelerationStructure(IAccelerationStructure* mesh, bool rebuild = false) override;
+			virtual bool buildSceneAccelerationStructure(IAccelerationStructure* scene, const SRayInstance* instances, u32 count) override;
+			virtual bool bindAccelerationStructure(u32 slot, IAccelerationStructure* scene) override;
 			virtual void drawMeshBufferInstancedIndirect(const scene::IMeshBuffer* mb, scene::IComputeBuffer* instanceBuffer, u32 instanceStride,
 				scene::IComputeBuffer* argBuffer, u32 byteOffset) override;
 			virtual void drawMeshBufferNormals(const scene::IMeshBuffer* mb, f32 length = 10.f, SColor color = 0xffffffff) override;
@@ -438,6 +443,8 @@ namespace irr
 		private:
 			mutable std::mutex QueueMutex;
 			std::queue<std::function<void(IVideoDriver*)>> deferedcalls;
+
+			virtual const CNullDriverCommon* getRayOwner() const override { return static_cast<const CNullDriverCommon*>(Driver); }
 
 			IVideoDriver* Driver;
 			u32 CachedDynamicLightCount;

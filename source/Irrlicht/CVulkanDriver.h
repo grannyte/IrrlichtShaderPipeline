@@ -63,6 +63,10 @@ namespace irr
 	{
 		class CVulkanTexture;
 		class CVulkanHardwareBuffer;
+		class CVulkanAccelerationStructure;
+		struct SVulkanRayMemory;
+		struct SVulkanRaySizes;
+		struct SVulkanRayBuild;
 
 		//! One frame in flight: its command buffer, the fence that says the GPU is done with it,
 		//! and the transient allocators reset when it comes round again. Mirrors
@@ -437,6 +441,12 @@ namespace irr
 			virtual s32 addMeshShaderMaterial(const SMeshShaderDesc& desc) _IRR_OVERRIDE_;
 			virtual bool dispatchMesh(const core::vector3d<u32>& groupCount) _IRR_OVERRIDE_;
 			virtual bool dispatchMeshIndirect(const SIndirectDraw& draw) _IRR_OVERRIDE_;
+
+			// --- IVideoDriver: acceleration structures, in CVulkanAccelerationStructure.cpp ---
+			virtual IAccelerationStructure* createMeshAccelerationStructure(const core::array<SRayGeometry>& parts, bool allowUpdate = false) _IRR_OVERRIDE_;
+			virtual IAccelerationStructure* createSceneAccelerationStructure(u32 maxInstances) _IRR_OVERRIDE_;
+			virtual bool updateAccelerationStructure(IAccelerationStructure* mesh, bool rebuild = false) _IRR_OVERRIDE_;
+			virtual bool buildSceneAccelerationStructure(IAccelerationStructure* scene, const SRayInstance* instances, u32 count) _IRR_OVERRIDE_;
 			virtual bool beginQueue(E_GPU_QUEUE queue) _IRR_OVERRIDE_;
 			virtual u64 endQueue() _IRR_OVERRIDE_;
 			virtual u64 insertFence() _IRR_OVERRIDE_;
@@ -997,8 +1007,37 @@ namespace irr
 			//! Brings `buffer`'s hardware copy up to date (creating it on first use) and returns it.
 			//! 0 (logged) when the buffer is empty or the allocation failed.
 			CVulkanHardwareBuffer* prepareComputeBuffer(scene::IComputeBuffer* buffer);
-			//! The same without followScene(): any thread that may create resources can call it.
+			//! The same without a place in the frame, for something a loader thread may do.
 			CVulkanHardwareBuffer* updateComputeBuffer(scene::IComputeBuffer* buffer);
+			//! For the buffers of a mesh, which must not be empty.
+			CVulkanHardwareBuffer* updateMeshBuffer(scene::IVertexBuffer* buffer);
+			CVulkanHardwareBuffer* updateMeshBuffer(scene::IIndexBuffer* buffer);
+
+			// --- acceleration structures ---
+			//! False (logged): no EVDF_RAY_QUERY.
+			bool initRayQuery();
+			void clearRayQuery();
+			//! Brings the buffers up to date and describes the build of a mesh from them.
+			bool describeRayMesh(const std::vector<SRayTriangles>& parts, bool allowUpdate, SVulkanRayBuild& build);
+			void describeRayScene(VkDeviceAddress instances, u32 count, u32 maxInstances, SVulkanRayBuild& build);
+			//! After everything the caller issued so far. Takes `staging`, which may be null.
+			bool recordRayBuild(CVulkanAccelerationStructure& target, const SVulkanRayMemory& scratch, SVulkanRayBuild& build,
+				bool refit, const SVulkanStaging* staging);
+			CVulkanAccelerationStructure* createRayScene(u32 maxInstances);
+			bool fillRayScene(CVulkanAccelerationStructure& scene, const SRayInstance* instances, u32 count);
+			//! Moves a mesh to memory of the right size once the GPU has said what that is.
+			void compactRayMesh(CVulkanAccelerationStructure& mesh);
+			//! What a shader finds at t0 to t15.
+			void getRayScenes(VkAccelerationStructureKHR* scenes) const;
+			//! The same for the dispatch of a material that asks for it.
+			void prepareRayScenes(VkCommandBuffer commandBuffer, const CVulkanComputeMaterial& material);
+			//! The ResourceOwner's only.
+			CVulkanAccelerationStructure* EmptyRayScene = nullptr;
+			std::shared_ptr<SVulkanRaySizes> RaySizes;
+			SVulkanComputeUse RayUse; //!< Of all structures.
+			//! On a deferred context: the meshes of the scenes built in the open recording, see fillRayScene().
+			std::vector<std::pair<CVulkanAccelerationStructure*, std::vector<std::shared_ptr<SVulkanRayMemory> > > > RecordedRayScenes;
+			void finishRecordedRayScenes(bool executed);
 
 			//! Runs the active compute material's OnSetConstants() with ActiveMaterialRendererIndex
 			//! set, so the compute constant setters above write into that material's scratch.

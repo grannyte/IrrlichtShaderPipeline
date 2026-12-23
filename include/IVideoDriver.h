@@ -25,6 +25,7 @@
 #include "IHardwareBuffer.h"
 #include "IComputebuffer.h"
 #include "ITilePool.h"
+#include "IAccelerationStructure.h"
 #include "SDrawRange.h"
 
 namespace irr
@@ -2443,6 +2444,48 @@ namespace irr
 			setDirty() or a change of the size, outside of shader callbacks; the index stays the same.
 			\return ~0u for an empty buffer as well. */
 			virtual u32 getBindlessIndex(scene::IComputeBuffer* buffer) { return ~0u; }
+
+			//! Makes the structure rays need to find the triangles of a mesh, and builds it. EVDF_RAY_QUERY: D3D12 and Vulkan.
+			/** Shaders trace with RayQuery of shader model 6.5, against a scene made of such meshes, see
+			buildSceneAccelerationStructure(). There are no ray tracing pipelines.
+
+			The build is done at once, with what the buffers hold now, also on a deferred context. It may be called while a
+			loader thread runs. Buffers that a shader writes have to be filled by work that was submitted, or recorded into
+			the immediate driver's open scene, before.
+			\param parts One or more parts, each with at least one triangle. The structure does not need the buffers of a
+			mesh without allowUpdate any longer.
+			\param allowUpdate For updateAccelerationStructure(): keeps the buffers and some memory for it. Without it the
+			driver moves the structure to less memory once its size is known, when the immediate driver builds a scene with it.
+			\return To be dropped, 0 when refused. The reason is in the log. */
+			virtual IAccelerationStructure* createMeshAccelerationStructure(const core::array<SRayGeometry>& parts,
+				bool allowUpdate = false) { return 0; }
+
+			//! Makes a scene for up to maxInstances meshes. No ray hits anything until it is built. EVDF_RAY_QUERY.
+			/** \return To be dropped, 0 when refused. The reason is in the log. */
+			virtual IAccelerationStructure* createSceneAccelerationStructure(u32 maxInstances) { return 0; }
+
+			//! Follows the vertices of a mesh made with allowUpdate. EVDF_RAY_QUERY.
+			/** For new positions in the same buffers: dirty, filled by stream output or written by a shader. The number of
+			vertices and triangles has to stay. A scene with the mesh has to be built again before the next trace.
+			\param rebuild false refits the structure, which is fast, but rays get slower the further the triangles move
+			from where they were at the last full build. true builds it anew, and the indices may be other ones. Only then
+			may triangles come or go whose corners have NaN for X, which nothing hits. */
+			virtual bool updateAccelerationStructure(IAccelerationStructure* mesh, bool rebuild = false) { return false; }
+
+			//! Fills a scene with these meshes, instead of those it had. EVDF_RAY_QUERY.
+			/** Ordered with draws and dispatches like the calls around it. To move, add or remove an instance build the scene
+			again, each frame if need be. 0 instances make an empty one.
+			\param count At most maxInstances of createSceneAccelerationStructure(). */
+			virtual bool buildSceneAccelerationStructure(IAccelerationStructure* scene, const SRayInstance* instances,
+				u32 count) { return false; }
+
+			//! The scene shaders trace in, `RaytracingAccelerationStructure Scene : register(t5);` for slot 5. EVDF_RAY_QUERY.
+			/** For every stage of the draws and the dispatches from here on, until something else is bound: textures and
+			buffers in the same slot number stay bound, and what the shader declares at the register tells which it gets.
+			Rays through a slot without a scene hit nothing.
+			\param slot 0 to EMCS_MAX_COMPUTE_SRV_SLOTS - 1.
+			\param scene 0 to unbind. */
+			virtual bool bindAccelerationStructure(u32 slot, IAccelerationStructure* scene) { return false; }
 		};
 
 	} // end namespace video
