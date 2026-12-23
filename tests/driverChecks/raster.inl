@@ -1,8 +1,14 @@
-// The rasterizer state of SMaterial that only Direct3D 12 and Vulkan have: the depth bounds test. On the driver, across a
-// submission in the middle of a scene, and in a deferred context.
+// The rasterizer state of SMaterial that only Direct3D 12 and Vulkan have: the depth bounds test and the shading
+// rate. On the driver, across a submission in the middle of a scene, and in a deferred context.
 static const char* kRasterFirstSlice = VS_FLAT
 	"Texture2DArray slices : register(t0);\n"
 	"float4 psMain(VSOut i) : SV_Target { return slices.Load(int4(i.pos.xy, 0, 0)); }\n";
+static const char* kRasterCopy = VS_FLAT
+	"Texture2D source : register(t0);\n"
+	"float4 psMain(VSOut i) : SV_Target { return source.Load(int3(i.pos.xy, 0)); }\n";
+// Where the shader ran within 4 x 4 pixels: the column in green, the row in alpha.
+static const char* kRasterPosition = VS_FLAT
+	"float4 psMain(VSOut i) : SV_Target { float2 at = frac(i.pos.xy / 4) * 200 / 255; return float4(0, at.x, 0, at.y); }\n";
 
 //! Counts the lines of the log that hold a text, and prints them all.
 struct SRasterLog : public IEventReceiver
@@ -158,6 +164,149 @@ static void rasterDepthBounds(SStateTest& t, s32 flatMat, s32 sliceMat, video::I
 	t.expect(t.P.at(L, 5), 200, "depth bounds: pass without a depth buffer");
 }
 
+//! What E_SHADING_RATE n shades together.
+static const u32 kRasterRates[][2] = { { 1, 1 }, { 1, 2 }, { 2, 1 }, { 2, 2 }, { 2, 4 }, { 4, 2 }, { 4, 4 } };
+
+//! With `samples` the picture goes to that multisampled target first, and is averaged when it is drawn into t.Target.
+static void rasterShadingRate(SStateTest& t, s32 flatMat, s32 positionMat, s32 copyMat, video::ITexture* other, video::ITexture* samples = 0)
+{
+	using namespace video;
+	auto frame = [&](const auto& draw)
+	{
+		t.frame(0, [&]
+		{
+			if (samples)
+				t.On->setRenderTarget(samples, true, true, SColor(0));
+			draw();
+			if (samples)
+			{
+				t.On->setRenderTarget(t.Target, true, true, SColor(0));
+				SMaterial copy = flat(copyMat);
+				copy.setTexture(0, samples);
+				t.rect(copy, 0);
+			}
+		});
+	};
+	const s32 allowed = t.D->getDriverAttributes().getAttributeAsInt("ShadingRates");
+	auto rated = [&](u8 rate)
+	{
+		SMaterial m = flat(positionMat);
+		m.ShadingRate = rate;
+		return m;
+	};
+	// Green of pixel (4, 4) is 25, 50 or 100 for 1, 2 or 4 columns together, and alpha the same for the rows.
+	auto expectRate = [&](u8 rate, const char* what)
+	{
+		char text[128];
+		sprintf_s(text, "shading rate: %s, %u x %u (columns)", what, kRasterRates[rate][0], kRasterRates[rate][1]);
+		t.expect(t.P.at(4, 4), kRasterRates[rate][0] * 25, text);
+		sprintf_s(text, "shading rate: %s, %u x %u (rows)", what, kRasterRates[rate][0], kRasterRates[rate][1]);
+		t.expect(t.P.alpha(4, 4), kRasterRates[rate][1] * 25, text);
+	};
+	for (u8 rate = ESR_1X1; rate <= ESR_4X4; ++rate)
+	{
+		// The largest allowed rate that is neither wider nor taller.
+		u8 want = ESR_1X1;
+		for (u8 i = 0; i <= rate; ++i)
+			if ((allowed & (1 << i)) && kRasterRates[i][0] <= kRasterRates[rate][0] && kRasterRates[i][1] <= kRasterRates[rate][1])
+				want = i;
+		if (allowed && want != rate && !t.Control)
+			printf("SKIP: E_SHADING_RATE %u itself, which this device has not; it draws with %u\n", rate, want);
+		frame([&] { t.rect(rated(rate), 0); });
+		expectRate(want, "the picture");
+		frame([&] { t.rect(rated(rate), 0); t.rect(rated(ESR_1X1), 0); });
+		expectRate(ESR_1X1, "gone with the next material");
+	}
+	frame([&] { t.rect(rated(200), 0); });
+	expectRate(ESR_1X1, "a value that is no rate");
+	if (!allowed)
+		return;
+
+	frame([&] { t.rect(rated(ESR_1X2), 0); t.rect(rated(ESR_2X1), 0); });
+	expectRate(ESR_2X1, "a change of the rate alone");
+	// Shadows and 2D draws at full rate: a gradient differs between two pixels that would be one.
+	frame([&]
+	{
+		t.rect(rated(ESR_2X2), 0);
+		const SColor left(255, 0, 0, 0), right(255, 255, 255, 255);
+		t.On->draw2DRectangle(core::rect<s32>(0, 0, 32, 32), left, right, left, right);
+	});
+	t.expect(t.P.at(5, 4) - t.P.at(4, 4), 8, "shading rate: gone with a 2D draw");
+	frame([&]
+	{
+		SMaterial floor = flat(flatMat);
+		floor.ZBuffer = ECFN_ALWAYS;
+		floor.ZWriteEnable = true;
+		t.rect(floor, 255);
+		core::array<core::vector3df> volume;
+		const f32 corners[6][2] = { { -1, -1 }, { -1, 1 }, { 1, 1 }, { -1, -1 }, { 1, 1 }, { 1, -1 } };
+		for (const auto& c : corners)
+			volume.push_back(core::vector3df(c[0], c[1], .3f));
+		for (u32 i = 0; i < 3; ++i)
+			t.On->setTransform(i == 0 ? ETS_WORLD : i == 1 ? ETS_VIEW : ETS_PROJECTION, core::IdentityMatrix);
+		SMaterial coarse = rated(ESR_2X2);
+		coarse.ColorMask = ECP_NONE;
+		t.rect(coarse, 0);
+		t.On->drawStencilShadowVolume(volume, true);
+		t.rect(coarse, 0);
+		const SColor left(255, 0, 0, 0), right(0, 0, 0, 0);
+		t.On->drawStencilShadow(true, left, right, left, right);
+	});
+	t.expect(labs(t.P.at(5, 4) - t.P.at(4, 4)), 8, "shading rate: not of a stencil shadow");
+	if (!t.Control)
+	{
+		frame([&]
+		{
+			t.rect(rated(ESR_2X2), 0);
+			texel(other); // submits what is recorded and goes on in another command list
+			t.rect(rated(ESR_2X2), 0);
+		});
+		expectRate(ESR_2X2, "after a submission in the middle of the scene");
+		frame([&]
+		{
+			t.rect(rated(ESR_2X2), 0);
+			texel(other);
+			t.rect(rated(ESR_1X1), 0);
+		});
+		expectRate(ESR_1X1, "off after a submission in the middle of the scene");
+	}
+}
+
+//! Pixel shader runs per rate, as the device counts them.
+static void rasterShadingCount(SStateTest& t, s32 flatMat)
+{
+	using namespace video;
+	const s32 allowed = t.D->getDriverAttributes().getAttributeAsInt("ShadingRates");
+	ITexture* small = t.Target;
+	t.Target = t.D->addRenderTargetTexture(core::dimension2d<u32>(256, 256), "rasterCount", ECF_A8R8G8B8);
+	u64 full = 0;
+	for (u8 rate = ESR_1X1; rate <= ESR_4X4; ++rate)
+	{
+		if (!(allowed & (1 << rate)))
+			continue;
+		IVideoDriver::SPipelineStatistics stats;
+		bool counted = false;
+		for (u32 i = 0; i < 8; ++i) // a result comes one or two frames late
+		{
+			t.frame(0, [&]
+			{
+				SMaterial m = flat(flatMat);
+				m.ShadingRate = rate;
+				t.rect(m, 200);
+			});
+			counted = t.D->getPipelineStatistics(stats);
+		}
+		if (rate == ESR_1X1)
+			full = stats.PixelShaderInvocations;
+		const long share = full ? (long)(stats.PixelShaderInvocations * 1000 / full) : 0;
+		const long want = 1000 / (long)(kRasterRates[rate][0] * kRasterRates[rate][1]);
+		printf("rate %u x %u: %llu pixel shader invocations\n", kRasterRates[rate][0], kRasterRates[rate][1], (unsigned long long)stats.PixelShaderInvocations);
+		check(counted && full >= 256 * 256 && share >= want && share <= want + 30, "shading rate: its share of the pixel shader invocations, in 1/1000", share, want);
+		t.expect(t.P.at(5, 5), 200, "shading rate: the counted picture");
+	}
+	t.Target = small;
+}
+
 //! Pipelines with this state in the file of the pipeline cache: `run` 1 loads what run 0 compiled.
 static void rasterCacheRun(video::E_DRIVER_TYPE type, const std::string& directory, u32 run)
 {
@@ -224,7 +373,8 @@ static void rasterChecks(video::E_DRIVER_TYPE type)
 		check(id >= 0, "shader");
 		return id;
 	};
-	const s32 flatMat = material(kState), sliceMat = material(kRasterFirstSlice);
+	const s32 flatMat = material(kState), sliceMat = material(kRasterFirstSlice), copyMat = material(kRasterCopy),
+		positionMat = material(kRasterPosition);
 	video::ITexture* slices = d->addRenderTargetTexture(size, "rasterSlices", video::ECF_A8R8G8B8, 1, 0, 2, video::ETT_2D_ARRAY);
 	video::ITexture* other = d->addRenderTargetTexture(size, "rasterOther", video::ECF_A8R8G8B8);
 	SStateTest test;
@@ -236,6 +386,7 @@ static void rasterChecks(video::E_DRIVER_TYPE type)
 	const struct { video::E_VIDEO_DRIVER_FEATURE Flag; const char* Name; } flags[] =
 	{
 		{ video::EVDF_DEPTH_BOUNDS, "EVDF_DEPTH_BOUNDS" },
+		{ video::EVDF_VARIABLE_RATE_SHADING, "EVDF_VARIABLE_RATE_SHADING" },
 	};
 	for (const auto& flag : flags)
 	{
@@ -245,8 +396,24 @@ static void rasterChecks(video::E_DRIVER_TYPE type)
 	}
 
 	rasterDepthBounds(test, flatMat, sliceMat, slices, other);
-	const long warned = d->queryFeature(video::EVDF_DEPTH_BOUNDS) ? 0 : 1;
-	check(log.count("EVDF_DEPTH_BOUNDS is absent") == warned, "depth bounds without the feature: one warning", log.count("EVDF_DEPTH_BOUNDS is absent"), warned);
+	const s32 rates = d->getDriverAttributes().getAttributeAsInt("ShadingRates");
+	printf("ShadingRates 0x%x, ShadingRateTileSize %d\n", rates, d->getDriverAttributes().getAttributeAsInt("ShadingRateTileSize"));
+	const bool hasRates = d->queryFeature(video::EVDF_VARIABLE_RATE_SHADING);
+	check(hasRates ? (rates & 0xf) == 0xf : rates == 0, "the allowed shading rates: at least 1x1, 1x2, 2x1 and 2x2 with the feature", rates);
+	rasterShadingRate(test, flatMat, positionMat, copyMat, other);
+	if (hasRates)
+	{
+		rasterShadingCount(test, flatMat);
+		test.Prefix = "4 samples: ";
+		rasterShadingRate(test, flatMat, positionMat, copyMat, other, d->addRenderTargetTexture(size, "raster4x", video::ECF_A8R8G8B8, 4, 0, 1));
+		test.Prefix = "";
+	}
+	for (const auto& flag : flags)
+	{
+		const std::string line = std::string(flag.Name) + " is absent";
+		const long warned = d->queryFeature(flag.Flag) ? 0 : 1;
+		check(log.count(line.c_str()) == warned, "without the feature: one warning", log.count(line.c_str()), warned);
+	}
 
 	if (video::IVideoDriver* ctx = d->createDeferredContext())
 	{
@@ -254,6 +421,7 @@ static void rasterChecks(video::E_DRIVER_TYPE type)
 		test.Control = ctx->getDeferredContextControl();
 		test.Prefix = "deferred: ";
 		rasterDepthBounds(test, flatMat, sliceMat, slices, other);
+		rasterShadingRate(test, flatMat, positionMat, copyMat, other);
 		ctx->drop();
 	}
 

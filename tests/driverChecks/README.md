@@ -14,7 +14,7 @@ driverChecks.exe <driver> state               stencil, blend equations, depth bi
 driverChecks.exe <driver> formats             integer, packed, 16 bit and sRGB textures and render targets, compact vertices
 driverChecks.exe <driver> draws               draw ranges, step rates, indirect draws, patches, adjacency, stream output
 driverChecks.exe <driver> buffers             buffers read by graphics shaders, typed buffers
-driverChecks.exe <driver> raster              depth bounds
+driverChecks.exe <driver> raster              depth bounds, shading rate
 driverChecks.exe <driver> window              window modes; takes the whole screen, run one at a time
 ```
 

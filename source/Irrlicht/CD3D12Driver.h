@@ -1673,6 +1673,8 @@ namespace irr
 			D3D12_FEATURE_DATA_D3D12_OPTIONS FeatureOptions = {};
 			//! D3D12_FEATURE_D3D12_OPTIONS2: the depth bounds test.
 			D3D12_FEATURE_DATA_D3D12_OPTIONS2 FeatureOptions2 = {};
+			//! Bit n: SMaterial::ShadingRate may be E_SHADING_RATE n. 0 without variable rate shading.
+			u32 ShadingRates = 0;
 			//! How user shaders compile, see SIrrlichtCreationParameters::PreferShaderModel6.
 			SD3D12DxilSupport Dxil;
 			//! One-time warnings for a material asking for what the device lacks (const key builder).
@@ -1694,8 +1696,12 @@ namespace irr
 			//! Resizes the swapchain and updates SwapchainColorSpace, while no reference to a buffer is held.
 			void resizeBackBuffers(const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space);
 			ComPtr<ID3D12GraphicsCommandList> CommandList;
-			//! The same list, for the depth bounds. Null before Windows 10 1903.
+			//! The same list, for the depth bounds and the shading rate. Null before Windows 10 1903.
 			ComPtr<ID3D12GraphicsCommandList5> CommandList5;
+			//! E_SHADING_RATE in force on CommandList, which forgets it when it is reset.
+			u8 CurrentShadingRate = ESR_1X1;
+			//! For a draw that is about to be recorded.
+			void setShadingRate(u8 rate);
 
 			// The driver this CD3D12Driver shares resources with (Owned*Heap/OwnedTextureCache/
 			// Owned*Upload*) -- itself for an immediate driver (self-owning), the immediate driver for a

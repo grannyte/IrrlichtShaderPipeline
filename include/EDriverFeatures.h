@@ -255,6 +255,9 @@ namespace video
 		//! SMaterial::DepthBoundsMin and DepthBoundsMax.
 		EVDF_DEPTH_BOUNDS,
 
+		//! SMaterial::ShadingRate. The allowed rates are getDriverAttributes() "ShadingRates".
+		EVDF_VARIABLE_RATE_SHADING,
+
 		//! Only used for counting the elements of this enum
 		EVDF_COUNT
 	};

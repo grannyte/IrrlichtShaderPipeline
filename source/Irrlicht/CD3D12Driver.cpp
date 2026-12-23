@@ -155,6 +155,7 @@ namespace irr
 			{
 				FeatureOptions = sharedResources->FeatureOptions; // same device, and draws depend on it
 				FeatureOptions2 = sharedResources->FeatureOptions2;
+				ShadingRates = sharedResources->ShadingRates;
 			}
 
 			// Initial "back buffer" state (1 target, swap chain format) -- see
@@ -510,6 +511,12 @@ namespace irr
 				::ZeroMemory(&FeatureOptions, sizeof(FeatureOptions));
 			if (FAILED(Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS2, &FeatureOptions2, sizeof(FeatureOptions2))))
 				FeatureOptions2 = {};
+			D3D12_FEATURE_DATA_D3D12_OPTIONS6 options6 = {};
+			if (SUCCEEDED(Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, &options6, sizeof(options6))) &&
+				options6.VariableShadingRateTier != D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED)
+				ShadingRates = options6.AdditionalShadingRatesSupported ? 0x7f : 0x0f;
+			DriverAttributes->setAttribute("ShadingRates", (s32)ShadingRates);
+			DriverAttributes->setAttribute("ShadingRateTileSize", (s32)options6.ShadingRateImageTileSize);
 			// The D3D11.x additions, see doc/d3d11-feature-api.md.
 			DriverAttributes->setAttribute("ShaderFloat64", FeatureOptions.DoublePrecisionFloatShaderOps != 0);
 			if (Params.PreferShaderModel6)
@@ -3785,6 +3792,7 @@ namespace irr
 			if (usesDepthBounds(material))
 				CommandList5->OMSetDepthBounds(core::clamp(material.DepthBoundsMin, 0.f, 1.f),
 					core::clamp(material.DepthBoundsMax, 0.f, 1.f));
+			setShadingRate(getShadingRate(material, ShadingRates));
 
 			if (activeRenderer && activeRenderer->CallBack)
 			{
@@ -3858,6 +3866,16 @@ namespace irr
 			}
 
 			return true;
+		}
+
+		void CD3D12Driver::setShadingRate(u8 rate)
+		{
+			static const D3D12_SHADING_RATE rates[] = { D3D12_SHADING_RATE_1X1, D3D12_SHADING_RATE_1X2, D3D12_SHADING_RATE_2X1,
+				D3D12_SHADING_RATE_2X2, D3D12_SHADING_RATE_2X4, D3D12_SHADING_RATE_4X2, D3D12_SHADING_RATE_4X4 };
+			if (rate == CurrentShadingRate)
+				return;
+			CommandList5->RSSetShadingRate(rates[rate], nullptr);
+			CurrentShadingRate = rate;
 		}
 
 		SPSOKey CD3D12Driver::buildShadowVolumeStencilKey(D3D12_CULL_MODE cullMode, D3D12_STENCIL_OP op, bool useDepthFailOp) const
@@ -5256,6 +5274,7 @@ namespace irr
 				CommandList->SetGraphicsRootSignature(RootSignature.Get());
 				CommandList->SetPipelineState(psoIncr);
 				CommandList->OMSetStencilRef(0);
+				setShadingRate(ESR_1X1);
 				bindTransformsAndTexture(Matrices[ETS_WORLD], Matrices[ETS_VIEW], Matrices[ETS_PROJECTION], nullptr);
 				CommandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 				CommandList->IASetVertexBuffers(0, 1, &vbView);
@@ -5272,6 +5291,7 @@ namespace irr
 				CommandList->SetGraphicsRootSignature(RootSignature.Get());
 				CommandList->SetPipelineState(psoDecr);
 				CommandList->OMSetStencilRef(0);
+				setShadingRate(ESR_1X1);
 				bindTransformsAndTexture(Matrices[ETS_WORLD], Matrices[ETS_VIEW], Matrices[ETS_PROJECTION], nullptr);
 				CommandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 				CommandList->IASetVertexBuffers(0, 1, &vbView);
@@ -5319,6 +5339,7 @@ namespace irr
 					CommandList->SetGraphicsRootSignature(RootSignature.Get());
 					CommandList->SetPipelineState(pso);
 					CommandList->OMSetStencilRef(0);
+					setShadingRate(ESR_1X1);
 					bindTransformsAndTexture(core::IdentityMatrix, core::IdentityMatrix, build2DProjection(), NullTexture);
 					// Or the lights and the fog of the last draw color the shadow.
 					SMaterial plain;
@@ -6676,6 +6697,7 @@ namespace irr
 			// d'executer, et la frame n'est pas finie -- il continue simplement d'accumuler. Seule la
 			// command list est rouverte. (Reset de l'allocateur = beginScene(), une fois par frame.)
 			CommandList->Reset(frame.CommandAllocator.Get(), nullptr);
+			CurrentShadingRate = ESR_1X1;
 			beginStatistics();
 			if (PredicationActive)
 			{
@@ -6745,6 +6767,7 @@ namespace irr
 			SD3D12FrameContext& frame = Frames[CurrentFrameIndex];
 			frame.CommandAllocator->Reset();
 			CommandList->Reset(frame.CommandAllocator.Get(), nullptr);
+			CurrentShadingRate = ESR_1X1;
 
 			// Stamped ahead of the clears, as CD3D11Driver does. The ring is longer than the frames in
 			// flight, so waitForFrame() already retired this slot and the call does not block.
@@ -7040,6 +7063,8 @@ namespace irr
 				return FeatureOptions.ConservativeRasterizationTier != D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;
 			case EVDF_PIXEL_SHADER_STENCIL_REF:
 				return FeatureOptions.PSSpecifiedStencilRefSupported != 0;
+			case EVDF_VARIABLE_RATE_SHADING:
+				return ShadingRates != 0 && CommandList5;
 			case EVDF_DEPTH_BOUNDS:
 				return FeatureOptions2.DepthBoundsTestSupported != 0 && CommandList5;
 			case EVDF_RASTERIZER_ORDERED_VIEWS:

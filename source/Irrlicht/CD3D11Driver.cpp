@@ -3777,7 +3777,9 @@ namespace irr
 				RasterizerDesc.DepthBiasClamp = offset.Clamp;
 			}
 			RasterizerDesc.DepthClipEnable = !(material.DepthClamp && queryFeature(EVDF_DEPTH_CLAMP));
-			usesDepthBounds(material); // for its warning: the core API has no such test
+			// For their warnings: the core API has neither.
+			usesDepthBounds(material);
+			getShadingRate(material, 0);
 
 			if (material.Stencil.Enable && queryFeature(EVDF_STENCIL_STATE))
 			{

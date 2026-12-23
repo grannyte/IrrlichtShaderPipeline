@@ -80,6 +80,7 @@ static const char* const kFeatureNames[] =
 	"GRAPHICS_BUFFERS",
 	"TYPED_BUFFERS",
 	"DEPTH_BOUNDS",
+	"VARIABLE_RATE_SHADING",
 };
 static_assert(sizeof(kFeatureNames) / sizeof(kFeatureNames[0]) == video::EVDF_COUNT, "a name for every EVDF_* flag");
 

@@ -37,6 +37,7 @@ namespace irr
 			PFN_vkEnumerateDeviceExtensionProperties EnumerateDeviceExtensionProperties = nullptr;
 			PFN_vkGetPhysicalDeviceFeatures2 GetPhysicalDeviceFeatures2 = nullptr;
 			PFN_vkGetPhysicalDeviceProperties2 GetPhysicalDeviceProperties2 = nullptr;
+			PFN_vkGetPhysicalDeviceFragmentShadingRatesKHR GetPhysicalDeviceFragmentShadingRatesKHR = nullptr;
 			PFN_vkGetPhysicalDeviceSparseImageFormatProperties GetPhysicalDeviceSparseImageFormatProperties = nullptr;
 			PFN_vkCreateDevice CreateDevice = nullptr;
 			PFN_vkGetDeviceProcAddr GetDeviceProcAddr = nullptr;
@@ -154,6 +155,7 @@ namespace irr
 			PFN_vkCmdSetStencilReference CmdSetStencilReference = nullptr;
 			PFN_vkCmdSetBlendConstants CmdSetBlendConstants = nullptr;
 			PFN_vkCmdSetDepthBounds CmdSetDepthBounds = nullptr;
+			PFN_vkCmdSetFragmentShadingRateKHR CmdSetFragmentShadingRateKHR = nullptr;
 			PFN_vkCmdPushConstants CmdPushConstants = nullptr;
 			PFN_vkCmdPipelineBarrier CmdPipelineBarrier = nullptr;
 			PFN_vkCmdCopyBuffer CmdCopyBuffer = nullptr;
@@ -287,6 +289,7 @@ namespace irr
 			vk::EnumerateDeviceExtensionProperties = nullptr;
 			vk::GetPhysicalDeviceFeatures2 = nullptr;
 			vk::GetPhysicalDeviceProperties2 = nullptr;
+			vk::GetPhysicalDeviceFragmentShadingRatesKHR = nullptr;
 			vk::GetPhysicalDeviceSparseImageFormatProperties = nullptr;
 			vk::CreateDevice = nullptr;
 			vk::GetDeviceProcAddr = nullptr;
@@ -395,6 +398,7 @@ namespace irr
 			vk::CmdSetStencilReference = nullptr;
 			vk::CmdSetBlendConstants = nullptr;
 			vk::CmdSetDepthBounds = nullptr;
+			vk::CmdSetFragmentShadingRateKHR = nullptr;
 			vk::CmdPushConstants = nullptr;
 			vk::CmdPipelineBarrier = nullptr;
 			vk::CmdCopyBuffer = nullptr;
@@ -481,6 +485,8 @@ namespace irr
 			if (!vk::GetPhysicalDeviceProperties2)
 				vk::GetPhysicalDeviceProperties2 = (PFN_vkGetPhysicalDeviceProperties2)
 					vk::GetInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties2KHR");
+			vk::GetPhysicalDeviceFragmentShadingRatesKHR = (PFN_vkGetPhysicalDeviceFragmentShadingRatesKHR)
+				vk::GetInstanceProcAddr(instance, "vkGetPhysicalDeviceFragmentShadingRatesKHR");
 			// Core 1.0, but only the tiled-texture path needs it; tolerated null like the two above.
 			vk::GetPhysicalDeviceSparseImageFormatProperties = (PFN_vkGetPhysicalDeviceSparseImageFormatProperties)
 				vk::GetInstanceProcAddr(instance, "vkGetPhysicalDeviceSparseImageFormatProperties");
@@ -649,6 +655,9 @@ namespace irr
 			// VK_KHR_draw_indirect_count: null without the extension.
 			IRR_VK_OPTIONAL_DEVICE_PROC(CmdDrawIndirectCountKHR)
 			IRR_VK_OPTIONAL_DEVICE_PROC(CmdDrawIndexedIndirectCountKHR)
+
+			// VK_KHR_fragment_shading_rate: null without the extension.
+			IRR_VK_OPTIONAL_DEVICE_PROC(CmdSetFragmentShadingRateKHR)
 
 			return ok;
 		}

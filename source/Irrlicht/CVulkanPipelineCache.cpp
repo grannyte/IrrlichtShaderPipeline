@@ -277,7 +277,7 @@ namespace irr
 			viewportState.viewportCount = key.ViewportCount ? key.ViewportCount : 1;
 			viewportState.scissorCount = viewportState.viewportCount;
 
-			VkDynamicState dynamicStates[5] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+			VkDynamicState dynamicStates[6] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
 			u32 dynamicStateCount = 2;
 			// Only where they are read, since a draw has to set every state its pipeline declares.
 			if (key.StencilTestEnable)
@@ -286,6 +286,8 @@ namespace irr
 				dynamicStates[dynamicStateCount++] = VK_DYNAMIC_STATE_BLEND_CONSTANTS;
 			if (key.DepthBounds)
 				dynamicStates[dynamicStateCount++] = VK_DYNAMIC_STATE_DEPTH_BOUNDS;
+			if (key.ShadingRate)
+				dynamicStates[dynamicStateCount++] = VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR;
 			VkPipelineDynamicStateCreateInfo dynamicState = {};
 			dynamicState.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
 			dynamicState.dynamicStateCount = dynamicStateCount;

@@ -713,7 +713,11 @@ namespace video
 		bool DepthClamp;
 
 		//! Pixels shaded together, values from E_SHADING_RATE. Default: ESR_1X1
-		/** Not honoured by any driver yet. */
+		/** The pixel shader runs once for that many pixels; coverage and depth stay per pixel. Of a rate the
+		device lacks, the largest allowed one that is neither wider nor taller is used. Bit n of
+		IVideoDriver::getDriverAttributes() "ShadingRates" says that E_SHADING_RATE n is allowed. Fewer pixels may be
+		shaded together, down to one, on a multisampled target and with a shader that writes depth or runs per
+		sample. Needs EVDF_VARIABLE_RATE_SHADING, ignored with a warning elsewhere. */
 		u8 ShadingRate;
 
 		//! Gets the texture transformation matrix for level i

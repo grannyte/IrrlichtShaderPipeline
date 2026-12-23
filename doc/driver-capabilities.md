@@ -89,6 +89,7 @@ marked "probed", fails when the answer differs from what the driver does.
 | `GRAPHICS_BUFFERS` | level 11.0 | yes | yes | yes, and by the `buffers` run |
 | `TYPED_BUFFERS` | level 11.0 | yes | device | yes, and by the `buffers` run |
 | `DEPTH_BOUNDS` | no | device | device | yes, and by the `raster` run |
+| `VARIABLE_RATE_SHADING` | no | device | device | by the `raster` run |
 
 ## Why a flag is "no"
 
@@ -96,7 +97,7 @@ marked "probed", fails when the answer differs from what the driver does.
 - `ARB_GLSL`: the D3D drivers have no GLSL compiler.
 - `TEXTURE_MATRIX`: none of the built-in shaders applies the texture matrix of a material.
 - `INDIRECT_COUNT` on D3D11: the API has no draw that reads its count from a buffer.
-- `DEPTH_BOUNDS` on D3D11: only through vendor extensions.
+- `DEPTH_BOUNDS`, `VARIABLE_RATE_SHADING` on D3D11: only through vendor extensions.
 - `SHADER_MODEL_6` on D3D11: the API stops at 5.0. On Vulkan, HLSL is compiled for `vulkan1.0`, which has no
   wave intrinsics.
 
@@ -139,6 +140,9 @@ marked "probed", fails when the answer differs from what the driver does.
 - `INDIRECT_COUNT`: `SIndirectDraw::Count`.
 - `DEPTH_BOUNDS`: `SMaterial::DepthBoundsMin` and `DepthBoundsMax`, compared with the depth in the buffer, which is
   reversed: 0 is far and cleared.
+- `VARIABLE_RATE_SHADING`: `SMaterial::ShadingRate`, a rate per draw. 1x1, 1x2, 2x1 and 2x2 are common; the
+  attribute `ShadingRates` tells which ones the device has, and another one becomes the largest allowed rate that
+  is neither wider nor taller. There is no rate image yet; `ShadingRateTileSize` is the size of its texels.
 
 ## Formats
 

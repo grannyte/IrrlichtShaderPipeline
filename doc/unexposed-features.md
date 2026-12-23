@@ -95,7 +95,7 @@ Partly exposed, or different from one driver to the next:
 | Bindless resources | opt | opt | Needs a new root signature / descriptor indexing |
 | Mesh and amplification/task shaders | opt | opt | |
 | Ray tracing: pipelines and inline ray queries | opt | opt | |
-| Variable rate shading | opt | opt | |
+| Shading rate per primitive or from an image | opt | opt | `SMaterial::ShadingRate` sets it per draw |
 | Programmable sample positions | opt | opt | |
 | Rendering several views in one draw (view instancing, multiview) | opt | opt | Shadow cascades, cube maps, VR |
 | Memory budget and residency priority | yes | opt | |
@@ -132,4 +132,4 @@ Video decode/encode and protected content exist in all three families and are no
 4. UINT/SINT and packed formats, starting with `R32_UINT`: done.
 5. Mip and slice targets, Vulkan layered rendering, partial texture updates and async texture readback.
 6. Async compute. Draw ranges and multi-draw indirect: done.
-7. Bindless, mesh shaders, ray tracing and variable rate shading: large, and they need a use first.
+7. Bindless, mesh shaders and ray tracing: large, and they need a use first.

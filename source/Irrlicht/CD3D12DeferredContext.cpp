@@ -351,6 +351,7 @@ namespace irr
 			}
 			frame.CommandAllocator->Reset();
 			CommandList->Reset(frame.CommandAllocator.Get(), nullptr);
+			CurrentShadingRate = ESR_1X1;
 			prepareRecordingState();
 		}
 

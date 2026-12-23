@@ -61,6 +61,7 @@ namespace irr
 			//! Core in 1.1 (KHR alias otherwise); may stay null on a 1.0 loader, callers check.
 			extern PFN_vkGetPhysicalDeviceFeatures2 GetPhysicalDeviceFeatures2;
 			extern PFN_vkGetPhysicalDeviceProperties2 GetPhysicalDeviceProperties2;
+			extern PFN_vkGetPhysicalDeviceFragmentShadingRatesKHR GetPhysicalDeviceFragmentShadingRatesKHR;	// null without the extension
 			extern PFN_vkGetPhysicalDeviceSparseImageFormatProperties GetPhysicalDeviceSparseImageFormatProperties;
 			extern PFN_vkCreateDevice CreateDevice;
 			extern PFN_vkGetDeviceProcAddr GetDeviceProcAddr;
@@ -182,6 +183,7 @@ namespace irr
 			extern PFN_vkCmdSetStencilReference CmdSetStencilReference;
 			extern PFN_vkCmdSetBlendConstants CmdSetBlendConstants;
 			extern PFN_vkCmdSetDepthBounds CmdSetDepthBounds;
+			extern PFN_vkCmdSetFragmentShadingRateKHR CmdSetFragmentShadingRateKHR;	// null without VK_KHR_fragment_shading_rate
 			extern PFN_vkCmdPushConstants CmdPushConstants;
 			extern PFN_vkCmdPipelineBarrier CmdPipelineBarrier;
 			extern PFN_vkCmdCopyBuffer CmdCopyBuffer;
@@ -304,6 +306,8 @@ namespace irr
 			bool HasMultiViewport = false;		//!< multiViewport feature: setViewPorts()
 			bool HasDepthClamp = false;			//!< depthClamp feature: SMaterial::DepthClamp
 			bool HasDepthBounds = false;		//!< depthBounds feature: SMaterial::DepthBoundsMin
+			//! VK_KHR_fragment_shading_rate. Bit n: SMaterial::ShadingRate may be E_SHADING_RATE n.
+			u32 ShadingRates = 0;
 			bool HasDepthBiasClamp = false;		//!< depthBiasClamp feature: SMaterial::PolygonOffsetClamp
 			bool HasSamplerFilterMinmax = false;	//!< samplerFilterMinmax (1.2 core feature / EXT)
 			bool HasConditionalRendering = false;	//!< VK_EXT_conditional_rendering: predication

@@ -1,6 +1,6 @@
 # API plan for the features the engine does not expose
 
-Proposal of 2026-12-22. Phases 0 and 1 are implemented, with one field nobody honors yet, the shading rate. So are the draws of section 4 (`SDrawRange`, `SIndirectDraw`, step rates, primitives and stream output)
+Proposal of 2026-12-22. Phases 0 and 1 are implemented. So are the draws of section 4 (`SDrawRange`, `SIndirectDraw`, step rates, primitives and stream output)
 and its buffers (`bindGraphicsBuffer()` and `setElementFormat()`). The rest is not. It says how the public headers
 would grow to cover the gaps listed in `unexposed-features.md`. The conventions of `d3d11-feature-api.md` stay in
 force; the signatures below are drafts to be settled when each phase starts.
@@ -100,6 +100,9 @@ f32 MaxLod;				// no limit, as today
   `ECFN_LESSEQUAL` are not, anything else follows the engine's default, reversed.
 - The depth bounds are dynamic state; whether the test is on belongs to the pipeline. A draw whose minimum is above
   its maximum is skipped, since D3D12 refuses such limits. Without a depth buffer the test passes.
+- Of a shading rate the device lacks, the largest allowed one that is neither wider nor taller is used, so a picture
+  never gets coarser than asked for. The attribute `ShadingRates` holds a bit per allowed `E_SHADING_RATE`, and
+  `ShadingRateTileSize` what a texel of `SRenderPassDesc::ShadingRateImage` will cover.
 - New override flags start at `0x800000`: `EMF_STENCIL`, `EMF_DEPTH_CLAMP`.
   `EMF_BLEND_OPERATION` and `EMF_BLEND_FACTOR` cover all render targets.
 - To extend with the fields: assignment, comparison, attribute reading and writing, and the pipeline and
@@ -372,7 +375,7 @@ Appended before `EVDF_COUNT`:
 | 2 | Integer and packed formats (done), buffers in graphics shaders, draw ranges (done), texture updates and readback | 1 |
 | 3 | Render passes, texture views, multisampled textures, layered rendering on Vulkan, read-only depth | 1 |
 | 4 | Vulkan shader model 6, tickets and async compute, multi-draw indirect (done), bindless | 2 |
-| 5 | Multiview, variable rate shading, mesh shaders, ray queries | 3 and 4 |
+| 5 | Multiview, variable rate shading (per draw: done), mesh shaders, ray queries | 3 and 4 |
 
 Vertex formats, adjacency, larger patches and stream output are done. Frame latency, HDR metadata, the memory budget
 and transient targets depend on little else and can fill gaps from phase 2 on.
