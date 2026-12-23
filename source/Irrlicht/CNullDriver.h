@@ -912,6 +912,22 @@ namespace irr
 			bool ReadOnlyStencil;
 			bool WarnedReadOnlyDepth;
 
+			//! SRenderPassDesc::ViewMask of the bound pass, set by the drivers with EVDF_MULTIVIEW.
+			u32 ViewMask = 0;
+			//! What the driver attributes say about such a pass. MaxViews is 0 without EVDF_MULTIVIEW.
+			struct SViewSupport
+			{
+				u32 MaxViews = 0;
+				bool Geometry = false;
+				bool Tessellation = false;
+			};
+			SViewSupport ViewSupport;
+			void setViewSupport(const SViewSupport& support);
+			//! The slices a mask reaches to: its highest bit + 1.
+			static u32 getViewCount(u32 viewMask);
+			//! Whether the ViewMask rules out a draw with these shaders. Logged once.
+			bool refusesViews(bool namesSlice, bool geometry, bool tessellation, bool streamOutput) const;
+
 			//! Logs, once, that a shader reads zero from the texture `name`: only one of them is multisampled.
 			void warnMultisampleMismatch(const io::path& name);
 			bool WarnedMultisampleMismatch = false;

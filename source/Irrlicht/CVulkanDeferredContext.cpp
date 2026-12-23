@@ -36,6 +36,7 @@ namespace irr
 			ResourceOwner = immediate;
 			Context = immediate->Context;
 			SamplePositionCounts = immediate->SamplePositionCounts;
+			ViewSupport = immediate->ViewSupport;
 			DepthFormat = immediate->DepthFormat;
 			SwapchainFormat = immediate->SwapchainFormat;
 			HasGeometryShader = immediate->HasGeometryShader;

@@ -112,6 +112,11 @@ namespace irr
 			bool ReadOnlyDepth = false;
 			bool ReadOnlyStencil = false;	//!< Only when Depth has one.
 			u32 Layers = 1;
+			u32 ViewMask = 0;	//!< SRenderPassDesc::ViewMask
+			//! VkClearRect::layerCount of a clear inside the pass. With a mask it goes to every view by itself.
+			u32 getClearLayers() const { return ViewMask ? 1 : Layers; }
+			//! Whether a bit that is not set lies below one that is.
+			bool hasViewGap() const { return (ViewMask & (ViewMask + 1)) != 0; }
 			VkSampleCountFlagBits Samples = VK_SAMPLE_COUNT_1_BIT;
 			core::dimension2d<u32> Size;
 			u32 ColorMask = 0xffffffff;	//!< CNullDriver::packColorMasks()

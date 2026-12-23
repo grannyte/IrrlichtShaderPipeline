@@ -20,6 +20,7 @@ driverChecks.exe <driver> presentation        frame latency and HDR metadata
 driverChecks.exe <driver> sharing             video memory in use, textures shared between two devices
 driverChecks.exe <driver> raster              depth bounds, shading rate, sample positions
 driverChecks.exe <driver> renderpass          render passes, texture views, multisampled textures
+driverChecks.exe <driver> views               several slices in one draw
 driverChecks.exe <driver> window              window modes; takes the whole screen, run one at a time
 ```
 
@@ -54,6 +55,8 @@ All but the last may run side by side, and so may the three drivers.
   scene and in a deferred context
 - `renderpass.inl`: `setRenderPass()` with mips, slices, layers, integer targets, read-only depth and no target,
   `createTextureView()`, and textures read as `Texture2DMS`, on the driver and in a deferred context
+- `views.inl`: `SRenderPassDesc::ViewMask`: four shadow cascades in one pass against four passes, bit for bit, slices
+  left out of the mask, every shader stage, and what is refused, on the driver and in a deferred context
 - `windowmode.inl`: `IrrlichtDevice::setWindowMode()` and the size of everything after it
 - `crash.cpp`: prints a stack on a crash, or after 60 seconds without a finished check
 

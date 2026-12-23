@@ -132,6 +132,8 @@ namespace irr
 			bool DepthClamp = false;
 			//! SMaterial::DepthBoundsMin/Max ask for the test. The limits are set per draw.
 			bool DepthBounds = false;
+			//! VkRenderingInfo::viewMask of the pass.
+			u32 ViewMask = 0;
 			//! SMaterial::ShadingRate is not ESR_1X1. The rate is set per draw.
 			bool ShadingRate = false;
 			//! Not the standard sample positions. Which ones is set per draw.
@@ -248,6 +250,7 @@ namespace irr
 					StencilBackPassOp == other.StencilBackPassOp &&
 					StencilBackCompareOp == other.StencilBackCompareOp &&
 					DepthClamp == other.DepthClamp && DepthBounds == other.DepthBounds &&
+					ViewMask == other.ViewMask &&
 					ShadingRate == other.ShadingRate &&
 					SampleLocations == other.SampleLocations &&
 					DepthBiasClamp == other.DepthBiasClamp &&
@@ -300,6 +303,7 @@ namespace irr
 				combine(static_cast<size_t>(StencilBackCompareOp));
 				combine(static_cast<size_t>(DepthClamp));
 				combine(static_cast<size_t>(DepthBounds));
+				combine(static_cast<size_t>(ViewMask));
 				combine(static_cast<size_t>(ShadingRate));
 				combine(static_cast<size_t>(SampleLocations));
 				// static_cast<size_t> on a negative f32 is UB - go through a same-width signed int.

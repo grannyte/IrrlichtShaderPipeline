@@ -305,6 +305,9 @@ namespace video
 		/** EVDF_TEXTURE_MULTISAMPLING is about targets that are averaged when a shader reads them. */
 		EVDF_MULTISAMPLE_TEXTURES,
 
+		//! SRenderPassDesc::ViewMask, with SV_ViewID in user shaders. Needs EVDF_SHADER_MODEL_6.
+		EVDF_MULTIVIEW,
+
 		//! Only used for counting the elements of this enum
 		EVDF_COUNT
 	};

@@ -3486,8 +3486,8 @@ namespace irr
 			const c8* problem = 0;
 			if (count > 8)
 				problem = "more than 8 color targets";
-			else if (desc.ViewMask || desc.ShadingRateImage)
-				problem = "ViewMask and ShadingRateImage are not implemented";
+			else if (desc.ShadingRateImage)
+				problem = "ShadingRateImage is not implemented";
 			else if (!count && !hasDepth && (!size.Width || !size.Height || size.Width > getMaxTextureSize().Width ||
 				size.Height > getMaxTextureSize().Height || !samples || samples > 8 || (samples & (samples - 1))))
 				problem = "without a target it takes a Size and 1, 2, 4 or 8 samples";
@@ -3537,7 +3537,16 @@ namespace irr
 				else if (!problem && (size != part || samples != shape.Samples || slices != target.SliceCount))
 					problem = "the targets differ in size, samples or slice count";
 			}
-			if (!problem && slices > 1 && !queryFeature(EVDF_LAYERED_RENDERING))
+			if (!problem && desc.ViewMask)
+			{
+				if (!queryFeature(EVDF_MULTIVIEW))
+					problem = "ViewMask needs EVDF_MULTIVIEW";
+				else if (!count && !hasDepth)
+					problem = "ViewMask needs a target";
+				else if (getViewCount(desc.ViewMask) > core::min_(slices, ViewSupport.MaxViews))
+					problem = "ViewMask names a slice the targets do not have, or one past \"MaxViews\"";
+			}
+			else if (!problem && slices > 1 && !queryFeature(EVDF_LAYERED_RENDERING))
 				problem = "SliceCount above 1 needs EVDF_LAYERED_RENDERING";
 			if (!problem && (desc.ReadOnlyDepth || desc.ReadOnlyStencil))
 			{
@@ -3550,6 +3559,38 @@ namespace irr
 			if (problem)
 				os::Printer::log("setRenderPass", problem, ELL_ERROR);
 			return !problem;
+		}
+
+		void CNullDriver::setViewSupport(const SViewSupport& support)
+		{
+			ViewSupport = support;
+			DriverAttributes->setAttribute("MaxViews", (s32)support.MaxViews);
+			DriverAttributes->setAttribute("MultiviewGeometry", (s32)support.Geometry);
+			DriverAttributes->setAttribute("MultiviewTessellation", (s32)support.Tessellation);
+		}
+
+		u32 CNullDriver::getViewCount(u32 viewMask)
+		{
+			u32 count = 0;
+			for (; viewMask; viewMask >>= 1)
+				++count;
+			return count;
+		}
+
+		bool CNullDriver::refusesViews(bool namesSlice, bool geometry, bool tessellation, bool streamOutput) const
+		{
+			const c8* problem = 0;
+			if (!ViewMask)
+				return false;
+			if (streamOutput)
+				problem = "a pass with a ViewMask has no stream output";
+			else if (namesSlice)
+				problem = "in a pass with a ViewMask the slice comes from the mask, not from SV_RenderTargetArrayIndex";
+			else if (geometry && !ViewSupport.Geometry)
+				problem = "the device has no geometry shaders in a pass with a ViewMask";
+			else if (tessellation && !ViewSupport.Tessellation)
+				problem = "the device has no tessellation in a pass with a ViewMask";
+			return problem && !refuse("draw", problem);
 		}
 
 		bool CNullDriver::writesReadOnly(bool depth, bool stencil)

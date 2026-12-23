@@ -463,6 +463,7 @@ namespace irr
 
 			VkPipelineRenderingCreateInfo renderingInfo = {};
 			renderingInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+			renderingInfo.viewMask = key.ViewMask;
 			renderingInfo.colorAttachmentCount = colorCount;
 			renderingInfo.pColorAttachmentFormats = colorCount ? colorFormats : nullptr;
 			renderingInfo.depthAttachmentFormat = key.DepthFormat;

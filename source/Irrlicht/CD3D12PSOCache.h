@@ -101,6 +101,10 @@ namespace irr
 			bool DepthClamp = false;
 			//! SMaterial::DepthBoundsMin/Max ask for the test. The limits are set per draw.
 			bool DepthBounds = false;
+			//! CNullDriver::getViewCount() of the ViewMask of the pass, 0 without one. View n draws to slice n.
+			UINT8 ViewCount = 0;
+			//! Whether D3D12_GRAPHICS_PIPELINE_STATE_DESC lacks something of this pipeline.
+			bool needsStream() const { return DepthBounds || ViewCount; }
 
 			//! SMaterial::AntiAliasing & EAAM_ALPHA_TO_COVERAGE, as CD3D11Driver::setBasicRenderStates().
 			bool AlphaToCoverage = false;
@@ -187,7 +191,7 @@ namespace irr
 					DepthBias == other.DepthBias &&
 					SlopeScaledDepthBias == other.SlopeScaledDepthBias &&
 					DepthBiasClamp == other.DepthBiasClamp && DepthClamp == other.DepthClamp &&
-					DepthBounds == other.DepthBounds;
+					DepthBounds == other.DepthBounds && ViewCount == other.ViewCount;
 			}
 
 			//! Combines all fields; equal keys have equal hashes, the caches compare the keys themselves.
@@ -237,6 +241,7 @@ namespace irr
 				combine(static_cast<size_t>(*reinterpret_cast<const INT32*>(&DepthBiasClamp)));
 				combine(static_cast<size_t>(DepthClamp));
 				combine(static_cast<size_t>(DepthBounds));
+				combine(static_cast<size_t>(ViewCount));
 				combine(static_cast<size_t>(AlphaToCoverage));
 				combine(static_cast<size_t>(MultisampleEnable + 1));
 				combine(static_cast<size_t>(AntialiasedLine));
@@ -269,7 +274,7 @@ namespace irr
 		class CD3D12PipelineLibrary;
 		struct SD3D12PipelineInputs;
 
-		//! The description of the pipeline `key` stands for, all but SPSOKey::DepthBounds. Points into `inputs`.
+		//! The description of the pipeline `key` stands for, all but what needsStream() is about. Points into `inputs`.
 		void fillD3D12PipelineDesc(D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, const SPSOKey& key,
 			const SD3D12PipelineInputs& inputs);
 

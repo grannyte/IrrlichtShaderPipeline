@@ -140,17 +140,31 @@ namespace irr
 				return true;
 			}
 
+			struct SBuiltInStage
+			{
+				ComPtr<ID3DBlob> Code, Dxil;	//!< Dxil: see getBuiltInDxil()
+				const c8* Source = nullptr;
+				const c8* EntryPoint = nullptr;
+				E_SHADER_TYPE Stage = EST_VERTEX_SHADER;
+				UINT Flags = 0;
+			};
+			std::mutex BuiltInMutex;
+			std::map<std::string, SBuiltInStage> BuiltInStages;
+
 			//! One stage of the built-in shaders. Materials share most entry points and FXC takes its
 			//! time, so each is compiled once per process.
 			bool compileBuiltInStage(const c8* source, const c8* entryPoint, const c8* profile, UINT flags,
 				ComPtr<ID3DBlob>& outCode)
 			{
-				static std::mutex mutex;
-				static std::map<std::string, ComPtr<ID3DBlob>> compiled;
 				const std::string key = std::string(entryPoint) + ' ' + profile + ' ' + std::to_string(flags) + ' ' +
 					std::to_string(reinterpret_cast<size_t>(source));
-				std::lock_guard<std::mutex> lock(mutex);
-				ComPtr<ID3DBlob>& code = compiled[key];
+				std::lock_guard<std::mutex> lock(BuiltInMutex);
+				SBuiltInStage& stage = BuiltInStages[key];
+				stage.Source = source;
+				stage.EntryPoint = entryPoint;
+				stage.Stage = profile[0] == 'v' ? EST_VERTEX_SHADER : EST_PIXEL_SHADER;
+				stage.Flags = flags;
+				ComPtr<ID3DBlob>& code = stage.Code;
 				if (!code)
 				{
 					ComPtr<ID3DBlob> errors;
@@ -227,6 +241,25 @@ namespace irr
 #endif
 
 			return true;
+		}
+
+		ID3DBlob* CD3D12MaterialRenderer::getBuiltInDxil(ID3DBlob* code, const SD3D12DxilSupport& dxil)
+		{
+			std::lock_guard<std::mutex> lock(BuiltInMutex);
+			for (auto& entry : BuiltInStages)
+			{
+				SBuiltInStage& stage = entry.second;
+				if (!code || stage.Code.Get() != code)
+					continue;
+				core::stringc error;
+				if (!stage.Dxil && !CD3D12DxilCompiler::compile(dxil, stage.Source, stage.EntryPoint, stage.Stage, stage.Flags, nullptr, stage.Dxil, error))
+				{
+					os::Printer::log("CD3D12MaterialRenderer: built-in shader as shader model 6", error.c_str(), ELL_ERROR);
+					stage.Dxil = code; // said once
+				}
+				return stage.Dxil.Get();
+			}
+			return code;
 		}
 
 		bool CD3D12MaterialRenderer::reflectCBuffer(ID3DBlob* code, std::vector<SD3D12UserShaderCBuffer>& outBuffers,
@@ -347,6 +380,14 @@ namespace irr
 
 			D3D12_SHADER_DESC shaderDesc = {};
 			reflector->GetDesc(&shaderDesc);
+
+			D3D12_SIGNATURE_PARAMETER_DESC parameter;
+			for (UINT i = 0; i < shaderDesc.InputParameters; ++i)
+				NamesSlice = NamesSlice || (SUCCEEDED(reflector->GetInputParameterDesc(i, &parameter)) &&
+					parameter.SystemValueType == D3D_NAME_RENDER_TARGET_ARRAY_INDEX);
+			for (UINT i = 0; i < shaderDesc.OutputParameters; ++i)
+				NamesSlice = NamesSlice || (SUCCEEDED(reflector->GetOutputParameterDesc(i, &parameter)) &&
+					parameter.SystemValueType == D3D_NAME_RENDER_TARGET_ARRAY_INDEX);
 
 			for (UINT i = 0; i < shaderDesc.BoundResources; ++i)
 			{

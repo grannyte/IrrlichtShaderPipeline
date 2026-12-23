@@ -440,8 +440,17 @@ namespace irr
 			//! The same for the stencil plane. Without ReadOnlyDepth the texture can not be sampled.
 			bool ReadOnlyStencil = false;
 
-			//! Not implemented: any other value is refused.
+			//! Bit n: every draw goes to slice n of all targets as well, counted from their FirstSlice. EVDF_MULTIVIEW.
+			/** User shaders read n as SV_ViewID, in any stage, and pick a matrix with it. The other materials draw the same
+			in every slice. Without a mask a draw goes to one slice, the first or the one of SV_RenderTargetArrayIndex.
+
+			A pass with a mask clears and draws to the slices it names and to no other. The highest one has to be among
+			the slices of the targets and below the driver attribute "MaxViews". These are left out, with one line in the
+			log: draws whose shaders have SV_RenderTargetArrayIndex, stream output, runOcclusionQuery(), and draws with a
+			geometry or tessellation shader where "MultiviewGeometry" or "MultiviewTessellation" is 0. */
 			u32 ViewMask = 0;
+
+			//! Not implemented: any other value is refused.
 			ITexture* ShadingRateImage = 0;
 
 			//! Pixels and samples of a pass without any target, whose pixel shaders write to UAVs. Ignored otherwise.
@@ -561,6 +570,9 @@ namespace irr
 			AntiAlias (int) Number of Samples the driver uses for each pixel. 0 and 1 means anti aliasing is off, typical values are 2,4,8,16,32
 			ShadingRates (int) Bit n is set when SMaterial::ShadingRate may be E_SHADING_RATE n. 0 or missing without EVDF_VARIABLE_RATE_SHADING.
 			ShadingRateTileSize (int) Width and height in pixels of what one texel of a shading rate image covers. 0 or missing when the device has no such images.
+			MaxViews (int) SRenderPassDesc::ViewMask may have the bits below this one. 0 or missing without EVDF_MULTIVIEW.
+			MultiviewGeometry (int) 1 if a geometry shader may draw into a pass with a ViewMask, 0 if not.
+			MultiviewTessellation (int) The same for hull and domain shaders.
 			ShaderModel (int) Highest HLSL shader model user shaders are compiled for, 10*Major+Minor: 66 is 6.6. 60 and more goes with EVDF_SHADER_MODEL_6. Only Direct3D 11, Direct3D 12 and Vulkan.
 			*/
 			virtual const io::IAttributes& getDriverAttributes() const = 0;

@@ -340,7 +340,8 @@ namespace irr
 			RenderingInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
 			RenderingInfo.renderArea.extent.width = Pass.Size.Width;
 			RenderingInfo.renderArea.extent.height = Pass.Size.Height;
-			RenderingInfo.layerCount = Pass.Layers;
+			RenderingInfo.layerCount = Pass.Layers; // ignored with a view mask
+			RenderingInfo.viewMask = Pass.ViewMask;
 			RenderingInfo.colorAttachmentCount = Pass.ColorCount;
 			// The arrays are members, so these pointers stay valid until the next call here.
 			RenderingInfo.pColorAttachments = ColorAttachments;

@@ -16,7 +16,7 @@ namespace irr
 		{
 			//! To be raised whenever SPSOKey or fillD3D12PipelineDesc() change meaning: a saved key
 			//! would otherwise name another pipeline.
-			const u32 PipelineFormat = (5u << 16) | (u32)sizeof(SPSOKey);
+			const u32 PipelineFormat = (6u << 16) | (u32)sizeof(SPSOKey);
 
 			//! A pipeline no run asked for in this many is forgotten.
 			const u32 MaxAge = 20;
@@ -61,7 +61,7 @@ namespace irr
 				T Value = {};
 			};
 
-			//! A graphics pipeline as a stream, the only description with the depth bounds test.
+			//! A graphics pipeline as a stream, the only description with the depth bounds test and several views.
 			struct SPipelineStream
 			{
 				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, ID3D12RootSignature*> RootSignature;
@@ -80,6 +80,8 @@ namespace irr
 				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, D3D12_RT_FORMAT_ARRAY> Targets;
 				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, DXGI_FORMAT> DepthFormat;
 				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, DXGI_SAMPLE_DESC> Samples;
+				SStreamEntry<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING, D3D12_VIEW_INSTANCING_DESC> Views;
+				D3D12_VIEW_INSTANCE_LOCATION Slices[D3D12_MAX_VIEW_INSTANCE_COUNT]; // Views points here
 
 				SPipelineStream(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, const SPSOKey& key)
 				{
@@ -102,30 +104,37 @@ namespace irr
 					Targets.Value.NumRenderTargets = desc.NumRenderTargets;
 					DepthFormat.Value = desc.DSVFormat;
 					Samples.Value = desc.SampleDesc;
+					for (UINT i = 0; i < D3D12_MAX_VIEW_INSTANCE_COUNT; ++i)
+						Slices[i] = { 0, i };
+					Views.Value = {};
+					if (key.ViewCount)
+						Views.Value = { key.ViewCount, Slices, D3D12_VIEW_INSTANCING_FLAG_ENABLE_VIEW_INSTANCE_MASKING };
 				}
+				SPipelineStream(const SPipelineStream&) = delete;
+				D3D12_PIPELINE_STATE_STREAM_DESC get() { return { offsetof(SPipelineStream, Slices), this }; }
 			};
 
 			HRESULT createGraphics(ID3D12Device2* device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, const SPSOKey& key,
 				ComPtr<ID3D12PipelineState>& out)
 			{
-				if (!key.DepthBounds)
+				if (!key.needsStream())
 					return device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&out));
 				SPipelineStream stream(desc, key);
-				const D3D12_PIPELINE_STATE_STREAM_DESC streamDesc = { sizeof(stream), &stream };
+				const D3D12_PIPELINE_STATE_STREAM_DESC streamDesc = stream.get();
 				return device->CreatePipelineState(&streamDesc, IID_PPV_ARGS(&out));
 			}
 
 			HRESULT loadGraphics(ID3D12PipelineLibrary* library, const wchar_t* name,
 				const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, const SPSOKey& key, ComPtr<ID3D12PipelineState>& out)
 			{
-				if (!key.DepthBounds)
+				if (!key.needsStream())
 					return library->LoadGraphicsPipeline(name, &desc, IID_PPV_ARGS(&out));
 				ComPtr<ID3D12PipelineLibrary1> library1;
 				const HRESULT hr = library->QueryInterface(IID_PPV_ARGS(&library1));
 				if (FAILED(hr))
 					return hr;
 				SPipelineStream stream(desc, key);
-				const D3D12_PIPELINE_STATE_STREAM_DESC streamDesc = { sizeof(stream), &stream };
+				const D3D12_PIPELINE_STATE_STREAM_DESC streamDesc = stream.get();
 				return library1->LoadPipeline(name, &streamDesc, IID_PPV_ARGS(&out));
 			}
 
