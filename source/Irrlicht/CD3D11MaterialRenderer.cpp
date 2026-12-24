@@ -14,6 +14,7 @@
 #include "irrMap.h"
 #include "CD3D11Driver.h"
 #include "CD3D11CallBridge.h"
+#include "BindlessShaderInclude.h"
 
 #include <d3dcompiler.h>
 
@@ -35,7 +36,7 @@ public:
 	{
 		irr::c8* data = (irr::c8*)pData;
 
-		if (data)
+		if (data != irr::video::BindlessInclude)
 			delete[] data;
 
 		return S_OK;
@@ -43,6 +44,14 @@ public:
 
 	STDMETHOD(Open(D3D_INCLUDE_TYPE IncludeType, LPCSTR pFileName, LPCVOID pParentData, LPCVOID* ppData, UINT* pBytes))
 	{
+		if (!strcmp(pFileName, irr::video::BindlessIncludeName))
+		{
+			// Says that there is no such thing on this driver.
+			*ppData = irr::video::BindlessInclude;
+			*pBytes = sizeof(irr::video::BindlessInclude) - 1;
+			return S_OK;
+		}
+
 		irr::core::stringc lfilename = "media//shaders//";
 		lfilename.append(pFileName);
 		irr::io::IReadFile* file = FileSystem->createAndOpenFile(lfilename);
@@ -357,6 +366,7 @@ namespace irr
 					strides.push_back(StreamOutputFormat->getVertexSize(i));
 				//flags |= D3DCOMPILE_ENABLE_BACKWARDS_COMPATIBILITY;
 				hr = Device->CreateGeometryShaderWithStreamOutput(shaderBuffer->GetBufferPointer(), shaderBuffer->GetBufferSize(), &soDecl[0], soDecl.size(), &strides[0], stridecount, D3D11_SO_NO_RASTERIZED_STREAM, 0, (ID3D11GeometryShader**)(&shaders[type]->shader));
+				shaders[type]->StreamOutput = true;
 				break;
 			}
 			}
@@ -485,12 +495,14 @@ namespace irr
 			if (!var)
 				return false;
 
-			core::matrix4* m = NULL;
-			// if it is a matrix transpose it
-			if (var->classType == D3D_SVC_MATRIX_COLUMNS)
+			// if it is a matrix transpose it, in a copy: the caller may hand the same one over again.
+			// The floats are a core::matrix4 even when fewer than 16 are asked for (float4x3).
+			core::matrix4 transposed;
+			const bool isMatrix = var->classType == D3D_SVC_MATRIX_COLUMNS;
+			if (isMatrix)
 			{
-				m = (core::matrix4*)floats;
-				*m = m->getTransposed();
+				memcpy(transposed.pointer(), floats, 16 * sizeof(f32));
+				transposed = transposed.getTransposed();
 			}
 			SShaderBuffer* buff = getBuffer(type, var->buffer);
 			if (buff == NULL)
@@ -504,10 +516,9 @@ namespace irr
 				return false;
 			}
 
-			if (m)
-				memcpy(byteData, m, count * sizeof(f32));
-			else
-				memcpy(byteData, floats, count * sizeof(f32));
+			memcpy(byteData, floats, count * sizeof(f32));
+			if (isMatrix)
+				memcpy(byteData, transposed.pointer(), core::min_(count, 16) * sizeof(f32));
 
 			return true;
 		}
@@ -705,21 +716,11 @@ namespace irr
 		void CD3D11MaterialRenderer::OnSetMaterial(const video::SMaterial& material, const video::SMaterial& lastMaterial,
 			bool resetAllRenderstates, video::IMaterialRendererServices* services)
 		{
-			if (material.MaterialType != lastMaterial.MaterialType || resetAllRenderstates)
-			{
-				if (BaseRenderer)
-				{
-					//os::Printer::log("Befor Base OnsetMaterial");
-					BaseRenderer->OnSetMaterial(material, material, resetAllRenderstates, services);
-					//os::Printer::log("After Base OnsetMaterial");
-				}
-				else
-				{
-					//os::Printer::log("Befor Base setBasicRenderStates");
-					services->setBasicRenderStates(material, lastMaterial, resetAllRenderstates);
-					//os::Printer::log("After Base setBasicRenderStates");
-				}
-			}
+			// Also when only the settings changed and not the type, as the built-in materials do.
+			if (BaseRenderer)
+				BaseRenderer->OnSetMaterial(material, lastMaterial, resetAllRenderstates, services);
+			else
+				services->setBasicRenderStates(material, lastMaterial, resetAllRenderstates);
 
 			//let callback know used material
 			if (CallBack)
@@ -842,6 +843,12 @@ namespace irr
 			}
 
 #endif
+			// IEEE_STRICT in the top-level pixel/compute source: no fused mad, in Debug too, so a CPU twin can match it bit for bit.
+			if ((pixelShaderProgram && strstr(pixelShaderProgram, "IEEE_STRICT") != NULL) ||
+				(computeShaderProgram && strstr(computeShaderProgram, "IEEE_STRICT") != NULL))
+			{
+				flags |= D3DCOMPILE_IEEE_STRICTNESS;
+			}
 
 			if (!createShader(vertexShaderProgram, vertexShaderEntryPointName, VERTEX_SHADER_TYPE_NAMES[vsCompileTarget], flags, EST_VERTEX_SHADER))
 				return false;
@@ -864,6 +871,20 @@ namespace irr
 			if (StreamOutputFormat && !createShader(geometryShaderProgram, geometryShaderEntryPointName, GEOMETRY_SHADER_TYPE_NAMES[gsCompileTarget], flags, EST_STREAM_OUTPUT_SHADER))
 				return false;
 
+			// D3D11 could run a t# that differs between two stages, but not the other drivers.
+			u8 kinds[MATERIAL_MAX_TEXTURES] = {};
+			for (u32 stage = 0; stage < EST_COUNT; ++stage)
+			{
+				const SShader* const shader = shaders[stage];
+				for (u32 i = 0; shader && i < MATERIAL_MAX_TEXTURES; ++i)
+				{
+					const u32 bit = 1u << i;
+					if (((shader->texturesUsed | shader->buffersUsed) & bit) &&
+						!CNullDriver::mergeResourceKind(kinds, i, (shader->texturesUsed & bit) ? CNullDriver::ESRK_TEXTURE :
+							(shader->typedBuffersUsed & bit) ? CNullDriver::ESRK_TYPED_BUFFER : CNullDriver::ESRK_BUFFER))
+						return false;
+				}
+			}
 			return true;
 		}
 
@@ -967,7 +988,8 @@ namespace irr
 					return NULL;
 				}
 
-				sBuffer->cData = malloc(sBuffer->size);
+				// Zero until set, as on the other drivers: a constant nobody sets would read what was there.
+				sBuffer->cData = calloc(1, sBuffer->size);
 			}
 
 			return sBuffer;
@@ -1068,10 +1090,28 @@ namespace irr
 					//os::Printer::log(BindingTexture.c_str());
 					break;
 				}
+				case D3D_SIT_STRUCTURED:
+				case D3D_SIT_BYTEADDRESS:
+				{
+					for (u32 j = resourceDesc.BindPoint; j < resourceDesc.BindPoint + resourceDesc.BindCount && j < 32; ++j)
+						sh->buffersUsed |= 1u << j;
+					break;
+				}
 				case D3D_SIT_TEXTURE:
 				{
+					if (resourceDesc.Dimension == D3D_SRV_DIMENSION_BUFFER)
+					{
+						for (u32 j = resourceDesc.BindPoint; j < resourceDesc.BindPoint + resourceDesc.BindCount && j < 32; ++j)
+							sh->typedBuffersUsed |= 1u << j;
+						sh->buffersUsed |= sh->typedBuffersUsed;
+						break;
+					}
 					for (u32 j = resourceDesc.BindPoint; j < resourceDesc.BindPoint + resourceDesc.BindCount; ++j)
+					{
 						sh->texturesUsed |= 1 << j;
+						if (resourceDesc.Dimension == D3D_SRV_DIMENSION_TEXTURE2DMS || resourceDesc.Dimension == D3D_SRV_DIMENSION_TEXTURE2DMSARRAY)
+							sh->multisampledUsed |= 1 << j;
+					}
 					//irr::core::stringc BindingTexture = "Texture bind count : ";
 					//BindingTexture += resourceDesc.BindCount;
 					//BindingTexture += " Texture Bind Point : ";

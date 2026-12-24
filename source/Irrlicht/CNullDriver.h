@@ -23,6 +23,8 @@
 #include "SExposedVideoData.h"
 #include "CNullDriverCommon.h"
 #include "CCommandBufferDriver.h"
+#include "CTransientTargetHelpers.h"
+#include <atomic>
 #include <shared_mutex>
 #include <concrt.h>
 
@@ -41,6 +43,29 @@ namespace irr
 	{
 		class IImageLoader;
 		class IImageWriter;
+
+		//! A clear color for a render target of an integer format, see IVideoDriver::addRenderTargetTexture().
+		template<class T> inline void getIntegerClearColor(ECOLOR_FORMAT format, SColor color, T (&out)[4])
+		{
+			const u32 highest = format == ECF_R8_SINT || format == ECF_R8G8_SINT || format == ECF_R8G8B8A8_SINT ? 127 : 255;
+			out[0] = static_cast<T>(core::min_(color.getRed(), highest));
+			out[1] = static_cast<T>(core::min_(color.getGreen(), highest));
+			out[2] = static_cast<T>(core::min_(color.getBlue(), highest));
+			out[3] = static_cast<T>(core::min_(color.getAlpha(), highest));
+		}
+
+		//! What a setRenderTarget() form clears `target` to, 0 for the back buffer. Numbers for an integer format.
+		inline SColorf getTargetClearColor(const ITexture* target, SColor color, bool swapRedBlue)
+		{
+			if (target && IImage::isIntegerFormat(target->getColorFormat()))
+			{
+				f32 numbers[4];
+				getIntegerClearColor(target->getColorFormat(), color, numbers);
+				return SColorf(numbers[0], numbers[1], numbers[2], numbers[3]);
+			}
+			const SColorf result(color);
+			return swapRedBlue ? SColorf(result.b, result.g, result.r, result.a) : result;
+		}
 
 		class CNullDriver : public CNullDriverCommon
 		{
@@ -66,6 +91,26 @@ namespace irr
 
 			//! queries the features of the driver, returns true if feature is available
 			virtual bool queryFeature(E_VIDEO_DRIVER_FEATURE feature) const _IRR_OVERRIDE_;
+
+			//! The slots are kept here; each driver reads them when it draws.
+			virtual bool bindGraphicsBuffer(u32 slot, scene::IComputeBuffer* buffer) _IRR_OVERRIDE_;
+			virtual void unbindGraphicsBuffers() _IRR_OVERRIDE_;
+
+			//! Bytes of one element in an IComputeBuffer::setElementFormat() format, 0 when it can't be one.
+			static u32 getElementFormatSize(ECOLOR_FORMAT format);
+
+			//! What a shader declares at a t# register.
+			enum E_SHADER_RESOURCE_KIND
+			{
+				ESRK_NONE = 0,
+				ESRK_TEXTURE,
+				ESRK_BUFFER,		//!< StructuredBuffer, ByteAddressBuffer
+				ESRK_TYPED_BUFFER,
+				ESRK_ACCELERATION_STRUCTURE
+			};
+			//! Merges what a stage declares at t<slot> into `kinds`, one entry per slot for all graphics stages.
+			/** \return false, logged, when another stage declares something else there. */
+			static bool mergeResourceKind(u8* kinds, u32 slot, E_SHADER_RESOURCE_KIND kind);
 
 			//! See IVideoDriver: the flag is stored here, the drivers read PerTargetBlend in their
 			//! setRenderTarget(array).
@@ -363,6 +408,10 @@ namespace irr
 			//! Returns if a texture creation flag is enabled or disabled.
 			virtual bool getTextureCreationFlag(E_TEXTURE_CREATION_FLAG flag) const _IRR_OVERRIDE_;
 
+			//! Limits the anisotropic filtering of every material layer.
+			virtual void setAnisotropyLimit(u8 limit) _IRR_OVERRIDE_;
+			virtual u8 getAnisotropyLimit() const _IRR_OVERRIDE_ { return AnisotropyLimit; }
+
 			//! Creates a software image from a file.
 			virtual IImage* createImageFromFile(const io::path& filename) _IRR_OVERRIDE_;
 
@@ -462,6 +511,30 @@ namespace irr
 			actual value of pixels. */
 			virtual u32 getOcclusionQueryResult(std::shared_ptr<scene::ISceneNode> node) const _IRR_OVERRIDE_;
 
+			//! Create a named GPU timer.
+			virtual void addGpuTimer(const core::stringc& name) _IRR_OVERRIDE_;
+
+			//! Remove a GPU timer.
+			virtual void removeGpuTimer(const core::stringc& name) _IRR_OVERRIDE_;
+
+			//! Remove all GPU timers.
+			virtual void removeAllGpuTimers() _IRR_OVERRIDE_;
+
+			//! Start timing name.
+			virtual void beginGpuTimer(const core::stringc& name) _IRR_OVERRIDE_;
+
+			//! Stop timing name.
+			virtual void endGpuTimer(const core::stringc& name) _IRR_OVERRIDE_;
+
+			//! Update timer, retrieving its result from the GPU.
+			virtual void updateGpuTimer(const core::stringc& name, bool block = true) _IRR_OVERRIDE_;
+
+			//! Update all GPU timers, retrieving results from GPU.
+			virtual void updateAllGpuTimers(bool block = true) _IRR_OVERRIDE_;
+
+			//! Return timer result, in milliseconds of GPU time.
+			virtual f32 getGpuTimerResult(const core::stringc& name) const _IRR_OVERRIDE_;
+
 			//! Only used by the engine internally.
 			/** Used to notify the driver that the window was resized. */
 			virtual void OnResize(const core::dimension2d<u32>& size) _IRR_OVERRIDE_;
@@ -469,6 +542,12 @@ namespace irr
 			//! Adds a new material renderer to the video device.
 			virtual s32 addMaterialRenderer(IMaterialRenderer* renderer,
 				const char* name = 0) _IRR_OVERRIDE_;
+
+			//! Ordinary targets, without EVDF_TRANSIENT_TARGETS.
+			virtual bool addTransientTargets(const core::array<STransientTarget>& wanted, core::array<ITexture*>& targets,
+				STransientMemory* memory = 0) _IRR_OVERRIDE_;
+			//! Only checks the call: such a target has its memory all the time.
+			virtual bool startTransientTarget(ITexture* target) _IRR_OVERRIDE_;
 
 			//! Returns driver and operating system specific data about the IVideoDriver.
 			virtual const SExposedVideoData& getExposedVideoData() _IRR_OVERRIDE_;
@@ -753,6 +832,181 @@ namespace irr
 			virtual bool checkDriverReset() _IRR_OVERRIDE_ { return false; }
 		protected:
 
+			//! The depth bias of a material as the APIs take it: they add it to the stored depth.
+			/** Away from the viewer is towards a smaller depth when depth is reversed, as the engine's is, and
+			towards a larger one otherwise. The depth test says which. */
+			struct SPolygonOffset
+			{
+				f32 Bias = 0.f;
+				f32 Slope = 0.f;
+				f32 Clamp = 0.f;
+			};
+			static SPolygonOffset getPolygonOffset(const SMaterial& material)
+			{
+				const bool nearIsSmall = material.ZBuffer == ECFN_LESS || material.ZBuffer == ECFN_LESSEQUAL;
+				const f32 away = nearIsSmall ? 1.f : -1.f;
+				SPolygonOffset offset;
+				if (material.PolygonOffsetDepthBias != 0.f || material.PolygonOffsetSlopeScale != 0.f)
+				{
+					offset.Bias = away * material.PolygonOffsetDepthBias;
+					offset.Slope = away * material.PolygonOffsetSlopeScale;
+				}
+				else if (material.PolygonOffsetFactor)
+				{
+					offset.Slope = material.PolygonOffsetDirection == EPO_BACK ? away : -away;
+					offset.Bias = offset.Slope * material.PolygonOffsetFactor;
+				}
+				else
+					return offset;
+				offset.Clamp = away * material.PolygonOffsetClamp;
+				return offset;
+			}
+
+			//! Whether a draw with this material tests the depth bounds. Says so once when the driver cannot.
+			bool usesDepthBounds(const SMaterial& material) const
+			{
+				return (material.DepthBoundsMin > 0.f || material.DepthBoundsMax < 1.f) &&
+					(queryFeature(EVDF_DEPTH_BOUNDS) || refuse("SMaterial::DepthBoundsMin", "EVDF_DEPTH_BOUNDS is absent"));
+			}
+
+			//! The E_SHADING_RATE a draw with this material gets. Bit n of `allowed`: the device has rate n.
+			u8 getShadingRate(const SMaterial& material, u32 allowed) const
+			{
+				if (material.ShadingRate == ESR_1X1 || material.ShadingRate > ESR_4X4 ||
+					(!queryFeature(EVDF_VARIABLE_RATE_SHADING) && !refuse("SMaterial::ShadingRate", "EVDF_VARIABLE_RATE_SHADING is absent")))
+					return ESR_1X1;
+				const core::dimension2d<u32> wanted = getShadingRateSize(material.ShadingRate);
+				u8 best = ESR_1X1;
+				for (u8 rate = ESR_1X2; rate <= material.ShadingRate; ++rate)
+				{
+					const core::dimension2d<u32> size = getShadingRateSize(rate);
+					if ((allowed & (1u << rate)) && size.Width <= wanted.Width && size.Height <= wanted.Height &&
+						size.getArea() >= getShadingRateSize(best).getArea())
+						best = rate;
+				}
+				return best;
+			}
+			static core::dimension2d<u32> getShadingRateSize(u8 rate)
+			{
+				static const u8 sizes[ESR_4X4 + 1][2] = { { 1, 1 }, { 1, 2 }, { 2, 1 }, { 2, 2 }, { 2, 4 }, { 4, 2 }, { 4, 4 } };
+				return core::dimension2d<u32>(sizes[rate][0], sizes[rate][1]);
+			}
+
+			//! For getPrimitiveCountDrawn(), with the counts resolveDrawRange() filled in.
+			void countPrimitives(const scene::IMeshBuffer* mb, const SDrawRange& range);
+
+			//! What checkRenderPass() and checkTextureView() ask the driver about a texture.
+			struct STextureInfo
+			{
+				bool IsTarget = false;	//!< a pass can draw to it
+				u32 MipLevels = 0;	//!< 0: creating it failed
+				bool IsTiled = false;
+				u32 Slices = 1;		//!< of mip 0, for a volume
+				u32 Samples = 1;
+				//! The texture whose memory it is, and what the first mip and slice are there: a texture view shows a part.
+				const ITexture* Owner = 0;
+				u32 FirstMip = 0;
+				u32 FirstSlice = 0;
+			};
+			virtual STextureInfo getTextureInfo(const ITexture* texture) const { return STextureInfo(); }
+
+			//! Whether setRenderPass() can bind this, logged when not.
+			/** Replaces a SliceCount of 0, and gives the size, samples and slices all targets share. */
+			bool checkRenderPass(SRenderPassDesc& desc, core::dimension2d<u32>& size, u32& samples, u32& slices) const;
+
+			//! Whether a draw or clear has to be left out: it writes what the pass has read only. Logged once.
+			bool writesReadOnly(bool depth, bool stencil);
+			//! SRenderPassDesc::ReadOnlyDepth and ReadOnlyStencil of the bound pass, set by the drivers that have them.
+			bool ReadOnlyDepth;
+			bool ReadOnlyStencil;
+			bool WarnedReadOnlyDepth;
+
+			//! SRenderPassDesc::ViewMask of the bound pass, set by the drivers with EVDF_MULTIVIEW.
+			u32 ViewMask = 0;
+			//! What the driver attributes say about such a pass. MaxViews is 0 without EVDF_MULTIVIEW.
+			struct SViewSupport
+			{
+				u32 MaxViews = 0;
+				bool Geometry = false;
+				bool Tessellation = false;
+			};
+			SViewSupport ViewSupport;
+			//! The driver attribute, 0 without EVDF_SHADING_RATE_IMAGE.
+			u32 ShadingRateTileSize = 0;
+			void setViewSupport(const SViewSupport& support);
+			//! The slices a mask reaches to: its highest bit + 1.
+			static u32 getViewCount(u32 viewMask);
+			//! Whether the ViewMask rules out a draw with these shaders. Logged once.
+			bool refusesViews(bool namesSlice, bool geometry, bool tessellation, bool streamOutput, bool mesh) const;
+
+			//! Logs, once, that a shader reads zero from the texture `name`: only one of them is multisampled.
+			void warnMultisampleMismatch(const io::path& name);
+			bool WarnedMultisampleMismatch = false;
+
+			//! Whether addRenderTargetTexture() can make a texture with samples, logged when not. `levels`: queryMultisampleLevels().
+			bool checkMultisampleTexture(ECOLOR_FORMAT format, u32 levels, const io::path& name) const;
+
+			//! An array has no samples: takes them away, logged.
+			static void checkMultisampleArray(u32& sampleCount, u32 arraySlices, const io::path& name);
+
+			//! Whether createTextureView() can make this, logged when not. Replaces what is left to the defaults.
+			bool checkTextureView(const ITexture* texture, STextureViewDesc& desc) const;
+
+			//! Whether addTransientTargets() was asked for something that exists, logged when not.
+			/** Replaces the values that stand for a default. The formats are left to the driver. */
+			bool checkTransientTargets(core::array<STransientTarget>& wanted) const;
+
+			//! Logs, once, that the memory of `target` belongs to another one. `block` is 0 for an ordinary texture.
+			void checkTransientUse(const STransientBlock* block, const ITexture* target) const;
+
+			//! The SRenderPassTarget::ColorMask of up to 8 targets, 4 bits each: red 1, green 2, blue 4, alpha 8.
+			/** Those bits mean the same in D3D11, D3D12 and Vulkan. */
+			static u32 packColorMasks(const core::array<SRenderPassTarget>& targets)
+			{
+				u32 packed = 0xffffffff;
+				for (u32 i = 0; i < 8 && !targets.empty(); ++i)
+				{
+					// Past the end the last one again: equal masks need no state per target.
+					const u32 mask = targets[core::min_(i, targets.size() - 1)].ColorMask;
+					const u32 bits = (mask & ECP_RED ? 1 : 0) | (mask & ECP_GREEN ? 2 : 0) | (mask & ECP_BLUE ? 4 : 0) | (mask & ECP_ALPHA ? 8 : 0);
+					packed &= ~((~bits & 15u) << (4 * i));
+				}
+				return packed;
+			}
+
+			//! What SMaterial::TargetColorMask leaves of the packed masks of `count` bound targets.
+			static u32 combineColorMasks(u32 packed, u32 targetColorMask, u32 count)
+			{
+				// E_COLOR_PLANE starts with alpha.
+				packed &= ((targetColorMask >> 1) & 0x77777777) | ((targetColorMask & 0x11111111) << 3);
+				const u32 bound = count < 8 ? (1u << (4 * count)) - 1 : 0xffffffff;
+				return (packed & bound) | ((packed & 15) * 0x11111111u & ~bound);
+			}
+
+			//! Whether packed masks need no state per target.
+			static bool sameColorMasks(u32 packed) { return packed == (packed & 15) * 0x11111111u; }
+
+			//! The scissor of one viewport as IVideoDriver::setScissorRects() defines it, within `bounds`.
+			static core::rect<s32> getScissor(const core::array<core::rect<s32> >& rects, u32 viewport,
+				const core::rect<s32>& bounds)
+			{
+				if (rects.empty() || (rects.size() > 1 && viewport >= rects.size()))
+					return bounds;
+				core::rect<s32> scissor = rects[rects.size() == 1 ? 0 : viewport];
+				scissor.clipAgainst(bounds);
+				return scissor;
+			}
+
+			//! For a graphics slot whose buffer is no Buffer<T> where the shader wants one, or the reverse.
+			void warnBufferKind(u32 slot);
+
+			//! queryTextureFormat() for a function about to create a texture: false is logged.
+			bool checkTextureFormat(ECOLOR_FORMAT format, u32 usage, const io::path& name) const;
+
+			//! The same for a render target. Takes the samples and mips from an integer one: only averaging
+			//! its texels could resolve or fill them.
+			bool checkRenderTargetFormat(ECOLOR_FORMAT format, u32& sampleCount, u32& mipLevels, const io::path& name) const;
+
 			//! deletes all textures
 			void deleteAllTextures();
 
@@ -764,6 +1018,13 @@ namespace irr
 
 			//! Creates a texture from a loaded IImage.
 			virtual ITexture* addTexture(const io::path& name, IImage* image, void* mipmapData = 0) _IRR_OVERRIDE_;
+
+			//! Creates an array, cube or volume texture from loaded IImages, one per slice.
+			virtual ITexture* addTextureArray(const core::array<IImage*>& images, E_TEXTURE_TYPE type, const io::path& name) _IRR_OVERRIDE_;
+
+			//! returns a device dependent texture array from images, one per slice
+			//! Default: one texture per slice, then the texture array path. Drivers override it to skip the slices.
+			virtual video::ITexture* createDeviceDependentTexture(const core::array<IImage*>& images, const E_TEXTURE_TYPE Type, const io::path& name);
 
 			//! returns a device dependent texture from a software surface (IImage)
 			//! THIS METHOD HAS TO BE OVERRIDDEN BY DERIVED DRIVERS WITH OWN TEXTURES
@@ -826,7 +1087,8 @@ namespace irr
 			{
 				SDummyTexture(const io::path& name) : ITexture(name) {};
 
-				virtual void* lock(E_TEXTURE_LOCK_MODE mode = ETLM_READ_WRITE, u32 mipmapLevel = 0) _IRR_OVERRIDE_ { return 0; }
+				virtual void* lock(E_TEXTURE_LOCK_MODE mode = ETLM_READ_WRITE, u32 mipmapLevel = 0, u32 layer = 0,
+					E_TEXTURE_LOCK_FLAGS lockFlags = ETLF_FLIP_Y_UP_RTT) _IRR_OVERRIDE_ { return 0; }
 				virtual void unlock()_IRR_OVERRIDE_ {}
 				virtual void regenerateMipMapLevels(void* mipmapData = 0) _IRR_OVERRIDE_ {}
 			};
@@ -887,6 +1149,16 @@ namespace irr
 			mutable std::shared_mutex shaderArrayLock;
 			core::array<SOccQuery> OcclusionQueries;
 
+			struct SGpuTimer
+			{
+				SGpuTimer(const core::stringc& name) : Name(name), PID(0), Result(0.f) {}
+				core::stringc Name;
+				void* PID; // driver-owned opaque GPU resource; unused in CNullDriver
+				f32 Result;
+				bool operator==(const SGpuTimer& other) const { return other.Name == Name; }
+			};
+			core::array<SGpuTimer> GpuTimers;
+
 			core::array<video::IImageLoader*> SurfaceLoader;
 			core::array<video::IImageWriter*> SurfaceWriter;
 			core::array<SLight> Lights;
@@ -914,11 +1186,22 @@ namespace irr
 			bool AllowZWriteOnTransparent;
 
 			irr::core::array<CVertexDescriptor*> VertexDescriptor;
+			// Readers (buffer creation, deferred recording) run on PPL workers; adds are rare. Cooperative for the same reason as textureArrayLock.
+			mutable concurrency::reader_writer_lock vertexDescriptorLock;
 
 			bool FeatureEnabled[video::EVDF_COUNT];
 
 			//! setPerTargetBlend(); off, so an MRT set blends like the material unless asked otherwise.
 			bool PerTargetBlend = false;
+
+			//! Atomic: deferred contexts read it while recording.
+			std::atomic<u8> AnisotropyLimit{ 16 };
+
+			//! bindGraphicsBuffer(), each with a reference. Bit s of the mask: slot s holds one.
+			scene::IComputeBuffer* GraphicsBuffers[EMCS_MAX_COMPUTE_SRV_SLOTS] = {};
+			u32 GraphicsBufferMask = 0;
+			bool WarnedGraphicsBuffers = false;
+			bool WarnedBufferKind = false;
 		};
 
 	} // end namespace video

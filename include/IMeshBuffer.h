@@ -75,35 +75,38 @@ namespace irr
 			//! Get primitive count.
 			u32 getPrimitiveCount() const
 			{
-				u32 primitiveCount = 0;
+				return getPrimitiveCount(PrimitiveType, IndexBuffer ? IndexBuffer->getIndexCount() : 0);
+			}
 
-				switch (PrimitiveType)
+			//! Number of primitives `count` indices (or vertices, without an index buffer) describe.
+			static u32 getPrimitiveCount(E_PRIMITIVE_TYPE type, u32 count)
+			{
+				switch (type)
 				{
 				case EPT_POINTS:
 				case EPT_POINT_SPRITES:
-					primitiveCount = IndexBuffer->getIndexCount();
-					break;
-				case scene::EPT_LINE_STRIP:
-					primitiveCount = IndexBuffer->getIndexCount() - 1;
-					break;
-				case scene::EPT_LINE_LOOP:
-					primitiveCount = IndexBuffer->getIndexCount();
-					break;
-				case scene::EPT_LINES:
-					primitiveCount = IndexBuffer->getIndexCount() / 2;
-					break;
-				case scene::EPT_TRIANGLE_STRIP:
-					primitiveCount = IndexBuffer->getIndexCount() - 2;
-					break;
-				case scene::EPT_TRIANGLE_FAN:
-					primitiveCount = IndexBuffer->getIndexCount() - 2;
-					break;
-				case scene::EPT_TRIANGLES:
-					primitiveCount = IndexBuffer->getIndexCount() / 3;
-					break;
+				case EPT_LINE_LOOP:
+					return count;
+				case EPT_LINE_STRIP:
+					return count > 1 ? count - 1 : 0;
+				case EPT_LINES:
+					return count / 2;
+				case EPT_TRIANGLE_STRIP:
+				case EPT_TRIANGLE_FAN:
+					return count > 2 ? count - 2 : 0;
+				case EPT_TRIANGLES:
+					return count / 3;
+				case EPT_LINES_ADJACENCY:
+					return count / 4;
+				case EPT_LINE_STRIP_ADJACENCY:
+					return count > 3 ? count - 3 : 0;
+				case EPT_TRIANGLES_ADJACENCY:
+					return count / 6;
+				case EPT_TRIANGLE_STRIP_ADJACENCY:
+					return count > 5 ? (count - 4) / 2 : 0;
+				default:
+					return getPatchControlPoints(type) ? count / getPatchControlPoints(type) : 0;
 				}
-
-				return primitiveCount;
 			}
 
 			//! Get primitive type.

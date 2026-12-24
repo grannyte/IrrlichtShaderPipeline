@@ -13,6 +13,8 @@
 #ifdef _IRR_COMPILE_WITH_DIRECT3D_12_
 
 #include "CD3D12Driver.h"
+#include "CDriverProfile.h"
+#include "CDXGIFormats.h"
 #include <vector>
 #include <algorithm>
 
@@ -145,7 +147,11 @@ namespace irr
 			case DXGI_FORMAT_BC7_UNORM_SRGB:
 				return 8;
 			default:
-				return 0;
+			{
+				// The other uncompressed formats the engine has.
+				const ECOLOR_FORMAT format = getColorFormatOfDXGI(fmt);
+				return format == ECF_UNKNOWN || IImage::isCompressedFormat(format) ? 0 : IImage::getBitsPerPixelFromFormat(format);
+			}
 			}
 		}
 
@@ -309,10 +315,11 @@ namespace irr
 				return false;
 			}
 
-			CD3D12Driver::UploadScope upload(driver);
+			CD3D12Driver::PendingComputeScope upload(driver);
 			ID3D12GraphicsCommandList* cmdList = upload.commandList();
 			if (!cmdList)
 				return false;
+			upload.keep(outResource); // the copies recorded before a failure still write to it
 
 			std::vector<ComPtr<ID3D12Resource>> uploadBuffers;
 			uploadBuffers.reserve((resDim == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? mipCount : (mipCount * arraySize));
@@ -438,15 +445,26 @@ namespace irr
 				cmdList->ResourceBarrier(1, &toShaderResource);
 			}
 
-			upload.endAndWait();
+			for (ComPtr<ID3D12Resource>& buffer : uploadBuffers)
+				upload.keep(std::move(buffer));
 			return ok;
 		}
 
 		//--------------------------------------------------------------------------------------
-		bool CreateDDSTextureFromMemory12(CD3D12Driver* driver, const unsigned char* ddsData,
-			size_t ddsDataSize, SDDSTexture12Result& outResult)
+		// Layout of one .dds file, as parsed from its headers.
+		struct SDDSInfo12
 		{
-			if (!driver || !ddsData)
+			size_t Width = 0, Height = 0, Depth = 1, ArraySize = 1, MipCount = 1;
+			DXGI_FORMAT Format = DXGI_FORMAT_UNKNOWN;
+			bool IsCubeMap = false;
+			D3D12_RESOURCE_DIMENSION Dimension = D3D12_RESOURCE_DIMENSION_UNKNOWN;
+			const byte* BitData = nullptr;
+			size_t BitSize = 0;
+		};
+
+		static bool ParseDDS12(const unsigned char* ddsData, size_t ddsDataSize, SDDSInfo12& info)
+		{
+			if (!ddsData)
 			{
 				os::Printer::log("DDSTextureLoader12: driver/donnees nulles", ELL_ERROR);
 				return false;
@@ -558,21 +576,191 @@ namespace irr
 				return false;
 			}
 
+			info.Width = width;
+			info.Height = height;
+			info.Depth = depth;
+			info.ArraySize = arraySize;
+			info.MipCount = mipCount;
+			info.Format = format;
+			info.IsCubeMap = isCubeMap;
+			info.Dimension = resDim;
+			info.BitData = bitData;
+			info.BitSize = bitSize;
+			return true;
+		}
+
+		//--------------------------------------------------------------------------------------
+		bool CreateDDSTextureFromMemory12(CD3D12Driver* driver, const unsigned char* ddsData,
+			size_t ddsDataSize, SDDSTexture12Result& outResult)
+		{
+			SDDSInfo12 info;
+			if (!driver || !ParseDDS12(ddsData, ddsDataSize, info))
+				return false;
+
 			ComPtr<ID3D12Resource> resource;
-			if (!CreateAndUploadResource(driver, resDim, width, height, depth, mipCount, arraySize,
-				format, bitData, bitSize, resource))
+			if (!CreateAndUploadResource(driver, info.Dimension, info.Width, info.Height, info.Depth, info.MipCount,
+				info.ArraySize, info.Format, info.BitData, info.BitSize, resource))
 			{
 				return false;
 			}
 
 			outResult.Resource = resource;
-			outResult.Format = format;
-			outResult.Width = static_cast<UINT>(width);
-			outResult.Height = static_cast<UINT>(height);
-			outResult.MipLevels = static_cast<UINT>(mipCount);
-			outResult.ArraySize = static_cast<UINT>(arraySize);
-			outResult.IsCubeMap = isCubeMap;
-			outResult.Dimension = resDim;
+			outResult.Format = info.Format;
+			outResult.Width = static_cast<UINT>(info.Width);
+			outResult.Height = static_cast<UINT>(info.Height);
+			outResult.MipLevels = static_cast<UINT>(info.MipCount);
+			outResult.ArraySize = static_cast<UINT>(info.ArraySize);
+			outResult.IsCubeMap = info.IsCubeMap;
+			outResult.Dimension = info.Dimension;
+			return true;
+		}
+
+		//--------------------------------------------------------------------------------------
+		bool CreateDDSTextureArrayFromMemory12(CD3D12Driver* driver, unsigned int count, const unsigned char* const* ddsData,
+			const size_t* ddsDataSize, SDDSTexture12Result& outResult)
+		{
+			if (!driver || count == 0 || !driver->getDevice())
+				return false;
+
+			std::vector<SDDSInfo12> files(count);
+			for (u32 i = 0; i < count; ++i)
+			{
+				if (!ParseDDS12(ddsData[i], ddsDataSize[i], files[i]))
+					return false;
+				const SDDSInfo12& f = files[i];
+				if (f.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || f.ArraySize != 1 || f.IsCubeMap ||
+					f.Width != files[0].Width || f.Height != files[0].Height ||
+					f.MipCount != files[0].MipCount || f.Format != files[0].Format)
+				{
+					os::Printer::log("DDSTextureLoader12: array slices must be plain 2D .dds of one size, format and mip count", ELL_ERROR);
+					return false;
+				}
+			}
+
+			const SDDSInfo12& base = files[0];
+			ID3D12Device2* device = driver->getDevice();
+			D3D12_HEAP_PROPERTIES heapProps = {};
+			heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
+			D3D12_RESOURCE_DESC desc = {};
+			desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+			desc.Width = static_cast<UINT64>(base.Width);
+			desc.Height = static_cast<UINT>(base.Height);
+			desc.DepthOrArraySize = static_cast<UINT16>(count);
+			desc.MipLevels = static_cast<UINT16>(base.MipCount);
+			desc.Format = base.Format;
+			desc.SampleDesc = { 1, 0 };
+			desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+			desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+			ComPtr<ID3D12Resource> resource;
+			if (FAILED(device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc,
+				D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&resource))))
+			{
+				os::Printer::log("DDSTextureLoader12: CreateCommittedResource (array) a echoue", ELL_ERROR);
+				return false;
+			}
+
+			// Every slice has the same footprints; each batch of slices has its own upload buffer.
+			const UINT mips = static_cast<UINT>(base.MipCount);
+			std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints(mips);
+			std::vector<UINT> numRows(mips);
+			std::vector<UINT64> rowSizes(mips);
+			UINT64 sliceBytes = 0;
+			device->GetCopyableFootprints(&desc, 0, mips, 0, footprints.data(), numRows.data(), rowSizes.data(), &sliceBytes);
+			const UINT64 alignment = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+			sliceBytes = (sliceBytes + alignment - 1) & ~(alignment - 1);
+			const UINT64 batchBudget = 64ull * 1024 * 1024;
+			const u32 slicesPerBatch = static_cast<u32>(std::max<UINT64>(1, std::min<UINT64>(count, batchBudget / sliceBytes)));
+
+			D3D12_HEAP_PROPERTIES uploadHeapProps = {};
+			uploadHeapProps.Type = D3D12_HEAP_TYPE_UPLOAD;
+			D3D12_RESOURCE_DESC uploadDesc = {};
+			uploadDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+			uploadDesc.Width = sliceBytes * slicesPerBatch;
+			uploadDesc.Height = 1;
+			uploadDesc.DepthOrArraySize = 1;
+			uploadDesc.MipLevels = 1;
+			uploadDesc.Format = DXGI_FORMAT_UNKNOWN;
+			uploadDesc.SampleDesc = { 1, 0 };
+			uploadDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+			for (u32 first = 0; first < count; first += slicesPerBatch)
+			{
+				const u32 last = std::min<u32>(count, first + slicesPerBatch);
+				uploadDesc.Width = sliceBytes * (last - first);
+				ComPtr<ID3D12Resource> uploadBuffer;
+				if (FAILED(device->CreateCommittedResource(&uploadHeapProps, D3D12_HEAP_FLAG_NONE, &uploadDesc,
+					D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&uploadBuffer))))
+				{
+					os::Printer::log("DDSTextureLoader12: CreateCommittedResource (upload) a echoue", ELL_ERROR);
+					return false;
+				}
+				CD3D12Driver::PendingComputeScope upload(driver);
+				ID3D12GraphicsCommandList* cmdList = upload.commandList();
+				if (!cmdList)
+					return false;
+				upload.keep(uploadBuffer);
+				upload.keep(resource);
+
+				byte* mapped = nullptr;
+				D3D12_RANGE noRead = { 0, 0 };
+				if (FAILED(uploadBuffer->Map(0, &noRead, reinterpret_cast<void**>(&mapped))))
+					return false;
+				for (u32 slice = first; slice < last; ++slice)
+				{
+					const byte* src = files[slice].BitData;
+					const byte* srcEnd = src + files[slice].BitSize;
+					const UINT64 sliceOffset = (slice - first) * sliceBytes;
+					size_t w = base.Width, h = base.Height;
+					for (UINT mip = 0; mip < mips; ++mip)
+					{
+						size_t mipBytes = 0, mipRowBytes = 0, mipRows = 0;
+						if (!GetSurfaceInfo12(w, h, base.Format, mipBytes, mipRowBytes, mipRows) || src + mipBytes > srcEnd)
+						{
+							os::Printer::log("DDSTextureLoader12: donnees .dds tronquees", ELL_ERROR);
+							uploadBuffer->Unmap(0, nullptr);
+							return false;
+						}
+						const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp = footprints[mip];
+						byte* dst = mapped + sliceOffset + fp.Offset;
+						const size_t copyRowBytes = std::min<size_t>(mipRowBytes, static_cast<size_t>(rowSizes[mip]));
+						for (size_t row = 0; row < mipRows && row < numRows[mip]; ++row)
+							memcpy(dst + row * fp.Footprint.RowPitch, src + row * mipRowBytes, copyRowBytes);
+						src += mipBytes;
+
+						D3D12_TEXTURE_COPY_LOCATION dstLoc = {};
+						dstLoc.pResource = resource.Get();
+						dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+						dstLoc.SubresourceIndex = mip + slice * mips;
+						D3D12_TEXTURE_COPY_LOCATION srcLoc = {};
+						srcLoc.pResource = uploadBuffer.Get();
+						srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+						srcLoc.PlacedFootprint = fp;
+						srcLoc.PlacedFootprint.Offset = sliceOffset + fp.Offset;
+						cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+
+						w = std::max<size_t>(1, w >> 1);
+						h = std::max<size_t>(1, h >> 1);
+					}
+				}
+				uploadBuffer->Unmap(0, nullptr);
+
+				if (last == count)
+				{
+					CD3DX12_RESOURCE_BARRIER toShaderResource = CD3DX12_RESOURCE_BARRIER::Transition(
+						resource.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+					cmdList->ResourceBarrier(1, &toShaderResource);
+				}
+			}
+
+			outResult.Resource = resource;
+			outResult.Format = base.Format;
+			outResult.Width = static_cast<UINT>(base.Width);
+			outResult.Height = static_cast<UINT>(base.Height);
+			outResult.MipLevels = mips;
+			outResult.ArraySize = count;
+			outResult.IsCubeMap = false;
+			outResult.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
 			return true;
 		}
 	}

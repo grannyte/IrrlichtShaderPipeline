@@ -170,8 +170,70 @@ public:
 		case ECF_BC5_U:
 		case ECF_BC5_S:
 			return 8;
+		case ECF_R8S:
+		case ECF_R8_UINT:
+		case ECF_R8_SINT:
+			return 8;
+		case ECF_R8G8_UINT:
+		case ECF_R8G8_SINT:
+		case ECF_R16_UINT:
+		case ECF_R16_SINT:
+			return 16;
+		case ECF_A8R8G8B8S:
+		case ECF_A8R8G8B8_SRGB:
+		case ECF_R8G8B8A8_UINT:
+		case ECF_R8G8B8A8_SINT:
+		case ECF_R16G16_UINT:
+		case ECF_R16G16_SINT:
+		case ECF_R32_UINT:
+		case ECF_R32_SINT:
+		case ECF_R10G10B10A2:
+		case ECF_R11G11B10F:
+		case ECF_R9G9B9E5:
+			return 32;
+		case ECF_DF32S8:
+		case ECF_R16G16B16A16_UINT:
+		case ECF_R16G16B16A16_SINT:
+		case ECF_R32G32_UINT:
+		case ECF_R32G32_SINT:
+		case ECF_R16G16B16A16:
+		case ECF_R16G16B16A16S:
+			return 64;
+		case ECF_B32G32R32F:
+			return 96;
+		case ECF_R32G32B32A32_UINT:
+		case ECF_R32G32B32A32_SINT:
+			return 128;
 		default:
 			return 0;
+		}
+	}
+
+	//! True for a format whose channels a shader reads as integers.
+	static bool isIntegerFormat(const ECOLOR_FORMAT format)
+	{
+		return format >= ECF_R8_UINT && format <= ECF_R32G32B32A32_SINT;
+	}
+
+	//! True for an integer format with a sign.
+	static bool isSignedIntegerFormat(const ECOLOR_FORMAT format)
+	{
+		return format >= ECF_R8_SINT && format <= ECF_R32G32B32A32_SINT;
+	}
+
+	//! True for a format whose colors are stored sRGB encoded and read as linear.
+	static bool isSRGBFormat(const ECOLOR_FORMAT format)
+	{
+		switch(format)
+		{
+			case ECF_A8R8G8B8_SRGB:
+			case ECF_DXT1_SRGB:
+			case ECF_DXT3_SRGB:
+			case ECF_DXT5_SRGB:
+			case ECF_BC7_S:
+				return true;
+			default:
+				return false;
 		}
 	}
 
@@ -211,6 +273,20 @@ public:
 		}
 	}
 
+	//! The same format with its colors stored the other way: sRGB encoded for linear, and the reverse.
+	/** \return ECF_UNKNOWN when there is none. */
+	static ECOLOR_FORMAT getOtherEncoding(const ECOLOR_FORMAT format)
+	{
+		static const ECOLOR_FORMAT pairs[][2] = {
+			{ ECF_A8R8G8B8, ECF_A8R8G8B8_SRGB },
+			{ ECF_DXT1, ECF_DXT1_SRGB }, { ECF_DXT3, ECF_DXT3_SRGB }, { ECF_DXT5, ECF_DXT5_SRGB }, { ECF_BC7_U, ECF_BC7_S } };
+		for (u32 i = 0; i < sizeof(pairs) / sizeof(pairs[0]); ++i)
+			for (u32 j = 0; j < 2; ++j)
+				if (pairs[i][j] == format)
+					return pairs[i][1 - j];
+		return ECF_UNKNOWN;
+	}
+
 	//! Bytes one tightly packed surface of `width` x `height` texels takes in `format`.
 	/** Whole 4x4 blocks for a block-compressed format (a 1x1 mip level still costs one block),
 	rows of getBitsPerPixelFromFormat() otherwise. The layout every .dds / .ktx style container
@@ -244,6 +320,16 @@ public:
 			case ECF_DXT5_SRGB:
 			case ECF_BC7_U:
 			case ECF_BC7_S:
+			case ECF_A8R8G8B8_SRGB:
+			case ECF_R10G10B10A2:
+			case ECF_R16G16B16A16:
+			case ECF_R16G16B16A16S:
+			case ECF_R8G8B8A8_UINT:
+			case ECF_R16G16B16A16_UINT:
+			case ECF_R32G32B32A32_UINT:
+			case ECF_R8G8B8A8_SINT:
+			case ECF_R16G16B16A16_SINT:
+			case ECF_R32G32B32A32_SINT:
 				return true;
 			default:
 				return false;
@@ -268,7 +354,8 @@ public:
 	//! test if the color format is only viable for RenderTarget textures
 	/** Since we don't have support for e.g. floating point IImage formats
 	one should test if the color format can be used for arbitrary usage, or
-	if it is restricted to RTTs. */
+	if it is restricted to RTTs. True for every format an image cannot have; a driver may still create
+	a texture of it, see IVideoDriver::queryTextureFormat(). */
 	static bool isRenderTargetOnlyFormat(const ECOLOR_FORMAT format)
 	{
 		switch(format)
@@ -293,6 +380,7 @@ public:
 			case ECF_BC4_S:
 			case ECF_BC5_U:
 			case ECF_BC5_S:
+			case ECF_A8R8G8B8_SRGB:
 				return false;
 			default:
 				return true;

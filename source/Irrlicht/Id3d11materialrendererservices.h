@@ -45,6 +45,9 @@ namespace irr
 		public:
 			virtual CD3D11CallBridge* getBridgeCalls() = 0;
 			virtual ID3D11DeviceContext* getContext() = 0;
+			//! The material being drawn. The renderers are shared by every context, so the one a renderer
+			//! was last told about may be another context's.
+			virtual const SMaterial& getDrawnMaterial() const = 0;
 		};
 	}
 }

@@ -359,6 +359,34 @@ namespace irr
 			}
 
 
+			//! Removes several children of this scene node in one pass over the children list.
+			/** Repeated removeChild() rescans the whole list per call. Overrides of removeChild() are not called.
+			\param children Nodes to remove; nodes that are not children of this node are ignored.
+			\return Number of children removed. */
+			u32 removeChildren(const ISceneNodeList& children)
+			{
+				std::vector<ISceneNode*> doomed;
+				doomed.reserve(children.size());
+				for (const auto& child : children)
+					doomed.push_back(child.get());
+				std::sort(doomed.begin(), doomed.end());
+
+				ChildLock.lock();
+				auto removed = std::remove_if(Children.begin(), Children.end(),
+					[&doomed](const std::shared_ptr<ISceneNode>& child)
+					{
+						if (!std::binary_search(doomed.begin(), doomed.end(), child.get()))
+							return false;
+						child->immediateSetParent(nullptr);
+						return true;
+					});
+				const u32 count = (u32)(Children.end() - removed);
+				Children.erase(removed, Children.end());
+				ChildLock.unlock();
+				return count;
+			}
+
+
 			//! Removes all children of this scene node
 			/** The scene nodes found in the children list are also dropped
 			and might be deleted if no other grab exists on them.

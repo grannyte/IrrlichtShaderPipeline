@@ -83,16 +83,9 @@ namespace irr
 
 		static LARGE_INTEGER HighPerformanceFreq;
 		static BOOL HighPerformanceTimerSupport = FALSE;
-		static BOOL MultiCore = FALSE;
 
 		void Timer::initTimer(bool usePerformanceTimer)
 		{
-#if !defined(_WIN32_WCE) && !defined (_IRR_XBOX_PLATFORM_)
-			// workaround for hires timer on multiple core systems, bios bugs result in bad hires timers.
-			SYSTEM_INFO sysinfo;
-			GetSystemInfo(&sysinfo);
-			MultiCore = (sysinfo.dwNumberOfProcessors > 1);
-#endif
 			if (usePerformanceTimer)
 				HighPerformanceTimerSupport = QueryPerformanceFrequency(&HighPerformanceFreq);
 			else
@@ -104,21 +97,9 @@ namespace irr
 		{
 			if (HighPerformanceTimerSupport)
 			{
-#if !defined(_WIN32_WCE) && !defined (_IRR_XBOX_PLATFORM_)
-				// Avoid potential timing inaccuracies across multiple cores by
-				// temporarily setting the affinity of this process to one core.
-				DWORD_PTR affinityMask = 0;
-				if (MultiCore)
-					affinityMask = SetThreadAffinityMask(GetCurrentThread(), 1);
-#endif
+				// No affinity pin: QPC is consistent across cores, and pinning stalled the thread behind CPU 0.
 				LARGE_INTEGER nTime;
 				BOOL queriedOK = QueryPerformanceCounter(&nTime);
-
-#if !defined(_WIN32_WCE)  && !defined (_IRR_XBOX_PLATFORM_)
-				// Restore the true affinity.
-				if (MultiCore)
-					(void)SetThreadAffinityMask(GetCurrentThread(), affinityMask);
-#endif
 				if (queriedOK)
 					return u32((nTime.QuadPart) * 1000 / HighPerformanceFreq.QuadPart);
 			}

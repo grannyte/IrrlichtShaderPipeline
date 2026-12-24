@@ -796,7 +796,13 @@ CD3D11FixedPipelineRenderer::~CD3D11FixedPipelineRenderer()
 
 bool CD3D11FixedPipelineRenderer::OnRender(IMaterialRendererServices* service, IVertexDescriptor* vtxtype)
 {
-	switch (vtxtype->getID())
+	u32 type = vtxtype->getID();
+	// Another layout with the attributes of the standard one, whatever their types: as on D3D12 and Vulkan.
+	if (type > EVT_TANGENTS && vtxtype->getAttributeBySemantic(EVAS_POSITION) && vtxtype->getAttributeBySemantic(EVAS_NORMAL) &&
+		vtxtype->getAttributeBySemantic(EVAS_COLOR) && vtxtype->getAttributeBySemantic(EVAS_TEXCOORD0))
+		type = EVT_STANDARD;
+
+	switch (type)
 	{
 	case EVT_STANDARD:
 		shaders[EST_VERTEX_SHADER] = vsStandardShader;
@@ -829,6 +835,7 @@ void CD3D11FixedPipelineRenderer::OnSetConstants( IMaterialRendererServices* ser
 	// Read state from the caller, not the immediate driver captured at construction -- a deferred
 	// recording context carries its own transforms/fog/lights. See ID3D11MaterialRendererServices.
 	video::IVideoDriver* driver = service ? service->getVideoDriver() : Driver;
+	const SMaterial& drawn = service ? static_cast<ID3D11MaterialRendererServices*>(service)->getDrawnMaterial() : CurrentMaterial;
 
 	// set fog
 	SColor fogColor;
@@ -841,7 +848,7 @@ void CD3D11FixedPipelineRenderer::OnSetConstants( IMaterialRendererServices* ser
 
 	driver->getFog( fogColor, fogMode, fogStart, fogEnd, fogDensity, pixelFog, rangeFog );
 
-	cbPerTechnique.enableFog = CurrentMaterial.FogEnable;
+	cbPerTechnique.enableFog = drawn.FogEnable;
 	cbPerTechnique.fogColor = fogColor;
 	cbPerTechnique.fogMode = fogMode;
 	cbPerTechnique.fogStart = fogStart;
@@ -854,19 +861,19 @@ void CD3D11FixedPipelineRenderer::OnSetConstants( IMaterialRendererServices* ser
 	// set material
 	SShaderMaterial mtl;
 	ZeroMemory(&mtl, sizeof(SShaderMaterial));
-	mtl.ambient = CurrentMaterial.AmbientColor;
-	mtl.diffuse = CurrentMaterial.DiffuseColor;
-	mtl.specular = CurrentMaterial.SpecularColor;
-	mtl.emissive = CurrentMaterial.EmissiveColor;
-	mtl.type = CurrentMaterial.MaterialType;
-	mtl.shininess = CurrentMaterial.Shininess;
+	mtl.ambient = drawn.AmbientColor;
+	mtl.diffuse = drawn.DiffuseColor;
+	mtl.specular = drawn.SpecularColor;
+	mtl.emissive = drawn.EmissiveColor;
+	mtl.type = drawn.MaterialType;
+	mtl.shininess = drawn.Shininess;
 
 	cbLights.material = mtl;
 
 	// set lightning
-	cbPerTechnique.enableLighting = CurrentMaterial.Lighting;
+	cbPerTechnique.enableLighting = drawn.Lighting;
 
-	if(CurrentMaterial.Lighting)
+	if(drawn.Lighting)
 	{
 		const u32 count = driver->getDynamicLightCount();
 

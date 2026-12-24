@@ -134,7 +134,10 @@ bool COpenGLVertexDescriptor::addAttribute(const core::stringc& name, u32 elemen
 		VertexSize.push_back(0);
 
 	for (u32 i = EInstanceDataStepRate.size(); i <= bufferID; ++i)
+	{
 		EInstanceDataStepRate.push_back(EIDSR_PER_VERTEX);
+		InstanceDataStepRate.push_back(0);
+	}
 
 	COpenGLVertexAttribute* attribute = new COpenGLVertexAttribute(name, elementCount, semantic, type, VertexSize[bufferID], bufferID, LayerCount);
 	Attribute.push_back(attribute);
@@ -4453,6 +4456,7 @@ s32 COpenGLDriver::addMaterialRenderer(IMaterialRenderer* renderer, const char* 
 
 	if (id != -1)
 	{
+		concurrency::reader_writer_lock::scoped_lock_read guard(vertexDescriptorLock);
 		for(u32 i = 0; i < VertexDescriptor.size(); ++i)
 		{
 			((COpenGLVertexDescriptor*)VertexDescriptor[i])->addLocationLayer();
@@ -5189,6 +5193,7 @@ void COpenGLDriver::removeDepthTexture(ITexture* texture)
 
 IVertexDescriptor* COpenGLDriver::addVertexDescriptor(const core::stringc& pName)
 {
+	concurrency::reader_writer_lock::scoped_lock guard(vertexDescriptorLock);
 	for(u32 i = 0; i < VertexDescriptor.size(); ++i)
 		if(pName == VertexDescriptor[i]->getName())
 			return VertexDescriptor[i];
@@ -5206,13 +5211,16 @@ void COpenGLDriver::setVertexDescriptor(IVertexDescriptor* vertexDescriptor)
 	{
 		u32 ID = 0;
 
-		for(u32 i = 0; i < VertexDescriptor.size(); ++i)
 		{
-			if(vertexDescriptor == VertexDescriptor[i])
+			concurrency::reader_writer_lock::scoped_lock_read guard(vertexDescriptorLock);
+			for(u32 i = 0; i < VertexDescriptor.size(); ++i)
 			{
-				ID = i;
-				LastVertexDescriptor = VertexDescriptor[ID];
-				break;
+				if(vertexDescriptor == VertexDescriptor[i])
+				{
+					ID = i;
+					LastVertexDescriptor = VertexDescriptor[ID];
+					break;
+				}
 			}
 		}
 

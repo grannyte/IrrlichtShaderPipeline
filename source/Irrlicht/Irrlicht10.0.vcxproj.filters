@@ -144,6 +144,12 @@
     <ClInclude Include="..\..\include\Keycodes.h">
       <Filter>include</Filter>
     </ClInclude>
+    <ClInclude Include="..\..\include\SDisplayColorInfo.h">
+      <Filter>include</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\include\SDrawRange.h">
+      <Filter>include</Filter>
+    </ClInclude>
     <ClInclude Include="..\..\include\SIrrCreationParameters.h">
       <Filter>include</Filter>
     </ClInclude>
@@ -175,6 +181,12 @@
       <Filter>include\video</Filter>
     </ClInclude>
     <ClInclude Include="..\..\include\ITexture.h">
+      <Filter>include\video</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\include\ITilePool.h">
+      <Filter>include\video</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\include\IAccelerationStructure.h">
       <Filter>include\video</Filter>
     </ClInclude>
     <ClInclude Include="..\..\include\IVideoDriver.h">
@@ -1137,6 +1149,15 @@
     <ClInclude Include="CIrrDeviceStub.h">
       <Filter>Irrlicht\irr\device</Filter>
     </ClInclude>
+    <ClInclude Include="CDisplayHDRInfo.h">
+      <Filter>Irrlicht\irr\device</Filter>
+    </ClInclude>
+    <ClInclude Include="CDXGISwapchainColorSpace.h">
+      <Filter>Irrlicht\video</Filter>
+    </ClInclude>
+    <ClInclude Include="HDROutput.h">
+      <Filter>Irrlicht\video</Filter>
+    </ClInclude>
     <ClInclude Include="CIrrDeviceWin32.h">
       <Filter>Irrlicht\irr\device</Filter>
     </ClInclude>
@@ -1373,17 +1394,41 @@
     <ClInclude Include="CD3D12Driver.h">
       <Filter>Irrlicht\video\Direct3D12</Filter>
     </ClInclude>
+    <ClInclude Include="CLiveDeviceObjects.h">
+      <Filter>Irrlicht\video</Filter>
+    </ClInclude>
     <ClInclude Include="CD3D12Helpers.h">
       <Filter>Irrlicht\video\Direct3D12</Filter>
     </ClInclude>
     <ClInclude Include="CD3D12HardwareBuffer.h">
       <Filter>Irrlicht\video\Direct3D12</Filter>
     </ClInclude>
+    <ClInclude Include="CDXGIFormats.h">
+      <Filter>Irrlicht\video</Filter>
+    </ClInclude>
     <ClInclude Include="CD3D12Texture.h">
       <Filter>Irrlicht\video\Direct3D12</Filter>
     </ClInclude>
     <ClInclude Include="DDSTextureLoader12.h">
       <Filter>Irrlicht\video\Direct3D12</Filter>
+    </ClInclude>
+    <ClInclude Include="CD3D12DxilCompiler.h">
+      <Filter>Irrlicht\video\Direct3D12</Filter>
+    </ClInclude>
+    <ClInclude Include="CDxcLibrary.h">
+      <Filter>Irrlicht\video</Filter>
+    </ClInclude>
+    <ClInclude Include="BindlessShaderInclude.h">
+      <Filter>Irrlicht\video</Filter>
+    </ClInclude>
+    <ClInclude Include="CD3D12PipelineLibrary.h">
+      <Filter>Irrlicht\video\Direct3D12</Filter>
+    </ClInclude>
+    <ClInclude Include="CPipelineCacheFile.h">
+      <Filter>Irrlicht\video</Filter>
+    </ClInclude>
+    <ClInclude Include="C2DPrimitiveList.h">
+      <Filter>Irrlicht\video</Filter>
     </ClInclude>
     <ClInclude Include="CD3D12PSOCache.h">
       <Filter>Irrlicht\video\Direct3D12</Filter>
@@ -1403,6 +1448,27 @@
     <ClInclude Include="CVulkanHelpers.h">
       <Filter>Irrlicht\video\Vulkan</Filter>
     </ClInclude>
+    <ClInclude Include="CTiledResourceHelpers.h">
+      <Filter>Irrlicht\video</Filter>
+    </ClInclude>
+    <ClInclude Include="CSubresourceStates.h">
+      <Filter>Irrlicht\video</Filter>
+    </ClInclude>
+    <ClInclude Include="CDXGIFrameLatency.h">
+      <Filter>Irrlicht\video</Filter>
+    </ClInclude>
+    <ClInclude Include="CDXGIVideoMemory.h">
+      <Filter>Irrlicht\video</Filter>
+    </ClInclude>
+    <ClInclude Include="CTextureRegionHelpers.h">
+      <Filter>Irrlicht\video</Filter>
+    </ClInclude>
+    <ClInclude Include="CSharedTextureHelpers.h">
+      <Filter>Irrlicht\video</Filter>
+    </ClInclude>
+    <ClInclude Include="CTransientTargetHelpers.h">
+      <Filter>Irrlicht\video</Filter>
+    </ClInclude>
     <ClInclude Include="CVulkanTexture.h">
       <Filter>Irrlicht\video\Vulkan</Filter>
     </ClInclude>
@@ -1418,6 +1484,15 @@
     <ClInclude Include="CVulkanCompute.h">
       <Filter>Irrlicht\video\Vulkan</Filter>
     </ClInclude>
+    <ClInclude Include="CAccelerationStructure.h">
+      <Filter>Irrlicht\video</Filter>
+    </ClInclude>
+    <ClInclude Include="CD3D12AccelerationStructure.h">
+      <Filter>Irrlicht\video\Direct3D12</Filter>
+    </ClInclude>
+    <ClInclude Include="CVulkanAccelerationStructure.h">
+      <Filter>Irrlicht\video\Vulkan</Filter>
+    </ClInclude>
     <ClInclude Include="CVulkanImmediate.h">
       <Filter>Irrlicht\video\Vulkan</Filter>
     </ClInclude>
@@ -1427,6 +1502,9 @@
     <ClInclude Include="CVulkanOcclusionQuery.h">
       <Filter>Irrlicht\video\Vulkan</Filter>
     </ClInclude>
+    <ClInclude Include="CVulkanGpuTimer.h">
+      <Filter>Irrlicht\video\Vulkan</Filter>
+    </ClInclude>
     <ClInclude Include="CVulkanRenderTarget.h">
       <Filter>Irrlicht\video\Vulkan</Filter>
     </ClInclude>
@@ -1434,6 +1512,9 @@
       <Filter>Irrlicht\video\Vulkan</Filter>
     </ClInclude>
     <ClInclude Include="CVulkanShaderCompiler.h">
+      <Filter>Irrlicht\video\Vulkan</Filter>
+    </ClInclude>
+    <ClInclude Include="CVulkanHlslLegacy.h">
       <Filter>Irrlicht\video\Vulkan</Filter>
     </ClInclude>
     <ClInclude Include="CVulkanUserMaterial.h">
@@ -1455,6 +1536,9 @@
       <Filter>include\scene</Filter>
     </ClInclude>
     <ClInclude Include="CCommandBufferDriver.h">
+      <Filter>Irrlicht\video\Null</Filter>
+    </ClInclude>
+    <ClInclude Include="SSamplePositions.h">
       <Filter>Irrlicht\video\Null</Filter>
     </ClInclude>
     <ClInclude Include="CNullDriverCommon.h">
@@ -2263,6 +2347,9 @@
     <ClCompile Include="CIrrDeviceStub.cpp">
       <Filter>Irrlicht\irr\device</Filter>
     </ClCompile>
+    <ClCompile Include="CDisplayHDRInfo.cpp">
+      <Filter>Irrlicht\irr\device</Filter>
+    </ClCompile>
     <ClCompile Include="CIrrDeviceWin32.cpp">
       <Filter>Irrlicht\irr\device</Filter>
     </ClCompile>
@@ -2470,6 +2557,18 @@
     <ClCompile Include="DDSTextureLoader12.cpp">
       <Filter>Irrlicht\video\Direct3D12</Filter>
     </ClCompile>
+    <ClCompile Include="CD3D12DxilCompiler.cpp">
+      <Filter>Irrlicht\video\Direct3D12</Filter>
+    </ClCompile>
+    <ClCompile Include="CDxcLibrary.cpp">
+      <Filter>Irrlicht\video</Filter>
+    </ClCompile>
+    <ClCompile Include="CD3D12Bindless.cpp">
+      <Filter>Irrlicht\video\Direct3D12</Filter>
+    </ClCompile>
+    <ClCompile Include="CD3D12PipelineLibrary.cpp">
+      <Filter>Irrlicht\video\Direct3D12</Filter>
+    </ClCompile>
     <ClCompile Include="CD3D12PSOCache.cpp">
       <Filter>Irrlicht\video\Direct3D12</Filter>
     </ClCompile>
@@ -2480,6 +2579,9 @@
       <Filter>Irrlicht\video\Direct3D12</Filter>
     </ClCompile>
     <ClCompile Include="CVulkanDriver.cpp">
+      <Filter>Irrlicht\video\Vulkan</Filter>
+    </ClCompile>
+    <ClCompile Include="CVulkanBindless.cpp">
       <Filter>Irrlicht\video\Vulkan</Filter>
     </ClCompile>
     <ClCompile Include="CVulkanHelpers.cpp">
@@ -2497,6 +2599,15 @@
     <ClCompile Include="CVulkanCompute.cpp">
       <Filter>Irrlicht\video\Vulkan</Filter>
     </ClCompile>
+    <ClCompile Include="CAccelerationStructure.cpp">
+      <Filter>Irrlicht\video</Filter>
+    </ClCompile>
+    <ClCompile Include="CD3D12AccelerationStructure.cpp">
+      <Filter>Irrlicht\video\Direct3D12</Filter>
+    </ClCompile>
+    <ClCompile Include="CVulkanAccelerationStructure.cpp">
+      <Filter>Irrlicht\video\Vulkan</Filter>
+    </ClCompile>
     <ClCompile Include="CVulkanImmediate.cpp">
       <Filter>Irrlicht\video\Vulkan</Filter>
     </ClCompile>
@@ -2506,6 +2617,9 @@
     <ClCompile Include="CVulkanOcclusionQuery.cpp">
       <Filter>Irrlicht\video\Vulkan</Filter>
     </ClCompile>
+    <ClCompile Include="CVulkanGpuTimer.cpp">
+      <Filter>Irrlicht\video\Vulkan</Filter>
+    </ClCompile>
     <ClCompile Include="CVulkanRenderTarget.cpp">
       <Filter>Irrlicht\video\Vulkan</Filter>
     </ClCompile>
@@ -2513,6 +2627,9 @@
       <Filter>Irrlicht\video\Vulkan</Filter>
     </ClCompile>
     <ClCompile Include="CVulkanShaderCompiler.cpp">
+      <Filter>Irrlicht\video\Vulkan</Filter>
+    </ClCompile>
+    <ClCompile Include="CVulkanHlslLegacy.cpp">
       <Filter>Irrlicht\video\Vulkan</Filter>
     </ClCompile>
     <ClCompile Include="CVulkanUserMaterial.cpp">

@@ -3,6 +3,7 @@
 // For conditions of distribution and use, see copyright notice in irrlicht.h
 
 #include "CNullDriver.h"
+#include "CAccelerationStructure.h"
 #include "os.h"
 #include "CImage.h"
 #include "CAttributes.h"
@@ -84,7 +85,8 @@ namespace irr
 		//! constructor
 		CNullDriver::CNullDriver(io::IFileSystem* io, const core::dimension2d<u32>& screenSize)
 			: FileSystem(io), MeshManipulator(0), ScreenSize(screenSize),
-			PrimitivesDrawn(0), MinVertexCountForVBO(500), TextureCreationFlags(0), AllowZWriteOnTransparent(false)
+			PrimitivesDrawn(0), MinVertexCountForVBO(500), TextureCreationFlags(0), AllowZWriteOnTransparent(false),
+			ReadOnlyDepth(false), ReadOnlyStencil(false), WarnedReadOnlyDepth(false)
 		{
 #ifdef _DEBUG
 			setDebugName("CNullDriver");
@@ -202,6 +204,9 @@ namespace irr
 		//! destructor
 		CNullDriver::~CNullDriver()
 		{
+			CNullDriver::unbindGraphicsBuffers();
+			unbindRayScenes();
+
 			if (DriverAttributes)
 				DriverAttributes->drop();
 
@@ -225,8 +230,91 @@ namespace irr
 			deleteVertexDescriptors();
 		}
 
+		bool CNullDriver::bindGraphicsBuffer(u32 slot, scene::IComputeBuffer* buffer)
+		{
+			if (!queryFeature(EVDF_GRAPHICS_BUFFERS))
+			{
+				if (!WarnedGraphicsBuffers)
+					os::Printer::log("bindGraphicsBuffer: this driver has no buffers for graphics shaders", ELL_ERROR);
+				WarnedGraphicsBuffers = true;
+				return false;
+			}
+			if (slot >= EMCS_MAX_COMPUTE_SRV_SLOTS)
+			{
+				os::Printer::log("bindGraphicsBuffer: slot out of range", ELL_ERROR);
+				return false;
+			}
+
+			if (buffer)
+				buffer->grab();
+			if (GraphicsBuffers[slot])
+				GraphicsBuffers[slot]->drop();
+			GraphicsBuffers[slot] = buffer;
+			GraphicsBufferMask = (GraphicsBufferMask & ~(1u << slot)) | (buffer ? 1u << slot : 0);
+			return true;
+		}
+
+		void CNullDriver::unbindGraphicsBuffers()
+		{
+			for (u32 slot = 0; GraphicsBufferMask >> slot; ++slot)
+			{
+				if (GraphicsBuffers[slot])
+					GraphicsBuffers[slot]->drop();
+				GraphicsBuffers[slot] = 0;
+			}
+			GraphicsBufferMask = 0;
+		}
+
+		u32 CNullDriver::getElementFormatSize(ECOLOR_FORMAT format)
+		{
+			switch (format)
+			{
+			case ECF_A1R5G5B5:
+			case ECF_R5G6B5:
+			case ECF_R8G8B8:
+			case ECF_B32G32R32F:
+			case ECF_R9G9B9E5:
+			case ECF_UNKNOWN:
+				return 0;
+			default:
+				return IImage::isSRGBFormat(format) || IImage::isCompressedFormat(format) || IImage::isDepthFormat(format) ? 0 :
+					IImage::getBitsPerPixelFromFormat(format) / 8;
+			}
+		}
+
+		bool CNullDriver::mergeResourceKind(u8* kinds, u32 slot, E_SHADER_RESOURCE_KIND kind)
+		{
+			if (kinds[slot] == ESRK_NONE)
+				kinds[slot] = (u8)kind;
+			if (kinds[slot] == kind)
+				return true;
+
+			static const c8* const names[] = { "", "a texture", "a structured or raw buffer", "a Buffer<T>",
+				"an acceleration structure" };
+			core::stringc message = "The material is refused: its shader stages declare t";
+			message += slot;
+			message += " as ";
+			message += names[kinds[slot]];
+			message += " and as ";
+			message += names[kind];
+			os::Printer::log(message.c_str(), ELL_ERROR);
+			return false;
+		}
+
+		void CNullDriver::warnBufferKind(u32 slot)
+		{
+			if (WarnedBufferKind)
+				return;
+			WarnedBufferKind = true;
+			core::stringc message = "A shader reads zero at t";
+			message += slot;
+			message += ": Buffer<T> needs a buffer with a usable setElementFormat(), the other kinds one without";
+			os::Printer::log(message.c_str(), ELL_WARNING);
+		}
+
 		void CNullDriver::deleteVertexDescriptors()
 		{
+			concurrency::reader_writer_lock::scoped_lock guard(vertexDescriptorLock);
 			const u32 size = VertexDescriptor.size();
 
 			for (u32 i = 0; i < size; ++i)
@@ -348,6 +436,7 @@ namespace irr
 			// non-blocking: a frame-old occlusion result is acceptable, and blocking here
 			// stalls the CPU on the GPU finishing every query issued last frame.
 			updateAllOcclusionQueries(false);
+			updateAllGpuTimers(false);
 			return true;
 		}
 
@@ -698,11 +787,48 @@ namespace irr
 			return t;
 		}
 
+		//! Creates an array, cube or volume texture from loaded IImages.
+		ITexture* CNullDriver::addTextureArray(const core::array<IImage*>& images, E_TEXTURE_TYPE type, const io::path& name)
+		{
+			if (0 == name.size() || images.size() == 0)
+				return 0;
+			if ((type == ETT_CUBE && images.size() != 6) || (type == ETT_CUBE_ARRAY && images.size() % 6 != 0))
+			{
+				os::Printer::log("Cube textures need 6 images per cube", name, ELL_ERROR);
+				return 0;
+			}
+
+			for (u32 i = 0; i < images.size(); ++i)
+			{
+				if (!images[i])
+				{
+					os::Printer::log("Texture array slice has no image", core::stringc(i), ELL_ERROR);
+					return 0;
+				}
+				if (images[i]->getDimension() != images[0]->getDimension() ||
+					images[i]->getColorFormat() != images[0]->getColorFormat() ||
+					images[i]->isCompressed() != images[0]->isCompressed())
+				{
+					os::Printer::log("Array textures must share size and format, slice", core::stringc(i), ELL_ERROR);
+					return 0;
+				}
+			}
+
+			ITexture* t = createDeviceDependentTexture(images, type, name);
+			if (t)
+			{
+				addTexture(t);
+				t->drop();
+				os::Printer::log("Loaded texture array from images, levels", core::stringc(images.size()));
+			}
+			return t;
+		}
+
 		//! creates a Texture
 		ITexture* CNullDriver::addTexture(const core::dimension2d<u32>& size,
 			const io::path& name, ECOLOR_FORMAT format)
 		{
-			if (IImage::isRenderTargetOnlyFormat(format))
+			if (IImage::isRenderTargetOnlyFormat(format) && (IImage::isDepthFormat(format) || !queryTextureFormat(format)))
 			{
 				os::Printer::log("Could not create ITexture, format only supported for render target textures.", ELL_WARNING);
 				return 0;
@@ -722,6 +848,55 @@ namespace irr
 			return t;
 		}
 
+		bool CNullDriver::checkTextureFormat(ECOLOR_FORMAT format, u32 usage, const io::path& name) const
+		{
+			// Unknown is the driver's own choice.
+			if (format == ECF_UNKNOWN || queryTextureFormat(format, usage))
+				return true;
+			os::Printer::log("The device cannot create such a texture of this format",
+				(core::stringc(name) + ", format " + core::stringc((s32)format)).c_str(), ELL_ERROR);
+			return false;
+		}
+
+		bool CNullDriver::checkRenderTargetFormat(ECOLOR_FORMAT format, u32& sampleCount, u32& mipLevels, const io::path& name) const
+		{
+			if (!checkTextureFormat(format, EFU_RENDER_TARGET, name))
+				return false;
+			if (IImage::isIntegerFormat(format) && (sampleCount > 1 || mipLevels != 1))
+			{
+				os::Printer::log("An integer render target has one sample and one mip level", name, ELL_WARNING);
+				sampleCount = 1;
+				mipLevels = 1;
+			}
+			return true;
+		}
+
+		void CNullDriver::warnMultisampleMismatch(const io::path& name)
+		{
+			if (!WarnedMultisampleMismatch)
+				os::Printer::log("A shader declares Texture2DMS for a texture without samples, or another kind for one that has them. "
+					"It reads zero", name, ELL_WARNING);
+			WarnedMultisampleMismatch = true;
+		}
+
+		bool CNullDriver::checkMultisampleTexture(ECOLOR_FORMAT format, u32 levels, const io::path& name) const
+		{
+			if (!checkTextureFormat(format, EFU_RENDER_TARGET, name))
+				return false;
+			if (levels && queryFeature(EVDF_MULTISAMPLE_TEXTURES))
+				return true;
+			os::Printer::log("addRenderTargetTexture: the device does not have this number of samples for the format", name, ELL_ERROR);
+			return false;
+		}
+
+		void CNullDriver::checkMultisampleArray(u32& sampleCount, u32 arraySlices, const io::path& name)
+		{
+			if (sampleCount <= 1 || arraySlices <= 1)
+				return;
+			os::Printer::log("addRenderTargetTexture: an array has no samples, it is created with one", name, ELL_WARNING);
+			sampleCount = 1;
+		}
+
 		//! returns a device dependent texture from a software surface (IImage)
 		//! THIS METHOD HAS TO BE OVERRIDDEN BY DERIVED DRIVERS WITH OWN TEXTURES
 		ITexture* CNullDriver::createDeviceDependentTexture(IImage* surface, const io::path& name, void* mipmapData)
@@ -734,6 +909,30 @@ namespace irr
 		ITexture* CNullDriver::createDeviceDependentTexture(const core::array<ITexture*>& surfaces, const E_TEXTURE_TYPE Type, const io::path& name, void* mipmapData)
 		{
 			return new SDummyTexture(name);
+		}
+
+		//! returns a device dependent texture array from images, through one texture per slice
+		ITexture* CNullDriver::createDeviceDependentTexture(const core::array<IImage*>& images, const E_TEXTURE_TYPE Type, const io::path& name)
+		{
+			core::array<ITexture*> slices;
+			slices.reallocate(images.size());
+			ITexture* tex = 0;
+			bool failed = false;
+			for (u32 i = 0; i < images.size() && !failed; ++i)
+			{
+				io::path sliceName = name;
+				sliceName += "#";
+				sliceName += core::stringc(i);
+				ITexture* slice = createDeviceDependentTexture(images[i], sliceName);
+				failed = !slice;
+				if (slice)
+					slices.push_back(slice);
+			}
+			if (!failed)
+				tex = createDeviceDependentTexture(slices, Type, name);
+			for (u32 i = 0; i < slices.size(); ++i)
+				slices[i]->drop();
+			return tex;
 		}
 
 		//! sets a render target
@@ -913,6 +1112,8 @@ namespace irr
 
 			for (u32 i = 0; i < indices.size(); ++i)
 			{
+				if (indices[i] < 0 || static_cast<u32>(indices[i]) >= sourceRects.size())
+					continue;
 				draw2DImage(texture, target, sourceRects[indices[i]],
 					clipRect, color, useAlphaChannelOfTexture);
 				target.X += sourceRects[indices[i]].getWidth();
@@ -1494,6 +1695,12 @@ namespace irr
 			return (TextureCreationFlags & flag) != 0;
 		}
 
+		//! Limits the anisotropic filtering of every material layer.
+		void CNullDriver::setAnisotropyLimit(u8 limit)
+		{
+			AnisotropyLimit = core::clamp<u8>(limit, 1, 16);
+		}
+
 		//! Creates a software image from a file.
 		IImage* CNullDriver::createImageFromFile(const io::path& filename)
 		{
@@ -1640,39 +1847,35 @@ namespace irr
 		//! Creates a software image from part of a texture.
 		IImage* CNullDriver::createImage(ITexture* texture, const core::position2d<s32>& pos, const core::dimension2d<u32>& size)
 		{
-			if ((pos == core::position2di(0, 0)) && (size == texture->getSize()))
+			if (IImage::isCompressedFormat(texture->getColorFormat()))
 			{
-				IImage* image = new CImage(texture->getColorFormat(), size, texture->lock(ETLM_READ_ONLY), false);
-				texture->unlock();
-				return image;
+				os::Printer::log("createImage: not from a block compressed texture", texture->getName().getPath(), ELL_ERROR);
+				return 0;
 			}
-			else
+			// make sure to avoid buffer overruns
+			// make the vector a separate variable for g++ 3.x
+			const core::dimension2d<u32>& whole = texture->getSize();
+			const core::vector2d<u32> leftUpper(core::min_(static_cast<u32>(pos.X), whole.Width),
+				core::min_(static_cast<u32>(pos.Y), whole.Height));
+			const core::rect<u32> clamped(leftUpper,
+				core::dimension2du(core::min_(size.Width, whole.Width - leftUpper.X), core::min_(size.Height, whole.Height - leftUpper.Y)));
+			if (!clamped.getArea())
+				return 0;
+			u8* src = static_cast<u8*>(texture->lock(ETLM_READ_ONLY));
+			if (!src)
+				return 0;
+			IImage* image = new CImage(texture->getColorFormat(), clamped.getSize());
+			u8* dst = static_cast<u8*>(image->lock());
+			src += clamped.UpperLeftCorner.Y * texture->getPitch() + image->getBytesPerPixel() * clamped.UpperLeftCorner.X;
+			for (u32 i = 0; i < clamped.getHeight(); ++i)
 			{
-				// make sure to avoid buffer overruns
-				// make the vector a separate variable for g++ 3.x
-				const core::vector2d<u32> leftUpper(core::clamp(static_cast<u32>(pos.X), 0u, texture->getSize().Width),
-					core::clamp(static_cast<u32>(pos.Y), 0u, texture->getSize().Height));
-				const core::rect<u32> clamped(leftUpper,
-					core::dimension2du(core::clamp(static_cast<u32>(size.Width), 0u, texture->getSize().Width),
-						core::clamp(static_cast<u32>(size.Height), 0u, texture->getSize().Height)));
-				if (!clamped.isValid())
-					return 0;
-				u8* src = static_cast<u8*>(texture->lock(ETLM_READ_ONLY));
-				if (!src)
-					return 0;
-				IImage* image = new CImage(texture->getColorFormat(), clamped.getSize());
-				u8* dst = static_cast<u8*>(image->lock());
-				src += clamped.UpperLeftCorner.Y * texture->getPitch() + image->getBytesPerPixel() * clamped.UpperLeftCorner.X;
-				for (u32 i = 0; i < clamped.getHeight(); ++i)
-				{
-					video::CColorConverter::convert_viaFormat(src, texture->getColorFormat(), clamped.getWidth(), dst, image->getColorFormat());
-					src += texture->getPitch();
-					dst += image->getPitch();
-				}
-				image->unlock();
-				texture->unlock();
-				return image;
+				memcpy(dst, src, clamped.getWidth() * image->getBytesPerPixel());
+				src += texture->getPitch();
+				dst += image->getPitch();
 			}
+			image->unlock();
+			texture->unlock();
+			return image;
 		}
 
 		//! Sets the fog mode.
@@ -1712,17 +1915,25 @@ namespace irr
 			if (!mb || !mb->isVertexBufferCompatible())
 				return;
 
-			if ((mb->getIndexBuffer()->getType() == EIT_16BIT) && (mb->getVertexBuffer(0)->getVertexCount() > 65536))
-				os::Printer::log("Too many vertices for 16bit index type, render artifacts may occur.");
-			irr::u32 instancecount = 1;
-			for (int i = 0; i < mb->getVertexBufferCount(); ++i) {
-				if (mb->getVertexDescriptor()->getInstanceDataStepRate(i) == EIDSR_PER_INSTANCE)
-				{
-					instancecount = mb->getVertexBuffer(i)->getVertexCount();
-				}
+			const scene::IIndexBuffer* const indices = mb->getIndexBuffer();
+			const bool indexed = indices && indices->getIndexCount();
+			u32 instanceCount = 1;
+			u32 vertexCount = 0;
+			for (u32 i = 0; i < mb->getVertexBufferCount(); ++i)
+			{
+				const scene::IVertexBuffer* const vertices = mb->getVertexBuffer(i);
+				if (!vertices)
+					continue;
+				if (mb->getVertexDescriptor() && mb->getVertexDescriptor()->getInstanceDataStepRate(i) == EIDSR_PER_INSTANCE)
+					instanceCount = vertices->getVertexCount() * mb->getVertexDescriptor()->getInstancesPerRecord(i);
+				else
+					vertexCount = vertices->getVertexCount();
 			}
+			if (indexed && indices->getType() == EIT_16BIT && vertexCount > 65536)
+				os::Printer::log("Too many vertices for 16bit index type, render artifacts may occur.");
 
-			PrimitivesDrawn += mb->getPrimitiveCount() * instancecount;
+			PrimitivesDrawn += instanceCount * scene::IMeshBuffer::getPrimitiveCount(mb->getPrimitiveType(),
+				indexed ? indices->getIndexCount() : vertexCount);
 
 			/*
 			SHWBufferLink *HWBuffer=getBufferLink(mb);
@@ -1731,6 +1942,11 @@ namespace irr
 				drawHardwareBuffer(HWBuffer);
 			else
 				drawVertexPrimitiveList(mb->getVertexBuffer(), mb->getIndexBuffer(), mb->getVertexDescriptor(), mb->getIndexBuffer()->getIndexCount() / 3, scene::EPT_TRIANGLES);*/
+		}
+
+		void CNullDriver::countPrimitives(const scene::IMeshBuffer* mb, const SDrawRange& range)
+		{
+			PrimitivesDrawn += range.InstanceCount * scene::IMeshBuffer::getPrimitiveCount(mb->getPrimitiveType(), range.ElementCount);
 		}
 
 		//! Draws the normals of a mesh buffer
@@ -1832,6 +2048,7 @@ namespace irr
 
 		IVertexDescriptor* CNullDriver::addVertexDescriptor(const core::stringc& pName)
 		{
+			concurrency::reader_writer_lock::scoped_lock guard(vertexDescriptorLock);
 			for (u32 i = 0; i < VertexDescriptor.size(); ++i)
 				if (pName == VertexDescriptor[i]->getName())
 					return VertexDescriptor[i];
@@ -1844,6 +2061,7 @@ namespace irr
 
 		IVertexDescriptor* CNullDriver::getVertexDescriptor(u32 id) const
 		{
+			concurrency::reader_writer_lock::scoped_lock_read guard(vertexDescriptorLock);
 			if (id < VertexDescriptor.size())
 				return VertexDescriptor[id];
 
@@ -1852,6 +2070,7 @@ namespace irr
 
 		IVertexDescriptor* CNullDriver::getVertexDescriptor(const core::stringc& pName) const
 		{
+			concurrency::reader_writer_lock::scoped_lock_read guard(vertexDescriptorLock);
 			for (u32 i = 0; i < VertexDescriptor.size(); ++i)
 				if (pName == VertexDescriptor[i]->getName())
 					return VertexDescriptor[i];
@@ -1861,6 +2080,7 @@ namespace irr
 
 		u32 CNullDriver::getVertexDescriptorCount() const
 		{
+			concurrency::reader_writer_lock::scoped_lock_read guard(vertexDescriptorLock);
 			return VertexDescriptor.size();
 		}
 
@@ -2041,6 +2261,57 @@ namespace irr
 			return ~0;
 		}
 
+		//! Create a named GPU timer.
+		void CNullDriver::addGpuTimer(const core::stringc& name)
+		{
+			if (GpuTimers.linear_search(SGpuTimer(name)) == -1)
+				GpuTimers.push_back(SGpuTimer(name));
+		}
+
+		//! Remove a GPU timer.
+		void CNullDriver::removeGpuTimer(const core::stringc& name)
+		{
+			const s32 index = GpuTimers.linear_search(SGpuTimer(name));
+			if (index != -1)
+				GpuTimers.erase(index);
+		}
+
+		//! Remove all GPU timers.
+		void CNullDriver::removeAllGpuTimers()
+		{
+			for (s32 i = GpuTimers.size() - 1; i >= 0; --i)
+				removeGpuTimer(GpuTimers[i].Name);
+		}
+
+		//! Start timing name. No-op here; real drivers issue the GPU query.
+		void CNullDriver::beginGpuTimer(const core::stringc& name)
+		{
+		}
+
+		//! Stop timing name. No-op here; real drivers issue the GPU query.
+		void CNullDriver::endGpuTimer(const core::stringc& name)
+		{
+		}
+
+		//! Update timer. No-op here; real drivers poll the GPU query.
+		void CNullDriver::updateGpuTimer(const core::stringc& name, bool block)
+		{
+		}
+
+		//! Update all GPU timers. No-op here; real drivers poll the GPU queries.
+		void CNullDriver::updateAllGpuTimers(bool block)
+		{
+			for (u32 i = 0; i < GpuTimers.size(); ++i)
+				updateGpuTimer(GpuTimers[i].Name, block);
+		}
+
+		//! Return timer result, in milliseconds of GPU time. Always 0 here.
+		f32 CNullDriver::getGpuTimerResult(const core::stringc& name) const
+		{
+			const s32 index = GpuTimers.linear_search(SGpuTimer(name));
+			return index != -1 ? GpuTimers[index].Result : 0.f;
+		}
+
 		//! Only used by the internal engine. Used to notify the driver that
 		//! the window was resized.
 		void CNullDriver::OnResize(const core::dimension2d<u32>& size)
@@ -2098,6 +2369,24 @@ namespace irr
 			MaterialRenderers[idx].Name = name;
 		}
 
+		namespace
+		{
+			s32 packStencilFace(const SStencilFace& face)
+			{
+				return face.Func | face.FailOp << 8 | face.DepthFailOp << 16 | face.PassOp << 24;
+			}
+
+			SStencilFace unpackStencilFace(s32 packed)
+			{
+				SStencilFace face;
+				face.Func = packed & 0xff;
+				face.FailOp = (packed >> 8) & 0xff;
+				face.DepthFailOp = (packed >> 16) & 0xff;
+				face.PassOp = (packed >> 24) & 0xff;
+				return face;
+			}
+		}
+
 		//! Creates material attributes list from a material, usable for serialization and more.
 		io::IAttributes* CNullDriver::createAttributesFromMaterial(const video::SMaterial& material,
 			io::SAttributeReadWriteOptions* options)
@@ -2141,12 +2430,37 @@ namespace irr
 			attr->addBool("UseMipMaps", material.UseMipMaps);
 			attr->addInt("AntiAliasing", material.AntiAliasing);
 			attr->addInt("ColorMask", material.ColorMask);
+			attr->addInt("TargetColorMask", (s32)material.TargetColorMask);
 			attr->addInt("ColorMaterial", material.ColorMaterial);
 			attr->addInt("PolygonOffsetFactor", material.PolygonOffsetFactor);
 			attr->addEnum("PolygonOffsetDirection", material.PolygonOffsetDirection, video::PolygonOffsetDirectionNames);
 			attr->addInt("LogicOp", material.LogicOp);
 			attr->addBool("ConservativeRaster", material.ConservativeRaster);
 			attr->addInt("SampleMask", (s32)material.SampleMask);
+			attr->addFloat("PolygonOffsetDepthBias", material.PolygonOffsetDepthBias);
+			attr->addFloat("PolygonOffsetSlopeScale", material.PolygonOffsetSlopeScale);
+			attr->addFloat("PolygonOffsetClamp", material.PolygonOffsetClamp);
+			attr->addFloat("DepthBoundsMin", material.DepthBoundsMin);
+			attr->addFloat("DepthBoundsMax", material.DepthBoundsMax);
+			attr->addBool("DepthClamp", material.DepthClamp);
+			attr->addInt("ShadingRate", material.ShadingRate);
+			attr->addBool("Stencil", material.Stencil.Enable);
+			attr->addInt("StencilRef", material.Stencil.Ref);
+			attr->addInt("StencilReadMask", material.Stencil.ReadMask);
+			attr->addInt("StencilWriteMask", material.Stencil.WriteMask);
+			attr->addInt("StencilFront", packStencilFace(material.Stencil.Front));
+			attr->addInt("StencilBack", packStencilFace(material.Stencil.Back));
+			// The factors as bits: they are packed, and written as a number they would be lost.
+			attr->addInt("BlendOperation", material.BlendOperation & 0xf);
+			attr->addInt("BlendFactor", (s32)IR(material.BlendFactor));
+			attr->addInt("TargetBlendOperation", (s32)material.TargetBlendOperation);
+			if (material.TargetBlendOperation)
+			{
+				prefix = "TargetBlendFactor";
+				for (i = 0; i < MATERIAL_MAX_BLEND_TARGETS - 1; ++i)
+					attr->addInt((prefix + core::stringc(i + 1)).c_str(), (s32)material.TargetBlendFactor[i]);
+			}
+			attr->addColorf("BlendConstant", material.BlendConstant);
 
 			prefix = "BilinearFilter";
 			for (i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
@@ -2163,6 +2477,9 @@ namespace irr
 			prefix = "TextureWrapV";
 			for (i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
 				attr->addEnum((prefix + core::stringc(i + 1)).c_str(), material.TextureLayer[i].TextureWrapV, aTextureClampNames);
+			prefix = "TextureWrapW";
+			for (i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
+				attr->addEnum((prefix + core::stringc(i + 1)).c_str(), material.TextureLayer[i].TextureWrapW, aTextureClampNames);
 			prefix = "LODBias";
 			for (i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
 				attr->addInt((prefix + core::stringc(i + 1)).c_str(), material.TextureLayer[i].LODBias);
@@ -2172,6 +2489,15 @@ namespace irr
 			prefix = "MinLod";
 			for (i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
 				attr->addFloat((prefix + core::stringc(i + 1)).c_str(), material.TextureLayer[i].MinLod);
+			prefix = "MaxLod";
+			for (i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
+				attr->addFloat((prefix + core::stringc(i + 1)).c_str(), material.TextureLayer[i].MaxLod);
+			prefix = "CompareFunc";
+			for (i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
+				attr->addInt((prefix + core::stringc(i + 1)).c_str(), material.TextureLayer[i].CompareFunc);
+			prefix = "BorderColor";
+			for (i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
+				attr->addColor((prefix + core::stringc(i + 1)).c_str(), material.TextureLayer[i].BorderColor);
 
 			return attr;
 		}
@@ -2225,6 +2551,8 @@ namespace irr
 			outMaterial.AntiAliasing = attr->getAttributeAsInt("AntiAliasing");
 			if (attr->existsAttribute("ColorMask"))
 				outMaterial.ColorMask = attr->getAttributeAsInt("ColorMask");
+			if (attr->existsAttribute("TargetColorMask"))
+				outMaterial.TargetColorMask = (u32)attr->getAttributeAsInt("TargetColorMask");
 			if (attr->existsAttribute("ColorMaterial"))
 				outMaterial.ColorMaterial = attr->getAttributeAsInt("ColorMaterial");
 			if (attr->existsAttribute("PolygonOffsetFactor"))
@@ -2238,6 +2566,40 @@ namespace irr
 				outMaterial.ConservativeRaster = attr->getAttributeAsBool("ConservativeRaster");
 			if (attr->existsAttribute("SampleMask"))
 				outMaterial.SampleMask = (u32)attr->getAttributeAsInt("SampleMask");
+			if (attr->existsAttribute("PolygonOffsetDepthBias"))
+				outMaterial.PolygonOffsetDepthBias = attr->getAttributeAsFloat("PolygonOffsetDepthBias");
+			if (attr->existsAttribute("PolygonOffsetSlopeScale"))
+				outMaterial.PolygonOffsetSlopeScale = attr->getAttributeAsFloat("PolygonOffsetSlopeScale");
+			if (attr->existsAttribute("PolygonOffsetClamp"))
+				outMaterial.PolygonOffsetClamp = attr->getAttributeAsFloat("PolygonOffsetClamp");
+			if (attr->existsAttribute("DepthBoundsMin"))
+				outMaterial.DepthBoundsMin = attr->getAttributeAsFloat("DepthBoundsMin");
+			if (attr->existsAttribute("DepthBoundsMax"))
+				outMaterial.DepthBoundsMax = attr->getAttributeAsFloat("DepthBoundsMax");
+			if (attr->existsAttribute("DepthClamp"))
+				outMaterial.DepthClamp = attr->getAttributeAsBool("DepthClamp");
+			if (attr->existsAttribute("ShadingRate"))
+				outMaterial.ShadingRate = (u8)attr->getAttributeAsInt("ShadingRate");
+			if (attr->existsAttribute("Stencil"))
+			{
+				outMaterial.Stencil.Enable = attr->getAttributeAsBool("Stencil");
+				outMaterial.Stencil.Ref = (u8)attr->getAttributeAsInt("StencilRef");
+				outMaterial.Stencil.ReadMask = (u8)attr->getAttributeAsInt("StencilReadMask");
+				outMaterial.Stencil.WriteMask = (u8)attr->getAttributeAsInt("StencilWriteMask");
+				outMaterial.Stencil.Front = unpackStencilFace(attr->getAttributeAsInt("StencilFront"));
+				outMaterial.Stencil.Back = unpackStencilFace(attr->getAttributeAsInt("StencilBack"));
+			}
+			if (attr->existsAttribute("BlendOperation"))
+			{
+				outMaterial.BlendOperation = (E_BLEND_OPERATION)(attr->getAttributeAsInt("BlendOperation") & 0xf);
+				outMaterial.BlendFactor = FR((u32)attr->getAttributeAsInt("BlendFactor"));
+				outMaterial.BlendConstant = attr->getAttributeAsColorf("BlendConstant");
+				outMaterial.TargetBlendOperation = (u32)attr->getAttributeAsInt("TargetBlendOperation");
+				prefix = "TargetBlendFactor";
+				for (i = 0; i < MATERIAL_MAX_BLEND_TARGETS - 1; ++i)
+					outMaterial.TargetBlendFactor[i] = outMaterial.TargetBlendOperation ?
+						(u32)attr->getAttributeAsInt((prefix + core::stringc(i + 1)).c_str()) : 0;
+			}
 			prefix = "BilinearFilter";
 			if (attr->existsAttribute(prefix.c_str())) // legacy
 				outMaterial.setFlag(EMF_BILINEAR_FILTER, attr->getAttributeAsBool(prefix.c_str()));
@@ -2277,6 +2639,11 @@ namespace irr
 				}
 			}
 
+			prefix = "TextureWrapW";
+			for (i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
+				if (attr->existsAttribute((prefix + core::stringc(i + 1)).c_str()))
+					outMaterial.TextureLayer[i].TextureWrapW = (E_TEXTURE_CLAMP)attr->getAttributeAsEnumeration((prefix + core::stringc(i + 1)).c_str(), aTextureClampNames);
+
 			// default 0 is ok
 			prefix = "LODBias";
 			for (i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
@@ -2289,6 +2656,18 @@ namespace irr
 			for (i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
 				if (attr->existsAttribute((prefix + core::stringc(i + 1)).c_str()))
 					outMaterial.TextureLayer[i].MinLod = attr->getAttributeAsFloat((prefix + core::stringc(i + 1)).c_str());
+			prefix = "MaxLod";
+			for (i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
+				if (attr->existsAttribute((prefix + core::stringc(i + 1)).c_str()))
+					outMaterial.TextureLayer[i].MaxLod = attr->getAttributeAsFloat((prefix + core::stringc(i + 1)).c_str());
+			prefix = "CompareFunc";
+			for (i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
+				if (attr->existsAttribute((prefix + core::stringc(i + 1)).c_str()))
+					outMaterial.TextureLayer[i].CompareFunc = attr->getAttributeAsInt((prefix + core::stringc(i + 1)).c_str());
+			prefix = "BorderColor";
+			for (i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
+				if (attr->existsAttribute((prefix + core::stringc(i + 1)).c_str()))
+					outMaterial.TextureLayer[i].BorderColor = attr->getAttributeAsColor((prefix + core::stringc(i + 1)).c_str());
 		}
 
 		//! Returns driver and operating system specific data about the IVideoDriver.
@@ -3105,6 +3484,253 @@ namespace irr
 		void CNullDriver::enableMaterial2D(bool enable)
 		{
 			OverrideMaterial2DEnabled = enable;
+		}
+
+		bool CNullDriver::checkRenderPass(SRenderPassDesc& desc, core::dimension2d<u32>& size, u32& samples, u32& slices) const
+		{
+			const u32 count = desc.Color.size();
+			const bool hasDepth = desc.DepthStencil.Texture != 0;
+			size = desc.Size;
+			samples = desc.SampleCount;
+			slices = 1;
+
+			const c8* problem = 0;
+			if (count > 8)
+				problem = "more than 8 color targets";
+			else if (!count && !hasDepth && (!size.Width || !size.Height || size.Width > getMaxTextureSize().Width ||
+				size.Height > getMaxTextureSize().Height || !samples || samples > 8 || (samples & (samples - 1))))
+				problem = "without a target it takes a Size and 1, 2, 4 or 8 samples";
+
+			for (u32 i = 0; !problem && i < count + (hasDepth ? 1 : 0); ++i)
+			{
+				const bool depth = i == count;
+				SRenderPassTarget& target = depth ? desc.DepthStencil : desc.Color[i];
+				if (!target.Texture || target.Texture->getDriverType() != getDriverType())
+				{
+					problem = "a target without a texture of this driver";
+					break;
+				}
+				const STextureInfo shape = getTextureInfo(target.Texture);
+				const u32 all = target.Texture->getTextureType() == ETT_3D ?
+					core::max_(shape.Slices >> core::min_(target.MipLevel, 31u), 1u) : shape.Slices;
+				if (!shape.IsTarget || target.Texture->isDeptStencil() != depth)
+				{
+					problem = depth ? "DepthStencil has no depth format" : "a color target is not a render target texture";
+					break;
+				}
+				if (target.MipLevel >= shape.MipLevels || target.FirstSlice >= all || target.SliceCount > all - target.FirstSlice)
+				{
+					problem = "a mip or slice the texture does not have";
+					break;
+				}
+				if (!target.SliceCount)
+					target.SliceCount = all - target.FirstSlice;
+				for (u32 j = 0; j < i && !depth; ++j)
+				{
+					const SRenderPassTarget& other = desc.Color[j];
+					const STextureInfo otherShape = getTextureInfo(other.Texture);
+					const u32 first = shape.FirstSlice + target.FirstSlice, otherFirst = otherShape.FirstSlice + other.FirstSlice;
+					if (shape.Owner == otherShape.Owner && shape.FirstMip + target.MipLevel == otherShape.FirstMip + other.MipLevel &&
+						first < otherFirst + other.SliceCount && otherFirst < first + target.SliceCount)
+						problem = "two targets share a mip and slice";
+				}
+
+				const core::dimension2d<u32> part(core::max_(target.Texture->getSize().Width >> target.MipLevel, 1u),
+					core::max_(target.Texture->getSize().Height >> target.MipLevel, 1u));
+				if (!i)
+				{
+					size = part;
+					samples = shape.Samples;
+					slices = target.SliceCount;
+				}
+				else if (!problem && (size != part || samples != shape.Samples || slices != target.SliceCount))
+					problem = "the targets differ in size, samples or slice count";
+			}
+			if (!problem && desc.ViewMask)
+			{
+				if (!queryFeature(EVDF_MULTIVIEW))
+					problem = "ViewMask needs EVDF_MULTIVIEW";
+				else if (!count && !hasDepth)
+					problem = "ViewMask needs a target";
+				else if (getViewCount(desc.ViewMask) > core::min_(slices, ViewSupport.MaxViews))
+					problem = "ViewMask names a slice the targets do not have, or one past \"MaxViews\"";
+			}
+			else if (!problem && slices > 1 && !queryFeature(EVDF_LAYERED_RENDERING))
+				problem = "SliceCount above 1 needs EVDF_LAYERED_RENDERING";
+			if (!problem && desc.ShadingRateImage)
+			{
+				const ITexture* const image = desc.ShadingRateImage;
+				if (!ShadingRateTileSize)
+					problem = "ShadingRateImage needs EVDF_SHADING_RATE_IMAGE";
+				else if (image->getDriverType() != getDriverType())
+					problem = "ShadingRateImage is not a texture of this driver";
+				else
+				{
+					const STextureInfo shape = getTextureInfo(image);
+					if (image->getColorFormat() != ECF_R8_UINT || image->getTextureType() != ETT_2D || shape.MipLevels != 1 || shape.Slices != 1 ||
+						shape.Samples != 1 || shape.IsTarget || shape.IsTiled || shape.Owner != image)
+						problem = "ShadingRateImage is an ECF_R8_UINT texture with one mip and slice, not a render target, view or tiled texture";
+					else if (image->getSize().Width * ShadingRateTileSize < size.Width || image->getSize().Height * ShadingRateTileSize < size.Height)
+						problem = "ShadingRateImage has fewer texels than the targets have tiles";
+				}
+			}
+			if (!problem && (desc.ReadOnlyDepth || desc.ReadOnlyStencil))
+			{
+				if (!queryFeature(EVDF_READ_ONLY_DEPTH))
+					problem = "ReadOnlyDepth and ReadOnlyStencil need EVDF_READ_ONLY_DEPTH";
+				else if ((desc.ReadOnlyDepth && desc.ClearDepth) || (desc.ReadOnlyStencil && desc.ClearStencil))
+					problem = "can not clear what is read only";
+			}
+
+			if (problem)
+				os::Printer::log("setRenderPass", problem, ELL_ERROR);
+			return !problem;
+		}
+
+		void CNullDriver::setViewSupport(const SViewSupport& support)
+		{
+			ViewSupport = support;
+			DriverAttributes->setAttribute("MaxViews", (s32)support.MaxViews);
+			DriverAttributes->setAttribute("MultiviewGeometry", (s32)support.Geometry);
+			DriverAttributes->setAttribute("MultiviewTessellation", (s32)support.Tessellation);
+		}
+
+		u32 CNullDriver::getViewCount(u32 viewMask)
+		{
+			u32 count = 0;
+			for (; viewMask; viewMask >>= 1)
+				++count;
+			return count;
+		}
+
+		bool CNullDriver::refusesViews(bool namesSlice, bool geometry, bool tessellation, bool streamOutput, bool mesh) const
+		{
+			const c8* problem = 0;
+			if (!ViewMask)
+				return false;
+			if (streamOutput)
+				problem = "a pass with a ViewMask has no stream output";
+			else if (mesh)
+				problem = "a pass with a ViewMask takes no mesh shaders";
+			else if (namesSlice)
+				problem = "in a pass with a ViewMask the slice comes from the mask, not from SV_RenderTargetArrayIndex";
+			else if (geometry && !ViewSupport.Geometry)
+				problem = "the device has no geometry shaders in a pass with a ViewMask";
+			else if (tessellation && !ViewSupport.Tessellation)
+				problem = "the device has no tessellation in a pass with a ViewMask";
+			return problem && !refuse("draw", problem);
+		}
+
+		bool CNullDriver::writesReadOnly(bool depth, bool stencil)
+		{
+			if (!(depth && ReadOnlyDepth) && !(stencil && ReadOnlyStencil))
+				return false;
+			if (!WarnedReadOnlyDepth)
+				os::Printer::log("a draw or clear that writes the depth or stencil which the render pass has read only is left out", ELL_WARNING);
+			WarnedReadOnlyDepth = true;
+			return true;
+		}
+
+		bool CNullDriver::checkTransientTargets(core::array<STransientTarget>& wanted) const
+		{
+			const c8* const call = "addTransientTargets";
+			if (wanted.empty())
+				return refuse(call, "no targets");
+			for (u32 i = 0; i < wanted.size(); ++i)
+			{
+				STransientTarget& target = wanted[i];
+				target.SampleCount = core::max_(target.SampleCount, 1u);
+				target.ArraySlices = core::max_(target.ArraySlices, 1u);
+				if (target.Format == ECF_UNKNOWN)
+					target.Format = ECF_A8R8G8B8;
+				if (!target.Size.Width || !target.Size.Height)
+					return refuse(call, "a target without a size");
+				if (target.SampleCount > 1 && (target.ArraySlices > 1 || target.MipLevels != 1))
+					return refuse(call, "a target with samples has one mip and one slice");
+			}
+			return true;
+		}
+
+		bool CNullDriver::addTransientTargets(const core::array<STransientTarget>& wanted, core::array<ITexture*>& targets,
+			STransientMemory* memory)
+		{
+			targets.clear();
+			if (memory)
+				*memory = STransientMemory();
+			core::array<STransientTarget> checked = wanted;
+			if (!checkTransientTargets(checked))
+				return false;
+			IVideoDriver* const driver = this; // which has the overloads
+			for (u32 i = 0; i < checked.size(); ++i)
+			{
+				const STransientTarget& w = checked[i];
+				ITexture* const target = w.SampleCount > 1 ? driver->addRenderTargetTexture(w.Size, w.Name, w.Format, w.SampleCount, false) :
+					w.ArraySlices > 1 || w.MipLevels != 1 ? driver->addRenderTargetTexture(w.Size, w.Name, w.Format, 1, 0, w.ArraySlices, ETT_2D, w.MipLevels) :
+					driver->addRenderTargetTexture(w.Size, w.Name, w.Format);
+				if (!target)
+				{
+					for (u32 j = 0; j < targets.size(); ++j)
+						removeTexture(targets[j]);
+					targets.clear();
+					return false;
+				}
+				targets.push_back(target);
+			}
+			return true;
+		}
+
+		bool CNullDriver::startTransientTarget(ITexture* target)
+		{
+			const c8* const call = "startTransientTarget";
+			if (!target || target->getDriverType() != getDriverType() || (!target->isRenderTarget() && !target->isDeptStencil()))
+				return refuse(call, "no render target of this driver");
+			return !QueueOpen || refuse(call, "not inside beginQueue()");
+		}
+
+		void CNullDriver::checkTransientUse(const STransientBlock* block, const ITexture* target) const
+		{
+			if (block && block->Started != target && !block->StartedDeferred)
+				refuse(core::stringc(target->getName()).c_str(), "this transient target is used but did not start, or another one "
+					"of its set started since: the picture is undefined");
+		}
+
+		bool CNullDriver::checkTextureView(const ITexture* texture, STextureViewDesc& desc) const
+		{
+			const c8* problem = 0;
+			if (!texture || texture->getDriverType() != getDriverType())
+				problem = "no texture of this driver";
+			else
+			{
+				const E_TEXTURE_TYPE type = texture->getTextureType();
+				const STextureInfo shape = getTextureInfo(texture);
+				const bool volume = type == ETT_3D || type == ETT_3D_ARRAY;
+				const bool cube = desc.Type == ETT_CUBE || desc.Type == ETT_CUBE_ARRAY;
+
+				if (!desc.MipCount && desc.FirstMip < shape.MipLevels)
+					desc.MipCount = shape.MipLevels - desc.FirstMip;
+				if (!desc.SliceCount && desc.FirstSlice < shape.Slices)
+					desc.SliceCount = desc.Type == ETT_2D ? 1 : desc.Type == ETT_CUBE ? 6 : shape.Slices - desc.FirstSlice;
+				if (desc.Format == ECF_UNKNOWN)
+					desc.Format = texture->getColorFormat();
+
+				if (shape.Samples > 1)
+					problem = "not of a multisampled texture";
+				else if (!desc.MipCount || desc.FirstMip >= shape.MipLevels || desc.MipCount > shape.MipLevels - desc.FirstMip ||
+					!desc.SliceCount || desc.FirstSlice >= shape.Slices || desc.SliceCount > shape.Slices - desc.FirstSlice)
+					problem = "a mip or slice the texture does not have";
+				else if (volume != (desc.Type == ETT_3D) || (volume && desc.SliceCount != shape.Slices))
+					problem = "a volume has views of the type ETT_3D only, of all its slices";
+				else if (cube && type != ETT_CUBE && type != ETT_CUBE_ARRAY)
+					problem = "only a cube texture has cube views";
+				else if (desc.Type == ETT_2D ? desc.SliceCount != 1 : desc.Type == ETT_CUBE ? desc.SliceCount != 6 :
+					desc.Type == ETT_CUBE_ARRAY ? desc.SliceCount % 6 != 0 : desc.Type != ETT_2D_ARRAY && !volume)
+					problem = "the slice count does not go with the type";
+				else if (desc.Format != texture->getColorFormat() && desc.Format != IImage::getOtherEncoding(texture->getColorFormat()))
+					problem = "the format is neither that of the texture nor the same with or without sRGB";
+			}
+			if (problem)
+				os::Printer::log("createTextureView", problem, ELL_ERROR);
+			return !problem;
 		}
 
 		core::dimension2du CNullDriver::getMaxTextureSize() const

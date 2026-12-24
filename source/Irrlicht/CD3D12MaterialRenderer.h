@@ -24,12 +24,17 @@
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <vector>
+#include <array>
+#include <memory>
 
 #include "IVertexDescriptor.h" // IMaterialRenderer::OnRender() needs this, not included by IMaterialRenderer.h itself
 #include "IMaterialRenderer.h"
+#include "IGPUProgrammingServices.h"
 #include "IShaderConstantSetCallBack.h"
 #include "EShaderTypes.h"
 #include "CD3D12PSOCache.h" // SPSOKey::EBlendMode
+#include "CD3D12DxilCompiler.h"
+#include "CAccelerationStructure.h"
 
 namespace irr
 {
@@ -69,20 +74,26 @@ namespace irr
 			s32 Buffer = 0; //!< Index into VSBuffers/PSBuffers, not the HLSL register.
 			UINT Offset = 0;
 			UINT Size = 0;
-			//! True for a float4x4 reflected as D3D_SVC_MATRIX_COLUMNS (HLSL's default column-major
+			//! Set for a float4x4 or float4x3 reflected as D3D_SVC_MATRIX_COLUMNS (HLSL's default column-major
 			//! packing). core::matrix4 is row-major, so these must be transposed on the way in or
 			//! every matrix arrives transposed and the geometry is destroyed.
-			bool TransposeOnSet = false;
+			u8 TransposeFloats = 0; // 16 for a float4x4, 12 for a float4x3
+
+			bool operator==(const SD3D12UserShaderVariable& other) const
+			{
+				return Name == other.Name && Buffer == other.Buffer && Offset == other.Offset && Size == other.Size &&
+					TransposeFloats == other.TransposeFloats;
+			}
 		};
 
-		//! A reflected cbuffer. BindPoint/Space decide which descriptor table covers it. Scratch is
-		//! the CPU-side mirror, copied into the frame's constant ring on every draw.
+		//! A reflected cbuffer. BindPoint/Space decide which descriptor table covers it. Its values
+		//! are in the driver recording the draw, see CD3D12Driver::getConstants().
 		struct SD3D12UserShaderCBuffer
 		{
 			core::stringc Name;
 			UINT BindPoint = 0;
 			UINT Space = 0;
-			std::vector<u8> Scratch;
+			UINT Size = 0; //!< Bytes.
 		};
 
 		//! The 5 programmable graphics stages, in the order buildMaterialRootSignature() assigns
@@ -107,19 +118,40 @@ namespace irr
 			UINT Space = 0;
 		};
 
+		struct SD3D12StageSource;
+
+		//! What dispatchRays() runs, see CD3D12MaterialRenderer::compileRayTracing().
+		struct SD3D12RayPipeline
+		{
+			SRayShaders Shaders;
+			std::vector<ComPtr<ID3DBlob>> Libraries; //!< one for each source
+
+			//! CD3D12Driver::createRayPipeline() makes these.
+			ComPtr<ID3D12StateObject> Object;
+			ComPtr<ID3D12Resource> Table;
+			D3D12_DISPATCH_RAYS_DESC Dispatch = {}; //!< but for the size
+		};
+
 		class CD3D12MaterialRenderer : public IMaterialRenderer
 		{
 		public:
+			//! compileMeshFromHLSL(): VS is the mesh shader and HS the amplification shader, if any,
+			//! the VSBuffers, HSBuffers and so on included.
+			bool Mesh = false;
 			ComPtr<ID3DBlob> VS;
 			ComPtr<ID3DBlob> PS;
 			//! EVT_2TCOORDS variant, non-null only for the multi-texture built-in materials.
 			ComPtr<ID3DBlob> VS2TCoords;
 			ComPtr<ID3DBlob> PS2TCoords;
 			ComPtr<ID3DBlob> GS;
-			//! HS/DS only exist together; HS present means this material draws with PATCH topology.
+			//! HS/DS only exist together, except for Mesh; both present means this material draws with
+			//! PATCH topology.
 			ComPtr<ID3DBlob> HS;
 			ComPtr<ID3DBlob> DS;
 			ComPtr<ID3DBlob> CS;
+			//! Only of compileRayTracing(), which has none of the stages above. CSBuffers and CSVariables are those of all
+			//! its shaders.
+			std::unique_ptr<SD3D12RayPipeline> Rays;
 			std::vector<SD3D12UserShaderCBuffer> VSBuffers;
 			std::vector<SD3D12UserShaderCBuffer> PSBuffers;
 			std::vector<SD3D12UserShaderCBuffer> GSBuffers;
@@ -175,18 +207,23 @@ namespace irr
 			//! the per-draw bind plan. Empty for built-in types.
 			std::vector<SD3D12UserCBVTable> UserCBVTables;
 
-			//! Root parameter index of the pixel-stage UAV table (u0..u7) every graphics root
-			//! signature ends with: the slot after the last user CBV table.
+			//! Per texture register t0..t(MATERIAL_MAX_TEXTURES-1) of space0, the SRV dimension the
+			//! stages declare (D3D12_SRV_DIMENSION_UNKNOWN = not declared, or built-in).
+			//! Lets an empty slot get a null descriptor of the declared dimension.
+			std::array<D3D12_SRV_DIMENSION, MATERIAL_MAX_TEXTURES> TextureDimensions = {};
+			//! CNullDriver::E_SHADER_RESOURCE_KIND of the same registers, and the ones that are buffers.
+			u8 ResourceKinds[MATERIAL_MAX_TEXTURES] = {};
+			u32 BuffersUsed = 0;
+			//! The same for the RWTexture registers u0.. of a compute or pixel shader.
+			std::array<D3D12_UAV_DIMENSION, MATERIAL_MAX_TEXTURES> UAVTextureDimensions = {};
+			//! The pixel shader declares UAVs in space0: their table is at PixelUAVRootSlot.
+			bool UsesPixelUAVs = false;
+			//! A stage reads or writes SV_RenderTargetArrayIndex.
+			bool NamesSlice = false;
 			UINT PixelUAVRootSlot = 0;
-
-			//! Compile the user stages as Shader Model 6.0 through DXC (dxcompiler.dll + dxil.dll
-			//! beside the executable) instead of FXC / SM 5.x. Set by the driver from
-			//! SIrrlichtCreationParameters::PreferShaderModel6 once isShaderModel6Available() agreed.
-			//! The requested SM 4/5 targets are ignored then; built-ins stay on FXC. The source sees
-			//! IRR_SM6=1 and is parsed as HLSL 2018, the closest to what FXC accepts.
-			bool UseShaderModel6 = false;
-			//! Whether dxcompiler.dll and dxil.dll load (probed once per process, both kept loaded).
-			static bool isShaderModel6Available();
+			//! A stage reads the arrays of IrrBindless.hlsl: the first of their two tables is at BindlessRootSlot.
+			bool UsesBindless = false;
+			UINT BindlessRootSlot = 0;
 
 			//! The reflected cbuffers of one stage, so callers can walk all 5 in a loop.
 			std::vector<SD3D12UserShaderCBuffer>* getStageBuffers(E_D3D12_USER_CBV_STAGE stage);
@@ -205,6 +242,10 @@ namespace irr
 			//! if both given, additionally compile VS2TCoords/PS2TCoords.
 			bool compileBuiltIn(const c8* hlslSource, const c8* vertexShaderEntryPoint, const c8* pixelShaderEntryPoint,
 				const c8* vertexShaderEntryPoint2TCoords = nullptr, const c8* pixelShaderEntryPointUV2 = nullptr);
+
+			//! A built-in shader for a pipeline with view instancing, which takes no DXBC: compiled on first use.
+			//! Any other shader comes back as it is.
+			static ID3DBlob* getBuiltInDxil(ID3DBlob* code, const SD3D12DxilSupport& dxil);
 
 			//! Interface parity with CD3D11MaterialRenderer: returns VS, or GS if there is no VS.
 			//! D3D12 does not need it internally -- the PSO embeds the input layout.
@@ -226,36 +267,51 @@ namespace irr
 				E_HULL_SHADER_TYPE hsCompileTarget = EHST_COUNT,
 				const c8* domainShaderProgram = nullptr, const c8* domainShaderEntryPointName = nullptr,
 				E_DOMAIN_SHADER_TYPE dsCompileTarget = EDST_COUNT,
-				io::IFileSystem* fileSystem = nullptr);
+				io::IFileSystem* fileSystem = nullptr, const SD3D12DxilSupport& dxil = SD3D12DxilSupport(),
+				bool bindless = false);
 
 			//! Compute renderer (addComputeShader()): compiles and reflects csProgram alone. Kept
 			//! separate from compileFromHLSL(), which requires a VS+PS a compute material lacks.
 			bool compileComputeFromHLSL(const c8* computeShaderProgram,
 				const c8* computeShaderEntryPointName, E_COMPUTE_SHADER_TYPE csCompileTarget,
-				io::IFileSystem* fileSystem = nullptr);
+				io::IFileSystem* fileSystem = nullptr, const SD3D12DxilSupport& dxil = SD3D12DxilSupport(),
+				bool bindless = false);
+
+			//! Renderer of addMeshShaderMaterial(). FXC has no such stages, so `dxil` has to have 6.5.
+			bool compileMeshFromHLSL(const SMeshShaderDesc& desc, io::IFileSystem* fileSystem, const SD3D12DxilSupport& dxil,
+				bool bindless);
+
+			//! Renderer of addRayTracingMaterial(), whose description is checked already. Needs DXC as well.
+			bool compileRayTracing(const SRayTracingDesc& desc, io::IFileSystem* fileSystem, const SD3D12DxilSupport& dxil,
+				bool bindless);
 
 			//! Mirrors CD3D11MaterialRenderer::getConstantBufferID().
 			s32 getConstantBufferID(const c8* name, E_SHADER_TYPE stage) const;
 
-			//! Overwrites the whole buffer `id` of `stage`, truncated to its size -- the "raw
-			//! struct" shortcut alongside writing variable by variable.
-			bool setConstantBuffer(s32 id, const void* data, size_t dataSizeBytes, E_SHADER_TYPE stage);
-
 		private:
+			//! Compiles the stages, at most 5, reflects them and keeps their code.
+			bool compileAndReflect(SD3D12StageSource* stages, u32 count, io::IFileSystem* fileSystem,
+				const SD3D12DxilSupport& dxil, bool bindless);
+
 			//! Reflects a compiled blob into outBuffers/outVariables. A cbuffer whose register
 			//! overflows the table, or a duplicate at an already-used register, is skipped with a
 			//! warning rather than failing the whole compilation.
 			static bool reflectCBuffer(ID3DBlob* code, std::vector<SD3D12UserShaderCBuffer>& outBuffers,
 				std::vector<SD3D12UserShaderVariable>& outVariables);
-			//! The walk itself, over a reflector from D3DReflect (FXC) or IDxcUtils::CreateReflection (DXC).
-			static bool reflectFromReflector(ID3D12ShaderReflection* reflector, std::vector<SD3D12UserShaderCBuffer>& outBuffers,
-				std::vector<SD3D12UserShaderVariable>& outVariables);
 
-			//! One stage through DXC: compiles `source` at `profile` (e.g. L"vs_6_0"), reflects its
-			//! cbuffers, hands the DXIL back as an ID3DBlob. False (logged, with stageName) on failure.
-			static bool compileStageShaderModel6(const c8* source, const c8* entryPoint, const wchar_t* profile,
-				const c8* stageName, io::IFileSystem* fileSystem, ComPtr<ID3DBlob>& outCode,
-				std::vector<SD3D12UserShaderCBuffer>& outBuffers, std::vector<SD3D12UserShaderVariable>& outVariables);
+			/**
+			 * @brief Records into TextureDimensions (and UAVTextureDimensions) the dimension of every texture register of space0
+			 * that `code` declares, and into UsesBindless whether it reads the arrays of IrrBindless.hlsl; a register already recorded by an earlier stage keeps its value.
+			 * @param code compiled stage blob, may be null.
+			 * @param declaresUAV true if `code` declares any kind of UAV in space0.
+			 * @return false, logged, when a register was recorded as another kind of resource.
+			 */
+			bool reflectTextureDimensions(ID3DBlob* code, bool& declaresUAV);
+			//! The part of it about resources, `count` of them, for the reflection of a shader or of a function in a library.
+			template <class T> bool recordResources(T& reflector, UINT count, bool& declaresUAV);
+
+			//! The compute root signature has the cbuffers of space0 only.
+			bool areComputeBuffersInSpace0() const;
 		};
 
 		//! An entry in the CD3D12Driver::MaterialRenderers registry, indexed by

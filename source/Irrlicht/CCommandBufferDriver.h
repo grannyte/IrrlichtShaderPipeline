@@ -94,7 +94,9 @@ namespace irr
 			virtual void renameTexture(ITexture* texture, const io::path& newName) override;
 			virtual ITexture* addTexture(const core::dimension2d<u32>& size, const io::path& name, ECOLOR_FORMAT format = ECF_A8R8G8B8) override;
 			virtual ITexture* addTexture(const io::path& name, IImage* image, void* mipmapData = 0) override;
+			virtual ITexture* addTextureArray(const core::array<IImage*>& images, E_TEXTURE_TYPE type, const io::path& name) override;
 			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size, const io::path& name = "rt", const ECOLOR_FORMAT format = ECF_UNKNOWN) override;
+			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size, const io::path& name, const ECOLOR_FORMAT format, u32 multiSamples, bool mipmap = false) override;
 			virtual void removeTexture(ITexture* texture) override;
 			virtual void removeAllTextures() override;
 			virtual std::shared_ptr<video::IHardwareBuffer> createHardwareBuffer(scene::IIndexBuffer* indexBuffer) override;
@@ -113,8 +115,32 @@ namespace irr
 			virtual bool setRenderTarget(video::ITexture* texture, bool clearBackBuffer = true, bool clearZBuffer = true, SColor color = video::SColor(0, 0, 0, 0), video::ITexture* depthStencil = 0) override;
 			virtual bool setRenderTarget(const core::array<video::IRenderTarget>& texture, const core::array<bool>& clearBackBuffer, bool clearZBuffer = true, SColor color = video::SColor(0, 0, 0, 0), video::ITexture* depthStencil = 0) override;
 			virtual bool setRenderTarget(E_RENDER_TARGET target, bool clearTarget = true, bool clearZBuffer = true, SColor color = video::SColor(0, 0, 0, 0)) override;
+			virtual bool setRenderPass(const SRenderPassDesc& desc) override;
+			virtual ITexture* createTextureView(ITexture* texture, const STextureViewDesc& desc) override;
+			virtual bool addTransientTargets(const core::array<STransientTarget>& wanted, core::array<ITexture*>& targets, STransientMemory* memory = 0) override;
+			virtual bool startTransientTarget(ITexture* target) override;
 			virtual bool setStreamOutputBuffer(scene::IVertexBuffer* buffer) override;
+			virtual bool setStreamOutputBuffers(const core::array<scene::IVertexBuffer*>& buffers) override;
+			virtual bool getStreamOutputResult(SStreamOutputResult& out, u32 stream = 0, bool wait = false) override;
 			virtual void setViewPort(const core::rect<s32>& area) override;
+			virtual void setViewPorts(const core::array<core::rect<s32> >& areas) override;
+			virtual bool setViewPortRanges(const core::array<SViewport>& viewports) override;
+			virtual bool setScissorRects(const core::array<core::rect<s32> >& rects) override;
+			virtual bool bindGraphicsBuffer(u32 slot, scene::IComputeBuffer* buffer) override;
+			virtual void unbindGraphicsBuffers() override;
+			virtual u32 getBindlessIndex(ITexture* texture) override;
+			virtual u32 getBindlessIndex(scene::IComputeBuffer* buffer) override;
+			virtual bool bindPixelShaderBuffer(u32 slot, scene::IComputeBuffer* buffer) override;
+			virtual bool bindPixelShaderTexture(u32 slot, ITexture* texture) override;
+			virtual void unbindPixelShaderResources() override;
+			virtual bool setSamplePositions(const core::vector2df* positions, u32 count) override;
+			virtual bool queryTextureFormat(ECOLOR_FORMAT format, u32 usage = EFU_SAMPLE) const override;
+			virtual bool updateTextureRegion(ITexture* texture, const STextureRegion& region, const void* data,
+				u32 rowPitch = 0, u32 slicePitch = 0) override;
+			virtual bool copyTextureRegion(ITexture* dst, const STextureRegion& dstRegion,
+				ITexture* src, const STextureRegion& srcRegion) override;
+			virtual bool beginTextureReadback(ITexture* texture, const STextureRegion& region, u32 slot) override;
+			virtual bool tryReadTexture(ITexture* texture, u32 slot, void* dst, u32 bytes, bool wait = false) override;
 			virtual void draw2DVertexPrimitiveList(const void* vertices, u32 vertexCount, const void* indexList, u32 primCount, E_VERTEX_TYPE vType = EVT_STANDARD, scene::E_PRIMITIVE_TYPE pType = scene::EPT_TRIANGLES, E_INDEX_TYPE iType = EIT_16BIT) override;
 			virtual void draw3DLine(const core::vector3df& start, const core::vector3df& end, SColor color = SColor(255, 255, 255, 255)) override;
 			virtual void draw3DTriangle(const core::triangle3df& triangle, SColor color = SColor(255, 255, 255, 255)) override;
@@ -133,6 +159,18 @@ namespace irr
 			virtual void drawStencilShadowVolume(const core::array<core::vector3df>& triangles, bool zfail = true, u32 debugDataVisible = 0) override;
 			virtual void drawStencilShadow(bool clearStencilBuffer = false, video::SColor leftUpEdge = video::SColor(255, 0, 0, 0), video::SColor rightUpEdge = video::SColor(255, 0, 0, 0), video::SColor leftDownEdge = video::SColor(255, 0, 0, 0), video::SColor rightDownEdge = video::SColor(255, 0, 0, 0)) override;
 			virtual void drawMeshBuffer(const scene::IMeshBuffer* mb) override;
+			virtual bool drawMeshBufferRange(const scene::IMeshBuffer* mb, const SDrawRange& range) override;
+			virtual bool drawMeshBufferIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw) override;
+			virtual bool dispatchMesh(const core::vector3d<u32>& groupCount) override;
+			virtual bool dispatchMeshIndirect(const SIndirectDraw& draw) override;
+			virtual IAccelerationStructure* createMeshAccelerationStructure(const core::array<SRayGeometry>& parts, bool allowUpdate = false) override;
+			virtual IAccelerationStructure* createSceneAccelerationStructure(u32 maxInstances) override;
+			virtual bool updateAccelerationStructure(IAccelerationStructure* mesh, bool rebuild = false) override;
+			virtual bool buildSceneAccelerationStructure(IAccelerationStructure* scene, const SRayInstance* instances, u32 count) override;
+			virtual bool bindAccelerationStructure(u32 slot, IAccelerationStructure* scene) override;
+			virtual bool dispatchRays(const core::vector3d<u32>& size) override;
+			virtual void drawMeshBufferInstancedIndirect(const scene::IMeshBuffer* mb, scene::IComputeBuffer* instanceBuffer, u32 instanceStride,
+				scene::IComputeBuffer* argBuffer, u32 byteOffset) override;
 			virtual void drawMeshBufferNormals(const scene::IMeshBuffer* mb, f32 length = 10.f, SColor color = 0xffffffff) override;
 			virtual void setFog(SColor color = SColor(0, 255, 255, 255), E_FOG_TYPE fogType = EFT_FOG_LINEAR, f32 start = 50.0f, f32 end = 100.0f, f32 density = 0.01f, bool pixelFog = false, bool rangeFog = false) override;
 			virtual void getFog(SColor& color, E_FOG_TYPE& fogType, f32& start, f32& end, f32& density, bool& pixelFog, bool& rangeFog) override;
@@ -372,6 +410,9 @@ namespace irr
 				IShaderConstantSetCallBack* callback = 0,
 				s32 userData = 0) override;
 
+			virtual s32 addMeshShaderMaterial(const SMeshShaderDesc& desc) override;
+			virtual s32 addRayTracingMaterial(const SRayTracingDesc& desc) override;
+
 			// Drains the recorded queue against `driver`, or against the
 			// immediate Driver supplied at construction if none is given.
 			// Thread-safe: swaps the internal queue out under lock, then runs
@@ -397,9 +438,15 @@ namespace irr
 			// beginRecording()/etc. control surface without a cast.
 			virtual IDeferredContext* getDeferredContextControl() override { return this; }
 
+			// Records commands for another driver to execute; it owns no render target itself.
+			virtual core::dimension2d<u32> getRecordingSize() const override { return core::dimension2d<u32>(0, 0); }
+			virtual ITexture* getRenderTarget() const override { return nullptr; }
+
 		private:
 			mutable std::mutex QueueMutex;
 			std::queue<std::function<void(IVideoDriver*)>> deferedcalls;
+
+			virtual const CNullDriverCommon* getRayOwner() const override { return static_cast<const CNullDriverCommon*>(Driver); }
 
 			IVideoDriver* Driver;
 			u32 CachedDynamicLightCount;
@@ -410,7 +457,7 @@ namespace irr
 
 			void bindComputeBuffer(u32 slot, scene::IComputeBuffer* buffer, E_HARDWARE_BUFFER_TYPE binding) override;
 
-			void bindComputeTexture(u32 slot, ITexture* texture, bool asUAV) override;
+			void bindComputeTexture(u32 slot, ITexture* texture, bool asUAV, u32 mipSlice = 0) override;
 
 			void dispatchComputeShaderBound(const core::vector3d<u32>& groupCount) override;
 
@@ -419,6 +466,12 @@ namespace irr
 			void computeBarrier(scene::IComputeBuffer* buffer) override;
 
 			void computeBarrierAll() override;
+
+			void dispatchComputeShaderIndirect(scene::IComputeBuffer* argBuffer, u32 byteOffset) override;
+
+			void copyStructureCount(scene::IComputeBuffer* dst, u32 dstByteOffset, scene::IComputeBuffer* appendBuffer) override;
+
+			void resetStructureCount(scene::IComputeBuffer* appendBuffer, u32 value) override;
 
 			// Deferred: the copy is recorded in order with the dispatches that fill the buffer.
 			bool beginComputeReadback(scene::IComputeBuffer* buffer, u32 slot) override;
@@ -429,6 +482,8 @@ namespace irr
 
 		protected:
 			irr::video::ITexture* CurrentRenderTarget;
+			//! Of the setRenderPass() recorded last, empty after a setRenderTarget().
+			core::dimension2d<u32> CurrentPassSize;
 			core::matrix4 Matrices[ETS_COUNT];
 			core::rect<s32> ViewPortCache;
 		};

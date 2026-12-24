@@ -19,7 +19,15 @@
 #include "CD3D11NormalMapRenderer.h"
 #include "CD3D11ParallaxMapRenderer.h"
 #include "CD3D11VertexDescriptor.h"
+#include "CDriverProfile.h"
+#include "CDXGIFormats.h"
+#include "CDXGISwapchainColorSpace.h"
+#include "CDXGIVideoMemory.h"
+#include "HDROutput.h"
 #include <iostream>
+#include <vector>
+#include <chrono>
+#include <d3d11sdklayers.h>
 
 inline void unpack_texureBlendFunc(irr::video::E_BLEND_FACTOR& srcFact, irr::video::E_BLEND_FACTOR& dstFact,
 	irr::video::E_MODULATE_FUNC& modulo, irr::u32& alphaSource, const irr::f32 param)
@@ -74,6 +82,7 @@ namespace irr
 			DepthStencilFormat(DXGI_FORMAT_UNKNOWN), D3DColorFormat(DXGI_FORMAT_R8G8B8A8_UNORM),
 			NullTexture(NULL), MaxTextureUnits(MATERIAL_MAX_TEXTURES), // DirectX 11 can handle much more than this value, but keep compatibility
 			SavedImmediateContext(NULL), SavedImmediateBridge(NULL), CompletionQuery(NULL),
+			GpuDisjointOpenSlot(-1), GpuTimerWriteSlot(0), GpuDisjointQueriesCreated(false),
 			Name("Direct3D ") // which version will be added later
 		{
 #ifdef _DEBUG
@@ -81,6 +90,13 @@ namespace irr
 #endif
 			AllowZWriteOnTransparent = false;
 			disableTextures();
+
+			for (u32 i = 0; i < SGpuTimerD3D11::RingSize; ++i)
+			{
+				GpuDisjointQueries[i] = nullptr;
+				GpuTimerSlotInFlight[i] = false;
+			}
+			addGpuTimer(GPU_TIMER_WHOLE_FRAME);
 
 			// init clip planes
 			ClipPlanes.push_back(core::plane3df());
@@ -105,6 +121,9 @@ namespace irr
 
 			if (CompletionQuery)
 				CompletionQuery->Release();
+			FreeTicketQueries.insert(FreeTicketQueries.end(), TicketQueries.begin(), TicketQueries.end());
+			for (ID3D11Query* query : FreeTicketQueries)
+				query->Release();
 
 			// Defensive: shouldn't happen in correct usage (execute() should
 			// always be called to close out a recording before the driver is
@@ -126,10 +145,33 @@ namespace irr
 			deleteMaterialRenders();
 			deleteAllTextures();
 			removeAllOcclusionQueries();
-			releaseQueryObjects();
+			removeAllGpuTimers();
+			for (SStreamCapture& capture : StreamCaptures)
+				capture.release();
+			for (SGpuTimerD3D11& timer : IdTimers)
+				releaseGpuTimerQueries(timer);
+			for (u32 i = 0; i < SGpuTimerD3D11::RingSize; ++i)
+			{
+				if (GpuDisjointQueries[i])
+					GpuDisjointQueries[i]->Release();
+				if (StatsQueries[i])
+					StatsQueries[i]->Release();
+			}
+			for (SPixelUAV& uav : PixelUAV)
+			{
+				if (uav.Buffer)
+					uav.Buffer->drop();
+				if (uav.Texture)
+					uav.Texture->drop();
+			}
+			for (SResourceSlot& slot : ComputeSRV)
+				slot.set(0, 0);
+			for (SResourceSlot& slot : ComputeUAV)
+				slot.set(0, 0);
+			unbindGraphicsBuffers();
+			for (u32 i = 0; i < OutputTextures.size(); ++i)
+				OutputTextures[i]->drop();
 			removeAllHardwareBuffers();
-			// The tile pools the tiled textures still map into: released before the device is.
-			releaseTiledRecords();
 
 			if (BridgeCalls)
 				delete BridgeCalls;
@@ -155,8 +197,14 @@ namespace irr
 			if (DefaultDepthBuffer)
 				DefaultDepthBuffer->drop();
 
+			for (u32 i = 0; i < DepthBuffers.size(); ++i)
+				DepthBuffers[i]->drop();
+			DepthBuffers.clear();
+
 			if (DefaultBackBuffer)
 				DefaultBackBuffer->Release();
+			if (MultisampledBackBuffer)
+				MultisampledBackBuffer->Release();
 
 			if (Output)
 				Output->Release();
@@ -164,6 +212,7 @@ namespace irr
 			if (Adapter)
 				Adapter->Release();
 
+			if (Annotation) Annotation->Release();
 			if (Context2) Context2->Release();
 			if (Context1) Context1->Release();
 			if (Device3) Device3->Release();
@@ -326,6 +375,14 @@ namespace irr
 
 #ifdef _DEBUG
 				deviceFlags |= D3D11_CREATE_DEVICE_DEBUG;
+#else
+				// Release opt-in: an invalid call is a silent no-op without the validation layer.
+				{
+					size_t envLen = 0;
+					char envVal[8] = { 0 };
+					if (getenv_s(&envLen, envVal, sizeof(envVal), "IRR_D3D11_DEBUG") == 0 && envLen > 1 && envVal[0] != '0')
+						deviceFlags |= D3D11_CREATE_DEVICE_DEBUG;
+				}
 #endif
 
 				if (!Params.DriverMultithreaded)
@@ -334,17 +391,15 @@ namespace irr
 				// a specific video card?
 				if (Params.DisplayAdapter)
 				{
-					FARPROC pfnFunc = GetProcAddress(D3DLibrary, "CreateDXGIFactory");
-					if (!pfnFunc)
+					// d3d11.dll depends on dxgi.dll, so it is loaded already.
+					typedef HRESULT(__stdcall* pICFUNC)(const IID&, void**);
+					const HMODULE dxgi = GetModuleHandle(__TEXT("dxgi.dll"));
+					const pICFUNC CreateDXGIFactoryFunc = dxgi ? (pICFUNC)GetProcAddress(dxgi, "CreateDXGIFactory1") : NULL;
+					if (!CreateDXGIFactoryFunc)
 					{
-						os::Printer::log("Could not get CreateDXGIFactory function.", ELL_ERROR);
+						os::Printer::log("Could not get CreateDXGIFactory1 function.", ELL_ERROR);
 						return false;
 					}
-
-					typedef HRESULT(__stdcall* pICFUNC)(const IID&, void**);
-
-					pICFUNC CreateDXGIFactoryFunc;
-					CreateDXGIFactoryFunc = pICFUNC(pfnFunc);
 
 					IDXGIFactory* pFactory;
 					hr = CreateDXGIFactoryFunc(__uuidof(IDXGIFactory), (void**)(&pFactory));
@@ -382,12 +437,20 @@ namespace irr
 
 				const u32 featureLevelSize = sizeof(RequestedLevels) / sizeof(RequestedLevels[0]);
 
-				hr = CreateDeviceFunc(Adapter, DriverType, NULL, deviceFlags, RequestedLevels, featureLevelSize, D3D11_SDK_VERSION, &Device, &FeatureLevel, &Context);
-				if (FAILED(hr))
+				hr = CreateDeviceFunc(Adapter, Adapter ? D3D_DRIVER_TYPE_UNKNOWN : DriverType, NULL, deviceFlags, RequestedLevels, featureLevelSize, D3D11_SDK_VERSION, &Device, &FeatureLevel, &Context);
+				if (FAILED(hr) && (deviceFlags & D3D11_CREATE_DEVICE_DEBUG))
+				{
+					// SDK layers missing: retry unvalidated rather than dropping to WARP.
+					os::Printer::log("D3D11 debug layer unavailable, creating device without it.", ELL_WARNING);
+					deviceFlags &= ~D3D11_CREATE_DEVICE_DEBUG;
+					hr = CreateDeviceFunc(Adapter, Adapter ? D3D_DRIVER_TYPE_UNKNOWN : DriverType, NULL, deviceFlags, RequestedLevels, featureLevelSize, D3D11_SDK_VERSION, &Device, &FeatureLevel, &Context);
+				}
+				// An adapter asked for by number is not silently replaced.
+				if (FAILED(hr) && !Adapter)
 				{
 					// Try creating warp device
 					DriverType = D3D_DRIVER_TYPE_WARP;
-					hr = CreateDeviceFunc(Adapter, DriverType, NULL, deviceFlags, RequestedLevels, featureLevelSize, D3D11_SDK_VERSION, &Device, &FeatureLevel, &Context);
+					hr = CreateDeviceFunc(Adapter, Adapter ? D3D_DRIVER_TYPE_UNKNOWN : DriverType, NULL, deviceFlags, RequestedLevels, featureLevelSize, D3D11_SDK_VERSION, &Device, &FeatureLevel, &Context);
 
 					if (FAILED(hr))
 					{
@@ -397,6 +460,11 @@ namespace irr
 					}
 
 					Name += "WARP ";
+				}
+				if (FAILED(hr))
+				{
+					logFormatError(hr, "Could not create a device on the display adapter");
+					return false;
 				}
 				Name += "11 Feature:";
 
@@ -421,16 +489,33 @@ namespace irr
 			Device->QueryInterface(__uuidof(ID3D11Device3), reinterpret_cast<void**>(&Device3));
 			Context->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&Context1));
 			Context->QueryInterface(__uuidof(ID3D11DeviceContext2), reinterpret_cast<void**>(&Context2));
+			ID3D11InfoQueue* messages = NULL;
+			if (SUCCEEDED(Device->QueryInterface(__uuidof(ID3D11InfoQueue), reinterpret_cast<void**>(&messages))))
+			{
+				// Comes with every box in a deferred context, but addsBoxToSource() allows for that bug. The call
+				// it prefers left wrong texels in large boxes on an AMD card.
+				D3D11_MESSAGE_ID known[] = { D3D11_MESSAGE_ID_UPDATESUBRESOURCE_PREFERUPDATESUBRESOURCE1 };
+				D3D11_INFO_QUEUE_FILTER filter = {};
+				filter.DenyList.NumIDs = 1;
+				filter.DenyList.pIDList = known;
+				messages->AddStorageFilterEntries(&filter);
+				messages->Release();
+			}
 			if (FAILED(Device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &FeatureOptions, sizeof(FeatureOptions))))
 				::ZeroMemory(&FeatureOptions, sizeof(FeatureOptions));
 			if (FAILED(Device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS1, &FeatureOptions1, sizeof(FeatureOptions1))))
 				::ZeroMemory(&FeatureOptions1, sizeof(FeatureOptions1));
 			if (FAILED(Device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS2, &FeatureOptions2, sizeof(FeatureOptions2))))
 				::ZeroMemory(&FeatureOptions2, sizeof(FeatureOptions2));
+			if (FAILED(Device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS3, &FeatureOptions3, sizeof(FeatureOptions3))))
+				::ZeroMemory(&FeatureOptions3, sizeof(FeatureOptions3));
 
 			// Get adapter used by this device and query informations
 			IDXGIDevice4* DXGIDevice = NULL;
 			Device->QueryInterface(__uuidof(IDXGIDevice4), reinterpret_cast<void**>(&DXGIDevice));
+			if (Adapter)
+				Adapter->Release();
+			Adapter = NULL;
 			if (SUCCEEDED(DXGIDevice->GetAdapter(&Adapter)))
 			{
 				DXGI_ADAPTER_DESC adapDesc;
@@ -466,20 +551,17 @@ namespace irr
 			}
 
 			// get DXGI output used (the monitor)
-			hr = Adapter->EnumOutputs(0, &Output);
-			if (FAILED(hr))
-			{
-				logFormatError(hr, "Could not get monitor");
-
-				return false;
-			}
+			// None on the software adapter or a second card without a monitor: it can still present.
+			if (FAILED(Adapter->EnumOutputs(0, &Output)))
+				Output = NULL;
 
 			// Preparing for swap chain creation
 			::ZeroMemory(&present, sizeof(DXGI_SWAP_CHAIN_DESC));
-			present.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+			// Not FLIP_DISCARD: createScreenShot() reads the presented buffer back.
+			present.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
 			present.BufferCount = 2;
-			chooseSwapchainFormat();
-			present.BufferDesc.Format = D3DColorFormat;
+			// Not D3DColorFormat, which render targets of unspecified format also use.
+			present.BufferDesc.Format = getSwapchainBufferFormat(ESCS_SRGB_NONLINEAR);
 			present.BufferDesc.Width = Params.WindowSize.Width;
 			present.BufferDesc.Height = Params.WindowSize.Height;
 			present.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
@@ -494,105 +576,40 @@ namespace irr
 				present.BufferDesc.RefreshRate.Numerator = 0;
 
 			present.BufferDesc.RefreshRate.Denominator = 1;
-			present.Windowed = !Params.Fullscreen;
+			// Always windowed: the device changes the display mode and covers the monitor for
+			// fullscreen, so every driver shares one path (no DXGI exclusive state).
+			present.Windowed = TRUE;
 
-			// Adjust for full screen
-			if (Params.Fullscreen)
+			BOOL allowTearing = FALSE;
+			TearingSupported = DXGIFactory && SUCCEEDED(DXGIFactory->CheckFeatureSupport(
+				DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allowTearing, sizeof(allowTearing))) && allowTearing;
+
+			// The largest supported count not above the one asked for, colour and depth alike.
+			EvaluateBestDepthFormat();
+			for (UINT samples = 2; samples <= 32 && samples <= Params.AntiAlias; samples *= 2)
 			{
-				present.BufferDesc.Scaling = DXGI_MODE_SCALING_STRETCHED;
-				present.BufferDesc.ScanlineOrdering = DXGI_MODE_SCANLINE_ORDER_UPPER_FIELD_FIRST;
-				present.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
-
-				// Optimization: query a display mode closest to requested.
-				// This will make surface flip, instead of blit
-				if (Output)
-				{
-					DXGI_MODE_DESC* request = &(present.BufferDesc);
-					DXGI_MODE_DESC match;
-					ZeroMemory(&match, sizeof(DXGI_MODE_DESC));
-					hr = Output->FindClosestMatchingMode(request, &match, Device);
-					if (SUCCEEDED(hr))
-					{
-						present.BufferDesc.Format = match.Format;
-						present.BufferDesc.Height = match.Height;
-						present.BufferDesc.RefreshRate = match.RefreshRate;
-						present.BufferDesc.Scaling = match.Scaling;
-						present.BufferDesc.ScanlineOrdering = match.ScanlineOrdering;
-						present.BufferDesc.Width = match.Width;
-
-						// Adjust screen size accordingly
-						ScreenSize.Width = match.Width;
-						ScreenSize.Height = match.Height;
-						Params.WindowSize = ScreenSize;
-					}
-				}
+				UINT colorLevels = 0, depthLevels = 0;
+				if (SUCCEEDED(Device->CheckMultisampleQualityLevels(present.BufferDesc.Format, samples, &colorLevels)) && colorLevels &&
+					SUCCEEDED(Device->CheckMultisampleQualityLevels(DepthStencilFormat, samples, &depthLevels)) && depthLevels)
+					BackBufferSamples = samples;
 			}
 
-			// check anti alias, ONLY if driver is pure hardware (just for performance reasons)
-			if (Params.AntiAlias > 0 && DriverType != D3D_DRIVER_TYPE_WARP)
-			{
-				if (Params.AntiAlias > 32)
-					Params.AntiAlias = 32;
-
-				UINT qualityLevels = 0;
-
-				while (Params.AntiAlias > 0)
-				{
-					if (SUCCEEDED(Device->CheckMultisampleQualityLevels(present.BufferDesc.Format, Params.AntiAlias, &qualityLevels)))
-					{
-						present.SampleDesc.Count = Params.AntiAlias;
-						present.SampleDesc.Quality = qualityLevels - 1;
-						present.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-						break;
-					}
-					--Params.AntiAlias;
-				}
-
-				if (Params.AntiAlias == 0)
-				{
-					os::Printer::log("Anti aliasing disabled because hardware/driver lacks necessary caps.", ELL_WARNING);
-				}
-			}
-
-			// Create swap chain
-			hr = DXGIFactory->CreateSwapChain(DXGIDevice, &present, &SwapChain);
-			if (FAILED(hr))
-			{
-				// Try a second time, may fail the first time due to back buffer count
-				hr = DXGIFactory->CreateSwapChain(DXGIDevice, &present, &SwapChain);
-				if (FAILED(hr))
-				{
-					logFormatError(hr, "Could not create swap chain");
-
-					return false;
-				}
-			}
 			DXGIDevice->Release();
-			applySwapchainColorSpace();
+			if (!createSwapChain())
+				return false;
+
+			resizeBackBuffers(core::dimension2d<u32>(present.BufferDesc.Width, present.BufferDesc.Height), Params.ColorSpace);
 
 			// Get default render target
-			ID3D11Texture2D* backBuffer = NULL;
-			hr = SwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&backBuffer));
-			if (FAILED(hr))
-			{
-				logFormatError(hr, "Could not get back buffer");
-
+			if (!createBackBufferView())
 				return false;
-			}
-
-			if (!createBackBufferView(backBuffer))
-				return false;
-			backBuffer->Release();
 
 			// set exposed data
 			ExposedData.D3D11.D3DDev11 = Device;
-			ExposedData.D3D11.SwapChain = SwapChain;
 			ExposedData.D3D11.HWnd = hwnd;
 
-			EvaluateBestDepthFormat();
-
 			// creating depth buffer
-			DefaultDepthBuffer = createDepthStencilView(ScreenSize, getColorFormatFromD3DFormat(DepthStencilFormat));
+			DefaultDepthBuffer = createDepthStencilView(ScreenSize, getColorFormatFromD3DFormat(DepthStencilFormat), BackBufferSamples);
 
 			if (!BridgeCalls)
 				BridgeCalls = new CD3D11CallBridge(Device, this);
@@ -641,12 +658,15 @@ namespace irr
 			DriverAttributes->setAttribute("MaxTextureLODBias", (s32)SamplerDesc->MipLODBias);
 			DriverAttributes->setAttribute("Version", Params.DriverType == EDT_DIRECT3D11 ? 110 : 101);
 			DriverAttributes->setAttribute("ShaderLanguageVersion", Params.DriverType == EDT_DIRECT3D11 ? 50 : 40);
+			DriverAttributes->setAttribute("ShaderModel", queryFeature(EVDF_PIXEL_SHADER_5_0) ? 50 : (queryFeature(EVDF_PIXEL_SHADER_4_1) ? 41 : 40));
 			// The D3D11.x additions, see doc/d3d11-feature-api.md.
 			DriverAttributes->setAttribute("LogicOpOnUnorm", queryFeature(EVDF_LOGIC_OP) && formatSupportsLogicOp(D3DColorFormat));
+			D3D11_FEATURE_DATA_DOUBLES doubles = {};
+			DriverAttributes->setAttribute("ShaderFloat64", SUCCEEDED(Device->CheckFeatureSupport(D3D11_FEATURE_DOUBLES,
+				&doubles, sizeof(doubles))) && doubles.DoublePrecisionFloatShaderOps);
 			DriverAttributes->setAttribute("TiledResourcesTier", (s32)FeatureOptions2.TiledResourcesTier);
 			DriverAttributes->setAttribute("ConservativeRasterizationTier", (s32)FeatureOptions2.ConservativeRasterizationTier);
-			DriverAttributes->setAttribute("SwapchainColorSpace", (s32)SwapchainColorSpace);
-			DriverAttributes->setAttribute("AntiAlias", Params.AntiAlias);
+			DriverAttributes->setAttribute("AntiAlias", BackBufferSamples > 1 ? (s32)BackBufferSamples : 0);
 
 			// clear textures
 			disableTextures();
@@ -670,17 +690,10 @@ namespace irr
 				desc.MiscFlags = 0;
 				Device->CreateQuery(&desc, reinterpret_cast<ID3D11Query**>(&OcclusionQueries[index].PID));
 
-				// The predicate twin for beginPredicatedDraws(): SetPredication() only takes a
-				// predicate object, not the counting query above.
-				if (Predicates.find(node.get()) == Predicates.end())
-				{
-					D3D11_QUERY_DESC predicateDesc;
-					predicateDesc.Query = D3D11_QUERY_OCCLUSION_PREDICATE;
-					predicateDesc.MiscFlags = 0;
-					ID3D11Predicate* predicate = NULL;
-					if (SUCCEEDED(Device->CreatePredicate(&predicateDesc, &predicate)))
-						Predicates[node.get()] = predicate;
-				}
+				ID3D11Predicate*& predicate = Predicates[node.get()];
+				desc.Query = D3D11_QUERY_OCCLUSION_PREDICATE;
+				if (!predicate && FAILED(Device->CreatePredicate(&desc, &predicate)))
+					predicate = NULL;
 			}
 		}
 
@@ -705,14 +718,16 @@ namespace irr
 			{
 				if (OcclusionQueries[index].PID != 0)
 					reinterpret_cast<ID3D11Query*>(OcclusionQueries[index].PID)->Release();
+				const auto predicate = Predicates.find(node.get());
+				if (predicate != Predicates.end())
+				{
+					if (CurrentPredicate == predicate->second)
+						CurrentPredicate = NULL;
+					if (predicate->second)
+						predicate->second->Release();
+					Predicates.erase(predicate);
+				}
 				CNullDriver::removeOcclusionQuery(node);
-			}
-			std::unordered_map<scene::ISceneNode*, ID3D11Predicate*>::iterator predicate = Predicates.find(node.get());
-			if (predicate != Predicates.end())
-			{
-				if (predicate->second)
-					predicate->second->Release();
-				Predicates.erase(predicate);
 			}
 		}
 
@@ -727,18 +742,18 @@ namespace irr
 			const s32 index = OcclusionQueries.linear_search(SOccQuery(node));
 			if (index != -1)
 			{
-				std::unordered_map<scene::ISceneNode*, ID3D11Predicate*>::iterator predicate = Predicates.find(node.get());
-				ID3D11Predicate* pred = predicate != Predicates.end() ? predicate->second : NULL;
+				const auto found = Predicates.find(node.get());
+				ID3D11Predicate* const predicate = found != Predicates.end() ? found->second : NULL;
 
 				if (OcclusionQueries[index].PID)
 					Context->Begin(reinterpret_cast<ID3D11Query*>(OcclusionQueries[index].PID));
-				if (pred)
-					Context->Begin(pred);
+				if (predicate)
+					Context->Begin(predicate);
 
 				CNullDriver::runOcclusionQuery(node, visible);
 
-				if (pred)
-					Context->End(pred);
+				if (predicate)
+					Context->End(predicate);
 				if (OcclusionQueries[index].PID)
 					Context->End(reinterpret_cast<ID3D11Query*>(OcclusionQueries[index].PID));
 			}
@@ -769,6 +784,7 @@ namespace irr
 					available = (Context->GetData(reinterpret_cast<ID3D11Query*>(OcclusionQueries[index].PID), &pixelsVisible, size, 0) == S_OK);
 				else
 				{
+					const u64 waitStart = profile::on() ? profile::nowNs() : 0;
 					do
 					{
 						HRESULT hr = Context->GetData(reinterpret_cast<ID3D11Query*>(OcclusionQueries[index].PID), &pixelsVisible, size, 0);
@@ -776,6 +792,8 @@ namespace irr
 						if (hr != S_FALSE)
 							break;
 					} while (!available);
+					if (waitStart)
+						profile::syncWait(EDSS_OTHER, profile::nowNs() - waitStart);
 				}
 
 				if (available)
@@ -783,11 +801,457 @@ namespace irr
 			}
 		}
 
+		//! Create a named GPU timer.
+		void CD3D11Driver::addGpuTimer(const core::stringc& name)
+		{
+			if (!queryFeature(EVDF_GPU_TIMER))
+				return;
+
+			CNullDriver::addGpuTimer(name);
+			const s32 index = GpuTimers.linear_search(SGpuTimer(name));
+			if ((index != -1) && (GpuTimers[index].PID == NULL))
+				GpuTimers[index].PID = new SGpuTimerD3D11();
+		}
+
+		//! Remove a GPU timer.
+		void CD3D11Driver::removeGpuTimer(const core::stringc& name)
+		{
+			const s32 index = GpuTimers.linear_search(SGpuTimer(name));
+			if (index != -1)
+			{
+				SGpuTimerD3D11* data = reinterpret_cast<SGpuTimerD3D11*>(GpuTimers[index].PID);
+				if (data)
+				{
+					releaseGpuTimerQueries(*data);
+					delete data;
+				}
+				CNullDriver::removeGpuTimer(name);
+			}
+		}
+
+		void CD3D11Driver::releaseGpuTimerQueries(SGpuTimerD3D11& timer)
+		{
+			for (SGpuTimerD3D11::Slot& slot : timer.Slots)
+			{
+				if (slot.Start) slot.Start->Release();
+				if (slot.End) slot.End->Release();
+				slot = SGpuTimerD3D11::Slot();
+			}
+		}
+
+		CD3D11Driver::SGpuTimerD3D11* CD3D11Driver::getGpuTimerData(u32 index)
+		{
+			return index < GpuTimers.size() ? reinterpret_cast<SGpuTimerD3D11*>(GpuTimers[index].PID) :
+				&IdTimers[index - GpuTimers.size()];
+		}
+
+		void CD3D11Driver::storeGpuTimerResult(u32 index, f64 seconds)
+		{
+			if (index < GpuTimers.size())
+			{
+				GpuTimers[index].Result = static_cast<f32>(seconds * 1000.0);
+				return;
+			}
+			IdTimerResults[index - GpuTimers.size()] = static_cast<u64>(seconds * 1000000000.0);
+			IdTimerValid[index - GpuTimers.size()] = true;
+		}
+
+		//! Remove all GPU timers.
+		void CD3D11Driver::removeAllGpuTimers()
+		{
+			for (s32 i = GpuTimers.size() - 1; i >= 0; --i)
+				removeGpuTimer(GpuTimers[i].Name);
+		}
+
+		//! Lazily create the disjoint-timestamp ring; needs Device, unavailable at construction.
+		void CD3D11Driver::ensureGpuDisjointQueries()
+		{
+			if (GpuDisjointQueriesCreated || !Device)
+				return;
+			D3D11_QUERY_DESC desc;
+			desc.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
+			desc.MiscFlags = 0;
+			for (u32 i = 0; i < SGpuTimerD3D11::RingSize; ++i)
+				Device->CreateQuery(&desc, &GpuDisjointQueries[i]);
+			GpuDisjointQueriesCreated = true;
+		}
+
+		//! Start timing name. D3D11_QUERY_TIMESTAMP only supports End(), never Begin().
+		void CD3D11Driver::beginGpuTimer(const core::stringc& name)
+		{
+			if (!queryFeature(EVDF_GPU_TIMER))
+				return;
+			const s32 index = GpuTimers.linear_search(SGpuTimer(name));
+			if (index == -1)
+				return;
+			SGpuTimerD3D11* data = reinterpret_cast<SGpuTimerD3D11*>(GpuTimers[index].PID);
+			if (!data)
+				return;
+
+			// A previous begin was never matched by an end (double-begin) -- drop it rather
+			// than let it linger and be mistaken for a fresh one once the ring reuses its slot.
+			if (data->OpenSlot != -1)
+			{
+				SGpuTimerD3D11::Slot& stale = data->Slots[data->OpenSlot];
+				stale.BeginIssued = false;
+				stale.EndIssued = false;
+			}
+
+			stampGpuTimerStart(*data);
+		}
+
+		void CD3D11Driver::stampGpuTimerStart(SGpuTimerD3D11& timer)
+		{
+			SGpuTimerD3D11::Slot& slot = timer.Slots[GpuTimerWriteSlot];
+			if (!slot.Start)
+			{
+				D3D11_QUERY_DESC desc; desc.Query = D3D11_QUERY_TIMESTAMP; desc.MiscFlags = 0;
+				if (FAILED(Device->CreateQuery(&desc, &slot.Start)))
+					slot.Start = nullptr;
+			}
+			if (slot.Start)
+				Context->End(slot.Start);
+			slot.BeginIssued = slot.Start != nullptr;
+			slot.EndIssued = false;
+			timer.OpenSlot = (s32)GpuTimerWriteSlot;
+		}
+
+		void CD3D11Driver::stampGpuTimerEnd(SGpuTimerD3D11& timer)
+		{
+			SGpuTimerD3D11::Slot& slot = timer.Slots[GpuTimerWriteSlot];
+			if (!slot.End)
+			{
+				D3D11_QUERY_DESC desc; desc.Query = D3D11_QUERY_TIMESTAMP; desc.MiscFlags = 0;
+				if (FAILED(Device->CreateQuery(&desc, &slot.End)))
+					slot.End = nullptr;
+			}
+			if (slot.End)
+				Context->End(slot.End);
+			slot.EndIssued = slot.End != nullptr;
+			timer.OpenSlot = -1;
+		}
+
+		//! Stop timing name. Drops the sample instead of a mismatched End() -- see OpenSlot.
+		void CD3D11Driver::endGpuTimer(const core::stringc& name)
+		{
+			const s32 index = GpuTimers.linear_search(SGpuTimer(name));
+			if (index == -1)
+				return;
+			SGpuTimerD3D11* data = reinterpret_cast<SGpuTimerD3D11*>(GpuTimers[index].PID);
+			if (!data)
+				return;
+
+			// Only close a begin still open in THIS ring slot: a begin from a different scene
+			// (ring already advanced), or one already ended, is dropped rather than mismatched.
+			if (data->OpenSlot != (s32)GpuTimerWriteSlot)
+				return;
+
+			stampGpuTimerEnd(*data);
+		}
+
+		//! Drops slot's in-flight samples (disjoint + every timer's pair) instead of waiting on them.
+		void CD3D11Driver::invalidateGpuTimerSlot(u32 slot)
+		{
+			for (u32 i = 0; i < getGpuTimerCount(); ++i)
+			{
+				SGpuTimerD3D11* data = getGpuTimerData(i);
+				if (!data)
+					continue;
+				if (data->OpenSlot == (s32)slot)
+					data->OpenSlot = -1;
+				data->Slots[slot].BeginIssued = false;
+				data->Slots[slot].EndIssued = false;
+			}
+			GpuTimerSlotInFlight[slot] = false;
+			StatsInFlight[slot] = false;
+		}
+
+		//! Resolve every timer's slot against slot's disjoint query, dropping an unpaired begin/end.
+		void CD3D11Driver::drainGpuTimerSlot(u32 slot, bool block)
+		{
+			if (!GpuDisjointQueries[slot])
+				return;
+
+			// Bounded even when block==true: occlusion's own updateOcclusionQuery(block=true)
+			// spins unbounded on GetData, but a query with no matching End() would spin forever.
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+
+			D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjointData;
+			HRESULT hr;
+			if (block)
+			{
+				do { hr = Context->GetData(GpuDisjointQueries[slot], &disjointData, sizeof(disjointData), 0); }
+				while (hr == S_FALSE && std::chrono::steady_clock::now() < deadline);
+			}
+			else
+				hr = Context->GetData(GpuDisjointQueries[slot], &disjointData, sizeof(disjointData), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+			if (hr != S_OK)
+				return; // not ready, or gave up: every timer here keeps its previous Result
+
+			// The disjoint query resolves before the GPU reaches late-frame stamps: keep the slot until all are in.
+			if (!block)
+			{
+				for (u32 i = 0; i < getGpuTimerCount(); ++i)
+				{
+					SGpuTimerD3D11* data = getGpuTimerData(i);
+					if (!data || !data->Slots[slot].BeginIssued || !data->Slots[slot].EndIssued)
+						continue;
+					if (Context->GetData(data->Slots[slot].End, NULL, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK)
+						return;
+				}
+			}
+			if (StatsInFlight[slot])
+			{
+				D3D11_QUERY_DATA_PIPELINE_STATISTICS stats = {};
+				do { hr = Context->GetData(StatsQueries[slot], &stats, sizeof(stats), block ? 0 : D3D11_ASYNC_GETDATA_DONOTFLUSH); }
+				while (block && hr == S_FALSE && std::chrono::steady_clock::now() < deadline);
+				if (hr == S_FALSE)
+					return;
+				if (hr == S_OK)
+				{
+					LastStats.VerticesIn = stats.IAVertices;
+					LastStats.PrimitivesIn = stats.IAPrimitives;
+					LastStats.VertexShaderInvocations = stats.VSInvocations;
+					LastStats.GeometryShaderInvocations = stats.GSInvocations;
+					LastStats.GeometryShaderPrimitives = stats.GSPrimitives;
+					LastStats.RasterizedPrimitives = stats.CPrimitives;
+					LastStats.PixelShaderInvocations = stats.PSInvocations;
+					LastStats.ComputeShaderInvocations = stats.CSInvocations;
+					StatsValid = true;
+				}
+				StatsInFlight[slot] = false;
+			}
+			GpuTimerSlotInFlight[slot] = false;
+
+			for (u32 i = 0; i < getGpuTimerCount(); ++i)
+			{
+				SGpuTimerD3D11* data = getGpuTimerData(i);
+				if (!data)
+					continue;
+				SGpuTimerD3D11::Slot& s = data->Slots[slot];
+				if (!s.BeginIssued || !s.EndIssued)
+					continue;
+				s.BeginIssued = false;
+				s.EndIssued = false;
+				if (disjointData.Disjoint)
+					continue;
+
+				UINT64 start = 0, end = 0;
+				HRESULT hrS, hrE;
+				if (block)
+				{
+					do { hrS = Context->GetData(s.Start, &start, sizeof(start), 0); }
+					while (hrS == S_FALSE && std::chrono::steady_clock::now() < deadline);
+					do { hrE = Context->GetData(s.End, &end, sizeof(end), 0); }
+					while (hrE == S_FALSE && std::chrono::steady_clock::now() < deadline);
+				}
+				else
+				{
+					hrS = Context->GetData(s.Start, &start, sizeof(start), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+					hrE = Context->GetData(s.End, &end, sizeof(end), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+				}
+				if ((hrS == S_OK) && (hrE == S_OK) && (end >= start) && disjointData.Frequency)
+					storeGpuTimerResult(i, (end - start) / static_cast<f64>(disjointData.Frequency));
+			}
+		}
+
+		//! Update timer. Retrieves its result from the GPU.
+		void CD3D11Driver::updateGpuTimer(const core::stringc& name, bool block)
+		{
+			const s32 index = GpuTimers.linear_search(SGpuTimer(name));
+			if (index == -1)
+				return;
+			SGpuTimerD3D11* data = reinterpret_cast<SGpuTimerD3D11*>(GpuTimers[index].PID);
+			if (!data)
+				return;
+			// Oldest to newest: if two slots resolve in this same call, the newest one's Result
+			// is written last and wins, instead of an index-order scan clobbering it with stale data.
+			for (u32 n = 0; n < SGpuTimerD3D11::RingSize; ++n)
+			{
+				const u32 i = (GpuTimerWriteSlot + 1 + n) % SGpuTimerD3D11::RingSize;
+				if (data->Slots[i].BeginIssued && data->Slots[i].EndIssued)
+					drainGpuTimerSlot(i, block);
+			}
+		}
+
+		//! Update all GPU timers, retrieving results from GPU.
+		void CD3D11Driver::updateAllGpuTimers(bool block)
+		{
+			// Oldest to newest, same reason as updateGpuTimer.
+			for (u32 n = 0; n < SGpuTimerD3D11::RingSize; ++n)
+				drainGpuTimerSlot((GpuTimerWriteSlot + 1 + n) % SGpuTimerD3D11::RingSize, block);
+		}
+
+		//! Return timer result, in milliseconds of GPU time.
+		f32 CD3D11Driver::getGpuTimerResult(const core::stringc& name) const
+		{
+			const s32 index = GpuTimers.linear_search(SGpuTimer(name));
+			return index != -1 ? GpuTimers[index].Result : 0.f;
+		}
+
+		void CD3D11Driver::beginTimer(u32 id)
+		{
+			// Without an open disjoint query there is no scene, or this is a deferred context.
+			if (id >= EMCS_MAX_TIMER_QUERIES || GpuDisjointOpenSlot == -1)
+				return;
+			if (IdTimers.empty())
+				IdTimers.resize(EMCS_MAX_TIMER_QUERIES);
+			if (IdTimers[id].Slots[GpuTimerWriteSlot].BeginIssued)
+			{
+				if (!WarnedTimerReuse)
+					os::Printer::log("CD3D11Driver::beginTimer: a timer id was begun twice in one frame, "
+						"the second pair is ignored", ELL_WARNING);
+				WarnedTimerReuse = true;
+				return;
+			}
+			stampGpuTimerStart(IdTimers[id]);
+		}
+
+		void CD3D11Driver::endTimer(u32 id)
+		{
+			if (id < IdTimers.size() && GpuDisjointOpenSlot != -1 && IdTimers[id].OpenSlot == GpuDisjointOpenSlot)
+				stampGpuTimerEnd(IdTimers[id]);
+		}
+
+		bool CD3D11Driver::getTimerResult(u32 id, u64& nanoseconds) const
+		{
+			if (id >= EMCS_MAX_TIMER_QUERIES || !IdTimerValid[id])
+				return false;
+			nanoseconds = IdTimerResults[id];
+			return true;
+		}
+
+		bool CD3D11Driver::getPipelineStatistics(SPipelineStatistics& out) const
+		{
+			StatsArmed = true; // from the next beginScene() on
+			if (!StatsValid)
+				return false;
+			out = LastStats;
+			return true;
+		}
+
+		void CD3D11Driver::endStatistics()
+		{
+			if (!StatsOpen)
+				return;
+			Context->End(StatsQueries[GpuTimerWriteSlot]);
+			StatsOpen = false;
+		}
+
+		void CD3D11Driver::beginPredicatedDraws(std::shared_ptr<scene::ISceneNode> node)
+		{
+			if (CurrentPredicate || !node || !queryFeature(EVDF_PREDICATION))
+				return;
+			// A node whose query never ran draws normally: its predicate has no value yet.
+			const s32 index = OcclusionQueries.linear_search(SOccQuery(node));
+			const auto predicate = Predicates.find(node.get());
+			if (index != -1 && OcclusionQueries[index].Run != u32(~0) && predicate != Predicates.end())
+				CurrentPredicate = predicate->second;
+		}
+
+		void CD3D11Driver::endPredicatedDraws()
+		{
+			CurrentPredicate = NULL;
+		}
+
+		namespace
+		{
+			//! Skips the draw issued in its lifetime when the predicate's query saw no sample.
+			struct SPredicatedDraw
+			{
+				SPredicatedDraw(ID3D11DeviceContext* context, ID3D11Predicate* predicate)
+					: Context(predicate ? context : NULL)
+				{
+					if (Context)
+						Context->SetPredication(predicate, FALSE);
+				}
+				~SPredicatedDraw()
+				{
+					if (Context)
+						Context->SetPredication(NULL, FALSE);
+				}
+				ID3D11DeviceContext* const Context;
+			};
+		}
+
+		void CD3D11Driver::beginDebugEvent(const core::stringc& name)
+		{
+			// Recording a deferred context swaps Context; the annotation belongs to the immediate one.
+			if (!Annotation || SavedImmediateContext)
+				return;
+			const core::stringw wide(name.c_str());
+			Annotation->BeginEvent(wide.c_str());
+		}
+
+		void CD3D11Driver::endDebugEvent()
+		{
+			if (!Annotation || SavedImmediateContext)
+				return;
+			Annotation->EndEvent();
+		}
+
+		bool CD3D11Driver::areDebugEventsActive() const
+		{
+			return DebugEventsActive && !SavedImmediateContext;
+		}
+
 		//! applications must call this method before performing any rendering. returns false if failed.
 		bool CD3D11Driver::beginScene(bool backBuffer, bool zBuffer, SColor color,
 			const SExposedVideoData& videoData, core::rect<s32>* sourceRect)
 		{
+			waitForNextFrame();
 			CNullDriver::beginScene(backBuffer, zBuffer, color, videoData, sourceRect);
+
+			ensureGpuDisjointQueries();
+
+			if (!Annotation && Context && !SavedImmediateContext)
+				Context->QueryInterface(__uuidof(ID3DUserDefinedAnnotation), reinterpret_cast<void**>(&Annotation));
+			DebugEventsActive = Annotation && Annotation->GetStatus();
+
+			// Re-entered without endScene() (double beginScene, or back-to-back SceneEnd()+
+			// SceneBegin() finding one open) -- close and drop it, never leave it unended.
+			if (GpuDisjointOpenSlot != -1)
+			{
+				endStatistics();
+				if (GpuDisjointQueries[GpuDisjointOpenSlot])
+					Context->End(GpuDisjointQueries[GpuDisjointOpenSlot]);
+				invalidateGpuTimerSlot((u32)GpuDisjointOpenSlot);
+				GpuDisjointOpenSlot = -1;
+			}
+
+			GpuTimerWriteSlot = (GpuTimerWriteSlot + 1) % SGpuTimerD3D11::RingSize;
+			if (GpuTimerSlotInFlight[GpuTimerWriteSlot])
+			{
+				// Non-blocking: one poll, then drop rather than wait -- a hang here would stall
+				// every frame the GPU falls more than RingSize frames behind.
+				drainGpuTimerSlot(GpuTimerWriteSlot, false);
+				if (GpuTimerSlotInFlight[GpuTimerWriteSlot])
+					invalidateGpuTimerSlot(GpuTimerWriteSlot);
+			}
+			if (GpuDisjointQueries[GpuTimerWriteSlot])
+			{
+				Context->Begin(GpuDisjointQueries[GpuTimerWriteSlot]);
+				GpuTimerSlotInFlight[GpuTimerWriteSlot] = true;
+				GpuDisjointOpenSlot = (s32)GpuTimerWriteSlot;
+				if (StatsArmed)
+				{
+					ID3D11Query*& stats = StatsQueries[GpuTimerWriteSlot];
+					const D3D11_QUERY_DESC desc = { D3D11_QUERY_PIPELINE_STATISTICS, 0 };
+					if (!stats && FAILED(Device->CreateQuery(&desc, &stats)))
+						stats = NULL;
+					if (stats)
+					{
+						Context->Begin(stats);
+						StatsOpen = StatsInFlight[GpuTimerWriteSlot] = true;
+					}
+				}
+			}
+			CurrentPredicate = NULL;
+			beginGpuTimer(GPU_TIMER_WHOLE_FRAME);
+
+			// Present() unbinds the back buffer of a flip-model swapchain; every frame starts on it, as on D3D12.
+			if (DefaultBackBuffer && !SavedImmediateContext)
+				setRenderTarget(static_cast<video::ITexture*>(0), false, false, color, 0);
 
 			if (backBuffer && DefaultBackBuffer)
 			{
@@ -809,53 +1273,130 @@ namespace irr
 				Context->ClearDepthStencilView(DefaultDepthBuffer->dsView, flags, 0.0f, 0);
 			}
 
-			// Timers / statistics: move to the next query slot, read what it recorded four frames
-			// ago, then open its disjoint (and statistics) query for this frame.
-			if (StatsArmed && !QueryFramesCreated)
-				ensureQueryFrames();
-			if (QueryFramesCreated)
+			SceneOpen = true;
+			return true;
+		}
+
+		//! Copies validation-layer output into the log; a no-op unless the debug layer is on.
+		static void drainD3D11DebugMessages(ID3D11Device* device)
+		{
+			if (!device)
+				return;
+			ID3D11InfoQueue* queue = NULL;
+			if (FAILED(device->QueryInterface(__uuidof(ID3D11InfoQueue), reinterpret_cast<void**>(&queue))) || !queue)
+				return;
+			const UINT64 count = queue->GetNumStoredMessages();
+			for (UINT64 i = 0; i < count; ++i)
 			{
-				QueryFrameIndex = (QueryFrameIndex + 1) % QueryFrameCount;
-				SD3D11QueryFrame& frame = QueryFrames[QueryFrameIndex];
-				harvestQueryFrame(frame);
-				Context->Begin(frame.Disjoint);
-				frame.Open = true;
-				if (StatsArmed && frame.Stats)
+				SIZE_T len = 0;
+				if (FAILED(queue->GetMessage(i, NULL, &len)) || !len)
+					continue;
+				std::vector<char> storage(len);
+				D3D11_MESSAGE* msg = reinterpret_cast<D3D11_MESSAGE*>(storage.data());
+				if (SUCCEEDED(queue->GetMessage(i, msg, &len)) && msg->pDescription)
 				{
-					Context->Begin(frame.Stats);
-					frame.StatsOpen = true;
+					core::stringc line = "D3D11 validation: ";
+					line += msg->pDescription;
+					os::Printer::log(line.c_str(),
+						msg->Severity <= D3D11_MESSAGE_SEVERITY_ERROR ? ELL_ERROR : ELL_WARNING);
 				}
 			}
+			queue->ClearStoredMessages();
+			queue->Release();
+		}
 
-			return true;
+		//! Drops expired entries from a hardware buffer list.
+		static void compactHardwareBuffers(std::vector<std::weak_ptr<CD3D11HardwareBuffer>>& buffers)
+		{
+			buffers.erase(std::remove_if(buffers.begin(), buffers.end(),
+				[](const std::weak_ptr<CD3D11HardwareBuffer>& b) { return b.expired(); }), buffers.end());
+		}
+
+		//! Appends without a free-slot scan; compacts only when the append would reallocate.
+		static void appendHardwareBuffer(std::vector<std::weak_ptr<CD3D11HardwareBuffer>>& buffers,
+			const std::shared_ptr<CD3D11HardwareBuffer>& buffer)
+		{
+			if (buffers.size() == buffers.capacity())
+			{
+				compactHardwareBuffers(buffers);
+				// keep at least half the capacity free so compaction stays amortized O(1)
+				const size_t grown = buffers.capacity() * 2;
+				if (buffers.size() * 2 > buffers.capacity() || grown < 64)
+					buffers.reserve(grown < 64 ? 64 : grown);
+			}
+			buffers.push_back(buffer);
 		}
 
 		//! applications must call this method after performing any rendering. returns false if failed.
 		bool CD3D11Driver::endScene()
 		{
-			CNullDriver::endScene();
-
-			if (QueryFramesCreated)
+			endGpuTimer(GPU_TIMER_WHOLE_FRAME);
+			endStatistics();
+			// Only End() a disjoint query this driver knows is open -- never one beginScene()
+			// already closed itself (re-entry recovery) or never opened.
+			if (GpuDisjointOpenSlot == (s32)GpuTimerWriteSlot && GpuDisjointQueries[GpuTimerWriteSlot])
 			{
-				SD3D11QueryFrame& frame = QueryFrames[QueryFrameIndex];
-				if (frame.Open)
-					Context->End(frame.Disjoint);
-				if (frame.StatsOpen)
-					Context->End(frame.Stats);
+				Context->End(GpuDisjointQueries[GpuTimerWriteSlot]);
+				GpuDisjointOpenSlot = -1;
 			}
 
+			// polls updateAllOcclusionQueries(false)/updateAllGpuTimers(false)
+			CNullDriver::endScene();
+
+			if (!SwapChain)
+				return false;
 			HRESULT hr = S_OK;
 
-			hr = SwapChain->Present(Params.Vsync ? 1 : 0, 0);
+			if (MultisampledBackBuffer)
+			{
+				ID3D11Texture2D* buffer = NULL;
+				if (SUCCEEDED(SwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&buffer))))
+				{
+					Context->ResolveSubresource(buffer, 0, MultisampledBackBuffer, 0, getSwapchainBufferFormat(SwapchainColorSpace));
+					buffer->Release();
+				}
+			}
+
+			const u64 presentStart = profile::on() ? profile::nowNs() : 0;
+			hr = SwapChain->Present(Params.Vsync ? 1 : 0,
+				(TearingSupported && !Params.Vsync) ? DXGI_PRESENT_ALLOW_TEARING : 0);
+			FrameLatency.presented();
+			SceneOpen = false;
+			if (presentStart)
+			{
+				const u64 dt = profile::nowNs() - presentStart;
+				profile::add(profile::Counters.PresentCalls, 1);
+				profile::add(profile::Counters.PresentNs, dt);
+				profile::raiseMax(profile::Counters.PresentMaxNs, dt);
+				if (dt > PresentLongNsThreshold)
+				{
+					profile::add(profile::Counters.PresentLong, 1);
+					profile::add(profile::Counters.PresentLongNs, dt);
+				}
+			}
 
 			revertTempHWBuffers();
+			drainD3D11DebugMessages(Device);
 			if (FAILED(hr))
 			{
 				logFormatError(hr, "Could not present frame to screen");
 				logFormatError(Device->GetDeviceRemovedReason(), "device removed because");
 				return false;
 			}
-			HardwareBuffer.erase(std::remove_if(HardwareBuffer.begin(), HardwareBuffer.end(), [](std::weak_ptr<video::IHardwareBuffer> i) { return i.expired(); }), HardwareBuffer.end());
+			HasPresentedFrame = true;
+			compactHardwareBuffers(HardwareBuffer);
+			if (ResizePending)
+			{
+				ResizePending = false;
+				applyResize(PendingResize);
+			}
+			if (ColorSpacePending)
+			{
+				ColorSpacePending = false;
+				setSwapchainColorSpace(PendingColorSpace);
+			}
+			if (PendingFrameLatency >= 0)
+				setMaxFrameLatency(PendingFrameLatency);
 			return true;
 		}
 
@@ -884,6 +1425,22 @@ namespace irr
 			case EVDF_MIP_MAP:
 			case EVDF_MIP_MAP_AUTO_UPDATE:
 			case EVDF_TEXTURE_MULTISAMPLING:
+			case EVDF_TEXTURE_ARRAY:
+			case EVDF_TEXTURE_COMPRESSED_DXT:
+			case EVDF_FRAMEBUFFER_OBJECT:
+			case EVDF_HARDWARE_TL:
+			case EVDF_POLYGON_OFFSET:
+			case EVDF_STENCIL_STATE:
+			case EVDF_BLEND_OPERATIONS:
+			case EVDF_BLEND_SEPARATE:
+			case EVDF_SCISSOR:
+			case EVDF_TEXTURE_REGIONS:
+			case EVDF_VIDEO_MEMORY_INFO:
+			case EVDF_FENCES:
+			case EVDF_RENDER_PASS:
+			case EVDF_TEXTURE_VIEWS:
+			case EVDF_LAYERED_RENDERING:
+			// Vertex and pixel targets below 4.0 are compiled as 5.0.
 			case EVDF_VERTEX_SHADER_1_1:
 			case EVDF_VERTEX_SHADER_2_0:
 			case EVDF_VERTEX_SHADER_3_0:
@@ -897,14 +1454,20 @@ namespace irr
 
 			case EVDF_STENCIL_BUFFER:
 				return Params.Stencilbuffer;
+
+			case EVDF_TEXTURE_MATRIX: // read by no renderer
+				return false;
+
 			case EVDF_VERTEX_SHADER_4_0:
 			case EVDF_PIXEL_SHADER_4_0:
+			case EVDF_GEOMETRY_SHADER:
 			case EVDF_GEOMETRY_SHADER_4_0:
 				return FeatureLevel >= D3D_FEATURE_LEVEL_10_0;
 
 			case EVDF_VERTEX_SHADER_4_1:
 			case EVDF_PIXEL_SHADER_4_1:
 			case EVDF_GEOMETRY_SHADER_4_1:
+			case EVDF_MULTISAMPLE_TEXTURES:
 				return FeatureLevel >= D3D_FEATURE_LEVEL_10_1;
 
 			case EVDF_VERTEX_SHADER_5_0:
@@ -912,6 +1475,9 @@ namespace irr
 			case EVDF_GEOMETRY_SHADER_5_0:
 			case EVDF_COMPUTING_SHADER_5_0:
 			case EVDF_BOUND_COMPUTE_PIPELINE:
+			case EVDF_GRAPHICS_BUFFERS:
+			case EVDF_TYPED_BUFFERS:
+			case EVDF_READ_ONLY_DEPTH:
 				return FeatureLevel >= D3D_FEATURE_LEVEL_11_0;
 
 			case EVDF_COMPUTING_SHADER_4_0:
@@ -927,31 +1493,51 @@ namespace irr
 			}
 			case EVDF_OCCLUSION_QUERY:
 				return true;
+			case EVDF_GPU_TIMER:
+				return true;
 
 			// --- The D3D11.x additions, see doc/d3d11-feature-api.md ---
+			case EVDF_DEPTH_CLAMP: // below, DepthClipEnable has to be TRUE
 			case EVDF_DUAL_SOURCE_BLEND:
 				return FeatureLevel >= D3D_FEATURE_LEVEL_10_0;
 			case EVDF_LOGIC_OP:
 				return Device1 != NULL && FeatureOptions.OutputMergerLogicOp != 0;
+			case EVDF_LAYER_FROM_VERTEX_SHADER:
+				return FeatureOptions3.VPAndRTArrayIndexFromAnyShaderFeedingRasterizer != FALSE;
 			case EVDF_CONSERVATIVE_RASTERIZATION:
 				return Device3 != NULL && FeatureOptions2.ConservativeRasterizationTier != D3D11_CONSERVATIVE_RASTERIZATION_NOT_SUPPORTED;
 			case EVDF_PIXEL_SHADER_STENCIL_REF:
 				return FeatureOptions2.PSSpecifiedStencilRefSupported != 0;
 			case EVDF_RASTERIZER_ORDERED_VIEWS:
-				return FeatureOptions2.ROVsSupported != 0;
+				return FeatureOptions2.ROVsSupported != 0 && queryFeature(EVDF_PIXEL_SHADER_UAV);
+			case EVDF_PIXEL_SHADER_UAV:
+				return FeatureLevel >= D3D_FEATURE_LEVEL_11_0;
+			case EVDF_PREDICATION:
+				return true;
+			case EVDF_TIMER_QUERY:
+			case EVDF_FRAME_LATENCY:
+			case EVDF_HDR_METADATA:
+				return SwapChain != NULL; // a deferred context has no scene to time
+			case EVDF_SHARED_TEXTURES:
+			{
+				Microsoft::WRL::ComPtr<ID3D11Device5> device; // fences
+				return SwapChain != NULL && getDriverType() == EDT_DIRECT3D11 && SUCCEEDED(Device->QueryInterface(IID_PPV_ARGS(&device)));
+			}
+			case EVDF_TILED_RESOURCES:
+				return Device2 != NULL && FeatureOptions2.TiledResourcesTier != D3D11_TILED_RESOURCES_NOT_SUPPORTED;
 			case EVDF_NATIVE_DEFERRED_CONTEXT:
 				return Params.DriverMultithreaded;
 			case EVDF_MULTIPLE_VIEWPORTS:
 				return FeatureLevel >= D3D_FEATURE_LEVEL_10_0; // SV_ViewportArrayIndex from a geometry shader
 			case EVDF_MINMAX_FILTER:
 				return FeatureOptions1.MinMaxFiltering != 0;
-			case EVDF_PREDICATION:	// D3D11_QUERY_OCCLUSION_PREDICATE + SetPredication, every feature level
-			case EVDF_TIMER_QUERY:	// D3D11_QUERY_TIMESTAMP / _DISJOINT / _PIPELINE_STATISTICS
-				return true;
-			case EVDF_PIXEL_SHADER_UAV:	// OMSetRenderTargetsAndUnorderedAccessViews, feature level 11
+			case EVDF_DRAW_RANGE:
+			case EVDF_INSTANCE_STEP_RATE:
+				return FeatureLevel >= D3D_FEATURE_LEVEL_10_0;
+			case EVDF_TESSELLATION:
+			case EVDF_STREAM_OUTPUT_BUFFERS:
+			case EVDF_MULTI_DRAW_INDIRECT:
 				return FeatureLevel >= D3D_FEATURE_LEVEL_11_0;
-			case EVDF_TILED_RESOURCES:	// D3D11.2 tile pools + D3D11_RESOURCE_MISC_TILED
-				return Device2 != NULL && FeatureOptions2.TiledResourcesTier != D3D11_TILED_RESOURCES_NOT_SUPPORTED;
 
 			default:
 				return false;
@@ -998,103 +1584,120 @@ namespace irr
 			}
 		}
 
+		bool CD3D11Driver::bindMeshBuffer(const scene::IMeshBuffer* mb, CD3D11HardwareBuffer* instances, u32 instanceStride)
+		{
+			std::array<ID3D11Buffer*, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> vbuffers = {};
+			std::array<u32, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> strides = {};
+			std::array<UINT, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> offsets = {};
+
+			//we lie to the user we are always using hardware buffers in dx11 it's much faster and avoid stalling the pipeline when writting to a buffer that needs to be used for rendering
+			for (u32 i = 0; i < mb->getVertexBufferCount(); ++i)
+			{
+				if (instances && mb->getVertexDescriptor()->getInstanceDataStepRate(i) == EIDSR_PER_INSTANCE)
+				{
+					vbuffers[i] = instances->getBuffer();
+					strides[i] = instanceStride;
+					continue;
+				}
+
+				scene::IVertexBuffer* const buffer = mb->getVertexBuffer(i);
+				if (!buffer || !buffer->getVertexCount())
+					continue; // an indirect draw whose shader makes the vertices
+				auto& hwBuff = buffer->getHardwareBuffer();
+				if (!hwBuff)
+					createHardwareBuffer(buffer);
+				else if (hwBuff->isRequiredUpdate())
+				{
+					((CD3D11HardwareBuffer*)hwBuff.get())->setUploadDriver(this);
+					hwBuff->update(buffer->getHardwareMappingHint(), buffer->getVertexCount() * buffer->getVertexSize(), buffer->getVertices());
+				}
+				strides[i] = buffer->getVertexSize();
+				if (hwBuff)
+					vbuffers[i] = ((CD3D11HardwareBuffer*)hwBuff.get())->getBuffer();
+			}
+			if (mb->getVertexBufferCount())
+				Context->IASetVertexBuffers(0, mb->getVertexBufferCount(), vbuffers.data(), strides.data(), offsets.data());
+
+			if (isIndexed(mb))
+			{
+				scene::IIndexBuffer* const indices = mb->getIndexBuffer();
+				auto& hwBuff = indices->getHardwareBuffer();
+				if (!hwBuff)
+					createHardwareBuffer(indices);
+				else if (hwBuff->isRequiredUpdate())
+				{
+					((CD3D11HardwareBuffer*)hwBuff.get())->setUploadDriver(this);
+					hwBuff->update(indices->getHardwareMappingHint(), indices->getIndexCount() * indices->getIndexSize(), indices->getIndices());
+				}
+				if (!hwBuff)
+					return false;
+				Context->IASetIndexBuffer(((CD3D11HardwareBuffer*)hwBuff.get())->getBuffer(), indices->getType() == video::EIT_16BIT ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT, 0);
+			}
+			else
+				Context->IASetIndexBuffer(NULL, DXGI_FORMAT_R32_UINT, 0);
+
+			if (!setRenderStates3DMode((CD3D11VertexDescriptor*)mb->getVertexDescriptor()) || Material.MaterialType < 0)
+				return false;
+
+			BridgeCalls->setInputLayout(mb->getVertexDescriptor(), getRendererFor(Material.MaterialType));
+			return true;
+		}
+
+		void CD3D11Driver::unbindVertexBuffers(u32 count)
+		{
+			std::array<ID3D11Buffer*, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> vbuffers = {};
+			std::array<UINT, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> zeros = {};
+			if (count)
+				Context->IASetVertexBuffers(0, count, vbuffers.data(), zeros.data(), zeros.data());
+		}
+
 		void CD3D11Driver::drawMeshBuffer(const scene::IMeshBuffer* mb)
 		{
 			if (!mb)
 				return;
 
 			CNullDriver::drawMeshBuffer(mb);
-			//we lie to the user we are always using hardware buffers in dx11 it's much faster and avoid stalling the pipeline when writting to a buffer that needs to be used for rendering
 
-
-
-
-
-			bool perInstanceBufferPresent = false;
 			u32 instanceVertexCount = 0;
 			u32 drawVertexCount = 0;
-
-			std::array<ID3D11Buffer*, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT > vbuffers;
-			std::array<u32, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT > strides;
-			std::array<UINT, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT > offsets;
-
 			for (u32 i = 0; i < mb->getVertexBufferCount(); ++i)
 			{
-				if (mb->getVertexBuffer(i)->getVertexCount() < 1)
+				const u32 count = mb->getVertexBuffer(i)->getVertexCount();
+				if (count < 1)
 					return;
-				auto& hwBuff = mb->getVertexBuffer(i)->getHardwareBuffer();
-
-				if (!hwBuff && mb->getVertexBuffer(i)->getVertexCount() > 0)
-				{
-					createHardwareBuffer(mb->getVertexBuffer(i));
-				}
-				else if (hwBuff)
-				{
-					if (hwBuff->isRequiredUpdate())
-						hwBuff->update(mb->getVertexBuffer(i)->getHardwareMappingHint(), mb->getVertexBuffer(i)->getVertexCount() * mb->getVertexBuffer(i)->getVertexSize(), mb->getVertexBuffer(i)->getVertices());
-				}
-
-				offsets[i] = (0);
-				strides[i] = (mb->getVertexBuffer(i)->getVertexSize());
-				if (mb->getVertexBuffer(i)->getHardwareBuffer())
-					vbuffers[i] = (((CD3D11HardwareBuffer*)hwBuff.get())->getBuffer());
-				else
-					vbuffers[i] = (0);
-
 				if (mb->getVertexDescriptor()->getInstanceDataStepRate(i) == EIDSR_PER_INSTANCE)
-				{
-					instanceVertexCount = mb->getVertexBuffer(i)->getVertexCount();
-					perInstanceBufferPresent = true;
-				}
-				else if (mb->getVertexDescriptor()->getInstanceDataStepRate(i) == EIDSR_PER_VERTEX)
-				{
-					drawVertexCount = mb->getVertexBuffer(i)->getVertexCount();
-				}
-				else if (mb->getVertexDescriptor()->getInstanceDataStepRate(i) > EIDSR_PER_INSTANCE)
-				{
-					instanceVertexCount *= mb->getVertexBuffer(i)->getVertexCount();
-				}
+					instanceVertexCount = count * mb->getVertexDescriptor()->getInstancesPerRecord(i);
+				else
+					drawVertexCount = count;
 			}
 
-			Context->IASetVertexBuffers(0, mb->getVertexBufferCount(), vbuffers.data(), strides.data(), offsets.data());
-
-
-			auto& hwindBuff = mb->getIndexBuffer()->getHardwareBuffer();
-			auto indexBuff = mb->getIndexBuffer();
-
-			if (!hwindBuff && (mb->getIndexBuffer()->getIndexCount() > 0))
-			{
-				createHardwareBuffer(mb->getIndexBuffer());
-			}
-			else if (hwindBuff)
-			{
-				if (hwindBuff->isRequiredUpdate())
-					hwindBuff->update(indexBuff->getHardwareMappingHint(), indexBuff->getIndexCount() * indexBuff->getIndexSize(), indexBuff->getIndices());
-			}
-			// set index buffer
-			if (hwindBuff)
-				Context->IASetIndexBuffer(((CD3D11HardwareBuffer*)hwindBuff.get())->getBuffer(), indexBuff->getType() == video::EIT_16BIT ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT, 0);
-			else
-				Context->IASetIndexBuffer(NULL, DXGI_FORMAT_R32_UINT, 0);
-
-			if (!setRenderStates3DMode((CD3D11VertexDescriptor*)mb->getVertexDescriptor()))
+			if (!bindMeshBuffer(mb))
 				return;
-			// Bind input layout
-			if (Material.MaterialType < 0)
-				return;
+			renderArray(drawVertexCount, isIndexed(mb) ? mb->getIndexBuffer()->getIndexCount() : 0, mb->getPrimitiveType(), instanceVertexCount,
+				mb->getVertexBuffer(0)->getBufferType() == scene::EBT_STREAM);
+			unbindVertexBuffers(mb->getVertexBufferCount());
+		}
 
-			BridgeCalls->setInputLayout(mb->getVertexDescriptor(), getRendererFor(Material.MaterialType));
-			// draw
-			renderArray(drawVertexCount, indexBuff->getIndexCount(), mb->getPrimitiveType(), instanceVertexCount);
+		bool CD3D11Driver::drawMeshBufferRange(const scene::IMeshBuffer* mb, const SDrawRange& range)
+		{
+			SDrawRange draw = range;
+			if (!resolveDrawRange(mb, draw))
+				return false;
 
-			for (u32 i = 0; i < mb->getVertexBufferCount(); ++i)
+			const bool drawn = bindMeshBuffer(mb) && bindDrawStates(mb->getPrimitiveType());
+			if (drawn)
 			{
-				offsets[i] = 0;
-				strides[i] = 0;
-				vbuffers[i] = NULL;
+				countPrimitives(mb, draw);
+				if (profile::on())
+					profile::add(profile::Counters.Draws, 1);
+				const SPredicatedDraw predicated(Context, CurrentPredicate);
+				if (isIndexed(mb))
+					Context->DrawIndexedInstanced(draw.ElementCount, draw.InstanceCount, draw.FirstElement, draw.BaseVertex, draw.FirstInstance);
+				else
+					Context->DrawInstanced(draw.ElementCount, draw.InstanceCount, draw.FirstElement, draw.FirstInstance);
 			}
-
-			Context->IASetVertexBuffers(0, mb->getVertexBufferCount(), vbuffers.data(), strides.data(), offsets.data());
+			unbindVertexBuffers(mb->getVertexBufferCount());
+			return drawn;
 		}
 
 		void CD3D11Driver::draw2DVertexPrimitiveList(const void* vertices, u32 vertexCount,
@@ -1118,20 +1721,17 @@ namespace irr
 			// Bind textures and samplers
 			BridgeCalls->setShaderResources(SamplerDesc, CurrentTexture);
 
-			// Bind depth-stencil view
-			BridgeCalls->setDepthStencilState(DepthStencilDesc);
-
-			// Bind blend state
-			BridgeCalls->setBlendState(BlendDesc);
-
-			// Bind rasterizer state
-			BridgeCalls->setRasterizerState(RasterizerDesc);
+			if (!bindRenderStates())
+				return;
 
 			// Bind input layout
 			BridgeCalls->setInputLayout(getVertexDescriptor(vType), getRendererFor(Material.MaterialType));
 
 			BridgeCalls->setPrimitiveTopology(getTopology(pType));
 
+			if (profile::on())
+				profile::add(profile::Counters.Draws, 1);
+			const SPredicatedDraw predicated(Context, CurrentPredicate);
 			// finally, draw
 			if (pType == scene::EPT_POINTS || pType == scene::EPT_POINT_SPRITES)
 				Context->Draw(vertexCount, 0);
@@ -1148,20 +1748,7 @@ namespace irr
 
 			auto hardwareBuffer = std::make_shared<CD3D11HardwareBuffer>(indexBuffer, this);
 			indexBuffer->setHardwareBuffer(hardwareBuffer);
-			bool extendArray = true;
-
-			for (u32 i = 0; i < HardwareBuffer.size(); ++i)
-			{
-				if (!HardwareBuffer[i].lock())
-				{
-					HardwareBuffer[i] = hardwareBuffer;
-					extendArray = false;
-					break;
-				}
-			}
-
-			if (extendArray)
-				HardwareBuffer.push_back(hardwareBuffer);
+			appendHardwareBuffer(HardwareBuffer, hardwareBuffer);
 
 			return hardwareBuffer;
 		}
@@ -1173,19 +1760,7 @@ namespace irr
 
 			auto hardwareBuffer = std::make_shared<CD3D11HardwareBuffer>(vertexBuffer, this);
 			vertexBuffer->setHardwareBuffer(hardwareBuffer);
-			bool extendArray = true;
-			for (u32 i = 0; i < HardwareBuffer.size(); ++i)
-			{
-				if (!HardwareBuffer[i].lock())
-				{
-					HardwareBuffer[i] = hardwareBuffer;
-					extendArray = false;
-					break;
-				}
-			}
-
-			if (extendArray)
-				HardwareBuffer.push_back(hardwareBuffer);
+			appendHardwareBuffer(HardwareBuffer, hardwareBuffer);
 
 			return hardwareBuffer;
 		}
@@ -1197,20 +1772,7 @@ namespace irr
 
 			auto hardwareBuffer = std::make_shared<CD3D11HardwareBuffer>(computeBuffer, this);
 			computeBuffer->setHardwareBuffer(hardwareBuffer);
-			bool extendArray = true;
-
-			for (u32 i = 0; i < HardwareBuffer.size(); ++i)
-			{
-				if (!HardwareBuffer[i].lock())
-				{
-					HardwareBuffer[i] = hardwareBuffer;
-					extendArray = false;
-					break;
-				}
-			}
-
-			if (extendArray)
-				HardwareBuffer.push_back(hardwareBuffer);
+			appendHardwareBuffer(HardwareBuffer, hardwareBuffer);
 
 			return hardwareBuffer;
 		}
@@ -1223,18 +1785,8 @@ namespace irr
 				return;
 			setComputeState();
 
-			// check if the src buffer has a hardware buffer and if the src buffer has more than 0 elements
-			if (!Src->getHardwareBuffer())
-				createHardwareBuffer(Src);
-			else if (Src->getHardwareBuffer()->isRequiredUpdate())
-				Src->getHardwareBuffer()->update(Src->getHardwareMappingHint(), Src->getStructureCount() * Src->getStructureStride(), Src->getBufferPointer());
-
-
-			// check if the dst buffer has a hardware buffer and if the dst buffer has more than 0 elements
-			if (!Dst->getHardwareBuffer())
-				createHardwareBuffer(Dst);
-			else if (Dst->getHardwareBuffer()->isRequiredUpdate())
-				Dst->getHardwareBuffer()->update(Dst->getHardwareMappingHint(), Dst->getStructureCount() * Dst->getStructureStride(), Dst->getBufferPointer());
+			prepareComputeBuffer(Src);
+			prepareComputeBuffer(Dst);
 
 			ID3D11ShaderResourceView* ppSRV[1] = { std::static_pointer_cast<CD3D11HardwareBuffer>(Src->getHardwareBuffer())->getShaderResourceView() };
 			Context->CSSetShaderResources(0, 1, ppSRV);
@@ -1250,6 +1802,8 @@ namespace irr
 			Context->CSSetUnorderedAccessViews(0, 1, ppUAVNull, NULL);
 			ID3D11ShaderResourceView* ppSRVNull[1] = { NULL };
 			Context->CSSetShaderResources(0, 1, ppSRVNull);
+			BridgeCalls->forgetComputeTextures(1);
+			restorePixelShaderUAVs();
 		}
 
 		void CD3D11Driver::dispatchComputeShaderToTexture(const core::vector3d<u32>& groupCount, scene::IComputeBuffer* Src, ITexture* Dst)
@@ -1260,10 +1814,7 @@ namespace irr
 				return;
 			setComputeState();
 
-			if (!Src->getHardwareBuffer())
-				createHardwareBuffer(Src);
-			else if (Src->getHardwareBuffer()->isRequiredUpdate())
-				Src->getHardwareBuffer()->update(Src->getHardwareMappingHint(), Src->getStructureCount() * Src->getStructureStride(), Src->getBufferPointer());
+			prepareComputeBuffer(Src);
 
 			ID3D11ShaderResourceView* ppSRV[1] = { std::static_pointer_cast<CD3D11HardwareBuffer>(Src->getHardwareBuffer())->getShaderResourceView() };
 			Context->CSSetShaderResources(0, 1, ppSRV);
@@ -1277,10 +1828,12 @@ namespace irr
 			Context->CSSetUnorderedAccessViews(0, 1, ppUAVNull, NULL);
 			ID3D11ShaderResourceView* ppSRVNull[1] = { NULL };
 			Context->CSSetShaderResources(0, 1, ppSRVNull);
+			BridgeCalls->forgetComputeTextures(1);
 
 			// The UAV bind above kicked Dst out of every SRV slot it was in, so drop the cached
 			// binding too or the next material set sees no change and never rebinds it.
 			BridgeCalls->invalidateTextureBinding(Dst);
+			restorePixelShaderUAVs();
 		}
 
 		CD3D11HardwareBuffer* CD3D11Driver::prepareComputeBuffer(scene::IComputeBuffer* buffer)
@@ -1288,13 +1841,45 @@ namespace irr
 			if (!buffer || buffer->getStructureCount() == 0)
 				return NULL;
 
+			// While recording, an upload belongs into the recording and not on the immediate context.
+			if (buffer->getHardwareBuffer())
+				static_cast<CD3D11HardwareBuffer*>(buffer->getHardwareBuffer().get())->setUploadDriver(this);
+
 			if (!buffer->getHardwareBuffer())
 				createHardwareBuffer(buffer);
+			else if (buffer->getHardwareBuffer()->isRangedUpdate())
+				buffer->getHardwareBuffer()->updateRange(buffer->getHardwareMappingHint(),
+					buffer->getStructureCount() * buffer->getStructureStride(), buffer->getBufferPointer());
 			else if (buffer->getHardwareBuffer()->isRequiredUpdate())
 				buffer->getHardwareBuffer()->update(buffer->getHardwareMappingHint(),
 					buffer->getStructureCount() * buffer->getStructureStride(), buffer->getBufferPointer());
 
 			return std::static_pointer_cast<CD3D11HardwareBuffer>(buffer->getHardwareBuffer()).get();
+		}
+
+		ID3D11ShaderResourceView* CD3D11Driver::getGraphicsBufferView(u32 slot, bool typed)
+		{
+			scene::IComputeBuffer* const buffer = GraphicsBuffers[slot];
+			for (u32 i = 0; buffer && PixelUAVBoundCount && i < MaxPixelUAVSlots; ++i)
+				if (PixelUAV[i].Buffer == buffer)
+					return NULL;
+			CD3D11HardwareBuffer* const hw = prepareComputeBuffer(buffer);
+			if (!hw)
+				return NULL;
+			if (hw->isTyped() != typed)
+			{
+				warnBufferKind(slot);
+				return NULL;
+			}
+			// A dispatch leaves its UAVs on the context, and D3D11 would bind null for one of them. The
+			// next dispatch sets them all again.
+			if (ComputeUAVBoundCount)
+			{
+				ID3D11UnorderedAccessView* const none[EMCS_MAX_COMPUTE_UAV_SLOTS] = {};
+				Context->CSSetUnorderedAccessViews(0, ComputeUAVBoundCount, none, NULL);
+				ComputeUAVBoundCount = 0;
+			}
+			return hw->getShaderResourceView();
 		}
 
 		void CD3D11Driver::bindComputeBuffer(u32 slot, scene::IComputeBuffer* buffer, E_HARDWARE_BUFFER_TYPE binding)
@@ -1308,25 +1893,20 @@ namespace irr
 			}
 
 			CD3D11HardwareBuffer* hw = prepareComputeBuffer(buffer);
+			(asUAV ? ComputeUAV : ComputeSRV)[slot].set(hw ? buffer : NULL, NULL);
 
 			if (asUAV)
 			{
-				ComputeUAV[slot] = hw ? hw->getUnorderedAccessView() : NULL;
-				ComputeUAVSource[slot] = hw ? buffer : NULL;
 				// Default to "keep the current counter"; resetStructureCount() overrides after bind.
 				ComputeUAVInitialCounts[slot] = (u32)-1;
 				if (hw && slot >= ComputeUAVCount)
 					ComputeUAVCount = slot + 1;
 			}
-			else
-			{
-				ComputeSRV[slot] = hw ? hw->getShaderResourceView() : NULL;
-				if (hw && slot >= ComputeSRVCount)
-					ComputeSRVCount = slot + 1;
-			}
+			else if (hw && slot >= ComputeSRVCount)
+				ComputeSRVCount = slot + 1;
 		}
 
-		void CD3D11Driver::bindComputeTexture(u32 slot, ITexture* texture, bool asUAV)
+		void CD3D11Driver::bindComputeTexture(u32 slot, ITexture* texture, bool asUAV, u32 mipSlice)
 		{
 			const u32 maxSlot = asUAV ? EMCS_MAX_COMPUTE_UAV_SLOTS : EMCS_MAX_COMPUTE_SRV_SLOTS;
 			if (slot >= maxSlot)
@@ -1335,23 +1915,21 @@ namespace irr
 				return;
 			}
 
-			CD3D11Texture* tex = static_cast<CD3D11Texture*>(texture);
 			if (asUAV)
 			{
-				if (tex && !texture->isUnorderedAccess())
+				if (texture && !texture->isUnorderedAccess())
 				{
 					os::Printer::log("CD3D11Driver::bindComputeTexture: texture has no UAV - use addUAVTexture()", ELL_ERROR);
 					return;
 				}
-				ComputeUAV[slot] = tex ? tex->getUnorderedAccessView() : NULL;
-				ComputeUAVSource[slot] = NULL;
-				if (tex && slot >= ComputeUAVCount)
+				ComputeUAV[slot].set(NULL, texture, mipSlice);
+				if (texture && slot >= ComputeUAVCount)
 					ComputeUAVCount = slot + 1;
 			}
 			else
 			{
-				ComputeSRV[slot] = tex ? tex->getShaderResourceView() : NULL;
-				if (tex && slot >= ComputeSRVCount)
+				ComputeSRV[slot].set(NULL, texture);
+				if (texture && slot >= ComputeSRVCount)
 					ComputeSRVCount = slot + 1;
 			}
 
@@ -1361,21 +1939,60 @@ namespace irr
 				BridgeCalls->invalidateTextureBinding(texture);
 		}
 
+		void CD3D11Driver::applyComputeBindings()
+		{
+			// The views are asked for again each time: an update of a buffer may have replaced them.
+			ID3D11ShaderResourceView* srvs[EMCS_MAX_COMPUTE_SRV_SLOTS] = {};
+			ID3D11UnorderedAccessView* uavs[EMCS_MAX_COMPUTE_UAV_SLOTS] = {};
+			u32 multisampled = 0;
+			for (u32 i = 0; i < ComputeSRVCount; ++i)
+			{
+				if (CD3D11Texture* texture = static_cast<CD3D11Texture*>(ComputeSRV[i].Texture))
+				{
+					srvs[i] = texture->getShaderResourceView(Context);
+					if (texture->getNumMultiSamples())
+						multisampled |= 1u << i;
+				}
+				else if (CD3D11HardwareBuffer* hw = prepareComputeBuffer(ComputeSRV[i].Buffer))
+					srvs[i] = hw->getShaderResourceView();
+			}
+			for (u32 i = 0; i < ComputeUAVCount; ++i)
+			{
+				if (ComputeUAV[i].Texture)
+					uavs[i] = static_cast<CD3D11Texture*>(ComputeUAV[i].Texture)->getUnorderedAccessView(ComputeUAV[i].Mip);
+				else if (CD3D11HardwareBuffer* hw = prepareComputeBuffer(ComputeUAV[i].Buffer))
+					uavs[i] = hw->getUnorderedAccessView();
+			}
+
+			if (ComputeSRVCount)
+			{
+				const u32 wrong = BridgeCalls->getMultisampleMismatch(EST_COMPUTE_SHADER, multisampled);
+				for (u32 i = 0; wrong && i < ComputeSRVCount; ++i)
+					if (srvs[i] && (wrong & (1u << i)))
+					{
+						warnMultisampleMismatch("in a compute shader");
+						srvs[i] = NULL;
+					}
+				Context->CSSetShaderResources(0, ComputeSRVCount, srvs);
+				BridgeCalls->forgetComputeTextures(ComputeSRVCount);
+			}
+			if (ComputeUAVCount)
+				Context->CSSetUnorderedAccessViews(0, ComputeUAVCount, uavs, ComputeUAVInitialCounts);
+			ComputeUAVBoundCount = core::max_(ComputeUAVBoundCount, ComputeUAVCount);
+		}
+
 		void CD3D11Driver::dispatchComputeShaderBound(const core::vector3d<u32>& groupCount)
 		{
 			if (!setComputeState())
 				return;
 
-			if (ComputeSRVCount)
-				Context->CSSetShaderResources(0, ComputeSRVCount, ComputeSRV);
-			if (ComputeUAVCount)
-				Context->CSSetUnorderedAccessViews(0, ComputeUAVCount, ComputeUAV, ComputeUAVInitialCounts);
-
+			applyComputeBindings();
 			Context->Dispatch(groupCount.X, groupCount.Y, groupCount.Z);
 
 			// Counter resets are one-shot: a later dispatch must not silently re-zero.
 			for (u32 i = 0; i < ComputeUAVCount; ++i)
 				ComputeUAVInitialCounts[i] = (u32)-1;
+			restorePixelShaderUAVs();
 		}
 
 		void CD3D11Driver::dispatchComputeShaderIndirect(scene::IComputeBuffer* argBuffer, u32 byteOffset)
@@ -1393,15 +2010,12 @@ namespace irr
 			if (!setComputeState())
 				return;
 
-			if (ComputeSRVCount)
-				Context->CSSetShaderResources(0, ComputeSRVCount, ComputeSRV);
-			if (ComputeUAVCount)
-				Context->CSSetUnorderedAccessViews(0, ComputeUAVCount, ComputeUAV, ComputeUAVInitialCounts);
-
+			applyComputeBindings();
 			Context->DispatchIndirect(args->getBuffer(), byteOffset);
 
 			for (u32 i = 0; i < ComputeUAVCount; ++i)
 				ComputeUAVInitialCounts[i] = (u32)-1;
+			restorePixelShaderUAVs();
 		}
 
 		void CD3D11Driver::copyStructureCount(scene::IComputeBuffer* dst, u32 dstByteOffset, scene::IComputeBuffer* appendBuffer)
@@ -1433,18 +2047,19 @@ namespace irr
 
 			for (u32 i = 0; i < ComputeUAVCount; ++i)
 			{
-				if (ComputeUAVSource[i] == appendBuffer)
+				if (ComputeUAV[i].Buffer == appendBuffer)
 				{
 					ComputeUAVInitialCounts[i] = value;
 					return;
 				}
 			}
-			// A pixel-stage binding applies its counter at bind time, so the bind is re-issued.
-			for (u32 i = 0; i < MaxPixelUAVSlots; ++i)
+
+			// The counter of a pixel-stage binding is applied by the bind, so that one is issued again.
+			for (SPixelUAV& uav : PixelUAV)
 			{
-				if (PixelUAVSource[i] == appendBuffer)
+				if (uav.Buffer == appendBuffer)
 				{
-					PixelUAVInitialCounts[i] = value;
+					uav.InitialCount = value;
 					applyPixelShaderUAVs();
 					return;
 				}
@@ -1459,10 +2074,15 @@ namespace irr
 		{
 			if (!Context)
 				return;
-			u32 lo = MaxPixelUAVSlots, hi = 0;
+			BridgeCalls->unbindBuffers();
+			ID3D11UnorderedAccessView* views[MaxPixelUAVSlots] = {};
+			UINT counts[MaxPixelUAVSlots];
+			u32 first = MaxPixelUAVSlots, end = 0;
 			for (u32 i = 0; i < MaxPixelUAVSlots; ++i)
 			{
-				if (!PixelUAV[i])
+				counts[i] = (UINT)-1;
+				SPixelUAV& uav = PixelUAV[i];
+				if (!uav.Buffer && !uav.Texture)
 					continue;
 				if (i < CurrentRenderTargetCount)
 				{
@@ -1473,91 +2093,110 @@ namespace irr
 					WarnedPixelUAVSlot = true;
 					continue;
 				}
-				if (i < lo) lo = i;
-				hi = i + 1;
+				// Asked for again each time: an update of the buffer may have replaced its view.
+				if (uav.Texture)
+					views[i] = static_cast<CD3D11Texture*>(uav.Texture)->getUnorderedAccessView();
+				else if (uav.Buffer->getHardwareBuffer())
+					views[i] = std::static_pointer_cast<CD3D11HardwareBuffer>(uav.Buffer->getHardwareBuffer())->getUnorderedAccessView();
+				if (!views[i])
+					continue;
+				counts[i] = uav.InitialCount;
+				uav.InitialCount = (u32)-1; // one-shot, as on the compute path
+				first = core::min_(first, i);
+				end = i + 1;
 			}
-			if (lo >= hi)
+			const u32 bound = end > first ? end - first : 0;
+			const u32 boundStart = first;
+
+			// Slots bound before and not any more get a null view.
+			if (PixelUAVBoundCount)
 			{
-				if (PixelUAVBoundCount)
-				{
-					ID3D11UnorderedAccessView* nulls[MaxPixelUAVSlots] = {};
-					Context->OMSetRenderTargetsAndUnorderedAccessViews(D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL,
-						NULL, NULL, PixelUAVBoundStart, PixelUAVBoundCount, nulls, NULL);
-					PixelUAVBoundCount = 0;
-				}
-				return;
+				first = core::min_(first, PixelUAVBoundStart);
+				end = core::max_(end, PixelUAVBoundStart + PixelUAVBoundCount);
 			}
-			Context->OMSetRenderTargetsAndUnorderedAccessViews(D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL,
-				NULL, NULL, lo, hi - lo, &PixelUAV[lo], &PixelUAVInitialCounts[lo]);
-			PixelUAVBoundStart = lo;
-			PixelUAVBoundCount = hi - lo;
-			// Counter resets are one-shot, as on the compute path.
-			for (u32 i = lo; i < hi; ++i)
-				PixelUAVInitialCounts[i] = (u32)-1;
+			PixelUAVBoundStart = boundStart;
+			PixelUAVBoundCount = bound;
+			if (end > first)
+				Context->OMSetRenderTargetsAndUnorderedAccessViews(D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL,
+					NULL, NULL, first, end - first, views + first, counts + first);
+		}
+
+		bool CD3D11Driver::setPixelUAV(u32 slot, scene::IComputeBuffer* buffer, ITexture* texture, const c8* caller)
+		{
+			if (slot >= MaxPixelUAVSlots)
+			{
+				os::Printer::log(caller, "slot out of range", ELL_ERROR);
+				return false;
+			}
+			if ((buffer || texture) && !queryFeature(EVDF_PIXEL_SHADER_UAV))
+			{
+				os::Printer::log(caller, "this device has no pixel shader UAVs", ELL_ERROR);
+				return false;
+			}
+			if ((buffer || texture) && slot < CurrentRenderTargetCount)
+			{
+				os::Printer::log(caller, "the slot must be at or above the number of bound render targets", ELL_ERROR);
+				return false;
+			}
+
+			if (buffer)
+				buffer->grab();
+			if (texture)
+				texture->grab();
+			SPixelUAV& uav = PixelUAV[slot];
+			// The context holds null for the shader views of a bound UAV, which is not what the bridge
+			// has cached: neither for the texture coming in nor for the one going out.
+			if (texture)
+				BridgeCalls->invalidateTextureBinding(texture);
+			if (uav.Texture)
+			{
+				BridgeCalls->invalidateTextureBinding(uav.Texture);
+				uav.Texture->drop();
+			}
+			if (uav.Buffer)
+				uav.Buffer->drop();
+			uav.Buffer = buffer;
+			uav.Texture = texture;
+			uav.InitialCount = (u32)-1;
+			return true;
 		}
 
 		bool CD3D11Driver::bindPixelShaderBuffer(u32 slot, scene::IComputeBuffer* buffer)
 		{
-			if (slot >= MaxPixelUAVSlots)
+			const c8* const caller = "CD3D11Driver::bindPixelShaderBuffer";
+			if (buffer)
 			{
-				os::Printer::log("CD3D11Driver::bindPixelShaderBuffer: slot out of range", ELL_ERROR);
-				return false;
+				CD3D11HardwareBuffer* hw = prepareComputeBuffer(buffer);
+				if (!hw || !hw->getUnorderedAccessView())
+				{
+					os::Printer::log(caller, "the buffer has no unordered access view", ELL_ERROR);
+					return false;
+				}
 			}
-			if (buffer && slot < CurrentRenderTargetCount)
-			{
-				os::Printer::log("CD3D11Driver::bindPixelShaderBuffer: the slot must be at or above the "
-					"number of bound render targets", ELL_ERROR);
+			if (!setPixelUAV(slot, buffer, NULL, caller))
 				return false;
-			}
-			CD3D11HardwareBuffer* hw = buffer ? prepareComputeBuffer(buffer) : NULL;
-			PixelUAV[slot] = hw ? hw->getUnorderedAccessView() : NULL;
-			PixelUAVSource[slot] = hw ? buffer : NULL;
-			PixelUAVTexture[slot] = NULL;
-			PixelUAVInitialCounts[slot] = (u32)-1;
 			applyPixelShaderUAVs();
-			return !buffer || (hw != NULL && PixelUAV[slot] != NULL);
+			return true;
 		}
 
 		bool CD3D11Driver::bindPixelShaderTexture(u32 slot, ITexture* texture)
 		{
-			if (slot >= MaxPixelUAVSlots)
-			{
-				os::Printer::log("CD3D11Driver::bindPixelShaderTexture: slot out of range", ELL_ERROR);
-				return false;
-			}
-			if (texture && slot < CurrentRenderTargetCount)
-			{
-				os::Printer::log("CD3D11Driver::bindPixelShaderTexture: the slot must be at or above the "
-					"number of bound render targets", ELL_ERROR);
-				return false;
-			}
+			const c8* const caller = "CD3D11Driver::bindPixelShaderTexture";
 			if (texture && (texture->getDriverType() != EDT_DIRECT3D11 || !texture->isUnorderedAccess()))
 			{
-				os::Printer::log("CD3D11Driver::bindPixelShaderTexture: not an addUAVTexture() texture", ELL_ERROR);
+				os::Printer::log(caller, "not an addUAVTexture() texture", ELL_ERROR);
 				return false;
 			}
-			CD3D11Texture* tex = static_cast<CD3D11Texture*>(texture);
-			PixelUAV[slot] = tex ? tex->getUnorderedAccessView() : NULL;
-			PixelUAVSource[slot] = NULL;
-			PixelUAVTexture[slot] = texture;
-			PixelUAVInitialCounts[slot] = (u32)-1;
-			// A UAV bind kicks the texture out of every SRV slot; the bridge's cache must not
-			// believe it is still bound there.
-			if (texture)
-				BridgeCalls->invalidateTextureBinding(texture);
+			if (!setPixelUAV(slot, NULL, texture, caller))
+				return false;
 			applyPixelShaderUAVs();
-			return !texture || PixelUAV[slot] != NULL;
+			return true;
 		}
 
 		void CD3D11Driver::unbindPixelShaderResources()
 		{
 			for (u32 i = 0; i < MaxPixelUAVSlots; ++i)
-			{
-				PixelUAV[i] = NULL;
-				PixelUAVSource[i] = NULL;
-				PixelUAVTexture[i] = NULL;
-				PixelUAVInitialCounts[i] = (u32)-1;
-			}
+				setPixelUAV(i, NULL, NULL, "");
 			applyPixelShaderUAVs();
 		}
 
@@ -1583,94 +2222,101 @@ namespace irr
 			return hw->tryAsyncReadback(slot, dst, bytes, wait);
 		}
 
+		u64 CD3D11Driver::insertFence()
+		{
+			// The ones nobody asks about.
+			while (!TicketQueries.empty() && Context->GetData(TicketQueries.front(), NULL, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_FALSE)
+			{
+				FreeTicketQueries.push_back(TicketQueries.front());
+				TicketQueries.pop_front();
+			}
+			ID3D11Query* query = NULL;
+			if (!FreeTicketQueries.empty())
+			{
+				query = FreeTicketQueries.back();
+				FreeTicketQueries.pop_back();
+			}
+			else
+			{
+				const D3D11_QUERY_DESC desc = { D3D11_QUERY_EVENT, 0 };
+				if (FAILED(Device->CreateQuery(&desc, &query)))
+				{
+					os::Printer::log("CD3D11Driver::insertFence: no event query", ELL_ERROR);
+					return 0;
+				}
+			}
+			Context->End(query);
+			TicketQueries.push_back(query);
+			return ++LastTicket;
+		}
+
+		bool CD3D11Driver::reachTicket(u64 ticket, bool wait)
+		{
+			if (ticket > LastTicket)
+				return false;
+			while (LastTicket - TicketQueries.size() < ticket)
+			{
+				// Submits what the query is behind. An error is a lost device: nothing runs any more.
+				while (Context->GetData(TicketQueries.front(), NULL, 0, 0) == S_FALSE)
+				{
+					if (!wait)
+						return false;
+					Sleep(0);
+				}
+				FreeTicketQueries.push_back(TicketQueries.front());
+				TicketQueries.pop_front();
+			}
+			return true;
+		}
+
 		void CD3D11Driver::drawMeshBufferInstancedIndirect(const scene::IMeshBuffer* mb,
 			scene::IComputeBuffer* instanceBuffer, u32 instanceStride,
 			scene::IComputeBuffer* argBuffer, u32 byteOffset)
 		{
-			if (!mb || !instanceBuffer || !argBuffer || !instanceStride)
+			if (!mb || !instanceBuffer || !argBuffer || !instanceStride || !mb->getVertexBufferCount() || !mb->getVertexDescriptor() || !isIndexed(mb))
 				return;
 
-			CD3D11HardwareBuffer* inst = prepareComputeBuffer(instanceBuffer);
-			CD3D11HardwareBuffer* args = prepareComputeBuffer(argBuffer);
-			if (!inst || !args || !inst->getBuffer() || !args->getBuffer())
-			{
-				os::Printer::log("drawMeshBufferInstancedIndirect: instance or args buffer has no D3D buffer", ELL_ERROR);
-				return;
-			}
+			SIndirectDraw draw;
+			draw.Arguments = argBuffer;
+			draw.ArgumentOffset = byteOffset;
+			draw.InstanceBuffer = instanceBuffer;
+			draw.InstanceStride = instanceStride;
+			drawIndirect(mb, draw);
+		}
+
+		bool CD3D11Driver::drawMeshBufferIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw)
+		{
+			SIndirectDraw resolved = draw;
+			return resolveIndirectDraw(mb, resolved) && drawIndirect(mb, resolved);
+		}
+
+		bool CD3D11Driver::drawIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw)
+		{
+			CD3D11HardwareBuffer* const instances = draw.InstanceBuffer ? prepareComputeBuffer(draw.InstanceBuffer) : NULL;
+			CD3D11HardwareBuffer* const args = prepareComputeBuffer(draw.Arguments);
+			if ((draw.InstanceBuffer && (!instances || !instances->getBuffer())) || !args || !args->getBuffer())
+				return refuse("drawMeshBufferIndirect", "the instance or argument buffer has no D3D buffer");
 
 			// A buffer still bound as a compute UAV cannot be read by the IA.
 			unbindComputeResources();
 
-			const u32 slotCount = mb->getVertexBufferCount();
-			if (!slotCount || !mb->getVertexDescriptor())
-				return;
-
-			std::array<ID3D11Buffer*, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> vbuffers = {};
-			std::array<u32, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> strides = {};
-			std::array<UINT, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> offsets = {};
-
-			for (u32 i = 0; i < slotCount; ++i)
+			const bool drawn = bindMeshBuffer(mb, instances, draw.InstanceStride) && bindDrawStates(mb->getPrimitiveType());
+			if (drawn)
 			{
-				offsets[i] = 0;
-
-				if (mb->getVertexDescriptor()->getInstanceDataStepRate(i) == EIDSR_PER_INSTANCE)
+				if (profile::on())
+					profile::add(profile::Counters.Draws, draw.MaxDrawCount);
+				const SPredicatedDraw predicated(Context, CurrentPredicate);
+				for (u32 i = 0; i < draw.MaxDrawCount; ++i)
 				{
-					vbuffers[i] = inst->getBuffer();
-					strides[i] = instanceStride;
-					continue;
+					const u32 offset = draw.ArgumentOffset + i * draw.ArgumentStride;
+					if (isIndexed(mb))
+						Context->DrawIndexedInstancedIndirect(args->getBuffer(), offset);
+					else
+						Context->DrawInstancedIndirect(args->getBuffer(), offset);
 				}
-
-				auto& hwBuff = mb->getVertexBuffer(i)->getHardwareBuffer();
-				if (!hwBuff && mb->getVertexBuffer(i)->getVertexCount() > 0)
-					createHardwareBuffer(mb->getVertexBuffer(i));
-				else if (hwBuff && hwBuff->isRequiredUpdate())
-					hwBuff->update(mb->getVertexBuffer(i)->getHardwareMappingHint(),
-						mb->getVertexBuffer(i)->getVertexCount() * mb->getVertexBuffer(i)->getVertexSize(),
-						mb->getVertexBuffer(i)->getVertices());
-
-				auto& ready = mb->getVertexBuffer(i)->getHardwareBuffer();
-				vbuffers[i] = ready ? ((CD3D11HardwareBuffer*)ready.get())->getBuffer() : NULL;
-				strides[i] = mb->getVertexBuffer(i)->getVertexSize();
 			}
-
-			Context->IASetVertexBuffers(0, slotCount, vbuffers.data(), strides.data(), offsets.data());
-
-			auto& hwindBuff = mb->getIndexBuffer()->getHardwareBuffer();
-			if (!hwindBuff && mb->getIndexBuffer()->getIndexCount() > 0)
-				createHardwareBuffer(mb->getIndexBuffer());
-			else if (hwindBuff && hwindBuff->isRequiredUpdate())
-				hwindBuff->update(mb->getIndexBuffer()->getHardwareMappingHint(),
-					mb->getIndexBuffer()->getIndexCount() * mb->getIndexBuffer()->getIndexSize(),
-					mb->getIndexBuffer()->getIndices());
-
-			auto& readyIdx = mb->getIndexBuffer()->getHardwareBuffer();
-			if (!readyIdx)
-				return;
-			Context->IASetIndexBuffer(((CD3D11HardwareBuffer*)readyIdx.get())->getBuffer(),
-				mb->getIndexBuffer()->getType() == video::EIT_16BIT ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT, 0);
-
-			if (!setRenderStates3DMode((CD3D11VertexDescriptor*)mb->getVertexDescriptor()))
-				return;
-			if (Material.MaterialType < 0)
-				return;
-
-			BridgeCalls->setInputLayout(mb->getVertexDescriptor(), getRendererFor(Material.MaterialType));
-			BridgeCalls->setDepthStencilState(DepthStencilDesc);
-			BridgeCalls->setBlendState(BlendDesc);
-			BridgeCalls->setRasterizerState(RasterizerDesc);
-			// Same patch-topology override as renderArray -- see there.
-			BridgeCalls->setPrimitiveTopology(BridgeCalls->hasTessellationStages()
-				? D3D11_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST : getTopology(mb->getPrimitiveType()));
-
-			Context->DrawIndexedInstancedIndirect(args->getBuffer(), byteOffset);
-
-			for (u32 i = 0; i < slotCount; ++i)
-			{
-				vbuffers[i] = NULL;
-				strides[i] = 0;
-				offsets[i] = 0;
-			}
-			Context->IASetVertexBuffers(0, slotCount, vbuffers.data(), strides.data(), offsets.data());
+			unbindVertexBuffers(mb->getVertexBufferCount());
+			return drawn;
 		}
 
 		void CD3D11Driver::unbindComputeResources()
@@ -1686,9 +2332,10 @@ namespace irr
 				Context->CSSetShaderResources(0, ComputeSRVCount, nullSRV);
 			}
 
-			memset(ComputeSRV, 0, sizeof(ComputeSRV));
-			memset(ComputeUAV, 0, sizeof(ComputeUAV));
-			memset(ComputeUAVSource, 0, sizeof(ComputeUAVSource));
+			for (u32 i = 0; i < ComputeSRVCount; ++i)
+				ComputeSRV[i].set(0, 0);
+			for (u32 i = 0; i < ComputeUAVCount; ++i)
+				ComputeUAV[i].set(0, 0);
 			ComputeSRVCount = 0;
 			ComputeUAVCount = 0;
 		}
@@ -1702,13 +2349,12 @@ namespace irr
 
 			for (u32 i = 0; i < ComputeUAVCount; ++i)
 			{
-				if (ComputeUAVSource[i] != buffer)
+				if (ComputeUAV[i].Buffer != buffer)
 					continue;
 
 				ID3D11UnorderedAccessView* nullUAV[1] = { NULL };
 				Context->CSSetUnorderedAccessViews(i, 1, nullUAV, NULL);
-				ComputeUAV[i] = NULL;
-				ComputeUAVSource[i] = NULL;
+				ComputeUAV[i].set(0, 0);
 			}
 		}
 
@@ -1719,14 +2365,193 @@ namespace irr
 
 			ID3D11UnorderedAccessView* nullUAV[EMCS_MAX_COMPUTE_UAV_SLOTS] = {};
 			Context->CSSetUnorderedAccessViews(0, ComputeUAVCount, nullUAV, NULL);
-			memset(ComputeUAV, 0, sizeof(ComputeUAV));
-			memset(ComputeUAVSource, 0, sizeof(ComputeUAVSource));
+			for (u32 i = 0; i < ComputeUAVCount; ++i)
+				ComputeUAV[i].set(0, 0);
 			ComputeUAVCount = 0;
 		}
 
 		void CD3D11Driver::removeAllHardwareBuffers()
 		{
 			HardwareBuffer.clear();
+		}
+
+		void CD3D11Driver::sendBlendState()
+		{
+			SD3D11_BLEND_DESC desc = BlendDesc;
+			// Blending into integers is an error. A logic op replaces it on every target already.
+			const u32 integers = desc.LogicOpEnable ? 0 : IntegerOutputMask;
+			if (integers || TargetColorMask != 0xffffffff)
+			{
+				desc.IndependentBlendEnable |= integers || !sameColorMasks(TargetColorMask);
+				for (u32 i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
+				{
+					desc.RenderTarget[i] = BlendDesc.RenderTarget[BlendDesc.IndependentBlendEnable ? i : 0];
+					desc.RenderTarget[i].RenderTargetWriteMask &= (TargetColorMask >> (4 * i)) & 15;
+					if (integers & (1u << i))
+						desc.RenderTarget[i].BlendEnable = FALSE;
+				}
+			}
+			BridgeCalls->setBlendState(desc, Material.BlendConstant);
+		}
+
+		void CD3D11Driver::noteOutputTextures(const SD3D11Pass& pass)
+		{
+			// D3D11 bound null for each SRV of the previous outputs set while they were current, which is not
+			// what the bridge has cached. The new ones are out of the SRV slots since bindPass().
+			for (u32 i = 0; i < OutputTextures.size(); ++i)
+			{
+				BridgeCalls->invalidateTextureBinding(OutputTextures[i]);
+				OutputTextures[i]->drop();
+			}
+			OutputTextures.set_used(0);
+			IntegerOutputMask = 0;
+			for (u32 i = 0; i <= pass.ColorCount; ++i)
+				if (ITexture* output = i < pass.ColorCount ? pass.Color[i].Texture : pass.Depth.Texture)
+				{
+					output->grab();
+					OutputTextures.push_back(output);
+					if (i < pass.ColorCount && IImage::isIntegerFormat(output->getColorFormat()))
+						IntegerOutputMask |= 1u << i;
+				}
+
+			CurrentRenderTargetCount = pass.ColorCount;
+			PixelUAVBoundCount = 0;
+			applyPixelShaderUAVs();
+		}
+
+		bool CD3D11Driver::attachPart(SD3D11Attachment& attachment, ITexture* texture, u32 mip, u32 firstSlice, u32 sliceCount, u32 readOnly)
+		{
+			attachment.Texture = texture;
+			attachment.View = static_cast<CD3D11Texture*>(texture)->getTargetView(mip, firstSlice, sliceCount, readOnly);
+			return attachment.View != 0;
+		}
+
+		// The depth buffer of a target set: the texture the caller passed, or one of the pool, which has a
+		// single slice and so does not go with a layered target. D3D11 wants as many slices as the target has.
+		void CD3D11Driver::attachDepth(SD3D11Pass& pass, ITexture* target, u32 slices, ITexture* depthStencil)
+		{
+			if (!depthStencil && slices == 1)
+				depthStencil = checkDepthBuffer(target);
+			if (depthStencil && static_cast<CD3D11Texture*>(depthStencil)->getNumberOfArraySlices() >= slices)
+				attachPart(pass.Depth, depthStencil, 0, 0, slices);
+		}
+
+		void CD3D11Driver::bindPass(const SD3D11Pass& pass)
+		{
+			ID3D11RenderTargetView* views[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+			for (u32 i = 0; i < pass.ColorCount; ++i)
+				views[i] = static_cast<ID3D11RenderTargetView*>(pass.Color[i].View);
+			CurrentBackBuffer = views[0];
+			CurrentDepthView = static_cast<ID3D11DepthStencilView*>(pass.Depth.View);
+			CurrentRendertargetSize = pass.Size;
+			PassColorMask = pass.ColorMask;
+			PassForcedSamples = pass.ForcedSamples;
+			ReadOnlyDepth = pass.ReadOnlyDepth;
+			ReadOnlyStencil = pass.ReadOnlyStencil;
+
+			for (u32 i = 0; i <= pass.ColorCount; ++i)
+				if (ITexture* output = i < pass.ColorCount ? pass.Color[i].Texture : pass.Depth.Texture)
+					BridgeCalls->unbindTexture(output);
+			Context->OMSetRenderTargets(pass.ColorCount, views, CurrentDepthView);
+			noteOutputTextures(pass);
+
+			for (u32 i = 0; i < pass.ColorCount; ++i)
+				if (pass.Color[i].Clear && views[i])
+					Context->ClearRenderTargetView(views[i], pass.Color[i].ClearColor);
+			if (CurrentDepthView && pass.ClearDepth)
+				Context->ClearDepthStencilView(CurrentDepthView, pass.ClearDepth, 0.0f, 0);
+
+			// Every target follows the material, until setRenderTarget(array) says otherwise. The shaders stay
+			// as they are: a cache claiming none never unbinds them.
+			BlendDesc.IndependentBlendEnable = FALSE;
+			MrtBlendActive = false;
+			ResetRenderStates = true;
+
+			const core::dimension2d<u32>& size = getCurrentRenderTargetSize();
+			setViewPort(core::rect<s32>(0, 0, size.Width, size.Height));
+		}
+
+		CNullDriver::STextureInfo CD3D11Driver::getTextureInfo(const ITexture* texture) const
+		{
+			STextureInfo shape;
+			const CD3D11Texture* const tex = static_cast<const CD3D11Texture*>(texture);
+			if (!tex->SRView)
+				return shape;
+			shape.IsTarget = !tex->getOwner()->TargetViews.empty(); // the first is made with the texture
+			shape.MipLevels = tex->NumberOfMipLevels;
+			shape.Slices = tex->NumberOfArraySlices;
+			if (tex->TextureType == ETT_3D && tex->getOwner() == tex)
+			{
+				D3D11_TEXTURE3D_DESC desc;
+				static_cast<ID3D11Texture3D*>(tex->Texture)->GetDesc(&desc);
+				shape.Slices = desc.Depth; // the texture does not count them when it was loaded
+			}
+			shape.Samples = core::max_(tex->SampleCount, 1u);
+			shape.Owner = tex->getOwner();
+			shape.FirstMip = tex->FirstMip;
+			shape.FirstSlice = tex->FirstSlice;
+			return shape;
+		}
+
+		ITexture* CD3D11Driver::createTextureView(ITexture* texture, const STextureViewDesc& wanted)
+		{
+			STextureViewDesc desc = wanted;
+			if (!checkTextureView(texture, desc))
+				return 0;
+			CD3D11Texture* const view = new CD3D11Texture(static_cast<CD3D11Texture*>(texture), desc);
+			if (view->SRView)
+				return view;
+			view->drop();
+			return 0;
+		}
+
+		bool CD3D11Driver::setRenderPass(const SRenderPassDesc& wanted)
+		{
+			if (!SceneOpen && !getDeferredContextControl())
+			{
+				os::Printer::log("CD3D11Driver::setRenderPass: only valid between beginScene() and endScene()", ELL_ERROR);
+				return false;
+			}
+			SRenderPassDesc desc = wanted;
+			SD3D11Pass pass;
+			u32 samples, slices;
+			if (!checkRenderPass(desc, pass.Size, samples, slices))
+				return false;
+			if (desc.Color.empty() && !desc.DepthStencil.Texture && samples > 1)
+			{
+				if (!Device3 || !FeatureOptions.UAVOnlyRenderingForcedSampleCount)
+				{
+					os::Printer::log("CD3D11Driver::setRenderPass: the device can not rasterize at a sample count without a target", ELL_ERROR);
+					return false;
+				}
+				pass.ForcedSamples = samples;
+			}
+
+			pass.ColorCount = desc.Color.size();
+			pass.ColorMask = packColorMasks(desc.Color);
+			for (u32 i = 0; i < pass.ColorCount; ++i)
+			{
+				const SRenderPassTarget& target = desc.Color[i];
+				if (!attachPart(pass.Color[i], target.Texture, target.MipLevel, target.FirstSlice, target.SliceCount))
+					return false; // already logged
+				if (target.Clear)
+					pass.Color[i].clear(target.ClearColor);
+			}
+			if (desc.DepthStencil.Texture)
+			{
+				const ECOLOR_FORMAT format = desc.DepthStencil.Texture->getColorFormat();
+				pass.ReadOnlyDepth = desc.ReadOnlyDepth;
+				pass.ReadOnlyStencil = desc.ReadOnlyStencil && (format == ECF_D24S8 || format == ECF_DF32S8);
+				if (!attachPart(pass.Depth, desc.DepthStencil.Texture, desc.DepthStencil.MipLevel, desc.DepthStencil.FirstSlice,
+					desc.DepthStencil.SliceCount, (pass.ReadOnlyDepth ? D3D11_DSV_READ_ONLY_DEPTH : 0) | (pass.ReadOnlyStencil ? D3D11_DSV_READ_ONLY_STENCIL : 0)))
+					return false;
+				if (desc.ClearDepth)
+					pass.ClearDepth |= D3D11_CLEAR_DEPTH;
+				if (desc.ClearStencil)
+					pass.ClearDepth |= D3D11_CLEAR_STENCIL;
+			}
+			bindPass(pass);
+			return true;
 		}
 
 		bool CD3D11Driver::setRenderTargetSlice(video::ITexture* texture, u32 arraySlice,
@@ -1738,35 +2563,16 @@ namespace irr
 				return false;
 			}
 
-			CD3D11Texture* tex = static_cast<CD3D11Texture*>(texture);
-			ID3D11RenderTargetView* view = tex->getRenderTargetView(arraySlice);
-			if (!view)
-				return false;
-
 			// No depth: slices are written by a full-screen blit, never depth-tested.
-			CurrentDepthBuffer = 0;
-			MrtBlendActive = false;
-			Context->OMSetRenderTargets(1, &view, NULL);
-			CurrentRenderTargetCount = 1;
-			reapplyPixelShaderUAVsAfterTargetChange();
-
+			SD3D11Pass pass;
+			pass.ColorCount = 1;
+			pass.Size = texture->getSize();
+			if (arraySlice >= static_cast<CD3D11Texture*>(texture)->getNumberOfArraySlices() ||
+				!attachPart(pass.Color[0], texture, 0, arraySlice, 1))
+				return false;
 			if (clearTarget)
-			{
-				const f32 clear[4] = { color.getRed() / 255.f, color.getGreen() / 255.f,
-					color.getBlue() / 255.f, color.getAlpha() / 255.f };
-				Context->ClearRenderTargetView(view, clear);
-			}
-
-			D3D11_VIEWPORT vp;
-			vp.TopLeftX = 0; vp.TopLeftY = 0;
-			vp.Width = (f32)texture->getSize().Width;
-			vp.Height = (f32)texture->getSize().Height;
-			vp.MinDepth = 0.f; vp.MaxDepth = 1.f;
-			Context->RSSetViewports(1, &vp);
-
-			// The bridge caches bound state; it cannot know about a view bound behind its back.
-			if (BridgeCalls)
-				BridgeCalls->invalidateCache();
+				pass.Color[0].clear(getTargetClearColor(texture, color, false));
+			bindPass(pass);
 			return true;
 		}
 
@@ -1792,72 +2598,55 @@ namespace irr
 				return false;
 			}
 
-			CD3D11Texture* tex = static_cast<CD3D11Texture*>(texture);
-			CD3D11Texture* depth = static_cast<CD3D11Texture*>(depthStencil);
-
-			if (depthStencil)
-				CurrentDepthBuffer = (CD3D11Texture*)depthStencil;
-			else if (texture)
-				CurrentDepthBuffer = checkDepthBuffer(tex);
-			else
-				CurrentDepthBuffer = DefaultDepthBuffer;
-
-			ID3D11DepthStencilView* dsview = NULL;
-			if (CurrentDepthBuffer && ((!tex) || tex->getTextureType() != ETT_2D_ARRAY))
-				dsview = CurrentDepthBuffer->dsView;
-
-			// check if we should set the previous RT back
-			if (tex == NULL)
+			SD3D11Pass pass;
+			pass.ColorCount = 1;
+			if (texture)
 			{
-				CurrentBackBuffer = DefaultBackBuffer;
-				;
-
-				//os::Printer::log("DefaultDepthBufferSet", irr::ELL_INFORMATION);
-				Context->OMSetRenderTargets(1, &CurrentBackBuffer, dsview);
-				CurrentRendertargetSize = core::dimension2d<u32>(0, 0);
+				pass.Size = texture->getSize();
+				const u32 slices = static_cast<CD3D11Texture*>(texture)->getNumberOfArraySlices();
+				attachPart(pass.Color[0], texture, 0, 0, slices);
+				attachDepth(pass, texture, slices, depthStencil);
 			}
 			else
 			{
-				CurrentBackBuffer = tex->getRenderTargetView();
-
-				Context->OMSetRenderTargets(1, &CurrentBackBuffer, dsview);
-				CurrentRendertargetSize = tex->getSize();
+				pass.Color[0].View = DefaultBackBuffer;
+				if (depthStencil || DefaultDepthBuffer)
+					attachPart(pass.Depth, depthStencil ? depthStencil : DefaultDepthBuffer, 0, 0, 1);
 			}
-
-			// clear views
-			if (clearBackBuffer && CurrentBackBuffer)
+			if (clearBackBuffer)
 			{
-				SColorf fCol(color);
-				// swizzle clear color if texture is passed
-				// i.e.: if is default render target, don't swizzle
-				FLOAT c[4] = { tex == NULL ? fCol.r : fCol.b,
-					fCol.g,
-					tex == NULL ? fCol.b : fCol.r,
-					fCol.a };
-				Context->ClearRenderTargetView(CurrentBackBuffer, c);
+				// Red and blue change places for a texture, not for the back buffer.
+				pass.Color[0].clear(getTargetClearColor(texture, color, texture != 0));
 			}
-
-			// clear depth
 			if (clearZBuffer)
-				this->clearZBuffer();
-
-			// set blend
-			BlendDesc.IndependentBlendEnable = FALSE;
-			MrtBlendActive = false;
-
-			if (tex && CurrentRendertargetSize != tex->getSize())
-				CurrentRendertargetSize = tex->getSize();
-
-			core::dimension2du size = getCurrentRenderTargetSize();
-			// don't forget to set viewport
-			setViewPort(core::rect<s32>(0, 0, size.Width, size.Height));
-			// The 2D projection is built from the target size and only refreshed when this flag is
-			// set: a 2D draw right after a target change would otherwise keep the previous size's.
-			Transformation3DChanged = true;
-			CurrentRenderTargetCount = 1;
-			reapplyPixelShaderUAVsAfterTargetChange();
-
+				pass.ClearDepth = D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL;
+			bindPass(pass);
 			return true;
+		}
+
+		//! A color factor is refused in an alpha slot, where its alpha counterpart means the same.
+		static D3D11_BLEND getD3D11Blend(E_BLEND_FACTOR factor, bool alpha)
+		{
+			switch (factor)
+			{
+			case EBF_ZERO: return D3D11_BLEND_ZERO;
+			case EBF_DST_COLOR: return alpha ? D3D11_BLEND_DEST_ALPHA : D3D11_BLEND_DEST_COLOR;
+			case EBF_ONE_MINUS_DST_COLOR: return alpha ? D3D11_BLEND_INV_DEST_ALPHA : D3D11_BLEND_INV_DEST_COLOR;
+			case EBF_SRC_COLOR: return alpha ? D3D11_BLEND_SRC_ALPHA : D3D11_BLEND_SRC_COLOR;
+			case EBF_ONE_MINUS_SRC_COLOR: return alpha ? D3D11_BLEND_INV_SRC_ALPHA : D3D11_BLEND_INV_SRC_COLOR;
+			case EBF_SRC_ALPHA: return D3D11_BLEND_SRC_ALPHA;
+			case EBF_ONE_MINUS_SRC_ALPHA: return D3D11_BLEND_INV_SRC_ALPHA;
+			case EBF_DST_ALPHA: return D3D11_BLEND_DEST_ALPHA;
+			case EBF_ONE_MINUS_DST_ALPHA: return D3D11_BLEND_INV_DEST_ALPHA;
+			case EBF_SRC_ALPHA_SATURATE: return D3D11_BLEND_SRC_ALPHA_SAT;
+			case EBF_SRC1_COLOR: return alpha ? D3D11_BLEND_SRC1_ALPHA : D3D11_BLEND_SRC1_COLOR;
+			case EBF_ONE_MINUS_SRC1_COLOR: return alpha ? D3D11_BLEND_INV_SRC1_ALPHA : D3D11_BLEND_INV_SRC1_COLOR;
+			case EBF_SRC1_ALPHA: return D3D11_BLEND_SRC1_ALPHA;
+			case EBF_ONE_MINUS_SRC1_ALPHA: return D3D11_BLEND_INV_SRC1_ALPHA;
+			case EBF_CONSTANT: return D3D11_BLEND_BLEND_FACTOR;
+			case EBF_ONE_MINUS_CONSTANT: return D3D11_BLEND_INV_BLEND_FACTOR;
+			default: return D3D11_BLEND_ONE;
+			}
 		}
 
 		bool CD3D11Driver::setRenderTarget(const core::array<video::IRenderTarget>& targets,
@@ -1914,19 +2703,23 @@ namespace irr
 				return false;
 			}
 
-			CD3D11Texture* tex = static_cast<CD3D11Texture*>(targets[0].RenderTexture);
-
-			ID3D11RenderTargetView* RTViews[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
-
-			ZeroMemory(&RTViews, sizeof(ID3D11RenderTargetView*) * D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT);
-			// parse clear color
-			SColorf fCol(color);
-			// swizzle clear color is texture is passed
-			// i.e.: is is default render target, don't swizzle
-			FLOAT c[4] = { tex == NULL ? fCol.r : fCol.b,
-				fCol.g,
-				tex == NULL ? fCol.b : fCol.r,
-				fCol.a };
+			SD3D11Pass pass;
+			pass.ColorCount = maxMultipleRTTs;
+			pass.Size = targets[0].RenderTexture->getSize();
+			// Views that differ in slices do not go together: the ones all targets have.
+			u32 slices = ~0u;
+			for (i = 0; i < maxMultipleRTTs; ++i)
+				slices = core::min_(slices, static_cast<CD3D11Texture*>(targets[i].RenderTexture)->getNumberOfArraySlices());
+			for (i = 0; i < maxMultipleRTTs; ++i)
+			{
+				attachPart(pass.Color[i], targets[i].RenderTexture, 0, 0, slices);
+				if (clearBackBuffer.empty() || clearBackBuffer[min(i, clearBackBuffer.size() - 1)])
+					pass.Color[i].clear(getTargetClearColor(targets[i].RenderTexture, color, true)); // as for a single texture
+			}
+			attachDepth(pass, targets[0].RenderTexture, slices, depthStencil);
+			if (clearZBuffer)
+				pass.ClearDepth = D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL;
+			bindPass(pass);
 
 			// reset(), not ZeroMemory: 0 is not a valid D3D11_BLEND (ZERO is 1), and with
 			// IndependentBlendEnable all 8 RenderTarget entries are validated -- zeroing the slots
@@ -1939,46 +2732,18 @@ namespace irr
 			for (i = 0; i < maxMultipleRTTs; ++i)
 			{
 				// The dual-source factors exist on slot 0 only; any other slot gets ONE and a warning.
-				auto toD3D11Blend = [&](E_BLEND_FACTOR blendFac) -> D3D11_BLEND
+				auto slotFactor = [&](E_BLEND_FACTOR factor) -> E_BLEND_FACTOR
 				{
-					switch (blendFac)
-					{
-					case EBF_ZERO: return D3D11_BLEND_ZERO;
-					case EBF_ONE: return D3D11_BLEND_ONE;
-					case EBF_DST_COLOR: return D3D11_BLEND_DEST_COLOR;
-					case EBF_ONE_MINUS_DST_COLOR: return D3D11_BLEND_INV_DEST_COLOR;
-					case EBF_SRC_COLOR: return D3D11_BLEND_SRC_COLOR;
-					case EBF_ONE_MINUS_SRC_COLOR: return D3D11_BLEND_INV_SRC_COLOR;
-					case EBF_SRC_ALPHA: return D3D11_BLEND_SRC_ALPHA;
-					case EBF_ONE_MINUS_SRC_ALPHA: return D3D11_BLEND_INV_SRC_ALPHA;
-					case EBF_DST_ALPHA: return D3D11_BLEND_DEST_ALPHA;
-					case EBF_ONE_MINUS_DST_ALPHA: return D3D11_BLEND_INV_DEST_ALPHA;
-					case EBF_SRC_ALPHA_SATURATE: return D3D11_BLEND_SRC_ALPHA_SAT;
-					case EBF_SRC1_COLOR:
-					case EBF_ONE_MINUS_SRC1_COLOR:
-					case EBF_SRC1_ALPHA:
-					case EBF_ONE_MINUS_SRC1_ALPHA:
-						if (i != 0)
-						{
-							if (!WarnedSrc1OnMrtSlot)
-								os::Printer::log("CD3D11Driver::setRenderTarget: EBF_SRC1_* is only valid on "
-									"render target 0, using EBF_ONE on the other slots", ELL_WARNING);
-							WarnedSrc1OnMrtSlot = true;
-							return D3D11_BLEND_ONE;
-						}
-						return blendFac == EBF_SRC1_COLOR ? D3D11_BLEND_SRC1_COLOR :
-							blendFac == EBF_ONE_MINUS_SRC1_COLOR ? D3D11_BLEND_INV_SRC1_COLOR :
-							blendFac == EBF_SRC1_ALPHA ? D3D11_BLEND_SRC1_ALPHA : D3D11_BLEND_INV_SRC1_ALPHA;
-					default: return D3D11_BLEND_ONE;
-					}
+					if (!i || !SMaterialBlend::isSecondSource(factor))
+						return factor;
+					warnSecondSource();
+					return EBF_ONE;
 				};
-
-				BlendDesc.RenderTarget[i].SrcBlend = BlendDesc.RenderTarget[i].SrcBlendAlpha =
-					toD3D11Blend(targets[i].BlendFuncSrc);
-
-				// set destination blend
-				BlendDesc.RenderTarget[i].DestBlend = BlendDesc.RenderTarget[i].DestBlendAlpha =
-					toD3D11Blend(targets[i].BlendFuncDst);
+				const E_BLEND_FACTOR source = slotFactor(targets[i].BlendFuncSrc), destination = slotFactor(targets[i].BlendFuncDst);
+				BlendDesc.RenderTarget[i].SrcBlend = getD3D11Blend(source, false);
+				BlendDesc.RenderTarget[i].SrcBlendAlpha = getD3D11Blend(source, true);
+				BlendDesc.RenderTarget[i].DestBlend = getD3D11Blend(destination, false);
+				BlendDesc.RenderTarget[i].DestBlendAlpha = getD3D11Blend(destination, true);
 
 				// set blend operation
 				BlendDesc.RenderTarget[i].BlendOp = D3D11_BLEND_OP_ADD;
@@ -1991,13 +2756,6 @@ namespace irr
 					// set color mask
 					BlendDesc.RenderTarget[i].RenderTargetWriteMask = getColorWriteEnable(targets[i].ColorMask);
 				}
-
-				// store render target view in array
-				RTViews[i] = static_cast<CD3D11Texture*>(targets[i].RenderTexture)->getRenderTargetView();
-
-				// clear render target view
-				if (clearBackBuffer[min(i, clearBackBuffer.size() - 1)] && RTViews[i])
-					Context->ClearRenderTargetView(RTViews[i], c);
 			}
 
 			// Kept for setBasicRenderStates(), which resets BlendDesc whenever the material changes
@@ -2006,29 +2764,6 @@ namespace irr
 			// after which every target follows the material, as this driver has always behaved.
 			MrtBlendDesc = BlendDesc;
 			MrtBlendActive = PerTargetBlend && maxMultipleRTTs > 1;
-
-			// set depth buffer
-			//os::Printer::log(tex->getName().getPath().c_str(), irr::ELL_INFORMATION);
-			if (depthStencil)
-				CurrentDepthBuffer = (CD3D11Texture*)depthStencil;
-			else
-				CurrentDepthBuffer = checkDepthBuffer(tex);
-			if (clearZBuffer)
-				this->clearZBuffer();
-
-			// set targets
-			Context->OMSetRenderTargets(maxMultipleRTTs, RTViews, CurrentDepthBuffer->dsView);
-
-			// don't forget to set viewport
-			if (tex && CurrentRendertargetSize != tex->getSize())
-				CurrentRendertargetSize = tex->getSize();
-
-			core::dimension2du size = getCurrentRenderTargetSize();
-			// don't forget to set viewport
-			setViewPort(core::rect<s32>(0, 0, size.Width, size.Height));
-			Transformation3DChanged = true; // see the single-target overload
-			CurrentRenderTargetCount = maxMultipleRTTs;
-			reapplyPixelShaderUAVsAfterTargetChange();
 
 			// BlendDesc was just overwritten from the targets' own blend settings, so the current
 			// material's blend state is gone. Force the next draw to re-apply it -- otherwise a
@@ -2040,15 +2775,56 @@ namespace irr
 
 		void CD3D11Driver::setViewPort(const core::rect<s32>& area)
 		{
-			core::dimension2du size = getCurrentRenderTargetSize();
+			SViewport viewport;
+			viewport.Area = area;
+			applyViewPorts(&viewport, 1);
+		}
 
-			core::rect<s32> vp = area;
-			core::rect<s32> rendert(0, 0, size.Width, size.Height);
-			vp.clipAgainst(rendert);
+		void CD3D11Driver::applyViewPorts(const SViewport* viewports, u32 count)
+		{
+			const core::dimension2du size = getCurrentRenderTargetSize();
+			const core::rect<s32> bounds(0, 0, (s32)size.Width, (s32)size.Height);
+			if (count > 1 && !queryFeature(EVDF_MULTIPLE_VIEWPORTS))
+				count = 1;
+			D3D11_VIEWPORT applied[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+			u32 used = 0;
+			for (u32 i = 0; i < count && used < D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE; ++i)
+			{
+				core::rect<s32> vp = viewports[i].Area;
+				vp.clipAgainst(bounds);
+				if (!i)
+					ViewPort = vp;
+				else if (vp.getWidth() <= 0 || vp.getHeight() <= 0)
+					continue;
+				applied[used++] = { (FLOAT)vp.UpperLeftCorner.X, (FLOAT)vp.UpperLeftCorner.Y, (FLOAT)vp.getWidth(),
+					(FLOAT)vp.getHeight(), viewports[i].MinDepth, viewports[i].MaxDepth };
+			}
+			BridgeCalls->setViewPorts(applied, used);
+			BridgeCalls->setScissors(0, 0);
+		}
 
-			BridgeCalls->setViewPort(vp);
+		bool CD3D11Driver::setViewPortRanges(const core::array<SViewport>& viewports)
+		{
+			if (!queryFeature(EVDF_SCISSOR) || !areViewPortRangesValid(viewports))
+				return false;
+			applyViewPorts(viewports.const_pointer(), viewports.size());
+			return true;
+		}
 
-			this->ViewPort = vp;
+		bool CD3D11Driver::setScissorRects(const core::array<core::rect<s32> >& rects)
+		{
+			D3D11_RECT scissors[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+			if (!queryFeature(EVDF_SCISSOR) || rects.size() > D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE)
+				return false;
+			const core::dimension2du size = getCurrentRenderTargetSize();
+			// All of them: a viewport without a scissor draws nothing.
+			for (u32 i = 0; i < D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE; ++i)
+			{
+				const core::rect<s32> area = getScissor(rects, i, core::rect<s32>(0, 0, (s32)size.Width, (s32)size.Height));
+				scissors[i] = { area.UpperLeftCorner.X, area.UpperLeftCorner.Y, area.LowerRightCorner.X, area.LowerRightCorner.Y };
+			}
+			BridgeCalls->setScissors(scissors, rects.empty() ? 0 : D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE);
+			return true;
 		}
 
 		const core::rect<s32>& CD3D11Driver::getViewPort() const
@@ -2061,48 +2837,92 @@ namespace irr
 		{
 			return new CD3D11Texture(&surfaces, this, TextureCreationFlags, name, Type, surfaces.size(), mipmapData);
 		}
-		void CD3D11Driver::renderArray(u32 vertexCount, u32 indexCount, scene::E_PRIMITIVE_TYPE pType, u32 numInstances)
+
+		video::ITexture* CD3D11Driver::createDeviceDependentTexture(const core::array<IImage*>& images, const E_TEXTURE_TYPE Type, const io::path& name)
 		{
-			// Bind depth-stencil view
-			BridgeCalls->setDepthStencilState(DepthStencilDesc);
+			if (Type != ETT_2D_ARRAY || !images[0]->isCompressed())
+				return CNullDriver::createDeviceDependentTexture(images, Type, name);
 
-			// Bind blend state
-			BridgeCalls->setBlendState(BlendDesc);
-
-			// Bind rasterizer state
+			CD3D11Texture* texture = new CD3D11Texture(images, this, name);
+			if (!texture->getTextureResource())
+			{
+				texture->drop();
+				return 0;
+			}
+			return texture;
+		}
+		bool CD3D11Driver::bindRenderStates()
+		{
+			if (ReadOnlyDepth || ReadOnlyStencil)
+			{
+				auto writes = [](const D3D11_DEPTH_STENCILOP_DESC& face)
+				{
+					return face.StencilFailOp != D3D11_STENCIL_OP_KEEP || face.StencilDepthFailOp != D3D11_STENCIL_OP_KEEP ||
+						face.StencilPassOp != D3D11_STENCIL_OP_KEEP;
+				};
+				const D3D11_DEPTH_STENCIL_DESC& depth = DepthStencilDesc;
+				if (!BridgeCalls->hasStreamOutputShader() &&
+					writesReadOnly(depth.DepthEnable && depth.DepthWriteMask != D3D11_DEPTH_WRITE_MASK_ZERO,
+						depth.StencilEnable && depth.StencilWriteMask && (writes(depth.FrontFace) || writes(depth.BackFace))))
+					return false;
+			}
+			BridgeCalls->setDepthStencilState(DepthStencilDesc, Material.Stencil.Ref);
+			sendBlendState();
+			RasterizerDesc.ForcedSampleCount = PassForcedSamples;
 			BridgeCalls->setRasterizerState(RasterizerDesc);
+			return true;
+		}
 
-			// copy vertices to dynamic buffers, if needed
-
+		bool CD3D11Driver::bindDrawStates(scene::E_PRIMITIVE_TYPE pType)
+		{
 			// A bound HS+DS pair requires a patch topology; meshes are authored as EPT_TRIANGLES,
 			// so without this the draw is invalid and the tessellator never runs. Mirrors CD3D12Driver.
+			const u32 controlPoints = scene::getPatchControlPoints(pType);
+			if (pType >= scene::EPT_PATCHES_1 && !BridgeCalls->hasTessellationStages())
+				return refuse("draw", "patches need a hull and a domain shader");
 			BridgeCalls->setPrimitiveTopology(BridgeCalls->hasTessellationStages()
-				? D3D11_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST : getTopology(pType));
+				? D3D11_PRIMITIVE_TOPOLOGY(D3D11_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST + (controlPoints ? controlPoints : 3) - 1) : getTopology(pType));
+
+			if (!bindRenderStates())
+				return false;
 
 #ifdef _DEBUG
 			// Catches what the debug layer would only report as DEVICE_DRAW_VERTEX_SHADER_NOT_SET a
 			// call later. Log, don't __debugbreak -- a leftover break here would halt every caller.
 			if (!BridgeCalls->hasVertexShader())
-				os::Printer::log("renderArray: drawing with NO vertex shader bound", ELL_ERROR);
+				os::Printer::log("drawing with NO vertex shader bound", ELL_ERROR);
 #endif
+			return true;
+		}
 
+		void CD3D11Driver::renderArray(u32 vertexCount, u32 indexCount, scene::E_PRIMITIVE_TYPE pType, u32 numInstances, bool streamOutput)
+		{
+			if (!bindDrawStates(pType))
+				return;
+
+			if (profile::on())
+				profile::add(profile::Counters.Draws, 1);
+			const SPredicatedDraw predicated(Context, CurrentPredicate);
 			// finally, draw
 			if (!numInstances)
 			{
-				if (pType == scene::EPT_POINTS || pType == scene::EPT_POINT_SPRITES)
-					Context->Draw(vertexCount, 0);
-				else if (indexCount == 0)
-					Context->DrawAuto();
+				if (indexCount == 0)
+				{
+					// DrawAuto() takes its count from what stream output wrote: on any other buffer it is
+					// invalid, and some drivers answer by removing the device.
+					if (streamOutput && pType != scene::EPT_POINTS && pType != scene::EPT_POINT_SPRITES)
+						Context->DrawAuto();
+					else
+						Context->Draw(vertexCount, 0);
+				}
 				else {
 					Context->DrawIndexed(indexCount, 0, 0);
 				}
 			}
 			else
 			{
-				if (pType == scene::EPT_POINTS || pType == scene::EPT_POINT_SPRITES)
+				if (indexCount == 0)
 					Context->DrawInstanced(vertexCount, numInstances, 0, 0);
-				else if (vertexCount == 0)
-					Context->DrawAuto();
 				else
 					Context->DrawIndexedInstanced(indexCount, numInstances, 0, 0, 0);
 			}
@@ -2552,7 +3372,8 @@ namespace irr
 
 				setRenderStates2DMode(color.getAlpha() < 255, false, false);
 
-				draw2DVertexPrimitiveList(vtx, 2, 0, 1, EVT_STANDARD, scene::EPT_LINES, EIT_16BIT);
+				const u16 indices[2] = { 0, 1 };
+				draw2DVertexPrimitiveList(vtx, 2, indices, 1, EVT_STANDARD, scene::EPT_LINES, EIT_16BIT);
 			}
 		}
 
@@ -2641,47 +3462,37 @@ namespace irr
 
 		void CD3D11Driver::drawStencilShadowVolume(const core::array<core::vector3df>& triangles, bool zfail, u32 debugDataVisible)
 		{
-			if (!Params.Stencilbuffer)
+			const u32 count = triangles.size() / 3 * 3;
+			if (!Params.Stencilbuffer || !count)
 				return;
 
-			setRenderStatesStencilShadowMode(zfail, debugDataVisible);
-
-			const u32 count = triangles.size();
-			if (!count)
-				return;
-
-			if (!zfail)
+			core::array<S3DVertex> vertices(count);
+			core::array<u32> indices(count);
+			for (u32 i = 0; i < count; ++i)
 			{
-				// ZPASS Method
+				vertices.push_back(S3DVertex(triangles[i], core::vector3df(), SColor(255, 255, 255, 255), core::vector2df()));
+				indices.push_back(i);
+			}
 
-				// Draw front-side of shadow volume in stencil only
-				// Stencil operations if pixel is front-facing.
-				RasterizerDesc.CullMode = D3D11_CULL_BACK;
-				DepthStencilDesc.BackFace.StencilPassOp = D3D11_STENCIL_OP_INCR;
-
-				draw2DVertexPrimitiveList(triangles.const_pointer(), count, NULL, count / 3, EVT_STANDARD, scene::EPT_TRIANGLES, EIT_16BIT);
-
-				// Now reverse cull order so front sides of shadow volume are written.
-				RasterizerDesc.CullMode = D3D11_CULL_FRONT;
-				DepthStencilDesc.BackFace.StencilPassOp = D3D11_STENCIL_OP_DECR;
-
-				draw2DVertexPrimitiveList(triangles.const_pointer(), count, NULL, count / 3, EVT_STANDARD, scene::EPT_TRIANGLES, EIT_16BIT);
+			SMaterial volume;
+			volume.Lighting = false;
+			volume.ZWriteEnable = false;
+			volume.ZBuffer = ECFN_GREATER; // reversed depth
+			volume.ColorMask = ECP_NONE;
+			volume.BackfaceCulling = false;
+			volume.Wireframe = (debugDataVisible & scene::EDS_MESH_WIRE_OVERLAY) != 0;
+			volume.Stencil.Enable = true;
+			if (zfail)
+			{
+				volume.Stencil.Back.DepthFailOp = ESO_INCR;
+				volume.Stencil.Front.DepthFailOp = ESO_DECR;
 			}
 			else
 			{
-				// ZFAIL Method
-				// Draw front-side of shadow volume in stencil only
-				RasterizerDesc.CullMode = D3D11_CULL_FRONT;
-				DepthStencilDesc.FrontFace.StencilDepthFailOp = D3D11_STENCIL_OP_INCR;
-
-				draw2DVertexPrimitiveList(triangles.const_pointer(), count, NULL, count / 3, EVT_STANDARD, scene::EPT_TRIANGLES, EIT_16BIT);
-
-				// Now reverse cull order so front sides of shadow volume are written.
-				RasterizerDesc.CullMode = D3D11_CULL_BACK;
-				DepthStencilDesc.BackFace.StencilDepthFailOp = D3D11_STENCIL_OP_DECR;
-
-				draw2DVertexPrimitiveList(triangles.const_pointer(), count, NULL, count / 3, EVT_STANDARD, scene::EPT_TRIANGLES, EIT_16BIT);
+				volume.Stencil.Front.PassOp = ESO_INCR;
+				volume.Stencil.Back.PassOp = ESO_DECR;
 			}
+			drawWithMaterial(volume, vertices, indices);
 		}
 
 		void CD3D11Driver::drawStencilShadow(bool clearStencilBuffer,
@@ -2691,132 +3502,49 @@ namespace irr
 			if (!Params.Stencilbuffer)
 				return;
 
-			S3DVertex vtx[4];
-			vtx[0] = S3DVertex(1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, leftUpEdge, 0.0f, 0.0f);
-			vtx[1] = S3DVertex(1.0f, -1.0f, 0.0f, 0.0f, 0.0f, 0.0f, rightUpEdge, 0.0f, 1.0f);
-			vtx[2] = S3DVertex(-1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, leftDownEdge, 1.0f, 0.0f);
-			vtx[3] = S3DVertex(-1.0f, -1.0f, 0.0f, 0.0f, 0.0f, 0.0f, rightDownEdge, 1.0f, 1.0f);
+			core::array<S3DVertex> vertices(4);
+			vertices.push_back(S3DVertex(-1.0f, 1.0f, 0.5f, 0.0f, 0.0f, 0.0f, leftUpEdge, 0.0f, 0.0f));
+			vertices.push_back(S3DVertex(1.0f, 1.0f, 0.5f, 0.0f, 0.0f, 0.0f, rightUpEdge, 1.0f, 0.0f));
+			vertices.push_back(S3DVertex(-1.0f, -1.0f, 0.5f, 0.0f, 0.0f, 0.0f, leftDownEdge, 0.0f, 1.0f));
+			vertices.push_back(S3DVertex(1.0f, -1.0f, 0.5f, 0.0f, 0.0f, 0.0f, rightDownEdge, 1.0f, 1.0f));
+			const u32 corners[6] = { 0, 1, 2, 2, 1, 3 };
+			core::array<u32> indices(6);
+			for (u32 corner : corners)
+				indices.push_back(corner);
 
-			s16 indices[6] = { 0, 1, 2, 1, 3, 2 };
+			SMaterial fill;
+			fill.MaterialType = EMT_TRANSPARENT_VERTEX_ALPHA; // hands on the alpha of the corners
+			fill.Lighting = false;
+			fill.ZWriteEnable = false;
+			fill.ZBuffer = ECFN_DISABLED;
+			fill.BackfaceCulling = false;
+			fill.BlendOperation = EBO_ADD;
+			fill.BlendFactor = pack_textureBlendFuncSeparate(EBF_SRC_ALPHA, EBF_ONE_MINUS_SRC_ALPHA, EBF_ONE, EBF_ONE_MINUS_SRC_ALPHA);
+			// Where the volumes left something: 0 differs from the stored value.
+			fill.Stencil.Enable = true;
+			fill.Stencil.Front.Func = fill.Stencil.Back.Func = ECFN_NOTEQUAL;
 
-			disableTextures();
+			const core::matrix4 world = getTransform(ETS_WORLD), view = getTransform(ETS_VIEW), projection = getTransform(ETS_PROJECTION);
+			setTransform(ETS_WORLD, core::IdentityMatrix);
+			setTransform(ETS_VIEW, core::IdentityMatrix);
+			setTransform(ETS_PROJECTION, core::IdentityMatrix);
+			drawWithMaterial(fill, vertices, indices);
+			setTransform(ETS_WORLD, world);
+			setTransform(ETS_VIEW, view);
+			setTransform(ETS_PROJECTION, projection);
 
-			setRenderStatesStencilFillMode(
-				leftUpEdge.getAlpha() < 255 ||
-				rightUpEdge.getAlpha() < 255 ||
-				leftDownEdge.getAlpha() < 255 ||
-				rightDownEdge.getAlpha() < 255);
-
-			draw2DVertexPrimitiveList(vtx, 4, indices, 2, EVT_STANDARD, scene::EPT_TRIANGLES, EIT_16BIT);
-
-			if (clearStencilBuffer)
-			{
-				Context->ClearDepthStencilView(DefaultDepthBuffer->dsView, D3D11_CLEAR_STENCIL, 0.0f, 0);
-			}
+			if (clearStencilBuffer && CurrentDepthView && !writesReadOnly(false, true))
+				Context->ClearDepthStencilView(CurrentDepthView, D3D11_CLEAR_STENCIL, 0.0f, 0);
 		}
 
-		//! sets the needed renderstates
-		void CD3D11Driver::setRenderStatesStencilShadowMode(bool zfail, u32 debugDataVisible)
+		void CD3D11Driver::drawWithMaterial(const SMaterial& material, const core::array<S3DVertex>& vertices, const core::array<u32>& indices)
 		{
-			if ((CurrentRenderMode != ERM_SHADOW_VOLUME_ZFAIL &&
-				CurrentRenderMode != ERM_SHADOW_VOLUME_ZPASS) ||
-				Transformation3DChanged)
-			{
-				// unset last 3d material
-				if (CurrentRenderMode == ERM_3D &&
-					static_cast<u32>(Material.MaterialType) < getMaterialRendererCount())
-				{
-					getRendererFor(Material.MaterialType)->OnUnsetMaterial();
-					ResetRenderStates = true;
-				}
-
-				Transformation3DChanged = false;
-
-				disableTextures();
-
-				// Set up the description of the stencil state.
-				DepthStencilDesc.DepthEnable = true;
-				DepthStencilDesc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
-				DepthStencilDesc.DepthFunc = D3D11_COMPARISON_GREATER;
-
-				DepthStencilDesc.StencilEnable = true;
-				DepthStencilDesc.StencilReadMask = 0xFF;
-				DepthStencilDesc.StencilWriteMask = 0xFF;
-				DepthStencilDesc.BackFace.StencilFunc = DepthStencilDesc.FrontFace.StencilFunc = D3D11_COMPARISON_ALWAYS;
-
-				BlendDesc.RenderTarget[0].BlendEnable = true;
-				BlendDesc.RenderTarget[0].SrcBlend = D3D11_BLEND_ZERO;
-				BlendDesc.RenderTarget[0].DestBlend = D3D11_BLEND_ONE;
-
-				if ((debugDataVisible & scene::EDS_MESH_WIRE_OVERLAY))
-					RasterizerDesc.FillMode = D3D11_FILL_WIREFRAME;
-			}
-
-			if (CurrentRenderMode != ERM_SHADOW_VOLUME_ZPASS && !zfail)
-			{
-				// USE THE ZPASS METHOD
-				DepthStencilDesc.BackFace.StencilFailOp = D3D11_STENCIL_OP_KEEP;
-				DepthStencilDesc.BackFace.StencilDepthFailOp = D3D11_STENCIL_OP_KEEP;
-			}
-			else if (CurrentRenderMode != ERM_SHADOW_VOLUME_ZFAIL && zfail)
-			{
-				// USE THE ZFAIL METHOD
-				DepthStencilDesc.FrontFace.StencilFailOp = D3D11_STENCIL_OP_KEEP;
-				DepthStencilDesc.FrontFace.StencilPassOp = D3D11_STENCIL_OP_KEEP;
-			}
-
-			CurrentRenderMode = zfail ? ERM_SHADOW_VOLUME_ZFAIL : ERM_SHADOW_VOLUME_ZPASS;
-
-			BridgeCalls->setShaderResources(SamplerDesc, CurrentTexture);
-
-			getRendererFor(Material.MaterialType)->OnRender(this, getVertexDescriptor(EVT_STANDARD));
-		}
-
-		//! sets the needed renderstates
-		void CD3D11Driver::setRenderStatesStencilFillMode(bool alpha)
-		{
-			if (CurrentRenderMode != ERM_STENCIL_FILL || Transformation3DChanged)
-			{
-				Material = SMaterial();
-
-				//DepthStencilDesc.DepthEnable = false;
-				Material.Lighting = false;
-				Material.FogEnable = false;
-				Material.ZBuffer = false;
-
-				//MaterialRenderers[Material.MaterialType]
-
-				/*	DepthStencilDesc.BackFace.StencilFunc = D3D11_COMPARISON_LESS;
-				DepthStencilDesc.FrontFace.StencilFunc = D3D11_COMPARISON_LESS;
-
-				DepthStencilDesc.BackFace.StencilFailOp = D3D11_STENCIL_OP_KEEP;
-				DepthStencilDesc.BackFace.StencilDepthFailOp = D3D11_STENCIL_OP_KEEP;
-				DepthStencilDesc.BackFace.StencilPassOp = D3D11_STENCIL_OP_KEEP;
-
-				DepthStencilDesc.FrontFace.StencilFailOp = D3D11_STENCIL_OP_KEEP;
-				DepthStencilDesc.FrontFace.StencilDepthFailOp = D3D11_STENCIL_OP_KEEP;
-				DepthStencilDesc.FrontFace.StencilPassOp = D3D11_STENCIL_OP_KEEP;
-
-				DepthStencilDesc.StencilWriteMask = 255;
-				DepthStencilDesc.StencilReadMask = 255;
-
-				RasterizerDesc.CullMode = D3D11_CULL_BACK;
-				*/
-				Transformation3DChanged = false;
-
-				if (alpha)
-				{
-					BlendDesc.RenderTarget[0].BlendEnable = true;
-					BlendDesc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
-					BlendDesc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-				}
-				else
-				{
-					BlendDesc.RenderTarget[0].BlendEnable = false;
-				}
-			}
-
-			CurrentRenderMode = ERM_STENCIL_FILL;
+			const SMaterial before = Material;
+			setMaterial(material);
+			if (setRenderStates3DMode((CD3D11VertexDescriptor*)getVertexDescriptor(EVT_STANDARD)))
+				draw2DVertexPrimitiveList(vertices.const_pointer(), vertices.size(), indices.const_pointer(), indices.size() / 3,
+					EVT_STANDARD, scene::EPT_TRIANGLES, EIT_32BIT);
+			setMaterial(before);
 		}
 
 		u32 CD3D11Driver::getMaximalPrimitiveCount() const
@@ -2837,12 +3565,27 @@ namespace irr
 			if (!Device || !SwapChain)
 				return;
 
+			// Reached from IrrlichtDevice::run(), which the game calls with a scene open.
+			if (SceneOpen)
+			{
+				PendingResize = size;
+				ResizePending = true;
+				return;
+			}
+			applyResize(size);
+		}
+
+		void CD3D11Driver::applyResize(const core::dimension2d<u32>& size)
+		{
+			if (size == ScreenSize && present.BufferDesc.Width == size.Width && present.BufferDesc.Height == size.Height)
+				return;
+
 			CNullDriver::OnResize(size);
 			present.BufferDesc.Width = size.Width;
 			present.BufferDesc.Height = size.Height;
 			ScreenSize = size;
 
-			reset();
+			reset(SwapchainColorSpace);
 		}
 
 		bool CD3D11Driver::setComputeState()
@@ -2850,12 +3593,15 @@ namespace irr
 			if (!Device)
 				return false;
 
+			BridgeCalls->unbindBuffers();
+
 			if (CurrentRenderMode != ERM_COMPUTE)
 			{
 				Transformation3DChanged = true;
 				ResetRenderStates = true;
 			}
 
+			takeMaterialRenderers();
 			//if (ResetRenderStates || LastMaterial != Material)
 			{
 				// unset old material
@@ -2901,7 +3647,8 @@ namespace irr
 				ResetRenderStates = true;
 			}
 
-			if (ResetRenderStates || LastMaterial != Material)
+			const bool taken = takeMaterialRenderers();
+			if (taken || ResetRenderStates || LastMaterial != Material)
 			{
 				// unset old material
 				if (CurrentRenderMode == ERM_3D &&
@@ -2913,6 +3660,7 @@ namespace irr
 				if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
 					getRendererFor(Material.MaterialType)->OnSetMaterial(
 						Material, LastMaterial, ResetRenderStates, this);
+				applyBlendState(Material);
 				LastMaterial = Material;
 			}
 
@@ -2929,12 +3677,81 @@ namespace irr
 			return shaderOK;
 		}
 
+		static void setD3D11Blend(D3D11_RENDER_TARGET_BLEND_DESC& target, const SMaterialBlend& blend)
+		{
+			auto operation = [](E_BLEND_OPERATION operation) -> D3D11_BLEND_OP
+			{
+				switch (operation)
+				{
+				case EBO_SUBTRACT: return D3D11_BLEND_OP_SUBTRACT;
+				case EBO_REVSUBTRACT: return D3D11_BLEND_OP_REV_SUBTRACT;
+				case EBO_MIN: case EBO_MIN_FACTOR: case EBO_MIN_ALPHA: return D3D11_BLEND_OP_MIN;
+				case EBO_MAX: case EBO_MAX_FACTOR: case EBO_MAX_ALPHA: return D3D11_BLEND_OP_MAX;
+				default: return D3D11_BLEND_OP_ADD;
+				}
+			};
+			target.BlendEnable = TRUE;
+			target.SrcBlend = getD3D11Blend(blend.SrcColor, false);
+			target.DestBlend = getD3D11Blend(blend.DstColor, false);
+			target.BlendOp = operation(blend.ColorOp);
+			target.SrcBlendAlpha = getD3D11Blend(blend.SrcAlpha, true);
+			target.DestBlendAlpha = getD3D11Blend(blend.DstAlpha, true);
+			target.BlendOpAlpha = operation(blend.AlphaOp);
+		}
+
+		void CD3D11Driver::applyBlendState(const SMaterial& material)
+		{
+			D3D11_RENDER_TARGET_BLEND_DESC& first = BlendDesc.RenderTarget[0];
+			SMaterialBlend blend;
+			// Without factors the operation alone leaves the blending of the material type.
+			if (blend.read(material, 0))
+			{
+				setD3D11Blend(first, blend);
+				// Some material types write every channel whatever ColorMask says.
+				first.RenderTargetWriteMask = getColorWriteEnable((E_COLOR_PLANE)material.ColorMask);
+			}
+
+			// The logic operation and a second pixel shader output don't go with blending per target.
+			if (!material.TargetBlendOperation || BlendDesc.LogicOpEnable || blendsWithSecondSource(first))
+				return;
+			for (u32 i = 1; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
+			{
+				if (!blend.read(material, i))
+					continue;
+				if (!BlendDesc.IndependentBlendEnable)
+				{
+					BlendDesc.IndependentBlendEnable = TRUE;
+					for (u32 other = 1; other < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++other)
+						BlendDesc.RenderTarget[other] = first;
+				}
+				setD3D11Blend(BlendDesc.RenderTarget[i], blend);
+				if (blend.BadSource)
+					warnSecondSource();
+			}
+		}
+
+		bool CD3D11Driver::blendsWithSecondSource(const D3D11_RENDER_TARGET_BLEND_DESC& target)
+		{
+			auto second = [](D3D11_BLEND factor) { return factor >= D3D11_BLEND_SRC1_COLOR; };
+			return target.BlendEnable && (second(target.SrcBlend) || second(target.DestBlend) ||
+				second(target.SrcBlendAlpha) || second(target.DestBlendAlpha));
+		}
+
+		void CD3D11Driver::warnSecondSource()
+		{
+			if (!WarnedSrc1OnMrtSlot)
+				os::Printer::log("CD3D11Driver: EBF_SRC1_* is only valid on render target 0, using EBF_ONE on the "
+					"other targets", ELL_WARNING);
+			WarnedSrc1OnMrtSlot = true;
+		}
+
 		void CD3D11Driver::setRenderStates2DMode(bool alpha, bool texture, bool alphaChannel)
 		{
 			if (!Device)
 				return;
 
-			if (CurrentRenderMode != ERM_2D || Transformation3DChanged)
+			// The size as well: a resize or another target between two 2D draws changes the projection.
+			if (CurrentRenderMode != ERM_2D || Transformation3DChanged || Projection2DSize != getCurrentRenderTargetSize())
 			{
 				// unset last 3d material
 				if (CurrentRenderMode == ERM_3D)
@@ -2973,10 +3790,12 @@ namespace irr
 				m.buildProjectionMatrixOrthoLH(f32(renderTargetSize.Width), f32(-(s32)(renderTargetSize.Height)), -1.0, 1.0);
 				m.setTranslation(core::vector3df(-1, 1, 0));
 				setTransform(ETS_PROJECTION, m);
+				Projection2DSize = renderTargetSize;
 
 				Transformation3DChanged = false;
 			}
 
+			takeMaterialRenderers();
 			if (OverrideMaterial2DEnabled)
 			{
 				OverrideMaterial2D.Lighting = false;
@@ -2995,6 +3814,8 @@ namespace irr
 				BlendDesc.RenderTarget[0].BlendEnable = true;
 				BlendDesc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
 				BlendDesc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+				// The alpha drawn goes to the target, as without blending and as EMT_TRANSPARENT_ALPHA_CHANNEL.
+				BlendDesc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
 			}
 			else
 			{
@@ -3020,7 +3841,10 @@ namespace irr
 		void CD3D11Driver::setBasicRenderStates(const SMaterial& material, const SMaterial& lastMaterial,
 			bool resetAllRenderstates)
 		{
-			if (resetAllRenderstates)
+			// Always from the defaults, whatever the caller asks for: the descriptions are compared as a
+			// whole before anything reaches the device, and what a material leaves unset must not depend
+			// on the one drawn before it.
+			resetAllRenderstates = true;
 			{
 				// init states description
 				BlendDesc.reset();
@@ -3097,26 +3921,32 @@ namespace irr
 				((material.ColorMask & ECP_ALPHA) ? D3D11_COLOR_WRITE_ENABLE_ALPHA : 0);
 
 			// Polygon offset
-			if (queryFeature(EVDF_POLYGON_OFFSET) && (resetAllRenderstates))
+			if (queryFeature(EVDF_POLYGON_OFFSET))
 			{
-				if (material.PolygonOffsetFactor)
+				const SPolygonOffset offset = getPolygonOffset(material);
+				RasterizerDesc.SlopeScaledDepthBias = offset.Slope;
+				RasterizerDesc.DepthBias = core::round32(offset.Bias);
+				RasterizerDesc.DepthBiasClamp = offset.Clamp;
+			}
+			RasterizerDesc.DepthClipEnable = !(material.DepthClamp && queryFeature(EVDF_DEPTH_CLAMP));
+			// For their warnings: the core API has neither.
+			usesDepthBounds(material);
+			getShadingRate(material, 0);
+
+			if (material.Stencil.Enable && queryFeature(EVDF_STENCIL_STATE))
+			{
+				auto face = [this](const SStencilFace& from) -> D3D11_DEPTH_STENCILOP_DESC
 				{
-					if (material.PolygonOffsetDirection == EPO_BACK)
-					{
-						RasterizerDesc.SlopeScaledDepthBias = 1.f;
-						RasterizerDesc.DepthBias = material.PolygonOffsetFactor;
-					}
-					else
-					{
-						RasterizerDesc.SlopeScaledDepthBias = -1.f;
-						RasterizerDesc.DepthBias = -material.PolygonOffsetFactor;
-					}
-				}
-				else
-				{
-					RasterizerDesc.SlopeScaledDepthBias = 0;
-					RasterizerDesc.DepthBias = 0;
-				}
+					// D3D11_STENCIL_OP lists the E_STENCIL_OP values in the same order, from 1.
+					return { static_cast<D3D11_STENCIL_OP>(from.FailOp + 1), static_cast<D3D11_STENCIL_OP>(from.DepthFailOp + 1),
+						static_cast<D3D11_STENCIL_OP>(from.PassOp + 1),
+						from.Func == ECFN_DISABLED ? D3D11_COMPARISON_ALWAYS : getDepthFunction((E_COMPARISON_FUNC)from.Func) };
+				};
+				DepthStencilDesc.StencilEnable = TRUE;
+				DepthStencilDesc.StencilReadMask = material.Stencil.ReadMask;
+				DepthStencilDesc.StencilWriteMask = material.Stencil.WriteMask;
+				DepthStencilDesc.FrontFace = face(material.Stencil.Front);
+				DepthStencilDesc.BackFace = face(material.Stencil.Back);
 			}
 
 			// Anti Aliasing
@@ -3141,6 +3971,7 @@ namespace irr
 
 			// Sample mask: OMSetBlendState()'s third argument, carried by the blend description.
 			BlendDesc.SampleMask = material.SampleMask;
+			TargetColorMask = combineColorMasks(PassColorMask, material.TargetColorMask, CurrentRenderTargetCount);
 
 			// Logic op (11.1): E_LOGIC_OP minus ELO_NONE lists the D3D11_LOGIC_OP values in order.
 			// Only on a target format that reports logic-op support (integer formats everywhere,
@@ -3155,11 +3986,11 @@ namespace irr
 						os::Printer::log("CD3D11Driver: SMaterial::LogicOp needs EVDF_LOGIC_OP, ignored", ELL_WARNING);
 					WarnedNoLogicOp = true;
 				}
-				else if (!formatSupportsLogicOp(currentRenderTargetFormat()))
+				else if (!targetsSupportLogicOp())
 				{
 					if (!WarnedLogicOpFormat)
-						os::Printer::log("CD3D11Driver: the bound render target format does not support "
-							"logic ops (use an integer format), SMaterial::LogicOp ignored", ELL_WARNING);
+						os::Printer::log("CD3D11Driver: SMaterial::LogicOp ignored, it needs render targets of a format "
+							"with logic ops (use an integer format), all with one color mask", ELL_WARNING);
 					WarnedLogicOpFormat = true;
 				}
 				else
@@ -3192,6 +4023,8 @@ namespace irr
 				if (resetAllRenderstates || lastMaterial.TextureLayer[st].TextureWrapV != material.TextureLayer[st].TextureWrapV)
 					SamplerDesc[st].AddressV = getTextureWrapMode(material.TextureLayer[st].TextureWrapV);
 
+				SamplerDesc[st].AddressW = getTextureWrapMode(material.TextureLayer[st].TextureWrapW);
+
 				// Bilinear, trilinear, and anisotropic filter
 				if (material.TextureLayer[st].BilinearFilter)
 				{
@@ -3212,7 +4045,10 @@ namespace irr
 				// Min/max reduction (11.2): the D3D11_FILTER_MINIMUM_* / MAXIMUM_* values are the base
 				// filter with bits 8 (and 7) set, so the reduction is added on top of the choice above.
 				SamplerDesc[st].Filter = static_cast<D3D11_FILTER>(SamplerDesc[st].Filter & 0x7F);
-				if (material.TextureLayer[st].MinMaxFilter != ETMINF_AVERAGE)
+				SamplerDesc[st].ComparisonFunc = getDepthFunction((E_COMPARISON_FUNC)material.TextureLayer[st].CompareFunc);
+				if (material.TextureLayer[st].CompareFunc)
+					SamplerDesc[st].Filter = static_cast<D3D11_FILTER>(SamplerDesc[st].Filter | 0x80); // D3D11_FILTER_COMPARISON_*
+				else if (material.TextureLayer[st].MinMaxFilter != ETMINF_AVERAGE)
 				{
 					if (queryFeature(EVDF_MINMAX_FILTER))
 						SamplerDesc[st].Filter = static_cast<D3D11_FILTER>(SamplerDesc[st].Filter |
@@ -3225,6 +4061,13 @@ namespace irr
 				}
 				// SMaterialLayer::MinLod: the finest mip the sampler may reach.
 				SamplerDesc[st].MinLOD = material.TextureLayer[st].MinLod;
+				SamplerDesc[st].MaxLOD = core::max_(material.TextureLayer[st].MaxLod, material.TextureLayer[st].MinLod);
+
+				const SColorf border(material.TextureLayer[st].BorderColor);
+				SamplerDesc[st].BorderColor[0] = border.r;
+				SamplerDesc[st].BorderColor[1] = border.g;
+				SamplerDesc[st].BorderColor[2] = border.b;
+				SamplerDesc[st].BorderColor[3] = border.a;
 			}
 		}
 
@@ -3232,283 +4075,13 @@ namespace irr
 		{
 			if (areas.empty())
 				return;
-			// The first entry goes through the ordinary path (cache, getViewPort()); the full array
-			// then replaces it on the context. setRenderTarget() puts a single viewport back, as on
-			// the other drivers.
-			setViewPort(areas[0]);
-			if (areas.size() < 2 || !queryFeature(EVDF_MULTIPLE_VIEWPORTS))
-				return;
-
-			const core::dimension2du size = getCurrentRenderTargetSize();
-			const core::rect<s32> bounds(0, 0, (s32)size.Width, (s32)size.Height);
-			D3D11_VIEWPORT viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
-			u32 count = 0;
-			for (u32 i = 0; i < areas.size() && count < D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE; ++i)
+			core::array<SViewport> viewports;
+			for (u32 i = 0; i < areas.size(); ++i)
 			{
-				core::rect<s32> vp = areas[i];
-				vp.clipAgainst(bounds);
-				if (vp.getWidth() <= 0 || vp.getHeight() <= 0)
-					continue;
-				D3D11_VIEWPORT& d = viewports[count++];
-				d.TopLeftX = (FLOAT)vp.UpperLeftCorner.X;
-				d.TopLeftY = (FLOAT)vp.UpperLeftCorner.Y;
-				d.Width = (FLOAT)vp.getWidth();
-				d.Height = (FLOAT)vp.getHeight();
-				d.MinDepth = 0.f;
-				d.MaxDepth = 1.f;
+				viewports.push_back(SViewport());
+				viewports[i].Area = areas[i];
 			}
-			if (count)
-				Context->RSSetViewports(count, viewports);
-		}
-
-		// ============================ timers, statistics, predication ============================
-
-		bool CD3D11Driver::ensureQueryFrames()
-		{
-			if (QueryFramesCreated)
-				return true;
-			if (!Device)
-				return false;
-			D3D11_QUERY_DESC disjoint = { D3D11_QUERY_TIMESTAMP_DISJOINT, 0 };
-			D3D11_QUERY_DESC timestamp = { D3D11_QUERY_TIMESTAMP, 0 };
-			D3D11_QUERY_DESC statistics = { D3D11_QUERY_PIPELINE_STATISTICS, 0 };
-			for (u32 f = 0; f < QueryFrameCount; ++f)
-			{
-				SD3D11QueryFrame& frame = QueryFrames[f];
-				if (FAILED(Device->CreateQuery(&disjoint, &frame.Disjoint)))
-				{
-					releaseQueryObjects();
-					return false;
-				}
-				for (u32 i = 0; i < EMCS_MAX_TIMER_QUERIES; ++i)
-				{
-					Device->CreateQuery(&timestamp, &frame.Begin[i]);
-					Device->CreateQuery(&timestamp, &frame.End[i]);
-				}
-				Device->CreateQuery(&statistics, &frame.Stats);
-			}
-			QueryFramesCreated = true;
-			return true;
-		}
-
-		void CD3D11Driver::releaseQueryObjects()
-		{
-			for (u32 f = 0; f < QueryFrameCount; ++f)
-			{
-				SD3D11QueryFrame& frame = QueryFrames[f];
-				if (frame.Disjoint) frame.Disjoint->Release();
-				if (frame.Stats) frame.Stats->Release();
-				for (u32 i = 0; i < EMCS_MAX_TIMER_QUERIES; ++i)
-				{
-					if (frame.Begin[i]) frame.Begin[i]->Release();
-					if (frame.End[i]) frame.End[i]->Release();
-				}
-				frame = SD3D11QueryFrame();
-			}
-			QueryFramesCreated = false;
-			for (std::unordered_map<scene::ISceneNode*, ID3D11Predicate*>::iterator it = Predicates.begin(); it != Predicates.end(); ++it)
-				if (it->second)
-					it->second->Release();
-			Predicates.clear();
-		}
-
-		void CD3D11Driver::harvestQueryFrame(SD3D11QueryFrame& frame)
-		{
-			// Four frames old: the data is normally there, and a wait on it is short. GetData is
-			// only legal on the immediate context, which is the one recording the queries.
-			if (frame.Open)
-			{
-				D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint = {};
-				HRESULT hr;
-				do
-				{
-					hr = Context->GetData(frame.Disjoint, &disjoint, sizeof(disjoint), 0);
-				} while (hr == S_FALSE);
-				for (u32 i = 0; i < EMCS_MAX_TIMER_QUERIES; ++i)
-				{
-					if (!frame.Used[i])
-						continue;
-					if (hr == S_OK && !disjoint.Disjoint && frame.Ended[i] && disjoint.Frequency)
-					{
-						UINT64 begin = 0, end = 0;
-						HRESULT b, e;
-						do { b = Context->GetData(frame.Begin[i], &begin, sizeof(begin), 0); } while (b == S_FALSE);
-						do { e = Context->GetData(frame.End[i], &end, sizeof(end), 0); } while (e == S_FALSE);
-						if (b == S_OK && e == S_OK && end >= begin)
-						{
-							TimerResults[i] = static_cast<u64>((end - begin) * 1000000000.0 / static_cast<f64>(disjoint.Frequency));
-							TimerResultValid[i] = true;
-						}
-					}
-					frame.Used[i] = frame.Ended[i] = false;
-				}
-				frame.Open = false;
-			}
-			if (frame.StatsOpen)
-			{
-				D3D11_QUERY_DATA_PIPELINE_STATISTICS stats = {};
-				HRESULT hr;
-				do
-				{
-					hr = Context->GetData(frame.Stats, &stats, sizeof(stats), 0);
-				} while (hr == S_FALSE);
-				if (hr == S_OK)
-				{
-					LastStats.VerticesIn = stats.IAVertices;
-					LastStats.PrimitivesIn = stats.IAPrimitives;
-					LastStats.VertexShaderInvocations = stats.VSInvocations;
-					LastStats.GeometryShaderInvocations = stats.GSInvocations;
-					LastStats.GeometryShaderPrimitives = stats.GSPrimitives;
-					LastStats.RasterizedPrimitives = stats.CPrimitives;
-					LastStats.PixelShaderInvocations = stats.PSInvocations;
-					LastStats.ComputeShaderInvocations = stats.CSInvocations;
-					StatsValid = true;
-				}
-				frame.StatsOpen = false;
-			}
-		}
-
-		void CD3D11Driver::beginTimer(u32 id)
-		{
-			if (id >= EMCS_MAX_TIMER_QUERIES || !ensureQueryFrames())
-				return;
-			SD3D11QueryFrame& frame = QueryFrames[QueryFrameIndex];
-			if (!frame.Open)
-			{
-				// First timer of the process, mid-frame: the disjoint query opens here and closes at
-				// endScene() like every later one.
-				Context->Begin(frame.Disjoint);
-				frame.Open = true;
-			}
-			if (frame.Used[id])
-			{
-				if (!WarnedTimerReuse)
-					os::Printer::log("CD3D11Driver::beginTimer: a timer id was begun twice in one frame, "
-						"the second pair is ignored", ELL_WARNING);
-				WarnedTimerReuse = true;
-				return;
-			}
-			Context->End(frame.Begin[id]); // a timestamp query is "ended" only
-			frame.Used[id] = true;
-		}
-
-		void CD3D11Driver::endTimer(u32 id)
-		{
-			if (id >= EMCS_MAX_TIMER_QUERIES || !QueryFramesCreated)
-				return;
-			SD3D11QueryFrame& frame = QueryFrames[QueryFrameIndex];
-			if (!frame.Used[id] || frame.Ended[id])
-				return;
-			Context->End(frame.End[id]);
-			frame.Ended[id] = true;
-		}
-
-		bool CD3D11Driver::getTimerResult(u32 id, u64& nanoseconds) const
-		{
-			if (id >= EMCS_MAX_TIMER_QUERIES || !TimerResultValid[id])
-				return false;
-			nanoseconds = TimerResults[id];
-			return true;
-		}
-
-		bool CD3D11Driver::getPipelineStatistics(SPipelineStatistics& out) const
-		{
-			StatsArmed = true; // the query objects are created at the next beginScene()
-			if (!StatsValid)
-				return false;
-			out = LastStats;
-			return true;
-		}
-
-		void CD3D11Driver::beginPredicatedDraws(std::shared_ptr<scene::ISceneNode> node)
-		{
-			if (!node || !Context)
-				return;
-			std::unordered_map<scene::ISceneNode*, ID3D11Predicate*>::iterator it = Predicates.find(node.get());
-			if (it == Predicates.end() || !it->second)
-				return; // no query for this node: draws go through normally
-			// FALSE: rendering is skipped when the predicate's result is FALSE, i.e. when the last
-			// occlusion pass saw no sample of the node.
-			Context->SetPredication(it->second, FALSE);
-		}
-
-		void CD3D11Driver::endPredicatedDraws()
-		{
-			if (Context)
-				Context->SetPredication(NULL, FALSE);
-		}
-
-		// ---------------- Swapchain colour space ----------------
-
-		void CD3D11Driver::chooseSwapchainFormat()
-		{
-			SwapchainColorSpace = ESCS_SRGB_NONLINEAR;
-			BackBufferViewFormat = DXGI_FORMAT_UNKNOWN;
-			switch (Params.ColorSpace)
-			{
-			case ESCS_SRGB_LINEAR:
-				// The buffer stays UNORM (a flip-model swapchain refuses _SRGB); the view encodes.
-				if (D3DColorFormat == DXGI_FORMAT_R8G8B8A8_UNORM)
-					BackBufferViewFormat = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
-				else if (D3DColorFormat == DXGI_FORMAT_B8G8R8A8_UNORM)
-					BackBufferViewFormat = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
-				if (BackBufferViewFormat != DXGI_FORMAT_UNKNOWN)
-					SwapchainColorSpace = ESCS_SRGB_LINEAR;
-				else
-					os::Printer::log("CD3D11Driver: no sRGB view for this back buffer format, ESCS_SRGB_NONLINEAR used", ELL_WARNING);
-				break;
-			case ESCS_SCRGB_LINEAR:
-				D3DColorFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
-				break;
-			case ESCS_HDR10_ST2084:
-				D3DColorFormat = DXGI_FORMAT_R10G10B10A2_UNORM;
-				break;
-			default:
-				break;
-			}
-		}
-
-		void CD3D11Driver::applySwapchainColorSpace()
-		{
-			if (Params.ColorSpace != ESCS_SCRGB_LINEAR && Params.ColorSpace != ESCS_HDR10_ST2084)
-				return;
-			const DXGI_COLOR_SPACE_TYPE space = Params.ColorSpace == ESCS_SCRGB_LINEAR ?
-				DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
-			IDXGISwapChain3* swapChain3 = NULL;
-			if (SwapChain)
-				SwapChain->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&swapChain3));
-			UINT support = 0;
-			if (swapChain3 && SUCCEEDED(swapChain3->CheckColorSpaceSupport(space, &support)) &&
-				(support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) && SUCCEEDED(swapChain3->SetColorSpace1(space)))
-				SwapchainColorSpace = Params.ColorSpace;
-			else
-				os::Printer::log("CD3D11Driver: the display or runtime refuses the requested swapchain colour space; "
-					"the wider back buffer is kept and presented as sRGB (ESCS_SRGB_NONLINEAR)", ELL_WARNING);
-			if (swapChain3)
-				swapChain3->Release();
-		}
-
-		bool CD3D11Driver::createBackBufferView(ID3D11Texture2D* backBuffer)
-		{
-			D3D11_RENDER_TARGET_VIEW_DESC desc;
-			D3D11_RENDER_TARGET_VIEW_DESC* descPtr = NULL;
-			if (BackBufferViewFormat != DXGI_FORMAT_UNKNOWN)
-			{
-				D3D11_TEXTURE2D_DESC textureDesc;
-				backBuffer->GetDesc(&textureDesc);
-				::ZeroMemory(&desc, sizeof(desc));
-				desc.Format = BackBufferViewFormat;
-				desc.ViewDimension = textureDesc.SampleDesc.Count > 1 ?
-					D3D11_RTV_DIMENSION_TEXTURE2DMS : D3D11_RTV_DIMENSION_TEXTURE2D;
-				descPtr = &desc;
-			}
-			const HRESULT hr = Device->CreateRenderTargetView(backBuffer, descPtr, &DefaultBackBuffer);
-			if (FAILED(hr))
-			{
-				logFormatError(hr, "Could not create render target view");
-				return false;
-			}
-			return true;
+			applyViewPorts(viewports.const_pointer(), viewports.size());
 		}
 
 		// ---------------- Tiled resources (D3D11.2) ----------------
@@ -3536,7 +4109,9 @@ namespace irr
 			{
 				D3D11_BUFFER_DESC desc;
 				ZeroMemory(&desc, sizeof(desc));
-				desc.ByteWidth = tileCount * TILED_RESOURCE_TILE_BYTES;
+				// ByteWidth is 32 bits wide; ResizeTilePool() takes a larger pool the rest of the way.
+				const u32 first = core::min_(tileCount, 0x7fffu);
+				desc.ByteWidth = first * TILED_RESOURCE_TILE_BYTES;
 				desc.Usage = D3D11_USAGE_DEFAULT;
 				desc.MiscFlags = D3D11_RESOURCE_MISC_TILE_POOL;
 				if (FAILED(Device->CreateBuffer(&desc, NULL, &Buffer)))
@@ -3545,9 +4120,9 @@ namespace irr
 					Buffer = 0;
 					return false;
 				}
-				TileCount = tileCount;
-				MappedCount.assign(tileCount, 0);
-				return true;
+				TileCount = first;
+				MappedCount.assign(first, 0);
+				return first == tileCount || resize(tileCount);
 			}
 
 			virtual bool resize(u32 tileCount) _IRR_OVERRIDE_
@@ -3610,7 +4185,7 @@ namespace irr
 			return pool;
 		}
 
-		bool CD3D11Driver::queryTileShape(CD3D11Texture* texture, STiledTextureRecord& out) const
+		bool CD3D11Driver::queryTileShape(CD3D11Texture* texture) const
 		{
 			UINT tileCount = 0;
 			D3D11_PACKED_MIP_DESC packed = {};
@@ -3623,6 +4198,7 @@ namespace irr
 				os::Printer::log("CD3D11Driver::addTiledTexture: GetResourceTiling reported no tiles", ELL_ERROR);
 				return false;
 			}
+			STiledTextureRecord& out = *texture->getTiledRecord();
 			out.Size = texture->getSize();
 			out.MipLevels = texture->NumberOfMipLevels;
 			out.ArraySlices = texture->NumberOfArraySlices;
@@ -3641,32 +4217,39 @@ namespace irr
 		ITexture* CD3D11Driver::addTiledTexture(const core::dimension2d<u32>& size, const io::path& name,
 			ECOLOR_FORMAT format, u32 mipLevels, u32 arraySlices, bool isRenderTarget)
 		{
-			if (!queryFeature(EVDF_TILED_RESOURCES))
+			if (!queryFeature(EVDF_TILED_RESOURCES) || IImage::isDepthFormat(format))
 			{
-				os::Printer::log("CD3D11Driver::addTiledTexture: EVDF_TILED_RESOURCES unavailable", name, ELL_ERROR);
+				os::Printer::log("CD3D11Driver::addTiledTexture: no tiled resources, or a depth format", name, ELL_ERROR);
 				return 0;
 			}
 			CD3D11Texture* texture = new CD3D11Texture(this, size, name, format, mipLevels, arraySlices,
 				isRenderTarget, STiledTextureTag());
-			STiledTextureRecord record;
-			if (!texture->getTextureResource() || !queryTileShape(texture, record))
+			if (texture->getTiledRecord() && queryTileShape(texture))
+				addTexture(texture);
+			else
 			{
 				texture->drop();
 				return 0;
 			}
-			addTexture(texture);
 			texture->drop();
-			TiledTextures[texture] = record;
 			return texture;
+		}
+
+		STiledTextureRecord* CD3D11Driver::getTiledRecord(const ITexture* texture, const c8* caller) const
+		{
+			STiledTextureRecord* record = texture && texture->getDriverType() == EDT_DIRECT3D11 ?
+				static_cast<const CD3D11Texture*>(texture)->getTiledRecord() : NULL;
+			if (!record)
+				os::Printer::log(caller, "not a tiled texture of this driver", ELL_ERROR);
+			return record;
 		}
 
 		bool CD3D11Driver::getTileShape(const ITexture* texture, STileShape& out) const
 		{
-			std::map<const ITexture*, STiledTextureRecord>::const_iterator it = TiledTextures.find(texture);
-			if (it == TiledTextures.end())
-				return false;
-			out = it->second.Shape;
-			return true;
+			const STiledTextureRecord* record = getTiledRecord(texture, "CD3D11Driver::getTileShape");
+			if (record)
+				out = record->Shape;
+			return record != NULL;
 		}
 
 		namespace
@@ -3695,20 +4278,15 @@ namespace irr
 		bool CD3D11Driver::updateTileMappings(ITexture* texture, const STileRegion* regions, u32 regionCount,
 			ITilePool* pool, const u32* poolTileIndices)
 		{
-			std::map<const ITexture*, STiledTextureRecord>::iterator it = TiledTextures.find(texture);
-			if (it == TiledTextures.end())
-			{
-				os::Printer::log("CD3D11Driver::updateTileMappings: not a tiled texture of this driver", ELL_ERROR);
+			STiledTextureRecord* const found = getTiledRecord(texture, "CD3D11Driver::updateTileMappings");
+			if (!found)
 				return false;
-			}
-			STiledTextureRecord& record = it->second;
+			STiledTextureRecord& record = *found;
 			CD3D11TilePool* d3dPool = static_cast<CD3D11TilePool*>(pool);
 			if (!record.validate(regions, regionCount, d3dPool, poolTileIndices, "CD3D11Driver::updateTileMappings"))
 				return false;
-			// Unmapping names a pool too: with a null pTilePool the AMD driver (Radeon Pro, 2026
-			// runtime) drops EVERY mapping of the resource, not just the NULL ranges, so the NULL
-			// ranges are issued against a pool the texture currently maps into. No pool at all means
-			// nothing is mapped, and there is nothing to do.
+			// Unmapping names a pool too, one the texture maps into: with a null pTilePool an AMD driver
+			// drops every mapping of the resource instead of the NULL ranges. No pool, nothing mapped.
 			ID3D11Buffer* poolBuffer = pool ? d3dPool->Buffer : NULL;
 			if (!pool)
 			{
@@ -3733,6 +4311,9 @@ namespace irr
 			const HRESULT hr = context->UpdateTileMappings(static_cast<CD3D11Texture*>(texture)->getTextureResource(),
 				regionCount, coordinates.data(), sizes.data(), poolBuffer,
 				regionCount, rangeFlags.data(), rangeStarts.data(), rangeCounts.data(), 0);
+			// The pool tiles may have been written through another texture.
+			if (pool && SUCCEEDED(hr))
+				context->TiledResourceBarrier(NULL, NULL);
 			context->Release();
 			if (FAILED(hr))
 			{
@@ -3755,13 +4336,10 @@ namespace irr
 
 		bool CD3D11Driver::updateTiles(ITexture* texture, const STileRegion& region, const void* data)
 		{
-			std::map<const ITexture*, STiledTextureRecord>::iterator it = TiledTextures.find(texture);
-			if (it == TiledTextures.end() || !data)
-			{
-				os::Printer::log("CD3D11Driver::updateTiles: not a tiled texture of this driver, or no data", ELL_ERROR);
+			const STiledTextureRecord* const found = getTiledRecord(texture, "CD3D11Driver::updateTiles");
+			if (!found || !data)
 				return false;
-			}
-			const STiledTextureRecord& record = it->second;
+			const STiledTextureRecord& record = *found;
 			if (!record.validate(&region, 1, 0, 0, "CD3D11Driver::updateTiles"))
 				return false;
 			if (record.isMipTail(region.MipLevel))
@@ -3780,30 +4358,6 @@ namespace irr
 			return true;
 		}
 
-		void CD3D11Driver::removeTexture(ITexture* texture)
-		{
-			std::map<const ITexture*, STiledTextureRecord>::iterator it = TiledTextures.find(texture);
-			if (it != TiledTextures.end())
-			{
-				it->second.release();
-				TiledTextures.erase(it);
-			}
-			CNullDriver::removeTexture(texture);
-		}
-
-		void CD3D11Driver::removeAllTextures()
-		{
-			releaseTiledRecords();
-			CNullDriver::removeAllTextures();
-		}
-
-		void CD3D11Driver::releaseTiledRecords()
-		{
-			for (std::map<const ITexture*, STiledTextureRecord>::iterator it = TiledTextures.begin(); it != TiledTextures.end(); ++it)
-				it->second.release();
-			TiledTextures.clear();
-		}
-
 		bool CD3D11Driver::formatSupportsLogicOp(DXGI_FORMAT format)
 		{
 			std::map<DXGI_FORMAT, bool>::iterator cached = LogicOpFormatSupport.find(format);
@@ -3818,15 +4372,21 @@ namespace irr
 			return ok;
 		}
 
-		DXGI_FORMAT CD3D11Driver::currentRenderTargetFormat() const
+		bool CD3D11Driver::targetsSupportLogicOp()
 		{
-			if (CurrentBackBuffer)
+			ID3D11RenderTargetView* views[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+			Context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, views, NULL);
+			bool supported = !MrtBlendActive && sameColorMasks(TargetColorMask);
+			for (ID3D11RenderTargetView* view : views)
 			{
+				if (!view)
+					continue;
 				D3D11_RENDER_TARGET_VIEW_DESC desc = {};
-				CurrentBackBuffer->GetDesc(&desc);
-				return desc.Format;
+				view->GetDesc(&desc);
+				supported = supported && formatSupportsLogicOp(desc.Format);
+				view->Release();
 			}
-			return D3DColorFormat;
+			return supported;
 		}
 
 		E_DRIVER_TYPE CD3D11Driver::getDriverType() const
@@ -3847,26 +4407,88 @@ namespace irr
 
 		ITexture* CD3D11Driver::addRenderTargetTexture(const core::dimension2d<u32>& size,
 			const io::path& name, const ECOLOR_FORMAT format,
-			u32 sampleCount, u32 sampleQuality, u32 arraySlices)
+			u32 sampleCount, u32 sampleQuality, u32 arraySlices, E_TEXTURE_TYPE type)
 		{
-			ITexture* tex = new CD3D11Texture(this, size, name, format, arraySlices, sampleCount, sampleQuality);
-			if (tex)
+			return CD3D11Driver::addRenderTargetTexture(size, name, format, sampleCount, sampleQuality, arraySlices, type, 1);
+		}
+
+		ITexture* CD3D11Driver::addRenderTargetTexture(const core::dimension2d<u32>& size,
+			const io::path& name, const ECOLOR_FORMAT format,
+			u32 sampleCount, u32 sampleQuality, u32 arraySlices, E_TEXTURE_TYPE type, u32 mipLevels)
+		{
+			if ((type == ETT_CUBE || type == ETT_CUBE_ARRAY) && sampleCount > 1)
 			{
-				addTexture(tex);
-				tex->drop();
+				os::Printer::log("Multisampled cube RTTs are not supported, falling back to 1 sample", ELL_WARNING);
+				sampleCount = 1;
+				sampleQuality = 0;
 			}
+			if (type == ETT_3D && (sampleCount > 1 || format == ECF_D16 || format == ECF_D32 || format == ECF_D24S8 || format == ECF_DF32S8))
+			{
+				os::Printer::log("CD3D11Driver::addRenderTargetTexture: a volume has a color format and one sample", name, ELL_ERROR);
+				return 0;
+			}
+			checkMultisampleArray(sampleCount, arraySlices, name);
+			if (!checkRenderTargetFormat(format, sampleCount, mipLevels, name))
+				return 0;
+			CD3D11Texture* tex = new CD3D11Texture(this, size, name, format, arraySlices, sampleCount,
+				sampleCount > 1 ? sampleQuality : 0, false, type, mipLevels);
+			if (!tex->getTextureResource())
+			{
+				tex->drop();
+				return 0;
+			}
+			addTexture(tex);
+			tex->drop();
+			return tex;
+		}
+
+		ITexture* CD3D11Driver::addRenderTargetTexture(const core::dimension2d<u32>& size,
+			const io::path& name, const ECOLOR_FORMAT format, u32 multiSamples, bool mipmap)
+		{
+			if (multiSamples <= 1)
+				return addRenderTargetTexture(size, name, format, 1, 0, 1, ETT_2D, mipmap ? 0 : 1);
+			if (!checkMultisampleTexture(format, queryMultisampleLevels(format, multiSamples), name))
+				return nullptr;
+			CD3D11Texture* tex = new CD3D11Texture(this, size, name, format, 1, multiSamples, 0, false, ETT_2D, 1, true);
+			if (!tex->getTextureResource())
+			{
+				tex->drop();
+				return 0;
+			}
+			addTexture(tex);
+			tex->drop();
+			return tex;
+		}
+
+		ITexture* CD3D11Driver::addUAVTexture3D(const core::vector3d<u32>& size,
+			const io::path& name, const ECOLOR_FORMAT format, u32 mipLevels)
+		{
+			if (!checkTextureFormat(format, EFU_UNORDERED_ACCESS, name))
+				return nullptr;
+			CD3D11Texture* tex = new CD3D11Texture(this, size, name, format, mipLevels);
+			if (!tex->getTextureResource())
+			{
+				tex->drop();
+				return nullptr;
+			}
+			addTexture(tex);
+			tex->drop();
 			return tex;
 		}
 
 		ITexture* CD3D11Driver::addUAVTexture(const core::dimension2d<u32>& size,
 			const io::path& name, const ECOLOR_FORMAT format)
 		{
-			ITexture* tex = new CD3D11Texture(this, size, name, format, 1, 1, 0, true);
-			if (tex)
+			if (!checkTextureFormat(format, EFU_UNORDERED_ACCESS, name))
+				return nullptr;
+			CD3D11Texture* tex = new CD3D11Texture(this, size, name, format, 1, 1, 0, true);
+			if (!tex->getTextureResource())
 			{
-				addTexture(tex);
 				tex->drop();
+				return nullptr;
 			}
+			addTexture(tex);
+			tex->drop();
 			return tex;
 		}
 
@@ -3875,11 +4497,39 @@ namespace irr
 			return new CD3D11Texture(surface, this, TextureCreationFlags, name, 1, mipmapData);
 		}
 
+		bool CD3D11Driver::queryTextureFormat(ECOLOR_FORMAT format, u32 usage) const
+		{
+			if (format >= ECF_UNKNOWN || !Device)
+				return false;
+			UINT support = 0, view = 0;
+			if (IImage::isDepthFormat(format))
+			{
+				if ((usage & (EFU_BLEND | EFU_UNORDERED_ACCESS)) || FAILED(Device->CheckFormatSupport(getDXGIFormat(format), &support)))
+					return false;
+				Device->CheckFormatSupport(getDepthViewDXGIFormat(format), &view);
+				support = (support & D3D11_FORMAT_SUPPORT_DEPTH_STENCIL ? D3D11_FORMAT_SUPPORT_RENDER_TARGET : 0) |
+					(view & (D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_SHADER_LOAD | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE));
+			}
+			else
+			{
+				const DXGI_FORMAT dxgi = getDXGIFormat(format);
+				const bool written = (usage & (EFU_RENDER_TARGET | EFU_BLEND | EFU_UNORDERED_ACCESS)) != 0;
+				if (FAILED(Device->CheckFormatSupport(written ? dxgi : getSampledDXGIFormat(dxgi), &support)))
+					return false;
+			}
+			auto lacks = [&](u32 asked, UINT needed) { return (usage & asked) && (support & needed) != needed; };
+			return !(lacks(EFU_SAMPLE, D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_SHADER_LOAD) ||
+				lacks(EFU_FILTER, D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE) ||
+				lacks(EFU_RENDER_TARGET, D3D11_FORMAT_SUPPORT_RENDER_TARGET) ||
+				lacks(EFU_BLEND, D3D11_FORMAT_SUPPORT_RENDER_TARGET | D3D11_FORMAT_SUPPORT_BLENDABLE) ||
+				lacks(EFU_UNORDERED_ACCESS, D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW));
+		}
+
 		u32 CD3D11Driver::queryMultisampleLevels(ECOLOR_FORMAT format, u32 numSamples) const
 		{
 			UINT quality = 0;
 			if (SUCCEEDED(Device->CheckMultisampleQualityLevels(this->getD3DFormatFromColorFormat(format),
-				4, &quality)))
+				numSamples, &quality)))
 			{
 				return quality;
 			}
@@ -3893,9 +4543,9 @@ namespace irr
 				return false;
 
 			if (dest->getSize() != source->getSize() ||
-				dest->getColorFormat() != source->getColorFormat())
+				dest->getColorFormat() != source->getColorFormat() || dest->getNumMultiSamples() != source->getNumMultiSamples())
 			{
-				os::Printer::log("copyTexture needs matching size and format.", ELL_ERROR);
+				os::Printer::log("copyTexture needs matching size, format and samples.", ELL_ERROR);
 				return false;
 			}
 
@@ -3904,6 +4554,11 @@ namespace irr
 			ID3D11Resource* s = static_cast<CD3D11Texture*>(source)->getTextureResource();
 			if (!d || !s)
 				return false;
+			if (destTex->getOwner() != destTex || static_cast<CD3D11Texture*>(source)->getOwner() != source)
+			{
+				os::Printer::log("copyTexture: not for a texture view", ELL_ERROR);
+				return false;
+			}
 
 			if (destSlice >= destTex->getNumberOfArraySlices())
 			{
@@ -3952,10 +4607,300 @@ namespace irr
 			return true;
 		}
 
+		CD3D11Texture* CD3D11Driver::checkRegionTexture(ITexture* texture, const c8* caller)
+		{
+			CD3D11Texture* const own = (texture && texture->getDriverType() == EDT_DIRECT3D11) ? static_cast<CD3D11Texture*>(texture) : NULL;
+			if (own && own->getTextureResource() && own->getOwner() == own)
+				return own;
+			os::Printer::log(caller, (own && own->getOwner() != own) ? "not for a texture view" : "not a texture of this driver", ELL_ERROR);
+			return NULL;
+		}
+
+		ID3D11Resource* CD3D11Driver::createRegionTexture(const STextureShape& shape, const STextureRegion& region,
+			bool staging)
+		{
+			ID3D11Resource* texture = NULL;
+			HRESULT hr;
+			if (shape.IsVolume)
+			{
+				CD3D11_TEXTURE3D_DESC desc((DXGI_FORMAT)shape.NativeFormat, shape.alignToBlocks(region.Width),
+					shape.alignToBlocks(region.Height), region.Depth, 1, staging ? 0 : D3D11_BIND_SHADER_RESOURCE,
+					staging ? D3D11_USAGE_STAGING : D3D11_USAGE_DEFAULT, staging ? D3D11_CPU_ACCESS_READ : 0);
+				hr = Device->CreateTexture3D(&desc, NULL, reinterpret_cast<ID3D11Texture3D**>(&texture));
+			}
+			else
+			{
+				CD3D11_TEXTURE2D_DESC desc((DXGI_FORMAT)shape.NativeFormat, shape.alignToBlocks(region.Width),
+					shape.alignToBlocks(region.Height), 1, 1, staging ? 0 : D3D11_BIND_SHADER_RESOURCE,
+					staging ? D3D11_USAGE_STAGING : D3D11_USAGE_DEFAULT, staging ? D3D11_CPU_ACCESS_READ : 0);
+				hr = Device->CreateTexture2D(&desc, NULL, reinterpret_cast<ID3D11Texture2D**>(&texture));
+			}
+			if (FAILED(hr))
+			{
+				logFormatError(hr, "Could not create a texture for a region");
+				return NULL;
+			}
+			return texture;
+		}
+
+		//! The box of a region that resolve() accepted.
+		static D3D11_BOX getRegionBox(const STextureShape& shape, const STextureRegion& region)
+		{
+			return CD3D11_BOX(region.X, region.Y, region.Z, region.X + shape.alignToBlocks(region.Width),
+				region.Y + shape.alignToBlocks(region.Height), region.Z + region.Depth);
+		}
+
+		bool CD3D11Driver::addsBoxToSource() const
+		{
+			D3D11_FEATURE_DATA_THREADING threading = {};
+			return Context->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED &&
+				SUCCEEDED(Device->CheckFeatureSupport(D3D11_FEATURE_THREADING, &threading, sizeof(threading))) &&
+				!threading.DriverCommandLists;
+		}
+
+		bool CD3D11Driver::updateTextureRegion(ITexture* texture, const STextureRegion& where, const void* data,
+			u32 rowPitch, u32 slicePitch)
+		{
+			const c8* const caller = "CD3D11Driver::updateTextureRegion";
+			CD3D11Texture* const target = checkRegionTexture(texture, caller);
+			if (!target || !data)
+				return false;
+			const STextureShape shape = target->getShape();
+			STextureRegion region = where;
+			if (!shape.resolve(region, caller))
+				return false;
+			const STextureRegionLayout layout = shape.getLayout(region);
+			if (!rowPitch)
+				rowPitch = layout.RowBytes;
+			if (!slicePitch)
+				slicePitch = rowPitch * layout.Rows;
+
+			const u8* source = static_cast<const u8*>(data);
+			if (addsBoxToSource())
+				source -= static_cast<size_t>(region.Z) * slicePitch +
+					static_cast<size_t>(region.Y / shape.BlockSize) * rowPitch +
+					static_cast<size_t>(region.X / shape.BlockSize) * shape.BlockBytes;
+			const D3D11_BOX box = getRegionBox(shape, region);
+			Context->UpdateSubresource(target->getTextureResource(),
+				D3D11CalcSubresource(region.MipLevel, region.ArraySlice, shape.MipLevels), &box, source, rowPitch, slicePitch);
+			if (!region.MipLevel)
+				target->LevelZeroWritten = true;
+			return true;
+		}
+
+		bool CD3D11Driver::copyTextureRegion(ITexture* dst, const STextureRegion& dstWhere, ITexture* src,
+			const STextureRegion& srcWhere)
+		{
+			const c8* const caller = "CD3D11Driver::copyTextureRegion";
+			CD3D11Texture* const target = checkRegionTexture(dst, caller);
+			CD3D11Texture* const source = checkRegionTexture(src, caller);
+			if (!target || !source)
+				return false;
+			const STextureShape dstShape = target->getShape(), srcShape = source->getShape();
+			STextureRegion dstRegion = dstWhere, srcRegion = srcWhere;
+			if (!resolveTextureCopy(dstShape, dstRegion, srcShape, srcRegion, caller))
+				return false;
+
+			const UINT dstSubresource = D3D11CalcSubresource(dstRegion.MipLevel, dstRegion.ArraySlice, dstShape.MipLevels);
+			UINT srcSubresource = D3D11CalcSubresource(srcRegion.MipLevel, srcRegion.ArraySlice, srcShape.MipLevels);
+			ID3D11Resource* from = source->getTextureResource();
+			D3D11_BOX box = getRegionBox(srcShape, srcRegion);
+			ID3D11Resource* between = NULL;
+			if (target == source)
+			{
+				// Not allowed within one subresource, and between two of them AMD's driver loses the order
+				// against the copies before and after.
+				between = createRegionTexture(srcShape, srcRegion, false);
+				if (!between)
+					return false;
+				Context->CopySubresourceRegion(between, 0, 0, 0, 0, from, srcSubresource, &box);
+				from = between;
+				srcSubresource = 0;
+				box = CD3D11_BOX(0, 0, 0, box.right - box.left, box.bottom - box.top, box.back - box.front);
+			}
+			Context->CopySubresourceRegion(target->getTextureResource(), dstSubresource, dstRegion.X, dstRegion.Y, dstRegion.Z,
+				from, srcSubresource, &box);
+			if (between)
+				between->Release();
+			if (!dstRegion.MipLevel)
+				target->LevelZeroWritten = true;
+			return true;
+		}
+
+		ITexture* CD3D11Driver::addSharedTexture(const core::dimension2d<u32>& size, const io::path& name,
+			ECOLOR_FORMAT format, SSharedTexture& out)
+		{
+			const c8* const caller = "CD3D11Driver::addSharedTexture";
+			Microsoft::WRL::ComPtr<ID3D11Device5> device;
+			if (!queryFeature(EVDF_SHARED_TEXTURES) || !isSharableFormat(format, caller) ||
+				FAILED(Device->QueryInterface(IID_PPV_ARGS(&device))))
+				return 0;
+			CD3D11Texture* const texture = static_cast<CD3D11Texture*>(addRenderTargetTexture(size, name, format, 1, 0, 1));
+			if (!texture || !texture->Texture)
+				return 0;
+
+			auto shared = std::make_unique<CD3D11Texture::SSharedMemory>();
+			D3D11_TEXTURE2D_DESC desc;
+			static_cast<ID3D11Texture2D*>(texture->Texture)->GetDesc(&desc);
+			desc.Format = (DXGI_FORMAT)texture->getShape().NativeFormat; // the texture may be typeless
+			desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+			HRESULT hr = Device->CreateTexture2D(&desc, NULL, &shared->Memory);
+			if (SUCCEEDED(hr))
+				hr = device->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&shared->Fence));
+			Microsoft::WRL::ComPtr<IDXGIResource1> resource;
+			if (SUCCEEDED(hr))
+				hr = shared->Memory.As(&resource);
+			if (SUCCEEDED(hr))
+				hr = resource->CreateSharedHandle(NULL, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, NULL, &shared->Handles.Memory);
+			if (SUCCEEDED(hr))
+				hr = shared->Fence->CreateSharedHandle(NULL, GENERIC_ALL, NULL, &shared->Handles.Fence);
+			if (FAILED(hr))
+			{
+				logFormatError(hr, caller);
+				removeTexture(texture);
+				return 0;
+			}
+			describeSharedTexture(EDT_DIRECT3D11, texture, shared->Handles, out);
+			texture->Shared = std::move(shared);
+			return texture;
+		}
+
+		ITexture* CD3D11Driver::openSharedTexture(const SSharedTexture& source, const io::path& name)
+		{
+			const c8* const caller = "CD3D11Driver::openSharedTexture";
+			Microsoft::WRL::ComPtr<ID3D11Device5> device;
+			if ((source.Driver != EDT_DIRECT3D11 && source.Driver != EDT_DIRECT3D12) || !source.Memory || !source.Fence ||
+				!queryFeature(EVDF_SHARED_TEXTURES) || FAILED(Device->QueryInterface(IID_PPV_ARGS(&device))))
+			{
+				os::Printer::log(caller, "not a texture shared by a Direct3D driver", ELL_ERROR);
+				return 0;
+			}
+			auto shared = std::make_unique<CD3D11Texture::SSharedMemory>();
+			HRESULT hr = device->OpenSharedResource1(source.Memory, IID_PPV_ARGS(&shared->Memory));
+			if (SUCCEEDED(hr))
+				hr = device->OpenSharedFence(source.Fence, IID_PPV_ARGS(&shared->Fence));
+			if (FAILED(hr))
+			{
+				logFormatError(hr, caller);
+				return 0;
+			}
+			CD3D11Texture* const texture = static_cast<CD3D11Texture*>(addRenderTargetTexture(source.Size, name, source.Format, 1, 0, 1));
+			if (!texture || !texture->Texture)
+				return 0;
+			D3D11_TEXTURE2D_DESC theirs, ours;
+			shared->Memory->GetDesc(&theirs);
+			static_cast<ID3D11Texture2D*>(texture->Texture)->GetDesc(&ours);
+			ours.Format = (DXGI_FORMAT)texture->getShape().NativeFormat;
+			if (theirs.Width != ours.Width || theirs.Height != ours.Height || theirs.Format != ours.Format)
+			{
+				os::Printer::log(caller, "the memory does not fit the size and format", ELL_ERROR);
+				removeTexture(texture);
+				return 0;
+			}
+			texture->Shared = std::move(shared);
+			return texture;
+		}
+
+		u64 CD3D11Driver::copySharedTexture(ITexture* texture, u64 after, bool send)
+		{
+			const c8* const caller = send ? "CD3D11Driver::sendSharedTexture" : "CD3D11Driver::receiveSharedTexture";
+			CD3D11Texture* const own = checkRegionTexture(texture, caller);
+			Microsoft::WRL::ComPtr<ID3D11DeviceContext4> context;
+			if (!own || !own->Shared || SceneOpen || FAILED(Context->QueryInterface(IID_PPV_ARGS(&context))))
+			{
+				os::Printer::log(caller, "needs a shared texture, between two scenes", ELL_ERROR);
+				return 0;
+			}
+			CD3D11Texture::SSharedMemory& shared = *own->Shared;
+			if (after)
+				context->Wait(shared.Fence.Get(), after);
+			if (send)
+				Context->CopyResource(shared.Memory.Get(), own->Texture);
+			else
+				Context->CopyResource(own->Texture, shared.Memory.Get());
+			const u64 ticket = nextSharedTicket(shared.Last, after);
+			const HRESULT hr = context->Signal(shared.Fence.Get(), ticket);
+			// The other device waits for it, so it has to leave now.
+			Context->Flush();
+			if (FAILED(hr))
+			{
+				logFormatError(hr, caller);
+				return 0;
+			}
+			return ticket;
+		}
+
+		bool CD3D11Driver::beginTextureReadback(ITexture* texture, const STextureRegion& where, u32 slot)
+		{
+			const c8* const caller = "CD3D11Driver::beginTextureReadback";
+			CD3D11Texture* const source = checkRegionTexture(texture, caller);
+			if (!source)
+				return false;
+			const STextureShape shape = source->getShape();
+			STextureRegion region = where;
+			if (slot >= EMCS_MAX_READBACK_SLOTS || !shape.resolve(region, caller))
+				return false;
+
+			CD3D11Texture::SReadbackSlot& readback = source->Readbacks[slot];
+			readback.Started = false;
+			if (readback.Staging && (readback.Width != region.Width || readback.Height != region.Height || readback.Depth != region.Depth))
+			{
+				readback.Staging->Release();
+				readback.Staging = NULL;
+			}
+			if (!readback.Staging)
+				readback.Staging = createRegionTexture(shape, region, true);
+			if (!readback.Staging)
+				return false;
+			readback.Width = region.Width;
+			readback.Height = region.Height;
+			readback.Depth = region.Depth;
+			readback.Layout = shape.getLayout(region);
+
+			const D3D11_BOX box = getRegionBox(shape, region);
+			Context->CopySubresourceRegion(readback.Staging, 0, 0, 0, 0, source->getTextureResource(),
+				D3D11CalcSubresource(region.MipLevel, region.ArraySlice, shape.MipLevels), &box);
+			readback.Recording = Recording;
+			readback.Started = true;
+			if (profile::on())
+				profile::add(profile::Counters.AsyncReadbacks, 1);
+			return true;
+		}
+
+		bool CD3D11Driver::tryReadTexture(ITexture* texture, u32 slot, void* dst, u32 bytes, bool wait)
+		{
+			const c8* const caller = "CD3D11Driver::tryReadTexture";
+			CD3D11Texture* const source = checkRegionTexture(texture, caller);
+			if (!source || slot >= EMCS_MAX_READBACK_SLOTS || !dst)
+				return false;
+			CD3D11Texture::SReadbackSlot& readback = source->Readbacks[slot];
+			if (!readback.Started || (readback.Recording && !readback.Recording->load()))
+				return false;
+			if (bytes < readback.Layout.getTotalBytes())
+			{
+				os::Printer::log(caller, "the destination is smaller than the region", ELL_ERROR);
+				return false;
+			}
+
+			D3D11_MAPPED_SUBRESOURCE mapped;
+			const u64 start = (wait && profile::on()) ? profile::nowNs() : 0;
+			const HRESULT hr = Context->Map(readback.Staging, 0, D3D11_MAP_READ, wait ? 0 : D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+			if (start)
+				profile::syncWait(EDSS_ASYNC_WAIT, profile::nowNs() - start);
+			if (FAILED(hr))
+				return false;
+			const STextureRegionLayout& layout = readback.Layout;
+			layout.copy(dst, layout.RowBytes, static_cast<size_t>(layout.RowBytes) * layout.Rows,
+				mapped.pData, mapped.RowPitch, mapped.DepthPitch);
+			Context->Unmap(readback.Staging, 0);
+			return true;
+		}
+
 		void CD3D11Driver::clearZBuffer()
 		{
-			if (CurrentDepthBuffer)
-				Context->ClearDepthStencilView(CurrentDepthBuffer->dsView, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 0.0f, 0);
+			const UINT planes = (writesReadOnly(true, false) ? 0 : D3D11_CLEAR_DEPTH) | (writesReadOnly(false, true) ? 0 : D3D11_CLEAR_STENCIL);
+			if (CurrentDepthView && planes)
+				Context->ClearDepthStencilView(CurrentDepthView, planes, 0.0f, 0);
 		}
 
 		IImage* CD3D11Driver::createScreenShot(video::ECOLOR_FORMAT format, video::E_RENDER_TARGET target)
@@ -3965,85 +4910,111 @@ namespace irr
 
 			if (format == video::ECF_UNKNOWN)
 				format = video::ECF_A8R8G8B8;
-
-			// The copy below needs a staging texture of the back buffer's own format: a 16-bit float
-			// or 10-bit swapchain (ESCS_SCRGB_LINEAR / ESCS_HDR10_ST2084) has no 8-bit image to hand out.
-			if (D3DColorFormat != DXGI_FORMAT_R8G8B8A8_UNORM && D3DColorFormat != DXGI_FORMAT_B8G8R8A8_UNORM)
+			if (!HasPresentedFrame)
 			{
-				os::Printer::log("CD3D11Driver::createScreenShot: only an 8-bit back buffer can be read back", ELL_WARNING);
-				return 0;
+				os::Printer::log("createScreenShot: no frame presented yet (call after endScene())", ELL_WARNING);
+				return NULL;
 			}
 
-			core::dimension2du size = getCurrentRenderTargetSize();
+			// Present() rotates the buffers: the frame just shown is the last one, and buffer 0 the
+			// next to draw into.
+			ID3D11Texture2D* backBuffer = 0;
+			if (FAILED(SwapChain->GetBuffer(present.BufferCount - 1, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&backBuffer))))
+				return NULL;
+			D3D11_TEXTURE2D_DESC desc;
+			backBuffer->GetDesc(&desc);
 
+			const bool bgra = desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+			const bool rgba = desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM || desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+			const bool hdrBuffer = isHDRColorSpace(SwapchainColorSpace) && desc.Format == getSwapchainBufferFormat(SwapchainColorSpace);
+			if (!bgra && !rgba && !hdrBuffer)
+			{
+				os::Printer::log("createScreenShot: unsupported back buffer format", ELL_WARNING);
+				backBuffer->Release();
+				return NULL;
+			}
+
+			desc.MipLevels = 1;
+			desc.ArraySize = 1;
+			desc.SampleDesc.Count = 1;
+			desc.SampleDesc.Quality = 0;
+			desc.Usage = D3D11_USAGE_STAGING;
+			desc.BindFlags = 0;
+			desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+			desc.MiscFlags = 0;
 			ID3D11Texture2D* bufftex = 0;
-			D3D11_MAPPED_SUBRESOURCE mappedData;
-			ZeroMemory(&mappedData, sizeof(D3D11_MAPPED_SUBRESOURCE));
-			CD3D11_TEXTURE2D_DESC tex_desc(getD3DFormatFromColorFormat(format), size.Width, size.Height, 1, 1, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE);
-
-			// First, create a texture buffer
-			HRESULT hr = Device->CreateTexture2D(&tex_desc, NULL, &bufftex);
+			HRESULT hr = Device->CreateTexture2D(&desc, NULL, &bufftex);
 			if (FAILED(hr))
 			{
 				logFormatError(hr, "Could not create texture buffer");
-
+				backBuffer->Release();
 				return NULL;
 			}
-
-			// Copy back buffer to our texture buffer
-			ID3D11Resource* backBuffer = 0;
-			DefaultBackBuffer->GetResource(&backBuffer);
 			Context->CopyResource(bufftex, backBuffer);
 			backBuffer->Release();
 
-			// Get buffer data
-			hr = Context->Map(bufftex, 0, D3D11_MAP_READ_WRITE, 0, &mappedData);
+			D3D11_MAPPED_SUBRESOURCE mappedData;
+			ZeroMemory(&mappedData, sizeof(D3D11_MAPPED_SUBRESOURCE));
+			hr = Context->Map(bufftex, 0, D3D11_MAP_READ, 0, &mappedData);
 			if (FAILED(hr))
 			{
 				logFormatError(hr, "Could not map texture buffer");
-
+				bufftex->Release();
 				return NULL;
 			}
 
-			IImage* newImage = new CImage(format, size);
-			if (!newImage)
-				return NULL;
-
-			u32* buff = (u32*)newImage->lock();
-
-			convertColor(mappedData.pData, format, size.getArea(), buff, video::ECF_A8R8G8B8);
-
-			// Process data in place, handling alpha channel
+			// Rows are RowPitch apart in the staging copy and getPitch() apart in the image.
+			// An HDR back buffer is converted to SDR, except scRGB asked for as 16-bit float: copied raw.
+			const core::dimension2du size(desc.Width, desc.Height);
+			const bool rawFloat = hdrBuffer && SwapchainColorSpace == ESCS_SCRGB_LINEAR && format == video::ECF_A16B16G16R16F;
+			SDisplayColorInfo display;
+			if (hdrBuffer && !rawFloat)
+				getDisplayColorInfo(display);
+			IImage* argb = new CImage(rawFloat ? format : video::ECF_A8R8G8B8, size);
+			u8* dst = static_cast<u8*>(argb->lock());
+			const u32 dstPitch = argb->getPitch();
 			for (u32 y = 0; y < size.Height; ++y)
 			{
-				u8* ptr = (u8*)buff + y * mappedData.RowPitch + 3;
+				const u8* srcRow = static_cast<const u8*>(mappedData.pData) + y * mappedData.RowPitch;
+				u8* dstRow = dst + y * dstPitch;
+				if (rawFloat)
+				{
+					memcpy(dstRow, srcRow, size.Width * 8);
+					continue;
+				}
+				if (hdrBuffer)
+				{
+					hdr::convertRowToA8R8G8B8(srcRow, SwapchainColorSpace, size.Width, display.SdrWhiteLuminance, dstRow);
+					continue;
+				}
+				if (bgra)
+				{
+					memcpy(dstRow, srcRow, size.Width * 4);
+					continue;
+				}
+				// ECF_A8R8G8B8 is B,G,R,A in memory.
 				for (u32 x = 0; x < size.Width; ++x)
 				{
-					//change blue / red channel
-					u8 blue = *(ptr + 1);
-					u8 red = *(ptr + 3);
-
-					ptr++;
-					*ptr = red;
-
-					ptr += 2;
-
-					*ptr = blue;
-					ptr++;
+					dstRow[x * 4 + 0] = srcRow[x * 4 + 2];
+					dstRow[x * 4 + 1] = srcRow[x * 4 + 1];
+					dstRow[x * 4 + 2] = srcRow[x * 4 + 0];
+					dstRow[x * 4 + 3] = srcRow[x * 4 + 3];
 				}
 			}
-
-			convertColor(buff, video::ECF_A8R8G8B8, size.getArea(), buff, format);
-
-			// Unlock image and texture
-			newImage->unlock();
 			Context->Unmap(bufftex, 0);
-
-			// Release texture buffer
 			bufftex->Release();
 
-			// Return image
-			return newImage;
+			if (format == video::ECF_A8R8G8B8 || rawFloat)
+			{
+				argb->unlock();
+				return argb;
+			}
+			IImage* converted = new CImage(format, size);
+			convertColor(dst, video::ECF_A8R8G8B8, size.getArea(), converted->lock(), format);
+			converted->unlock();
+			argb->unlock();
+			argb->drop();
+			return converted;
 		}
 
 		bool CD3D11Driver::setClipPlane(u32 index, const core::plane3df& plane, bool enable)
@@ -4107,32 +5078,7 @@ namespace irr
 		{
 			switch (format)
 			{
-			case ECF_A1R5G5B5:
-				return DXGI_FORMAT_B5G5R5A1_UNORM;
-			case ECF_R5G6B5:
-				return DXGI_FORMAT_B5G6R5_UNORM;
-			case ECF_R8G8B8:
-				return DXGI_FORMAT_R8G8B8A8_UNORM;
-			case ECF_A8R8G8B8:
-				return DXGI_FORMAT_R8G8B8A8_UNORM;
-			case ECF_A8R8G8B8S:
-				return DXGI_FORMAT_R8G8B8A8_SNORM;
-			case ECF_R8S:
-				return DXGI_FORMAT_R8_SNORM;
-			case ECF_R16F:
-				return DXGI_FORMAT_R16_FLOAT;
-			case ECF_G16R16F:
-				return DXGI_FORMAT_R16G16_FLOAT;
-			case ECF_A16B16G16R16F:
-				return DXGI_FORMAT_R16G16B16A16_FLOAT;
-			case ECF_R32F:
-				return DXGI_FORMAT_R32_FLOAT;
-			case ECF_G32R32F:
-				return DXGI_FORMAT_R32G32_FLOAT;
-			case ECF_B32G32R32F:
-				return DXGI_FORMAT_R32G32B32_FLOAT;
-			case ECF_A32B32G32R32F:
-				return DXGI_FORMAT_R32G32B32A32_FLOAT;
+			// Typeless, for a depth view and a shader view of the same texture.
 			case ECF_D16:
 				return DXGI_FORMAT_R16_TYPELESS;
 			case ECF_D32:
@@ -4141,151 +5087,19 @@ namespace irr
 				return DXGI_FORMAT_R24G8_TYPELESS;
 			case ECF_DF32S8:
 				return DXGI_FORMAT_R32G8X24_TYPELESS;
-			case ECF_R8:
-				return DXGI_FORMAT_R8_UNORM;
-			case ECF_R8G8:
-				return DXGI_FORMAT_R8G8_UNORM;
-			case ECF_R16:
-				return DXGI_FORMAT_R16_UNORM;
-			case ECF_R16G16:
-				return DXGI_FORMAT_R16G16_UNORM;
-			// Block-compressed. DXT2/DXT4 (premultiplied alpha) share BC2/BC3 with DXT3/DXT5.
-			case ECF_DXT1:
-				return DXGI_FORMAT_BC1_UNORM;
-			case ECF_DXT1_SRGB:
-				return DXGI_FORMAT_BC1_UNORM_SRGB;
-			case ECF_DXT2:
-			case ECF_DXT3:
-				return DXGI_FORMAT_BC2_UNORM;
-			case ECF_DXT3_SRGB:
-				return DXGI_FORMAT_BC2_UNORM_SRGB;
-			case ECF_DXT4:
-			case ECF_DXT5:
-				return DXGI_FORMAT_BC3_UNORM;
-			case ECF_DXT5_SRGB:
-				return DXGI_FORMAT_BC3_UNORM_SRGB;
-			case ECF_BC4_U:
-				return DXGI_FORMAT_BC4_UNORM;
-			case ECF_BC4_S:
-				return DXGI_FORMAT_BC4_SNORM;
-			case ECF_BC5_U:
-				return DXGI_FORMAT_BC5_UNORM;
-			case ECF_BC5_S:
-				return DXGI_FORMAT_BC5_SNORM;
-			case ECF_BC6_U:
-				return DXGI_FORMAT_BC6H_UF16;
-			case ECF_BC6_S:
-				return DXGI_FORMAT_BC6H_SF16;
-			case ECF_BC7_U:
-				return DXGI_FORMAT_BC7_UNORM;
-			case ECF_BC7_S:
-				return DXGI_FORMAT_BC7_UNORM_SRGB;
 			default:
-				std::cout << "Color format : " << format << "Unsupported in irrlicht dx11" << std::endl;
-				return DXGI_FORMAT_UNKNOWN;
+				break;
 			}
+			const DXGI_FORMAT result = getDXGIFormat(format);
+			if (result == DXGI_FORMAT_UNKNOWN)
+				os::Printer::log("CD3D11Driver: unsupported color format", core::stringc((s32)format).c_str(), ELL_ERROR);
+			return result;
 		}
 
 		ECOLOR_FORMAT CD3D11Driver::getColorFormatFromD3DFormat(DXGI_FORMAT format) const
 		{
-			switch (format)
-			{
-			case DXGI_FORMAT_B5G5R5A1_UNORM:
-				return ECF_A1R5G5B5;
-
-			case DXGI_FORMAT_B5G6R5_UNORM:
-				return ECF_R5G6B5;
-			case DXGI_FORMAT_B8G8R8A8_UNORM:
-			case DXGI_FORMAT_B8G8R8X8_UNORM:
-			case DXGI_FORMAT_R8G8B8A8_UNORM:
-				return ECF_A8R8G8B8;
-			case DXGI_FORMAT_R8_UNORM:
-				return ECF_R8;
-			case DXGI_FORMAT_R8_SNORM:
-				return ECF_R8S;
-			case DXGI_FORMAT_R8G8_UNORM:
-				return ECF_R8G8;
-			case DXGI_FORMAT_R16_UNORM:
-				return ECF_R16;
-			case DXGI_FORMAT_R16G16_UNORM:
-				return ECF_R16G16;
-
-			case DXGI_FORMAT_R16_FLOAT:
-				return ECF_R16F;
-
-			case DXGI_FORMAT_R16G16_FLOAT:
-				return ECF_G16R16F;
-
-			case DXGI_FORMAT_R16G16B16A16_FLOAT:
-				return ECF_A16B16G16R16F;
-
-			case DXGI_FORMAT_R32_FLOAT:
-				return ECF_R32F;
-
-			case DXGI_FORMAT_R32G32_FLOAT:
-				return ECF_G32R32F;
-
-			case DXGI_FORMAT_R32G32B32_FLOAT:
-				return ECF_B32G32R32F;
-			case DXGI_FORMAT_R32G32B32A32_FLOAT:
-				return ECF_A32B32G32R32F;
-			case DXGI_FORMAT_R8G8B8A8_SNORM:
-				return ECF_A8R8G8B8S;
-			case DXGI_FORMAT_D16_UNORM:
-			case DXGI_FORMAT_R16_TYPELESS:
-				return  ECF_D16;
-			case DXGI_FORMAT_D32_FLOAT:
-			case DXGI_FORMAT_R32_TYPELESS:
-				return ECF_D32;
-			case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
-			case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
-			case DXGI_FORMAT_D24_UNORM_S8_UINT:
-			case DXGI_FORMAT_R24G8_TYPELESS:
-				return ECF_D24S8;
-			case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-			case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
-			case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
-			case DXGI_FORMAT_R32G8X24_TYPELESS:
-				return ECF_DF32S8;
-			case DXGI_FORMAT_BC1_TYPELESS:
-			case DXGI_FORMAT_BC1_UNORM:
-				return ECF_DXT1;
-			case DXGI_FORMAT_BC1_UNORM_SRGB:
-				return ECF_DXT1_SRGB;
-			case DXGI_FORMAT_BC2_TYPELESS:
-			case DXGI_FORMAT_BC2_UNORM:
-				return ECF_DXT3;
-			case DXGI_FORMAT_BC2_UNORM_SRGB:
-				return ECF_DXT3_SRGB;
-			case DXGI_FORMAT_BC3_TYPELESS:
-			case DXGI_FORMAT_BC3_UNORM:
-				return ECF_DXT5;
-			case DXGI_FORMAT_BC3_UNORM_SRGB:
-				return ECF_DXT5_SRGB;
-			case DXGI_FORMAT_BC4_TYPELESS:
-			case DXGI_FORMAT_BC4_UNORM:
-				return ECF_BC4_U;
-			case DXGI_FORMAT_BC4_SNORM:
-				return ECF_BC4_S;
-			case DXGI_FORMAT_BC5_TYPELESS:
-			case DXGI_FORMAT_BC5_UNORM:
-				return ECF_BC5_U;
-			case DXGI_FORMAT_BC5_SNORM:
-				return ECF_BC5_S;
-			case DXGI_FORMAT_BC6H_TYPELESS:
-			case DXGI_FORMAT_BC6H_UF16:
-				return ECF_BC6_U;
-			case DXGI_FORMAT_BC6H_SF16:
-				return ECF_BC6_S;
-			case DXGI_FORMAT_BC7_TYPELESS:
-			case DXGI_FORMAT_BC7_UNORM:
-				return ECF_BC7_U;
-			case DXGI_FORMAT_BC7_UNORM_SRGB:
-				return ECF_BC7_S;
-
-			default:
-				return (ECOLOR_FORMAT)0;
-			}
+			const ECOLOR_FORMAT result = getColorFormatOfDXGI(format);
+			return result == ECF_UNKNOWN ? (ECOLOR_FORMAT)0 : result;
 		}
 
 		D3D11_PRIMITIVE_TOPOLOGY CD3D11Driver::getTopology(scene::E_PRIMITIVE_TYPE primType) const
@@ -4314,6 +5128,18 @@ namespace irr
 
 			case scene::EPT_CONTROL_POINT:
 				return D3D11_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST;
+
+			case scene::EPT_LINES_ADJACENCY:
+				return D3D11_PRIMITIVE_TOPOLOGY_LINELIST_ADJ;
+
+			case scene::EPT_LINE_STRIP_ADJACENCY:
+				return D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ;
+
+			case scene::EPT_TRIANGLES_ADJACENCY:
+				return D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ;
+
+			case scene::EPT_TRIANGLE_STRIP_ADJACENCY:
+				return D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ;
 
 			default:
 				return D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
@@ -4648,7 +5474,7 @@ namespace irr
 			if (FAILED(Device->CheckFormatSupport(format, &values)))
 				return false;
 
-			if (values && support)
+			if (values & support)
 				return true;
 
 			return false;
@@ -4667,54 +5493,37 @@ namespace irr
 			const CD3D11Texture* target = static_cast<const CD3D11Texture*>(tex);
 			const u32 sampleCount = target->SampleCount ? target->SampleCount : 1;
 			const u32 sampleQuality = target->SampleQuality;
-			CD3D11Texture* depth = 0;
-			core::dimension2du destSize(0x7fffffff, 0x7fffffff);
+			// The pool owns each buffer's creation reference; callers borrow it.
 			for (u32 i = 0; i < DepthBuffers.size(); ++i)
 			{
 				const u32 depthSamples = DepthBuffers[i]->SampleCount ? DepthBuffers[i]->SampleCount : 1;
 				if (tex->getSize() == DepthBuffers[i]->Size && depthSamples == sampleCount)
-				{
-					DepthBuffers[i]->grab();
-					depth = DepthBuffers[i];
-					destSize = DepthBuffers[i]->Size;
-				}
+					return DepthBuffers[i];
 			}
 
-			// Create a depth buffer for this texture
+			CD3D11Texture* depth = createDepthStencilView(optSize, getColorFormatFromD3DFormat(DepthStencilFormat),
+				sampleCount, sampleQuality);
+
 			if (!depth)
 			{
-				// create depth buffer
-				depth = createDepthStencilView(optSize, getColorFormatFromD3DFormat(DepthStencilFormat),
-					sampleCount, sampleQuality);
-
-				// A depth texture whose view failed would be bound as a null DSV and crash the next
-				// clear; render without depth instead, as the D3D12 driver does when its pool fails.
-				if (depth && !depth->dsView)
-				{
-					os::Printer::log("CD3D11Driver: the pooled depth buffer has no depth stencil view, "
-						"rendering this target without depth", ELL_WARNING);
-					depth->drop();
-					depth = 0;
-					return 0;
-				}
-
-				if (depth)
-				{
-					depth->Size.set(optSize.Width, optSize.Height);
-					DepthBuffers.push_back(depth);
-				}
-				else
-				{
-					char buffer[128];
-					sprintf(buffer, "Could not create DepthBuffer of %ix%i", optSize.Width, optSize.Height);
-					os::Printer::log(buffer, ELL_ERROR);
-
-					depth->drop();
-					return 0;
-				}
+				char buffer[128];
+				sprintf(buffer, "Could not create DepthBuffer of %ix%i", optSize.Width, optSize.Height);
+				os::Printer::log(buffer, ELL_ERROR);
+				return 0;
 			}
-			else
-				depth->grab();
+
+			// A depth texture whose view failed would be bound as a null DSV and crash the next
+			// clear; render without depth instead, as the D3D12 driver does when its pool fails.
+			if (!depth->dsView)
+			{
+				os::Printer::log("CD3D11Driver: the pooled depth buffer has no depth stencil view, "
+					"rendering this target without depth", ELL_WARNING);
+				depth->drop();
+				return 0;
+			}
+
+			depth->Size.set(optSize.Width, optSize.Height);
+			DepthBuffers.push_back(depth);
 			return depth;
 		}
 
@@ -4821,26 +5630,153 @@ namespace irr
 			return DeptStencil;
 		}
 
-		void CD3D11Driver::reset()
+		bool CD3D11Driver::createSwapChain()
+		{
+			present.Flags = (TearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0) | FrameLatency.getSwapchainFlags();
+			HRESULT hr = DXGIFactory->CreateSwapChain(Device, &present, &SwapChain);
+			// Try a second time, may fail the first time due to back buffer count
+			if (FAILED(hr))
+				hr = DXGIFactory->CreateSwapChain(Device, &present, &SwapChain);
+			if (FAILED(hr))
+			{
+				logFormatError(hr, "Could not create swap chain");
+				return false;
+			}
+			// The device owns window modes; DXGI's own Alt+Enter would fight it (same as D3D12).
+			DXGIFactory->MakeWindowAssociation(present.OutputWindow, DXGI_MWA_NO_ALT_ENTER);
+			ExposedData.D3D11.SwapChain = SwapChain;
+			FrameLatency.open(SwapChain);
+			return true;
+		}
+
+		bool CD3D11Driver::setMaxFrameLatency(u32 frames)
+		{
+			if (!Device || !SwapChain || frames > CDXGIFrameLatency::MaxFrames)
+				return false;
+			PendingFrameLatency = -1;
+			if (frames == FrameLatency.getFrames())
+				return true;
+			if (SceneOpen)
+			{
+				PendingFrameLatency = frames;
+				return true;
+			}
+			if (!CDXGIFrameLatency::canReplace(SwapChain))
+				return false;
+			FrameLatency.setFrames(frames);
+			reset(SwapchainColorSpace, true);
+			return true;
+		}
+
+		void CD3D11Driver::resizeBackBuffers(const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space)
+		{
+			HasPresentedFrame = false;
+			const HRESULT hr = resizeSwapchainBuffers(SwapChain, present.BufferCount, size, present.Flags, space, SwapchainColorSpace);
+			if (FAILED(hr))
+				logFormatError(hr, "Could not resize back buffer");
+			present.BufferDesc.Format = getSwapchainBufferFormat(SwapchainColorSpace);
+			if (HDRMetadata && isHDRColorSpace(SwapchainColorSpace))
+				setSwapchainHDRMetadata(SwapChain, *HDRMetadata);
+			DriverAttributes->setAttribute("SwapchainColorSpace", (s32)SwapchainColorSpace);
+		}
+
+		bool CD3D11Driver::setSwapchainColorSpace(E_SWAPCHAIN_COLOR_SPACE space)
+		{
+			if (!Device || !SwapChain || space > ESCS_HDR10_ST2084)
+				return false;
+			if (SceneOpen)
+			{
+				PendingColorSpace = space;
+				ColorSpacePending = true;
+				return true;
+			}
+			if (space != SwapchainColorSpace)
+				reset(space);
+			return SwapchainColorSpace == space;
+		}
+
+		bool CD3D11Driver::setHDRMetadata(const SHDRMetadata& metadata)
+		{
+			if (!SwapChain || !isHDRColorSpace(SwapchainColorSpace) || !metadata.isValid())
+			{
+				os::Printer::log("setHDRMetadata: needs a HDR swapchain and values in range", ELL_ERROR);
+				return false;
+			}
+			HDRMetadata = std::make_unique<SHDRMetadata>(metadata);
+			return setSwapchainHDRMetadata(SwapChain, metadata);
+		}
+
+		bool CD3D11Driver::getVideoMemoryInfo(SVideoMemoryInfo& out) const
+		{
+			return getDXGIVideoMemoryInfo(Adapter, out);
+		}
+
+		bool CD3D11Driver::getDisplayColorInfo(SDisplayColorInfo& out) const
+		{
+			return DisplayHDRInfo.get(static_cast<HWND>(ExposedData.D3D11.HWnd), out);
+		}
+
+		bool CD3D11Driver::createBackBufferView(D3D11_TEXTURE2D_DESC* outDesc)
+		{
+			ID3D11Texture2D* backBuffer = NULL;
+			HRESULT hr = SwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&backBuffer));
+			if (FAILED(hr))
+			{
+				logFormatError(hr, "Could not get back buffer");
+				return false;
+			}
+			D3D11_TEXTURE2D_DESC desc;
+			backBuffer->GetDesc(&desc);
+			if (outDesc)
+				*outDesc = desc;
+
+			if (BackBufferSamples > 1)
+			{
+				desc.Format = getSwapchainResolveSourceFormat(SwapchainColorSpace);
+				desc.SampleDesc.Count = BackBufferSamples;
+				desc.SampleDesc.Quality = 0;
+				desc.Usage = D3D11_USAGE_DEFAULT;
+				desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+				desc.CPUAccessFlags = 0;
+				desc.MiscFlags = 0;
+				hr = Device->CreateTexture2D(&desc, NULL, &MultisampledBackBuffer);
+				if (SUCCEEDED(hr))
+				{
+					backBuffer->Release();
+					backBuffer = MultisampledBackBuffer;
+					backBuffer->AddRef();
+				}
+				else
+				{
+					logFormatError(hr, "Could not create the multisampled back buffer");
+					MultisampledBackBuffer = NULL;
+					BackBufferSamples = 1;
+					desc.SampleDesc.Count = 1;
+				}
+			}
+
+			// The view format differs from the buffer's for ESCS_SRGB_LINEAR.
+			D3D11_RENDER_TARGET_VIEW_DESC viewDesc;
+			::ZeroMemory(&viewDesc, sizeof(viewDesc));
+			viewDesc.Format = getSwapchainViewFormat(SwapchainColorSpace);
+			viewDesc.ViewDimension = desc.SampleDesc.Count > 1 ? D3D11_RTV_DIMENSION_TEXTURE2DMS : D3D11_RTV_DIMENSION_TEXTURE2D;
+			hr = Device->CreateRenderTargetView(backBuffer, &viewDesc, &DefaultBackBuffer);
+			backBuffer->Release();
+			if (FAILED(hr))
+			{
+				logFormatError(hr, "Could not create render target view");
+				return false;
+			}
+			return true;
+		}
+
+		void CD3D11Driver::reset(E_SWAPCHAIN_COLOR_SPACE space, bool newSwapChain)
 		{
 			u32 i;
 			u32 size;
 			os::Printer::log("Resetting D3D11 device.", ELL_INFORMATION);
-			{
-				concurrency::reader_writer_lock::scoped_lock texturelock(textureArrayLock);
-				size = Textures.size();
-				for (i = 0; i < size; ++i)
-				{
-					if (Textures[i].Surface->isRenderTarget())
-					{
-						ID3D11Resource* tex = ((CD3D11Texture*)(Textures[i].Surface))->getTextureResource();
-						if (tex)
-						{
-							tex->Release();
-						}
-					}
-				}
-			}
+			// RTTs are not touched: unlike D3D9 they need no release before ResizeBuffers, and the
+			// old Release() on each getTextureResource() (never AddRef'd) over-released them.
 
 			size = OcclusionQueries.size();
 			for (i = 0; i < size; ++i)
@@ -4858,56 +5794,38 @@ namespace irr
 
 			if (DefaultBackBuffer)
 				DefaultBackBuffer->Release();
+			DefaultBackBuffer = NULL;
+			if (MultisampledBackBuffer)
+				MultisampledBackBuffer->Release();
+			MultisampledBackBuffer = NULL;
 			if (DefaultDepthBuffer)
 				DefaultDepthBuffer->drop();
+			DefaultDepthBuffer = NULL;
+			// Deferred destruction may still hold the old back buffer; ResizeBuffers needs it gone.
+			Context->Flush();
 
-			// If fullscreen, do it
-			if (Params.Fullscreen)
+			if (newSwapChain)
 			{
-				SwapChain->SetFullscreenState(TRUE, Output);
+				SwapChain->Release();
+				SwapChain = NULL;
+				Context->Flush();
+				if (!createSwapChain())
+					return;
 			}
-
-			HRESULT hr = S_OK;
-
-			// resize targets. Shows error when working with Parallel NSight
-#ifdef _DEBUG
-			hr = SwapChain->ResizeBuffers(2, ScreenSize.Width, ScreenSize.Height, D3DColorFormat, DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH);
-			if (FAILED(hr))
-			{
-				logFormatError(hr, "Could not resize back buffer");
-
-				return;
-			}
-#endif
+			resizeBackBuffers(ScreenSize, space);
 
 			// Get default render target
-			ID3D11Texture2D* backBuffer = NULL;
-			hr = SwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&backBuffer));
-			if (FAILED(hr))
-			{
-				logFormatError(hr, "Could not get back buffer");
-
-				return;
-			}
-
-			if (!createBackBufferView(backBuffer))
-				return;
 			D3D11_TEXTURE2D_DESC tdesc;
-			ZeroMemory(&tdesc, sizeof(D3D11_TEXTURE2D_DESC));
-			backBuffer->GetDesc(&tdesc);
-			backBuffer->Release();
+			if (!createBackBufferView(&tdesc))
+				return;
 			// create depth buffer
 
-			DefaultDepthBuffer = createDepthStencilView(core::dimension2du(tdesc.Width, tdesc.Height), getColorFormatFromD3DFormat(DepthStencilFormat));
-			size = DepthBuffers.size();
-			for (i = 0; i < size; ++i)
-			{
-				auto ldep = DepthBuffers[i];
-				ldep->drop();
-				DepthBuffers[i] = createDepthStencilView(ldep->Size, ldep->ColorFormat);
-			}
-			// Set render targets
-			Context->OMSetRenderTargets(1, &DefaultBackBuffer, DefaultDepthBuffer->dsView);
+			DefaultDepthBuffer = createDepthStencilView(core::dimension2du(tdesc.Width, tdesc.Height), getColorFormatFromD3DFormat(DepthStencilFormat), BackBufferSamples);
+			// Pooled DepthBuffers are sized by their RTTs, not the window, and RTTs hold them by pointer.
+			// Set render targets. The cached views were just released; the bridge still holds the pre-resize viewport.
+			const core::rect<s32> viewport = ViewPort;
+			setRenderTarget(static_cast<video::ITexture*>(0), false, false, SColor(0), 0);
+			setViewPort(viewport);
 
 			ResetRenderStates = true;
 
@@ -5473,43 +6391,109 @@ namespace irr
 
 		bool CD3D11Driver::setStreamOutputBuffer(scene::IVertexBuffer* buffer)
 		{
+			return bindStreamOutput(&buffer, buffer ? 1 : 0);
+		}
 
-			// If buffer is null, remove from pipeline
-			if (!buffer)
+		bool CD3D11Driver::bindStreamOutput(scene::IVertexBuffer* const* buffers, u32 count)
+		{
+			if (CountingStreamOutput)
 			{
-				SSBObuffers[0] = nullptr;
-				SSBObuffers[1] = nullptr;
-				SSBObuffers[2] = nullptr;
-				SSBObuffers[3] = nullptr;
-				Context->SOSetTargets(0, nullptr, nullptr);
-				return true;
-			}
-			auto hwBuff = buffer->getHardwareBuffer();
-
-			if (!hwBuff)
-			{
-				createHardwareBuffer(buffer);
-				hwBuff = buffer->getHardwareBuffer();
-
+				CountingStreamOutput = false;
+				for (ID3D11Query* query : StreamCaptures.back().Queries)
+					Context->End(query);
 			}
 
-			// Validate buffer
-			if (hwBuff->getDriverType() != EDT_DIRECT3D11)
+			ID3D11Buffer* targets[D3D11_SO_BUFFER_SLOT_COUNT] = {};
+			const UINT offsets[D3D11_SO_BUFFER_SLOT_COUNT] = {};
+			for (u32 i = 0; i < count; ++i)
 			{
-				os::Printer::log("Fatal Error: Tried to set a buffer not owned by this driver.", ELL_ERROR);
-				return false;
-			}
-			if (hwBuff->getType() != EHBT_STREAM_OUTPUT)
-			{
-				os::Printer::log("Fatal Error: Tried to set a buffer that is not for stream output.", ELL_ERROR);
-				return false;
+				if (!buffers[i]->getHardwareBuffer())
+					createHardwareBuffer(buffers[i]);
+				const auto hwBuff = buffers[i]->getHardwareBuffer();
+
+				if (!hwBuff || hwBuff->getDriverType() != EDT_DIRECT3D11)
+				{
+					os::Printer::log("Fatal Error: Tried to set a buffer not owned by this driver.", ELL_ERROR);
+					return false;
+				}
+				if (hwBuff->getType() != EHBT_STREAM_OUTPUT)
+				{
+					os::Printer::log("Fatal Error: Tried to set a buffer that is not for stream output.", ELL_ERROR);
+					return false;
+				}
+				targets[i] = std::static_pointer_cast<CD3D11HardwareBuffer>(hwBuff)->getBuffer();
 			}
 
-			// Set stream output buffer
-			SSBObuffers[0] = std::static_pointer_cast<CD3D11HardwareBuffer>(hwBuff)->getBuffer();
-			Context->SOSetTargets(1, SSBObuffers, SSBOoffset);
-
+			Context->SOSetTargets(count, count ? targets : nullptr, count ? offsets : nullptr);
 			return true;
+		}
+
+		bool CD3D11Driver::setStreamOutputBuffers(const core::array<scene::IVertexBuffer*>& buffers)
+		{
+			if (!resolveStreamOutput(buffers) || !bindStreamOutput(buffers.const_pointer(), buffers.size()))
+			{
+				bindStreamOutput(nullptr, 0);
+				return false;
+			}
+			if (buffers.empty() || Context->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED)
+				return true;
+
+			readStreamCaptures(false);
+			SStreamCapture capture;
+			for (u32 i = 0; i < 4; ++i)
+			{
+				const D3D11_QUERY_DESC desc = { D3D11_QUERY(D3D11_QUERY_SO_STATISTICS_STREAM0 + i * (D3D11_QUERY_SO_STATISTICS_STREAM1 - D3D11_QUERY_SO_STATISTICS_STREAM0)), 0 };
+				if (FAILED(Device->CreateQuery(&desc, &capture.Queries[i])))
+				{
+					capture.release();
+					return true;
+				}
+			}
+			for (ID3D11Query* query : capture.Queries)
+				Context->Begin(query);
+			StreamCaptures.push_back(capture);
+			CountingStreamOutput = true;
+			return true;
+		}
+
+		void CD3D11Driver::readStreamCaptures(bool wait)
+		{
+			while (StreamCaptures.size() > (CountingStreamOutput ? 1u : 0u))
+			{
+				SStreamCapture& capture = StreamCaptures.front();
+				SStreamOutputResult counted[4];
+				for (u32 i = 0; i < 4; ++i)
+				{
+					D3D11_QUERY_DATA_SO_STATISTICS data;
+					HRESULT hr;
+					while ((hr = Context->GetData(capture.Queries[i], &data, sizeof(data), 0)) == S_FALSE && wait)
+						std::this_thread::yield();
+					if (hr == S_FALSE)
+						return;
+					if (FAILED(hr)) // the device is gone
+						continue;
+					counted[i].PrimitivesWritten = data.NumPrimitivesWritten;
+					counted[i].PrimitivesNeeded = data.PrimitivesStorageNeeded;
+				}
+				std::copy(counted, counted + 4, StreamCounts);
+				HasStreamCounts = true;
+				capture.release();
+				StreamCaptures.pop_front();
+			}
+		}
+
+		bool CD3D11Driver::getStreamOutputResult(SStreamOutputResult& out, u32 stream, bool wait)
+		{
+			const c8* const call = "getStreamOutputResult";
+			if (!queryFeature(EVDF_STREAM_OUTPUT_BUFFERS) || stream >= 4)
+				return refuse(call, "EVDF_STREAM_OUTPUT_BUFFERS is absent or no such stream");
+			if (Context->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED)
+				return refuse(call, "a deferred context has no results");
+
+			readStreamCaptures(wait);
+			if (HasStreamCounts)
+				out = StreamCounts[stream];
+			return HasStreamCounts;
 		}
 
 		IVideoDriver* CD3D11Driver::getVideoDriver()
@@ -5534,6 +6518,7 @@ namespace irr
 
 		IVertexDescriptor* CD3D11Driver::addVertexDescriptor(const core::stringc& pName)
 		{
+			concurrency::reader_writer_lock::scoped_lock guard(vertexDescriptorLock);
 			for (u32 i = 0; i < VertexDescriptor.size(); ++i)
 				if (pName == VertexDescriptor[i]->getName())
 					return VertexDescriptor[i];

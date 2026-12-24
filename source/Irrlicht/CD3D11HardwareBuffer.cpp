@@ -8,6 +8,8 @@
 #include "CD3D11Driver.h"
 #include "CD3D11HardwareBuffer.h"
 #include "os.h"
+#include "CD3DAllocTrace.h"
+#include "CDriverProfile.h"
 #include <iostream>
 
 namespace irr
@@ -139,10 +141,24 @@ namespace irr
 
 			if (computeBuffer)
 			{
-				Mapping = computeBuffer->getHardwareMappingHint();
+				Mapping = usableMapping(computeBuffer->getHardwareMappingHint());
 				Size = computeBuffer->getBufferSize();
 				Stride = computeBuffer->getStructureStride();
 				LinkedBuffer = computeBuffer;
+				if (computeBuffer->getElementFormat() != ECF_UNKNOWN)
+				{
+					ElementSize = CNullDriver::getElementFormatSize(computeBuffer->getElementFormat());
+					UINT support = 0;
+					if (ElementSize)
+						ElementFormat = driver->getD3DFormatFromColorFormat(computeBuffer->getElementFormat());
+					if (!ElementSize || FAILED(Device->CheckFormatSupport(ElementFormat, &support)) ||
+						!(support & D3D11_FORMAT_SUPPORT_BUFFER))
+					{
+						os::Printer::log("CD3D11HardwareBuffer: the element format can not be used for a buffer", ELL_ERROR);
+						ElementFormat = DXGI_FORMAT_UNKNOWN;
+						ElementSize = 0;
+					}
+				}
 				createInternalBuffer(computeBuffer->getBufferPointer());
 
 				RequiredUpdate = false;
@@ -152,6 +168,12 @@ namespace irr
 		
 
 		}
+
+		scene::E_HARDWARE_MAPPING CD3D11HardwareBuffer::usableMapping(scene::E_HARDWARE_MAPPING mapping) const
+		{
+			return Type == EHBT_COMPUTE && mapping != scene::EHM_STAGING ? scene::EHM_DYNAMIC : mapping;
+		}
+
 		CD3D11HardwareBuffer::~CD3D11HardwareBuffer()
 		{
 			if (LinkedBuffer)
@@ -186,8 +208,9 @@ namespace irr
 				Device->Release();
 		}
 
-		bool CD3D11HardwareBuffer::update(const scene::E_HARDWARE_MAPPING mapping, const u32 size, const void* data)
+		bool CD3D11HardwareBuffer::update(const scene::E_HARDWARE_MAPPING hint, const u32 size, const void* data)
 		{
+			const scene::E_HARDWARE_MAPPING mapping = usableMapping(hint);
 			if (!Buffer || size > Size)
 			{
 				// Release buffer if need to expand
@@ -267,6 +290,33 @@ namespace irr
 			return true;
 		}
 
+		bool CD3D11HardwareBuffer::updateRange(const scene::E_HARDWARE_MAPPING hint, const u32 size, const void* data)
+		{
+			const scene::E_HARDWARE_MAPPING mapping = usableMapping(hint);
+			const u32 begin = RangeBegin;
+			const u32 end = core::min_(RangeEnd, size);
+			if (!Buffer || !RangedUpdate || !data || size != Size || mapping != Mapping
+				|| Mapping != scene::EHM_DYNAMIC || begin >= end)
+				return update(mapping, size, data);
+
+			copyFromMemory((const u8*)data + begin, begin, end - begin);
+			RequiredUpdate = false;
+			RangedUpdate = false;
+			return true;
+		}
+
+		//! Stride a staging copy of this buffer must be created with.
+		u32 CD3D11HardwareBuffer::stagingStride() const
+		{
+			// CopyResource is a silent no-op outside the debug layer when only one side is
+			// structured, so a staging copy has to mirror the source's own layout.
+			if (!Buffer)
+				return 0;
+			D3D11_BUFFER_DESC desc;
+			Buffer->GetDesc(&desc);
+			return (desc.MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) ? desc.StructureByteStride : 0;
+		}
+
 		//! Lock function.
 		void* CD3D11HardwareBuffer::lock(bool readOnly)
 		{
@@ -281,7 +331,10 @@ namespace irr
 			if (Mapping == scene::EHM_STAGING) {
 				// Otherwise, map this buffer
 				D3D11_MAPPED_SUBRESOURCE mappedData;
+				const u64 mapStart = profile::on() ? profile::nowNs() : 0;
 				HRESULT hr = Context->Map(Buffer, 0, LastMapDirection, 0, &mappedData);
+				if (mapStart)
+					profile::syncWait(EDSS_BUFFER_READBACK, profile::nowNs() - mapStart);
 				if (FAILED(hr))
 					return 0;
 				mappedDimension.X = mappedData.RowPitch;
@@ -293,7 +346,7 @@ namespace irr
 				// Reused across locks: creating a staging buffer per readback costs a driver
 				// allocation every frame. Resize/mapping changes null it above, so a survivor fits.
 				if (!TempStagingBuffer)
-					TempStagingBuffer = std::make_shared<CD3D11HardwareBuffer>(Driver, EHBT_SYSTEM, scene::EHM_STAGING, Size, 0, Stride);
+					TempStagingBuffer = std::make_shared<CD3D11HardwareBuffer>(Driver, EHBT_SYSTEM, scene::EHM_STAGING, Size, 0, stagingStride());
 				TempStagingBuffer->copyFromBuffer(shared_from_this(), 0, 0, Size);
 				StagingLocked = true;
 				return TempStagingBuffer->lock(readOnly);
@@ -329,7 +382,7 @@ namespace irr
 
 			// Sized to the live buffer: a resize since the last copy makes the old staging copy a lie.
 			if (!AsyncStaging[slot] || AsyncStaging[slot]->size() != Size || !AsyncStaging[slot]->getBuffer())
-				AsyncStaging[slot] = std::make_shared<CD3D11HardwareBuffer>(Driver, EHBT_SYSTEM, scene::EHM_STAGING, Size, 0, Stride);
+				AsyncStaging[slot] = std::make_shared<CD3D11HardwareBuffer>(Driver, EHBT_SYSTEM, scene::EHM_STAGING, Size, 0, stagingStride());
 			if (!AsyncStaging[slot]->getBuffer())
 				return false;
 
@@ -344,8 +397,11 @@ namespace irr
 
 			// DO_NOT_WAIT turns the usual readback stall into WAS_STILL_DRAWING, which is the poll.
 			D3D11_MAPPED_SUBRESOURCE mappedData;
+			const u64 mapStart = (wait && profile::on()) ? profile::nowNs() : 0;
 			HRESULT hr = Context->Map(AsyncStaging[slot]->getBuffer(), 0, D3D11_MAP_READ,
 				wait ? 0 : D3D11_MAP_FLAG_DO_NOT_WAIT, &mappedData);
+			if (mapStart)
+				profile::syncWait(EDSS_ASYNC_WAIT, profile::nowNs() - mapStart);
 			if (FAILED(hr))
 				return false;
 
@@ -358,10 +414,11 @@ namespace irr
 		//! Copy data from system memory
 		void CD3D11HardwareBuffer::copyFromMemory(const void* sysData, u32 offset, u32 length)
 		{
-			// Uploads on the creating driver's context -- the recording context while recording.
-			// Both branches below are legal there (UpdateSubresource always; Map only because this
-			// is WRITE_DISCARD on a non-static, i.e. dynamic, buffer).
-			ID3D11DeviceContext* uploadContext = Driver ? Driver->getContext() : Context;
+			// Uploads on the DRAWING driver's context (set by drawMeshBuffer), falling back to the creator:
+			// a buffer first drawn on the immediate driver and later refilled while recording must not
+			// touch the immediate context from the recording thread.
+			CD3D11Driver* const uploader = UploadDriver ? UploadDriver : Driver;
+			ID3D11DeviceContext* uploadContext = uploader ? uploader->getContext() : Context;
 			if (!uploadContext)
 				uploadContext = Context;
 
@@ -371,10 +428,13 @@ namespace irr
 				box.left = offset;
 				box.top = 0;
 				box.front = 0;
-				box.right = length;
+				box.right = offset + length;
 				box.bottom = 1;
 				box.back = 1;
-				uploadContext->UpdateSubresource(Buffer, 0, &box, sysData, 0, 0);
+				const u8* source = static_cast<const u8*>(sysData);
+				if (uploader && uploader->addsBoxToSource())
+					source -= offset;
+				uploadContext->UpdateSubresource(Buffer, 0, &box, source, 0, 0);
 			}
 			else if (Buffer && Mapping != scene::EHM_STATIC)
 			{
@@ -485,6 +545,10 @@ namespace irr
 				return false;
 			}
 
+			// Addressed by byte, as on the other drivers: D3D11 allows none of these for a structured buffer.
+			const bool raw = (Flags & (EHBF_COMPUTE_RAW | EHBF_DRAW_INDIRECT_ARGS |
+				EHBF_VERTEX_ADDITIONAL_BIND | EHBF_INDEX_ADDITIONAL_BIND)) != 0;
+
 			D3D11_BUFFER_DESC desc;
 				desc.ByteWidth = Size;
 				desc.StructureByteStride = 0;   // only set for structured (EHBT_COMPUTE) buffers below
@@ -529,26 +593,19 @@ namespace irr
 				break;
 			case EHBT_COMPUTE:
 					desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
-					desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
-					desc.StructureByteStride = Stride;
-					// An args buffer for DispatchIndirect is raw, not structured - those two misc
-					// flags are mutually exclusive. ALLOW_RAW_VIEWS is required as well, or the
-					// raw UAV built below fails to create on every such buffer.
-					if (Flags & EHBF_DRAW_INDIRECT_ARGS)
-					{
-						desc.MiscFlags = D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS
-									   | D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
-						desc.StructureByteStride = 0;
-						desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
-					}
-					// D3D11 forbids MISC_BUFFER_STRUCTURED together with BIND_VERTEX_BUFFER, so a
-					// compute-written vertex stream has to be a raw buffer instead of a structured one.
-					else if (Flags & EHBF_VERTEX_ADDITIONAL_BIND)
-					{
+					if (raw)
 						desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
-						desc.StructureByteStride = 0;
-						desc.BindFlags |= D3D11_BIND_VERTEX_BUFFER;
+					else if (!isTyped())
+					{
+						desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+						desc.StructureByteStride = Stride;
 					}
+					if (Flags & EHBF_DRAW_INDIRECT_ARGS)
+						desc.MiscFlags |= D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS;
+					if (Flags & EHBF_VERTEX_ADDITIONAL_BIND)
+						desc.BindFlags |= D3D11_BIND_VERTEX_BUFFER;
+					if (Flags & EHBF_INDEX_ADDITIONAL_BIND)
+						desc.BindFlags |= D3D11_BIND_INDEX_BUFFER;
 					break;
 			case EHBT_SHADER_RESOURCE:
 				desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
@@ -559,6 +616,12 @@ namespace irr
 				break;
 			case EHBT_SYSTEM:
 				desc.BindFlags = 0;
+				// Non-zero stride here means a staging copy of a structured source - see stagingStride().
+				if (Stride)
+				{
+					desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+					desc.StructureByteStride = Stride;
+				}
 				break;
 			default:
 				desc.BindFlags = 0;
@@ -604,6 +667,7 @@ namespace irr
 				os::Printer::log(core::stringw(removereason).c_str(), ELL_ERROR);
 				return false;
 			}
+			d3dAllocTrace("hwbuffer", "", desc);
 
 			switch (Type)
 			{
@@ -619,10 +683,17 @@ namespace irr
 
 				// Only an APPEND/COUNTER view owns a hidden counter, which is what
 				// copyStructureCount() reads to feed an indirect dispatch.
-				if (Flags & (EHBF_COMPUTE_APPEND | EHBF_COMPUTE_CONSUME))
+				if (!raw && !isTyped() && (Flags & (EHBF_COMPUTE_APPEND | EHBF_COMPUTE_CONSUME)))
 					UAVDesc.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_APPEND;
 
-				if (Flags & (EHBF_DRAW_INDIRECT_ARGS | EHBF_VERTEX_ADDITIONAL_BIND))
+				UINT support = D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW;
+				if (isTyped())
+				{
+					Device->CheckFormatSupport(ElementFormat, &support);
+					UAVDesc.Format = ElementFormat;
+					UAVDesc.Buffer.NumElements = desc.ByteWidth / ElementSize;
+				}
+				else if (raw)
 				{
 					// Raw view: no structure stride to divide by.
 					UAVDesc.Format = DXGI_FORMAT_R32_TYPELESS;
@@ -640,20 +711,15 @@ namespace irr
 					UAVDesc.Buffer.NumElements = desc.ByteWidth;		// size in bytes
 				}
 
-				hr = Device->CreateUnorderedAccessView(Buffer, &UAVDesc, &UAView);
+				if (support & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW)
+					hr = Device->CreateUnorderedAccessView(Buffer, &UAVDesc, &UAView);
 				if (FAILED(hr))
 				{
 					os::Printer::log("Error creating unordered access view for buffer", ELL_ERROR);
 					return false;
 				}
 
-				// An args buffer has no SRV bind flag and no structure stride, so stop here
-				// rather than falling into the divide-by-stride below.
-				if (Flags & EHBF_DRAW_INDIRECT_ARGS)
-					return true;
-
-				// A vertex-bindable compute buffer is raw too, so its SRV must be BUFFEREX/raw.
-				if (Flags & EHBF_VERTEX_ADDITIONAL_BIND)
+				if (raw && !isTyped())
 				{
 					D3D11_SHADER_RESOURCE_VIEW_DESC RawSRVDesc;
 					ZeroMemory(&RawSRVDesc, sizeof(RawSRVDesc));
@@ -678,10 +744,10 @@ namespace irr
 			{
 				D3D11_SHADER_RESOURCE_VIEW_DESC SRVDesc;
 				ZeroMemory(&SRVDesc, sizeof(SRVDesc));
-				SRVDesc.Format = DXGI_FORMAT_UNKNOWN;
+				SRVDesc.Format = ElementFormat;
 				SRVDesc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
 				SRVDesc.Buffer.FirstElement = 0;
-				SRVDesc.Buffer.NumElements = desc.ByteWidth / desc.StructureByteStride;
+				SRVDesc.Buffer.NumElements = desc.ByteWidth / (isTyped() ? ElementSize : desc.StructureByteStride);
 
 				hr = Device->CreateShaderResourceView(Buffer, &SRVDesc, &SRView);
 				if (FAILED(hr))

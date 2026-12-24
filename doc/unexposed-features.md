@@ -1,0 +1,128 @@
+# D3D11, D3D12 and Vulkan features the engine does not expose
+
+Inventory of 2026-12-22, `Scenenodes_shared_ptr` at `78a62041`. Made by reading the public headers and
+the three drivers; nothing was run. Section 1 was updated after the port it mentions. Formats and
+compressed families are covered in more depth by `texture-formats.md`.
+
+"Exposed" means reachable through the public headers. A feature a user shader can use without any
+engine call (wave intrinsics with shader model 6, clip distances, `CheckAccessFullyMapped`) counts as
+exposed on the drivers whose compiler and device setup allow it.
+
+In the API columns: **yes** = the API has it, **opt** = optional, depends on the device or an
+extension, **no** = the API does not have it.
+
+## 1. Declared in the interface, wrong or partial in a driver
+
+Pixel-stage UAVs, predication, timers by id, pipeline statistics and tiled resources were declared but
+missing in one or more drivers when this inventory was made. They have since been ported to all three, see
+`d3d11-feature-api.md`.
+
+Several capability flags did not match the drivers either. They have been corrected, and
+`tests/driverChecks` compares them with what each driver does. The current values and the reason behind
+every "no" are in `driver-capabilities.md`.
+
+Stencil state, a constant blend factor, blending and color mask per render target, free depth bias, depth clamp, scissors, depth ranges, the
+W address mode and the highest mip of a sampler have been added since: `SMaterial::Stencil`,
+`BlendConstant`, `setTargetBlend()`, `setTargetColorMask()`, `PolygonOffsetDepthBias` and its companions, `DepthClamp`, `SMaterialLayer::TextureWrapW` and
+`MaxLod`, `setScissorRects()` and `setViewPortRanges()`. So have buffers read by graphics shaders and typed buffers:
+`bindGraphicsBuffer()` and `IComputeBuffer::setElementFormat()`.
+
+So have draws of a part of a mesh buffer, indirect draws without indices, many at a time and with a count from the GPU,
+instance step rates, patches of 1 to 32 control points, adjacency, and stream output into several buffers with its
+statistics: `drawMeshBufferRange()`, `drawMeshBufferIndirect()`, `setInstanceDataStepRate()`, `E_PRIMITIVE_TYPE`,
+`setStreamOutputBuffers()` and `getStreamOutputResult()`.
+
+So have render passes into any mip, slice, face or depth slice, with the depth of another one, into several slices at
+once, with a read-only depth buffer or without a target: `setRenderPass()`. And views of a range of mips and slices,
+`createTextureView()`, and textures whose samples a shader reads one by one, `addRenderTargetTexture()` with
+`multiSamples`.
+
+So have mesh and amplification shaders: `addMeshShaderMaterial()`, `dispatchMesh()` and `dispatchMeshIndirect()`.
+
+And so have the integer, packed, 16 bit normalized and sRGB texture formats, `queryTextureFormat()`, and the vertex
+attributes with half floats, 10:10:10:2, normalized 16 bit and integer 8 bit values.
+
+Shader model 6 on Vulkan, native 16-bit types and models above 6.6 on D3D12 have been added too, behind
+`PreferShaderModel6`: `EVDF_SHADER_MODEL_6`, `EVDF_SHADER_16BIT_TYPES` and the `ShaderModel` driver attribute.
+So have fences the application can poll and wait for: `insertFence()`, `isTicketDone()` and `waitForTicket()`.
+And compute work beside the graphics: `beginQueue()` and `endQueue()`, with `EVDF_ASYNC_COMPUTE`.
+Updates, copies and readbacks of a part of a texture, `ITexture::lock()` of a given slice, `setMaxFrameLatency()`,
+`setHDRMetadata()`, `getVideoMemoryInfo()` and textures shared with another device came last.
+None of these are listed below any more.
+
+Partly exposed, or different from one driver to the next:
+
+| Feature | State |
+|---|---|
+| Deferred context drawing into the current frame | D3D11 only |
+
+## 2. Missing from the interface, available on all three APIs
+
+### Output and depth-stencil state
+
+| Feature | D3D11 | D3D12 | Vulkan | Today |
+|---|---|---|---|---|
+| Dual-source blend, logic op, sample mask, alpha to coverage | yes | yes | yes | Exposed |
+
+### Rasterizer
+
+| Feature | D3D11 | D3D12 | Vulkan | Today |
+|---|---|---|---|---|
+| Rasterizing with more samples than the target has | yes | yes | opt | Only in a pass without a target, `SRenderPassDesc::SampleCount` |
+
+### Textures, views and samplers
+
+| Feature | D3D11 | D3D12 | Vulkan | Today |
+|---|---|---|---|---|
+| Views in another format | yes | yes | yes | `createTextureView()` adds or takes away sRGB, nothing else |
+| Multisampled texture arrays (`Texture2DMSArray`) | yes | yes | yes | Created with one sample, and a line in the log |
+| 1D textures | yes | yes | yes | `ETT_1D` exists, no driver creates one |
+| More than 16 textures per material | yes | yes | yes | `_IRR_MATERIAL_MAX_TEXTURES_` |
+
+### Presentation
+
+| Feature | D3D11 | D3D12 | Vulkan | Today |
+|---|---|---|---|---|
+| Stereo swapchain | yes | yes | opt | `Stereobuffer` is ignored |
+
+## 3. Missing from the interface, D3D12 and Vulkan only
+
+| Feature | D3D12 | Vulkan | Note |
+|---|---|---|---|
+| Copy queue for the uploads of D3D12 | yes | done | Vulkan uses it for the textures of loader threads. On D3D12 their uploads made no frame longer |
+| Bindless samplers, UAVs, integer textures and cube arrays | opt | opt | `getBindlessIndex()` has 2D, 2D array, cube and 3D textures that read as float, and buffers |
+| Intersection and callable shaders, `dispatchRays()` from a buffer, data for each hit group | opt | opt | Ray queries and ray tracing pipelines for triangles: done, `EVDF_RAY_QUERY` and `EVDF_RAY_TRACING_PIPELINE` |
+| Shading rate per primitive | opt | opt | `SMaterial::ShadingRate` sets it per draw, `SRenderPassDesc::ShadingRateImage` per tile |
+| Sample positions that differ within 2x2 pixels | opt | opt | `setSamplePositions()` has one pattern for all pixels |
+| Residency priority | yes | opt | The memory budget is reported by `getVideoMemoryInfo()` |
+| Resource aliasing for anything but render targets, or at an offset | yes | yes | `addTransientTargets()` has sets of targets with one in use at a time |
+| CPU-visible video memory for uploads | opt | opt | Measured and left out, see section 6 of `modern-features-api-plan.md` |
+| Cooperative vectors / matrices | opt | opt | |
+
+## 4. One API only
+
+**D3D11**
+- Dynamic shader linkage (class instances). Obsolete, not worth adding.
+
+**D3D12**
+- Sampler feedback.
+- Work graphs.
+- Bundles, render passes, enhanced barriers, DRED crash data: internal matters, no public API needed.
+
+**Vulkan**
+- Specialization constants.
+- Wide and stippled lines through `VK_EXT_line_rasterization`. `wideLines` is enabled.
+- Descriptor buffers, shader objects, extended dynamic state: internal.
+
+Video decode/encode and protected content exist in all three families and are not covered here.
+
+## 5. Suggested order
+
+1. Capability reports of section 1: done.
+2. Buffers readable from graphics shaders: done.
+3. Stencil state, scissor, read-only depth and free depth bias: small, on every API, and common in
+   ordinary rendering code.
+4. UINT/SINT and packed formats, starting with `R32_UINT`: done.
+5. Mip and slice targets, Vulkan layered rendering.
+6. Async compute, draw ranges and multi-draw indirect: done.
+7. Bindless, mesh shaders, ray queries and ray tracing pipelines: done.

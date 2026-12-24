@@ -960,8 +960,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 				// Otherwise we retore the fullscreen Irrlicht app
 				SetForegroundWindow(hWnd);
 				ShowWindow(hWnd, SW_RESTORE);
-				// and set the fullscreen resolution again
-				dev->switchToFullScreen();
+				// Mode first, then the window over the resized monitor.
+				dev->setWindowMode(irr::EWM_FULLSCREEN, irr::core::dimension2d<irr::u32>(0, 0));
 			}
 		}
 		break;
@@ -1029,11 +1029,16 @@ namespace irr
 	//! constructor
 	CIrrDeviceWin32::CIrrDeviceWin32(const SIrrlichtCreationParameters& params)
 		: CIrrDeviceStub(params), HWnd(0), ChangedToFullScreen(false), Resized(false),
-		ExternalWindow(false), Win32CursorControl(0), JoyControl(0)
+		ExternalWindow(false), Win32CursorControl(0), HasWindowedRect(false), JoyControl(0)
 	{
 #ifdef _DEBUG
 		setDebugName("CIrrDeviceWin32");
 #endif
+		FullscreenDeviceName[0] = 0;
+		memset(&WindowedRect, 0, sizeof(WindowedRect));
+		if (CreationParams.Fullscreen && CreationParams.WindowMode == EWM_WINDOWED)
+			CreationParams.WindowMode = EWM_FULLSCREEN;
+		CreationParams.Fullscreen = CreationParams.WindowMode == EWM_FULLSCREEN;
 
 		// get windows version and create OS operator
 		core::stringc winversion;
@@ -1086,7 +1091,7 @@ namespace irr
 
 			DWORD style = WS_POPUP;
 
-			if (!CreationParams.Fullscreen && CreationParams.WindowsBorder)
+			if (CreationParams.WindowMode == EWM_WINDOWED && CreationParams.WindowsBorder)
 				style = WS_SYSMENU | WS_BORDER | WS_CAPTION | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
 
 			AdjustWindowRect(&clientSize, style, FALSE);
@@ -1106,10 +1111,11 @@ namespace irr
 			printf("DisplayRequested: %d, Coordinates: (%d, %d)\n", params.Monitor, windowLeft, windowTop);
 
 
-			if (CreationParams.Fullscreen)
+			// The monitor origin, so MonitorFromWindow() names the requested monitor below.
+			if (CreationParams.WindowMode != EWM_WINDOWED)
 			{
-				windowLeft = 0;
-				windowTop = 0;
+				windowLeft = displayMap[params.Monitor].X;
+				windowTop = displayMap[params.Monitor].Y;
 			}
 
 			// create window
@@ -1125,6 +1131,21 @@ namespace irr
 			// fix ugly ATI driver bugs. Thanks to ariaci
 			MoveWindow(HWnd, windowLeft, windowTop, realWidth, realHeight, TRUE);
 
+			if (CreationParams.WindowMode != EWM_WINDOWED)
+			{
+				placeWindowForMode(core::dimension2d<u32>(0, 0));
+				if (CreationParams.Fullscreen && !ChangedToFullScreen)
+				{
+					os::Printer::log("Display mode change refused, starting borderless at desktop resolution.", ELL_WARNING);
+					CreationParams.WindowMode = EWM_BORDERLESS_FULLSCREEN;
+					CreationParams.Fullscreen = false;
+				}
+				// The driver's first swap chain is sized from this.
+				RECT client;
+				if (GetClientRect(HWnd, &client) && client.right > 1 && client.bottom > 1)
+					CreationParams.WindowSize = core::dimension2d<u32>((u32)client.right, (u32)client.bottom);
+			}
+
 			// make sure everything gets updated to the real sizes
 			Resized = true;
 		}
@@ -1137,6 +1158,7 @@ namespace irr
 			CreationParams.WindowSize.Width = r.right - r.left;
 			CreationParams.WindowSize.Height = r.bottom - r.top;
 			CreationParams.Fullscreen = false;
+			CreationParams.WindowMode = EWM_WINDOWED;
 			ExternalWindow = true;
 		}
 
@@ -1404,8 +1426,11 @@ namespace irr
 			sprintf(tmp, "Resizing window (%ld %ld)", r.right, r.bottom);
 			os::Printer::log(tmp);
 
-			getVideoDriver()->OnResize(irr::core::dimension2du((u32)r.right, (u32)r.bottom));
-			getWin32CursorControl()->OnResize(getVideoDriver()->getScreenSize());
+			const irr::core::dimension2du clientSize((u32)r.right, (u32)r.bottom);
+			getVideoDriver()->OnResize(clientSize);
+			// The client size, not getScreenSize(): a driver may apply the resize at its next endScene().
+			getWin32CursorControl()->OnResize(clientSize);
+			getWin32CursorControl()->updateBorderSize();
 		}
 
 		Resized = false;
@@ -1530,13 +1555,20 @@ namespace irr
 
 		if (reset)
 		{
-			if (ChangedToFullScreen)
-			{
-				return (ChangeDisplaySettings(&DesktopMode, 0) == DISP_CHANGE_SUCCESSFUL);
-			}
-			else
+			if (!ChangedToFullScreen)
 				return true;
+			ChangedToFullScreen = false;
+			// NULL mode restores that monitor's registry (desktop) mode.
+			return ChangeDisplaySettingsEx(FullscreenDeviceName[0] ? FullscreenDeviceName : NULL,
+				NULL, NULL, 0, NULL) == DISP_CHANGE_SUCCESSFUL;
 		}
+
+		// The window's own monitor, not the primary one.
+		MONITORINFOEX monitor;
+		memset(&monitor, 0, sizeof(monitor));
+		monitor.cbSize = sizeof(monitor);
+		HMONITOR monitorHandle = HWnd ? MonitorFromWindow(HWnd, MONITOR_DEFAULTTOPRIMARY) : NULL;
+		const TCHAR* deviceName = (monitorHandle && GetMonitorInfo(monitorHandle, &monitor)) ? monitor.szDevice : NULL;
 
 		// use default values from current setting
 
@@ -1544,17 +1576,33 @@ namespace irr
 		memset(&dm, 0, sizeof(dm));
 		dm.dmSize = sizeof(dm);
 
-		EnumDisplaySettings(NULL, ENUM_CURRENT_SETTINGS, &dm);
+		EnumDisplaySettings(deviceName, ENUM_CURRENT_SETTINGS, &dm);
+		const DEVMODE before = dm;
 		dm.dmPelsWidth = CreationParams.WindowSize.Width;
 		dm.dmPelsHeight = CreationParams.WindowSize.Height;
 		dm.dmBitsPerPel = CreationParams.Bits;
 		dm.dmFields = DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
 
-		LONG res = ChangeDisplaySettings(&dm, CDS_FULLSCREEN);
+		LONG res = ChangeDisplaySettingsEx(deviceName, &dm, NULL, CDS_FULLSCREEN, NULL);
 		if (res != DISP_CHANGE_SUCCESSFUL)
 		{ // try again without forcing display frequency
 			dm.dmFields = DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT;
-			res = ChangeDisplaySettings(&dm, CDS_FULLSCREEN);
+			res = ChangeDisplaySettingsEx(deviceName, &dm, NULL, CDS_FULLSCREEN, NULL);
+		}
+
+		// Virtual and remote displays may report success and stay in the mode they were in.
+		if (res == DISP_CHANGE_SUCCESSFUL &&
+			(before.dmPelsWidth != dm.dmPelsWidth || before.dmPelsHeight != dm.dmPelsHeight))
+		{
+			DEVMODE now;
+			memset(&now, 0, sizeof(now));
+			now.dmSize = sizeof(now);
+			if (EnumDisplaySettings(deviceName, ENUM_CURRENT_SETTINGS, &now) &&
+				now.dmPelsWidth == before.dmPelsWidth && now.dmPelsHeight == before.dmPelsHeight)
+			{
+				ChangeDisplaySettingsEx(deviceName, NULL, NULL, 0, NULL);
+				res = DISP_CHANGE_FAILED;
+			}
 		}
 
 		bool ret = false;
@@ -1562,6 +1610,10 @@ namespace irr
 		{
 		case DISP_CHANGE_SUCCESSFUL:
 			ChangedToFullScreen = true;
+			if (deviceName)
+				lstrcpyn(FullscreenDeviceName, deviceName, CCHDEVICENAME);
+			else
+				FullscreenDeviceName[0] = 0;
 			ret = true;
 			break;
 		case DISP_CHANGE_RESTART:
@@ -1850,7 +1902,7 @@ namespace irr
 	//! Resize the render window.
 	void CIrrDeviceWin32::setWindowSize(const irr::core::dimension2d<u32>& size)
 	{
-		if (ExternalWindow || !getVideoDriver() || CreationParams.Fullscreen)
+		if (ExternalWindow || !getVideoDriver() || CreationParams.WindowMode != EWM_WINDOWED)
 			return;
 
 		// get size of the window for the give size of the client area
@@ -1872,7 +1924,7 @@ namespace irr
 	//! Sets if the window should be resizable in windowed mode.
 	void CIrrDeviceWin32::setResizable(bool resize)
 	{
-		if (ExternalWindow || !getVideoDriver() || CreationParams.Fullscreen)
+		if (ExternalWindow || !getVideoDriver() || CreationParams.WindowMode != EWM_WINDOWED)
 			return;
 
 		LONG_PTR style = WS_POPUP;
@@ -1902,7 +1954,93 @@ namespace irr
 		SetWindowPos(HWnd, HWND_TOP, windowLeft, windowTop, realWidth, realHeight,
 			SWP_FRAMECHANGED | SWP_NOMOVE | SWP_SHOWWINDOW);
 
-		static_cast<CCursorControl*>(CursorControl)->updateBorderSize(CreationParams.Fullscreen, resize);
+		static_cast<CCursorControl*>(CursorControl)->updateBorderSize();
+	}
+
+
+	//! Switches between windowed, borderless fullscreen and fullscreen.
+	bool CIrrDeviceWin32::setWindowMode(E_WINDOW_MODE mode, const core::dimension2d<u32>& size)
+	{
+		if (ExternalWindow || !HWnd)
+			return false;
+
+		if (CreationParams.WindowMode == EWM_WINDOWED && !IsIconic(HWnd) && !IsZoomed(HWnd))
+			HasWindowedRect = GetWindowRect(HWnd, &WindowedRect) != 0;
+		// A maximized window keeps WS_MAXIMIZE through a style change.
+		if (IsZoomed(HWnd))
+			ShowWindow(HWnd, SW_RESTORE);
+		// The desktop mode comes back first, so the monitor rect read next is the desktop one.
+		switchToFullScreen(true);
+
+		CreationParams.WindowMode = mode;
+		CreationParams.Fullscreen = mode == EWM_FULLSCREEN;
+		if (mode == EWM_FULLSCREEN && size.Width && size.Height)
+			CreationParams.WindowSize = size;
+
+		placeWindowForMode(mode == EWM_WINDOWED ? size : core::dimension2d<u32>(0, 0));
+
+		if (mode == EWM_FULLSCREEN && !ChangedToFullScreen)
+		{
+			os::Printer::log("setWindowMode: display mode change refused, staying borderless at desktop resolution.", ELL_WARNING);
+			CreationParams.WindowMode = EWM_BORDERLESS_FULLSCREEN;
+			CreationParams.Fullscreen = false;
+			placeWindowForMode(core::dimension2d<u32>(0, 0));
+			return false;
+		}
+		return true;
+	}
+
+
+	void CIrrDeviceWin32::placeWindowForMode(const core::dimension2d<u32>& windowedClientSize)
+	{
+		const bool popup = CreationParams.WindowMode != EWM_WINDOWED;
+		const LONG_PTR style = popup
+			? (WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS)
+			: (WS_THICKFRAME | WS_SYSMENU | WS_CAPTION | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | WS_MINIMIZEBOX | WS_MAXIMIZEBOX);
+		SetWindowLongPtr(HWnd, GWL_STYLE, style | WS_VISIBLE);
+
+		// Before the monitor rect is read: the mode change resizes the monitor.
+		if (CreationParams.WindowMode == EWM_FULLSCREEN)
+			switchToFullScreen();
+
+		MONITORINFO monitor;
+		monitor.cbSize = sizeof(monitor);
+		HMONITOR monitorHandle = MonitorFromWindow(HWnd, MONITOR_DEFAULTTONEAREST);
+		if (!monitorHandle || !GetMonitorInfo(monitorHandle, &monitor))
+			return;
+
+		RECT target = monitor.rcMonitor;
+		if (!popup)
+		{
+			RECT current;
+			GetWindowRect(HWnd, &current);
+			target = HasWindowedRect ? WindowedRect : current;
+			if (windowedClientSize.Width && windowedClientSize.Height)
+			{
+				RECT frame = { 0, 0, (LONG)windowedClientSize.Width, (LONG)windowedClientSize.Height };
+				AdjustWindowRectEx(&frame, (DWORD)style, FALSE, (DWORD)GetWindowLongPtr(HWnd, GWL_EXSTYLE));
+				const LONG width = frame.right - frame.left;
+				const LONG height = frame.bottom - frame.top;
+				const RECT& work = monitor.rcWork;
+				LONG left = HasWindowedRect ? WindowedRect.left : work.left + (work.right - work.left - width) / 2;
+				LONG top = HasWindowedRect ? WindowedRect.top : work.top + (work.bottom - work.top - height) / 2;
+				// Keeps the caption reachable on the work area.
+				left = core::clamp(left, work.left, core::max_(work.left, work.right - width));
+				top = core::clamp(top, work.top, core::max_(work.top, work.bottom - height));
+				target.left = left;
+				target.top = top;
+				target.right = left + width;
+				target.bottom = top + height;
+			}
+		}
+
+		SetWindowPos(HWnd, popup ? HWND_TOP : HWND_NOTOPMOST, target.left, target.top,
+			target.right - target.left, target.bottom - target.top,
+			SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
+
+		if (Win32CursorControl)
+			Win32CursorControl->updateBorderSize();
+		Resized = true;
 	}
 
 
@@ -2171,7 +2309,7 @@ namespace irr
 		if (WindowSize.Height != 0)
 			InvWindowSize.Height = 1.0f / WindowSize.Height;
 
-		updateBorderSize(fullscreen, false);
+		updateBorderSize();
 		initCursors();
 	}
 

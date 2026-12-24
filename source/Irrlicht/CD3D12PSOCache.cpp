@@ -6,6 +6,10 @@
 #ifdef _IRR_COMPILE_WITH_DIRECT3D_12_
 #include "os.h"
 #include "CD3D12Helpers.h"
+#include "CDriverProfile.h"
+#include "CD3D12PipelineLibrary.h"
+#include "CDXGIFormats.h"
+#include "IImage.h"
 
 namespace irr
 {
@@ -23,52 +27,90 @@ namespace irr
 				combine(static_cast<size_t>(elements[i].InputSlotClass));
 				combine(static_cast<size_t>(elements[i].SemanticIndex));
 				combine(static_cast<size_t>(elements[i].InstanceDataStepRate));
-				// SemanticName (const char*) intentionally not hashed, see CD3D12PSOCache.h.
+				for (const char* c = elements[i].SemanticName; c && *c; ++c)
+					h = (h ^ static_cast<size_t>(*c)) * 0x01000193;
 			}
 			return h;
 		}
 
-		ID3D12PipelineState* CD3D12PSOCache::getOrCreate(ID3D12Device* device, ID3D12RootSignature* rootSignature,
-			const SPSOKey& key, ID3DBlob* vertexShader, ID3DBlob* pixelShader,
-			const D3D12_INPUT_ELEMENT_DESC* inputElements, UINT inputElementCount,
-			ID3DBlob* geometryShader,
-			const D3D12_SO_DECLARATION_ENTRY* soEntries, UINT soEntryCount,
-			const UINT* soStrides, UINT soStrideCount,
-			bool disableRasterization,
-			ID3DBlob* hullShader, ID3DBlob* domainShader)
+		namespace
 		{
-			size_t hash = key.computeHash();
+			bool sameLayout(const std::vector<D3D12_INPUT_ELEMENT_DESC>& a, const D3D12_INPUT_ELEMENT_DESC* b, UINT count)
+			{
+				if (a.size() != count)
+					return false;
+				for (UINT i = 0; i < count; ++i)
+					if (a[i].Format != b[i].Format || a[i].InputSlot != b[i].InputSlot ||
+						a[i].AlignedByteOffset != b[i].AlignedByteOffset || a[i].InputSlotClass != b[i].InputSlotClass ||
+						a[i].SemanticIndex != b[i].SemanticIndex || a[i].InstanceDataStepRate != b[i].InstanceDataStepRate ||
+						(a[i].SemanticName != b[i].SemanticName && strcmp(a[i].SemanticName, b[i].SemanticName)))
+						return false;
+				return true;
+			}
+		}
+
+		ID3D12PipelineState* CD3D12PSOCache::getOrCreate(CD3D12PipelineLibrary& library, const SPSOKey& key,
+			const SD3D12PipelineInputs& inputs)
+		{
+			const size_t hash = key.computeHash();
 			auto it = Cache.find(hash);
 			if (it != Cache.end())
-				return it->second.Get();
+				for (const SEntry& entry : it->second)
+					if (entry.Key == key && sameLayout(entry.Layout, inputs.InputElements, inputs.InputElementCount))
+						return entry.PSO.Get();
 
-			if (!device || !rootSignature || !vertexShader || !pixelShader)
+			if (!inputs.RootSignature || !inputs.VS || !inputs.PS)
 			{
 				os::Printer::log("CD3D12PSOCache::getOrCreate: null parameter, PSO not created", ELL_ERROR);
 				return nullptr;
 			}
 
-			D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
-			desc.pRootSignature = rootSignature;
-			desc.VS = { vertexShader->GetBufferPointer(), vertexShader->GetBufferSize() };
-			desc.PS = { pixelShader->GetBufferPointer(), pixelShader->GetBufferSize() };
-			desc.InputLayout = { inputElements, inputElementCount };
-			if (geometryShader)
-				desc.GS = { geometryShader->GetBufferPointer(), geometryShader->GetBufferSize() };
-			if (hullShader)
-				desc.HS = { hullShader->GetBufferPointer(), hullShader->GetBufferSize() };
-			if (domainShader)
-				desc.DS = { domainShader->GetBufferPointer(), domainShader->GetBufferSize() };
-			if (soEntryCount > 0)
+			// What the draw waits for, whether the pipeline is compiled, loaded or only looked up.
+			const u64 t0 = profile::on() ? profile::nowNs() : 0;
+			ComPtr<ID3D12PipelineState> pso = library.getGraphics(key, inputs);
+			if (t0)
 			{
-				desc.StreamOutput.pSODeclaration = soEntries;
-				desc.StreamOutput.NumEntries = soEntryCount;
-				desc.StreamOutput.pBufferStrides = soStrides;
-				desc.StreamOutput.NumStrides = soStrideCount;
-				desc.StreamOutput.RasterizedStream = disableRasterization ?
+				const u64 dt = profile::nowNs() - t0;
+				profile::add(profile::Counters.PsoMisses, 1);
+				profile::add(profile::Counters.PsoCreateNs, dt);
+				profile::raiseMax(profile::Counters.PsoCreateMaxNs, dt);
+			}
+			if (!pso)
+				return nullptr;
+
+			SEntry entry;
+			entry.Key = key;
+			entry.Layout.assign(inputs.InputElements, inputs.InputElements + inputs.InputElementCount);
+			entry.PSO = pso;
+			Cache[hash].push_back(std::move(entry));
+			return pso.Get(); // kept alive by the entry
+		}
+
+		void fillD3D12PipelineDesc(D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, const SPSOKey& key,
+			const SD3D12PipelineInputs& inputs)
+		{
+			desc = {};
+			desc.pRootSignature = inputs.RootSignature;
+			desc.VS = { inputs.VS->GetBufferPointer(), inputs.VS->GetBufferSize() };
+			desc.PS = { inputs.PS->GetBufferPointer(), inputs.PS->GetBufferSize() };
+			desc.InputLayout = { inputs.InputElements, inputs.InputElementCount };
+			if (inputs.GS)
+				desc.GS = { inputs.GS->GetBufferPointer(), inputs.GS->GetBufferSize() };
+			if (inputs.HS)
+				desc.HS = { inputs.HS->GetBufferPointer(), inputs.HS->GetBufferSize() };
+			if (inputs.DS)
+				desc.DS = { inputs.DS->GetBufferPointer(), inputs.DS->GetBufferSize() };
+			if (inputs.SOEntryCount > 0)
+			{
+				desc.StreamOutput.pSODeclaration = inputs.SOEntries;
+				desc.StreamOutput.NumEntries = inputs.SOEntryCount;
+				desc.StreamOutput.pBufferStrides = inputs.SOStrides;
+				desc.StreamOutput.NumStrides = inputs.SOStrideCount;
+				desc.StreamOutput.RasterizedStream = inputs.DisableRasterization ?
 					D3D12_SO_NO_RASTERIZED_STREAM : 0;
 			}
 			desc.PrimitiveTopologyType = key.TopologyType;
+			desc.IBStripCutValue = key.StripCut;
 			// Up to 8 simultaneous render targets, see SPSOKey::NumRenderTargets/RTVFormats.
 			desc.NumRenderTargets = key.NumRenderTargets;
 			for (UINT i = 0; i < key.NumRenderTargets && i < 8; ++i)
@@ -78,24 +120,27 @@ namespace irr
 			// (that's a property of the RTV/DSV resource itself, see
 			// CD3D12Texture::createResource()/CD3D12Driver::checkRTTDepthBuffer()).
 			desc.SampleDesc = { key.SampleCount, 0 };
+			if (!key.NumRenderTargets && key.DSVFormat == DXGI_FORMAT_UNKNOWN && key.SampleCount > 1)
+			{
+				// Nothing is bound that has samples, so the rasterizer is told.
+				desc.SampleDesc.Count = 1;
+				desc.RasterizerState.ForcedSampleCount = key.SampleCount;
+			}
 			desc.SampleMask = key.SampleMask;
 
 			// Rasterizer state
 			desc.RasterizerState.FillMode = key.FillMode;
 			desc.RasterizerState.CullMode = key.CullMode;
 			desc.RasterizerState.FrontCounterClockwise = FALSE; // Irrlicht convention: clockwise = front face
-			desc.RasterizerState.DepthClipEnable = TRUE;
+			desc.RasterizerState.DepthClipEnable = key.DepthClamp ? FALSE : TRUE;
 			desc.RasterizerState.DepthBias = key.DepthBias;
-			desc.RasterizerState.DepthBiasClamp = 0.0f;
+			desc.RasterizerState.DepthBiasClamp = key.DepthBiasClamp;
 			desc.RasterizerState.SlopeScaledDepthBias = key.SlopeScaledDepthBias;
-			desc.RasterizerState.MultisampleEnable = key.SampleCount > 1;
-			desc.RasterizerState.AntialiasedLineEnable = FALSE;
+			desc.RasterizerState.MultisampleEnable = key.MultisampleEnable < 0 ? key.SampleCount > 1 : key.MultisampleEnable != 0;
+			desc.RasterizerState.AntialiasedLineEnable = key.AntialiasedLine;
 			desc.RasterizerState.ConservativeRaster = key.ConservativeRaster ?
 				D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON : D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
 
-			// Depth/stencil state. StencilEnable/ops support shadow volumes (see
-			// CD3D12PSOCache.h); FrontFace==BackFace, see the RenderTargetWriteMask comment
-			// in SPSOKey.
 			desc.DepthStencilState.DepthEnable = key.DepthTestEnable;
 			desc.DepthStencilState.DepthWriteMask = key.DepthWriteEnable ?
 				D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
@@ -103,21 +148,14 @@ namespace irr
 			desc.DepthStencilState.StencilEnable = key.StencilEnable;
 			desc.DepthStencilState.StencilReadMask = key.StencilReadMask;
 			desc.DepthStencilState.StencilWriteMask = key.StencilWriteMask;
-			desc.DepthStencilState.FrontFace.StencilFailOp = key.StencilFailOp;
-			desc.DepthStencilState.FrontFace.StencilDepthFailOp = key.StencilDepthFailOp;
-			desc.DepthStencilState.FrontFace.StencilPassOp = key.StencilPassOp;
-			desc.DepthStencilState.FrontFace.StencilFunc = key.StencilFunc;
-			desc.DepthStencilState.BackFace = desc.DepthStencilState.FrontFace;
+			desc.DepthStencilState.FrontFace = key.StencilFront;
+			desc.DepthStencilState.BackFace = key.StencilBack;
 
 			// Blend state - a single set of parameters, written to RenderTarget[0]. Four modes
 			// are covered (see the SPSOKey::EBlendMode comment); the rest of the
 			// E_MATERIAL_TYPE values fall back to None (opaque) via buildPSOKeyFromMaterial().
-			// IndependentBlendEnable stays FALSE, so D3D12 applies RenderTarget[0] to every
-			// active target (desc.NumRenderTargets above) - MRT draws automatically inherit
-			// the same blend everywhere without duplicating rtBlend across slots 1..N-1. No
-			// per-target independent blend in this path (unlike
-			// CD3D11Driver::setRenderTarget(), which reads BlendFuncSrc/BlendFuncDst per
-			// IRenderTarget).
+			// IndependentBlendEnable stays FALSE unless a target has a blend of its own (see below), so
+			// D3D12 applies RenderTarget[0] to every active target.
 			D3D12_RENDER_TARGET_BLEND_DESC& rtBlend = desc.BlendState.RenderTarget[0];
 			switch (key.BlendMode)
 			{
@@ -126,8 +164,9 @@ namespace irr
 				rtBlend.SrcBlend = D3D12_BLEND_SRC_ALPHA;
 				rtBlend.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
 				rtBlend.BlendOp = D3D12_BLEND_OP_ADD;
-				rtBlend.SrcBlendAlpha = D3D12_BLEND_ONE;
-				rtBlend.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+				// Alpha factors come from the renderer, as D3D11's per-type OnSetMaterial leaves them.
+				rtBlend.SrcBlendAlpha = key.CustomSrcBlendAlpha;
+				rtBlend.DestBlendAlpha = key.CustomDestBlendAlpha;
 				rtBlend.BlendOpAlpha = D3D12_BLEND_OP_ADD;
 				break;
 			case SPSOKey::EBlendMode::AddColor:
@@ -137,8 +176,8 @@ namespace irr
 				rtBlend.SrcBlend = D3D12_BLEND_ONE;
 				rtBlend.DestBlend = D3D12_BLEND_ONE;
 				rtBlend.BlendOp = D3D12_BLEND_OP_ADD;
-				rtBlend.SrcBlendAlpha = D3D12_BLEND_ONE;
-				rtBlend.DestBlendAlpha = D3D12_BLEND_ONE;
+				rtBlend.SrcBlendAlpha = key.CustomSrcBlendAlpha;
+				rtBlend.DestBlendAlpha = key.CustomDestBlendAlpha;
 				rtBlend.BlendOpAlpha = D3D12_BLEND_OP_ADD;
 				break;
 			case SPSOKey::EBlendMode::Custom:
@@ -153,7 +192,7 @@ namespace irr
 				rtBlend.BlendOp = key.CustomBlendOp;
 				rtBlend.SrcBlendAlpha = key.CustomSrcBlendAlpha;
 				rtBlend.DestBlendAlpha = key.CustomDestBlendAlpha;
-				rtBlend.BlendOpAlpha = key.CustomBlendOp;
+				rtBlend.BlendOpAlpha = key.CustomBlendOpAlpha;
 				break;
 			case SPSOKey::EBlendMode::None:
 			default:
@@ -175,7 +214,7 @@ namespace irr
 
 			desc.BlendState.AlphaToCoverageEnable = key.AlphaToCoverage ? TRUE : FALSE;
 
-			// The per-target IRenderTarget overrides of setRenderTarget(array): with
+			// The targets with a blend of their own (SPSOKey::TargetOverrideMask): with
 			// IndependentBlendEnable all eight entries are validated, so every slot starts as a copy of
 			// RenderTarget[0] and only the overridden ones differ.
 			if (key.TargetOverrideMask)
@@ -187,43 +226,40 @@ namespace irr
 					slot = rtBlend;
 					if (!(key.TargetOverrideMask & (1u << i)))
 						continue;
-					// The "_COLOR" factors are rejected on the alpha slot; their alpha twins say
-					// the same thing there.
-					auto alphaSafe = [](D3D12_BLEND factor) -> D3D12_BLEND
-					{
-						switch (factor)
-						{
-						case D3D12_BLEND_SRC_COLOR: return D3D12_BLEND_SRC_ALPHA;
-						case D3D12_BLEND_INV_SRC_COLOR: return D3D12_BLEND_INV_SRC_ALPHA;
-						case D3D12_BLEND_DEST_COLOR: return D3D12_BLEND_DEST_ALPHA;
-						case D3D12_BLEND_INV_DEST_COLOR: return D3D12_BLEND_INV_DEST_ALPHA;
-						case D3D12_BLEND_SRC1_COLOR: return D3D12_BLEND_SRC1_ALPHA;
-						case D3D12_BLEND_INV_SRC1_COLOR: return D3D12_BLEND_INV_SRC1_ALPHA;
-						default: return factor;
-						}
-					};
 					slot.BlendEnable = key.LogicOpEnable ? FALSE : key.TargetBlendEnable[i];
 					slot.SrcBlend = key.TargetSrcBlend[i];
 					slot.DestBlend = key.TargetDestBlend[i];
-					slot.BlendOp = D3D12_BLEND_OP_ADD;
-					slot.SrcBlendAlpha = alphaSafe(key.TargetSrcBlend[i]);
-					slot.DestBlendAlpha = alphaSafe(key.TargetDestBlend[i]);
-					slot.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+					slot.BlendOp = key.TargetBlendOp[i];
+					slot.SrcBlendAlpha = key.TargetSrcBlendAlpha[i];
+					slot.DestBlendAlpha = key.TargetDestBlendAlpha[i];
+					slot.BlendOpAlpha = key.TargetBlendOpAlpha[i];
 					slot.RenderTargetWriteMask = key.TargetWriteMask[i];
 				}
 			}
 
-			ComPtr<ID3D12PipelineState> pso;
-			HRESULT hr = device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pso));
-			if (FAILED(hr))
+			// Blending into integers is refused; the other targets keep theirs.
+			for (UINT i = 0; i < desc.NumRenderTargets && !key.LogicOpEnable; ++i)
 			{
-				logD3D12Failure("CD3D12PSOCache::getOrCreate: CreateGraphicsPipelineState", hr, device);
-				return nullptr;
+				if (!IImage::isIntegerFormat(getColorFormatOfDXGI(key.RTVFormats[i])))
+					continue;
+				for (UINT slot = 1; slot < 8 && !desc.BlendState.IndependentBlendEnable; ++slot)
+					desc.BlendState.RenderTarget[slot] = rtBlend;
+				desc.BlendState.IndependentBlendEnable = TRUE;
+				desc.BlendState.RenderTarget[i].BlendEnable = FALSE;
 			}
 
-			ID3D12PipelineState* raw = pso.Get();
-			Cache[hash] = std::move(pso);
-			return raw;
+			if (key.PassColorMask != 0xffffffff)
+			{
+				const bool independent = desc.BlendState.IndependentBlendEnable;
+				desc.BlendState.IndependentBlendEnable |= key.PassColorMask != (key.PassColorMask & 15) * 0x11111111u;
+				for (UINT i = 8; i-- > 0;)
+				{
+					D3D12_RENDER_TARGET_BLEND_DESC& slot = desc.BlendState.RenderTarget[i];
+					if (!independent)
+						slot = rtBlend;
+					slot.RenderTargetWriteMask &= (key.PassColorMask >> (4 * i)) & 15;
+				}
+			}
 		}
 
 	}

@@ -780,9 +780,10 @@ float4 PSMainParallaxMapVertexAlpha(PSInputTangents input) : SV_TARGET
 		// CD3D12Texture.h): each mip is produced by a pixel-shader blit from the previous mip
 		// (createMipGenPipeline()/generateMips()). Full-screen triangle from SV_VertexID, no
 		// vertex buffer needed. Bilinear sampling at the destination texel center implicitly
-		// averages the 4 corresponding source texels (a 2x2 box filter).
+		// averages the 4 corresponding source texels (a 2x2 box filter). The source is a one-slice
+		// array view, so the same blit serves plain textures and any slice of an array or cube.
 		static const char* const D3D12MipGenShaderHLSL = R"(
-Texture2D SrcTexture : register(t0);
+Texture2DArray SrcTexture : register(t0);
 SamplerState LinearClampSampler : register(s0);
 
 struct VSOut
@@ -802,7 +803,7 @@ VSOut VSMipGen(uint vertexID : SV_VertexID)
 
 float4 PSMipGen(VSOut input) : SV_TARGET
 {
-    return SrcTexture.Sample(LinearClampSampler, input.UV);
+    return SrcTexture.Sample(LinearClampSampler, float3(input.UV, 0.0));
 }
 )";
 

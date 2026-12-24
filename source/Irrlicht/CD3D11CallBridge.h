@@ -9,6 +9,8 @@
 
 #include "CD3D11MaterialRenderer.h"
 #include "irrMap.h"
+#include <map>
+#include <utility>
 #include <d3d11_3.h>
 
 struct ID3D11DeviceContext;
@@ -79,6 +81,8 @@ namespace irr
 		{
 			//! SMaterial::ConservativeRaster, through ID3D11Device3::CreateRasterizerState2.
 			BOOL ConservativeRaster;
+			//! Samples of a pass without a target, through the same call; 0 for those of the targets.
+			UINT ForcedSampleCount;
 
 			SD3D11_RASTERIZER_DESC()
 			{
@@ -103,6 +107,7 @@ namespace irr
 			inline void reset()
 			{
 				ConservativeRaster = FALSE;
+				ForcedSampleCount = 0;
 				FillMode = D3D11_FILL_SOLID;
 				CullMode = D3D11_CULL_BACK;
 				FrontCounterClockwise = false;
@@ -195,6 +200,8 @@ namespace irr
 				MipLODBias = 0;
 				MaxAnisotropy = 16;
 				ComparisonFunc = D3D11_COMPARISON_NEVER;
+				for (u32 i = 0; i < 4; ++i)
+					BorderColor[i] = 0.0f;
 				MinLOD = 0.0f;
 				MaxLOD = D3D11_FLOAT32_MAX;
 			}
@@ -218,19 +225,39 @@ namespace irr
 			void setDomainShader(SShader* shader);
 			void setComputeShader(SShader* shader);
 
-			void setBlendState(const SD3D11_BLEND_DESC& BlendDesc);
-			void setDepthStencilState(const SD3D11_DEPTH_STENCIL_DESC& depthStencilDesc);
+			void setBlendState(const SD3D11_BLEND_DESC& BlendDesc, const SColorf& constant);
+			void setDepthStencilState(const SD3D11_DEPTH_STENCIL_DESC& depthStencilDesc, u8 stencilRef);
+			//! ScissorEnable follows setScissors().
 			void setRasterizerState(const SD3D11_RASTERIZER_DESC& rasterizerDesc);
 
 			void setShaderResources(SD3D11_SAMPLER_DESC SamplerDesc[MATERIAL_MAX_TEXTURES], ITexture* shaderViews[MATERIAL_MAX_TEXTURES]);
 			//! Forget a cached texture binding, so the next material set rebinds it.
+			//! Of the texture and all its views: the context no longer has what the cache says.
 			void invalidateTextureBinding(ITexture* texture);
+
+			//! Takes the texture and all its views out of every shader slot, before it becomes an output.
+			void unbindTexture(ITexture* texture);
+			//! Same, on every live bridge (immediate and deferred). Call before destroying a texture:
+			//! the cache holds raw pointers, so a freed one is dereferenced on the next draw.
+			static void invalidateTextureBindingEverywhere(ITexture* texture);
 			void setPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY top);
 			void setInputLayout(IVertexDescriptor* vtxDescriptor, IMaterialRenderer* r);
 
 			//! True if a vertex shader is currently bound. Diagnostic seam: a draw with none is what
 			//! the debug layer reports as DEVICE_DRAW_VERTEX_SHADER_NOT_SET, a call too late to trace.
 			bool hasVertexShader() const { return shaders[EST_VERTEX_SHADER] != 0; }
+
+			//! The slots of `multisampled`, one bit each, where the shader of a stage declares the other kind of texture.
+			u32 getMultisampleMismatch(E_SHADER_TYPE stage, u32 multisampled) const
+			{
+				return shaders[stage] ? (shaders[stage]->multisampledUsed ^ multisampled) & shaders[stage]->texturesUsed : 0;
+			}
+
+			//! True for a material whose primitives go to stream output buffers and nowhere else.
+			bool hasStreamOutputShader() const
+			{
+				return shaders[EST_GEOMETRY_SHADER] != 0 && shaders[EST_GEOMETRY_SHADER]->StreamOutput;
+			}
 
 			//! True if both tessellation stages are bound. D3D11 then requires a patch topology.
 			bool hasTessellationStages() const
@@ -240,7 +267,16 @@ namespace irr
 
 			ID3D11SamplerState* getSamplerState(u32 idx);
 
-			void setViewPort(const core::rect<s32>& vp);
+			//! Compute shader resources were set on the context directly, over the material's: the next
+			//! compute material binds its own again.
+			void forgetComputeTextures(u32 count);
+
+			//! Takes the buffers of the last draw off the graphics stages: they may be written next.
+			void unbindBuffers();
+
+			void setViewPorts(const D3D11_VIEWPORT* viewports, u32 count);
+			//! One per viewport; none switches the scissor test off.
+			void setScissors(const D3D11_RECT* scissors, u32 count);
 
 			//! Drop every cached binding so the next setter re-issues its D3D call. Use after
 			//! FinishCommandList/ExecuteCommandList, which reset real state behind this cache's back.
@@ -254,6 +290,13 @@ namespace irr
 			//! cache pretend detenir des etats que le device n'a jamais recus).
 			void applyInitialStates();
 
+			//! Binds what a stage does not have yet out of the given slots of the current textures and
+			//! samplers. Every stage has bindings of its own, and one without a shader gets none, so what
+			//! changed since the last material says nothing about what a stage still holds.
+			void bindResources(E_SHADER_TYPE stage, const SShader* shader, u32 textures, u32 samplers);
+			//! What the shader declares as a buffer: the driver's graphics slots, not the material's textures.
+			void bindBuffers(E_SHADER_TYPE stage, const SShader* shader);
+
 			ID3D11DeviceContext* Context;
 			ID3D11Device* Device;
 			//! Device1 creates the logic-op blend states, Device3 the conservative rasterizer
@@ -264,16 +307,21 @@ namespace irr
 
 			SShader* shaders[EST_COUNT];
 
-			u32 samplersChanged;
-			u32 texturesChanged;
+			//! What the context has in each stage. UnknownTexture: changed behind this cache.
+			ITexture* StageTextures[EST_COUNT][MATERIAL_MAX_TEXTURES];
+			bool HoldsBuffers = false; //!< a graphics stage does; its StageTextures say UnknownTexture
+			ID3D11SamplerState* StageSamplers[EST_COUNT][MATERIAL_MAX_TEXTURES];
 
 			SD3D11_DEPTH_STENCIL_DESC DepthStencilDesc;
+			u8 StencilRef = 0;
 			core::map<SD3D11_DEPTH_STENCIL_DESC, ID3D11DepthStencilState*> DepthStencilMap;
 
 			SD3D11_BLEND_DESC BlendDesc;
+			SColorf BlendConstant;
 			core::map<SD3D11_BLEND_DESC, ID3D11BlendState*> BlendMap;
 
 			ITexture* CurrentTextures[MATERIAL_MAX_TEXTURES];
+			u32 CurrentMultisampled;	//!< One bit per CurrentTextures with getNumMultiSamples().
 			ID3D11SamplerState* SamplerStates[MATERIAL_MAX_TEXTURES];
 			SD3D11_SAMPLER_DESC SamplerDesc[MATERIAL_MAX_TEXTURES];
 			core::map<SD3D11_SAMPLER_DESC, ID3D11SamplerState*> SamplerMap;
@@ -286,11 +334,17 @@ namespace irr
 			D3D11_PRIMITIVE_TOPOLOGY Topology;
 
 			IVertexDescriptor* VtxDescriptor;
-			core::map<size_t, ID3D11InputLayout*> LayoutMap;
+			size_t StepRateHash = 0;
+			//! By vertex descriptor, its step rates and shader byte code: a layout holds the offsets of one vertex type.
+			std::map<std::tuple<IVertexDescriptor*, size_t, void*>, ID3D11InputLayout*> LayoutMap;
 			void* ShaderByteCode;
 			size_t ShaderByteCodeSize;
 
-			core::rect<s32> ViewPort;
+			//! 0: unknown, the next setViewPorts() goes through.
+			u32 ViewportCount = 0;
+			D3D11_VIEWPORT Viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+			u32 ScissorCount = 0;
+			D3D11_RECT Scissors[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
 		};
 
 	}

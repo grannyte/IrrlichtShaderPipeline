@@ -1384,6 +1384,8 @@
     <ClInclude Include="..\..\include\IVertexBuffer.h" />
     <ClInclude Include="..\..\include\IVertexDescriptor.h" />
     <ClInclude Include="..\..\include\Keycodes.h" />
+    <ClInclude Include="..\..\include\SDisplayColorInfo.h" />
+    <ClInclude Include="..\..\include\SDrawRange.h" />
     <ClInclude Include="..\..\include\SIrrCreationParameters.h" />
     <ClInclude Include="..\..\include\SKeyMap.h" />
     <ClInclude Include="..\..\include\EDriverTypes.h" />
@@ -1395,6 +1397,8 @@
     <ClInclude Include="..\..\include\IMaterialRendererServices.h" />
     <ClInclude Include="..\..\include\IShaderConstantSetCallBack.h" />
     <ClInclude Include="..\..\include\ITexture.h" />
+    <ClInclude Include="..\..\include\ITilePool.h" />
+    <ClInclude Include="..\..\include\IAccelerationStructure.h" />
     <ClInclude Include="..\..\include\IVideoDriver.h" />
     <ClInclude Include="..\..\include\IVideoModeList.h" />
     <ClInclude Include="..\..\include\S3DVertex.h" />
@@ -1548,6 +1552,8 @@
     <ClInclude Include="CD3D12Driver.h">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
     </ClInclude>
+    <ClInclude Include="CDXGIFormats.h" />
+    <ClInclude Include="CLiveDeviceObjects.h" />
     <ClInclude Include="CD3D12Helpers.h">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
     </ClInclude>
@@ -1560,6 +1566,14 @@
     <ClInclude Include="DDSTextureLoader12.h">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
     </ClInclude>
+    <ClInclude Include="CD3D12DxilCompiler.h" />
+    <ClInclude Include="CDxcLibrary.h" />
+    <ClInclude Include="BindlessShaderInclude.h" />
+    <ClInclude Include="CD3D12PipelineLibrary.h">
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
+    </ClInclude>
+    <ClInclude Include="CPipelineCacheFile.h" />
+    <ClInclude Include="C2DPrimitiveList.h" />
     <ClInclude Include="CD3D12PSOCache.h">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
     </ClInclude>
@@ -1578,6 +1592,13 @@
     <ClInclude Include="CVulkanHelpers.h">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
     </ClInclude>
+    <ClInclude Include="CTiledResourceHelpers.h" />
+    <ClInclude Include="CTextureRegionHelpers.h" />
+    <ClInclude Include="CSharedTextureHelpers.h" />
+    <ClInclude Include="CTransientTargetHelpers.h" />
+    <ClInclude Include="CDXGIFrameLatency.h" />
+    <ClInclude Include="CDXGIVideoMemory.h" />
+    <ClInclude Include="CSubresourceStates.h" />
     <ClInclude Include="CVulkanTexture.h">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
     </ClInclude>
@@ -1602,6 +1623,7 @@
     <ClInclude Include="CVulkanShaderCompiler.h">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
     </ClInclude>
+    <ClInclude Include="CVulkanHlslLegacy.h" />
     <ClInclude Include="CVulkanImmediate.h">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
     </ClInclude>
@@ -1620,7 +1642,19 @@
     <ClInclude Include="CVulkanOcclusionQuery.h">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
     </ClInclude>
+    <ClInclude Include="CVulkanGpuTimer.h">
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
+    </ClInclude>
     <ClInclude Include="CVulkanCompute.h">
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
+    </ClInclude>
+    <ClInclude Include="CAccelerationStructure.h">
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
+    </ClInclude>
+    <ClInclude Include="CD3D12AccelerationStructure.h">
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
+    </ClInclude>
+    <ClInclude Include="CVulkanAccelerationStructure.h">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
     </ClInclude>
     <ClInclude Include="CD3D9CgMaterialRenderer.h" />
@@ -1631,6 +1665,7 @@
     <ClInclude Include="CMeshCache.h" />
     <ClInclude Include="CMeshManipulator.h" />
     <ClInclude Include="CNullDriverCommon.h" />
+    <ClInclude Include="SSamplePositions.h" />
     <ClInclude Include="COpenGLCgMaterialRenderer.h" />
     <ClInclude Include="CProfiler.h" />
     <ClInclude Include="CSceneManager.h" />
@@ -1826,6 +1861,9 @@
     <ClInclude Include="CIrrDeviceLinux.h" />
     <ClInclude Include="CIrrDeviceSDL.h" />
     <ClInclude Include="CIrrDeviceStub.h" />
+    <ClInclude Include="CDisplayHDRInfo.h" />
+    <ClInclude Include="CDXGISwapchainColorSpace.h" />
+    <ClInclude Include="HDROutput.h" />
     <ClInclude Include="CIrrDeviceWin32.h" />
     <ClInclude Include="CIrrDeviceWinCE.h" />
     <ClInclude Include="CAttributeImpl.h" />
@@ -1913,6 +1951,17 @@
     <ClCompile Include="DDSTextureLoader12.cpp">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
     </ClCompile>
+    <ClCompile Include="CD3D12DxilCompiler.cpp">
+      <AdditionalIncludeDirectories>$(SolutionDir)dxc\inc;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <ClCompile Include="CDxcLibrary.cpp">
+      <AdditionalIncludeDirectories>$(SolutionDir)dxc\inc;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <ClCompile Include="CD3D12Bindless.cpp" />
+    <ClCompile Include="CVulkanBindless.cpp" />
+    <ClCompile Include="CD3D12PipelineLibrary.cpp">
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
+    </ClCompile>
     <ClCompile Include="CD3D12PSOCache.cpp">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
     </ClCompile>
@@ -1948,7 +1997,9 @@
     </ClCompile>
     <ClCompile Include="CVulkanShaderCompiler.cpp">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
+      <AdditionalIncludeDirectories>$(SolutionDir)dxc\inc;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
+    <ClCompile Include="CVulkanHlslLegacy.cpp" />
     <ClCompile Include="CVulkanImmediate.cpp">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
     </ClCompile>
@@ -1967,7 +2018,19 @@
     <ClCompile Include="CVulkanOcclusionQuery.cpp">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
     </ClCompile>
+    <ClCompile Include="CVulkanGpuTimer.cpp">
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
+    </ClCompile>
     <ClCompile Include="CVulkanCompute.cpp">
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
+    </ClCompile>
+    <ClCompile Include="CAccelerationStructure.cpp">
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
+    </ClCompile>
+    <ClCompile Include="CD3D12AccelerationStructure.cpp">
+      <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
+    </ClCompile>
+    <ClCompile Include="CVulkanAccelerationStructure.cpp">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
     </ClCompile>
     <ClCompile Include="CD3D9CgMaterialRenderer.cpp" />
@@ -2239,6 +2302,7 @@
     <ClCompile Include="CIrrDeviceLinux.cpp" />
     <ClCompile Include="CIrrDeviceSDL.cpp" />
     <ClCompile Include="CIrrDeviceStub.cpp" />
+    <ClCompile Include="CDisplayHDRInfo.cpp" />
     <ClCompile Include="CIrrDeviceWin32.cpp" />
     <ClCompile Include="CIrrDeviceWinCE.cpp" />
     <ClCompile Include="CAttributes.cpp" />
@@ -2289,6 +2353,16 @@
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="Irrlicht.rc" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(Platform)'=='x64'">
+    <CopyFileToFolders Include="$(SolutionDir)dxc\bin\x64\dxcompiler.dll">
+      <DestinationFolders>$(OutDir)</DestinationFolders>
+      <FileType>Document</FileType>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="$(SolutionDir)dxc\bin\x64\dxil.dll">
+      <DestinationFolders>$(OutDir)</DestinationFolders>
+      <FileType>Document</FileType>
+    </CopyFileToFolders>
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

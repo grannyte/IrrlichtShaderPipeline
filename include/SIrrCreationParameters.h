@@ -10,6 +10,7 @@
 #include "dimension2d.h"
 #include "ILogger.h"
 #include "position2d.h"
+#include "path.h"
 
 namespace irr
 {
@@ -23,9 +24,21 @@ namespace irr
 		//! 8-bit sRGB back buffer: the hardware encodes linear values on write.
 		ESCS_SRGB_LINEAR,
 		//! 16-bit float back buffer, linear scRGB, values above 1 allowed (HDR displays).
+		/** 1.0 is 80 nits; SDR content belongs at SDisplayColorInfo::SdrWhiteLuminance / 80. */
 		ESCS_SCRGB_LINEAR,
 		//! 10-bit back buffer, ST.2084 (PQ) transfer, Rec.2020 primaries (HDR10 displays).
 		ESCS_HDR10_ST2084
+	};
+
+	//! How the device window covers the screen, SIrrlichtCreationParameters::WindowMode.
+	enum E_WINDOW_MODE
+	{
+		//! Bordered, user-resizable window with a WindowSize client area.
+		EWM_WINDOWED = 0,
+		//! Undecorated window covering its monitor at the desktop resolution.
+		EWM_BORDERLESS_FULLSCREEN,
+		//! Monitor switched to the WindowSize display mode, undecorated window covering it.
+		EWM_FULLSCREEN
 	};
 
 	//! Structure for holding Irrlicht Device creation parameters.
@@ -64,6 +77,7 @@ namespace irr
 			UsePerformanceTimer(true),
 			ColorSpace(ESCS_SRGB_NONLINEAR),
 			PreferShaderModel6(false),
+			WindowMode(EWM_WINDOWED),
 			SDK_version_do_not_use(IRRLICHT_SDK_VERSION)
 		{
 		}
@@ -100,6 +114,8 @@ namespace irr
 			UsePerformanceTimer = other.UsePerformanceTimer;
 			ColorSpace = other.ColorSpace;
 			PreferShaderModel6 = other.PreferShaderModel6;
+			WindowMode = other.WindowMode;
+			PipelineCacheDirectory = other.PipelineCacheDirectory;
 			return *this;
 		}
 
@@ -322,13 +338,34 @@ namespace irr
 		/** Default ESCS_SRGB_NONLINEAR is today's 8-bit back buffer. The value actually obtained
 		is getDriverAttributes() "SwapchainColorSpace": a driver falls back to the default with a
 		warning when the display or the API refuses. Unrelated to HandleSRGB, which is about
-		textures. */
+		textures. IVideoDriver::setSwapchainColorSpace() changes it later. */
 		E_SWAPCHAIN_COLOR_SPACE ColorSpace;
 
-		//! D3D12 only: compile user shaders as shader model 6 through DXC when dxcompiler.dll
-		//! (and dxil.dll) sit next to the executable; FXC / SM 5.1 otherwise.
-		/** Off = FXC always, today's behaviour. EVDF_SHADER_MODEL_6 reports whether it took. */
+		//! D3D12 and Vulkan: compile HLSL user shaders as shader model 6, for wave intrinsics and
+		//! 16 bit types. Off = shader model 5.
+		/** Needs dxcompiler.dll (and dxil.dll for D3D12) next to the executable and a device with
+		wave intrinsics. EVDF_SHADER_MODEL_6 reports whether it took, getDriverAttributes()
+		"ShaderModel" the version: the newest that device, runtime and compiler know on D3D12, at most
+		6.4 on Vulkan.
+		A source that names float16_t, int16_t or uint16_t gets native 16 bit types where the device has
+		them (EVDF_SHADER_16BIT_TYPES), which also makes its `half` 16 bits wide.
+		D3D12: a material whose stages DXC does not all accept (Direct3D 9 style samplers, for one) is
+		compiled with FXC as a whole, with a warning; so is one without a pixel shader.
+		Vulkan: DXC compiles all HLSL either way, this raises the target from Vulkan 1.0 to the version
+		of the device. */
 		bool PreferShaderModel6;
+
+		//! Window mode at creation; IrrlichtDevice::setWindowMode() changes it at run time.
+		/** Fullscreen == true is read as EWM_FULLSCREEN. Default: EWM_WINDOWED. */
+		E_WINDOW_MODE WindowMode;
+
+		//! Directory the driver keeps its compiled pipelines in between two runs (D3D12, Vulkan).
+		/** Created if missing; one file per API and adapter, read at creation and written when the
+		device closes. D3D12 also creates the pipelines a shader was used for in the previous run
+		on background threads, as soon as the shader is added; a debug build then leaves the debug
+		information of the shaders out of them. Safe to delete at any time.
+		Default: empty, nothing is read or written. */
+		io::path PipelineCacheDirectory;
 
 		//! Don't use or change this parameter.
 		/** Always set it to IRRLICHT_SDK_VERSION, which is done by default.

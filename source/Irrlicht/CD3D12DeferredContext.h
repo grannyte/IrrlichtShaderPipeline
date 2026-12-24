@@ -65,8 +65,9 @@ namespace irr
 				core::rect<s32>* sourceRect = 0) _IRR_OVERRIDE_;
 			virtual bool endScene() _IRR_OVERRIDE_;
 
-			//! No swapchain to resize on a deferred context -- logs and ignores rather than
-			//! dereferencing a null SwapChain (inherited from CD3D12Driver::OnResize()).
+			//! Resizes the context's own target, from the next beginRecording() on; an open recording
+			//! finishes at the old size. getRenderTarget() returns another texture after that. Call it
+			//! from the thread the immediate driver runs on, as every creation of a texture.
 			virtual void OnResize(const core::dimension2d<u32>& size) _IRR_OVERRIDE_;
 
 			//! A null texture (ERT_FRAME_BUFFER) means this context's own target (see
@@ -82,6 +83,7 @@ namespace irr
 			virtual size_t pendingCommandCount() const _IRR_OVERRIDE_ { return 0; }
 			virtual void waitForCompletion() _IRR_OVERRIDE_;
 			virtual IDeferredContext* getDeferredContextControl() _IRR_OVERRIDE_ { return this; }
+			virtual const io::IAttributes& getDriverAttributes() const _IRR_OVERRIDE_ { return ImmediateDriver->getDriverAttributes(); }
 			virtual core::dimension2d<u32> getRecordingSize() const _IRR_OVERRIDE_
 			{
 				return Target ? Target->getSize() : core::dimension2d<u32>(0, 0);
@@ -106,6 +108,7 @@ namespace irr
 			virtual ITexture* addTexture(const core::dimension2d<u32>& size, const io::path& name,
 				ECOLOR_FORMAT format = ECF_A8R8G8B8) _IRR_OVERRIDE_ { return ImmediateDriver->addTexture(size, name, format); }
 			virtual ITexture* addTexture(const io::path& name, IImage* image, void* mipmapData = 0) _IRR_OVERRIDE_ { return ImmediateDriver->addTexture(name, image, mipmapData); }
+			virtual ITexture* addTextureArray(const core::array<IImage*>& images, E_TEXTURE_TYPE type, const io::path& name) _IRR_OVERRIDE_ { return ImmediateDriver->addTextureArray(images, type, name); }
 
 			// Same reason as the textures above: this context skips the driver's own setup, so its descriptor table is empty.
 			virtual IVertexDescriptor* getVertexDescriptor(u32 id) const _IRR_OVERRIDE_ { return ImmediateDriver->getVertexDescriptor(id); }
@@ -121,12 +124,85 @@ namespace irr
 			}
 			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
 				const io::path& name, const ECOLOR_FORMAT format,
-				u32 sampleCount, u32 sampleQuality, u32 arraySlices) _IRR_OVERRIDE_
+				u32 sampleCount, u32 sampleQuality, u32 arraySlices, E_TEXTURE_TYPE type = ETT_2D) _IRR_OVERRIDE_
 			{
-				return ImmediateDriver->addRenderTargetTexture(size, name, format, sampleCount, sampleQuality, arraySlices);
+				return ImmediateDriver->addRenderTargetTexture(size, name, format, sampleCount, sampleQuality, arraySlices, type);
 			}
+			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
+				const io::path& name, const ECOLOR_FORMAT format,
+				u32 sampleCount, u32 sampleQuality, u32 arraySlices, E_TEXTURE_TYPE type, u32 mipLevels) _IRR_OVERRIDE_
+			{
+				return ImmediateDriver->addRenderTargetTexture(size, name, format, sampleCount, sampleQuality, arraySlices, type, mipLevels);
+			}
+			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
+				const io::path& name, const ECOLOR_FORMAT format, u32 multiSamples, bool mipmap = false) override
+			{
+				return ImmediateDriver->addRenderTargetTexture(size, name, format, multiSamples, mipmap);
+			}
+			virtual ITexture* addUAVTexture(const core::dimension2d<u32>& size,
+				const io::path& name = "uav", const ECOLOR_FORMAT format = ECF_A32B32G32R32F) _IRR_OVERRIDE_
+			{
+				return ImmediateDriver->addUAVTexture(size, name, format);
+			}
+			virtual ITexture* addUAVTexture3D(const core::vector3d<u32>& size,
+				const io::path& name = "uav3d", const ECOLOR_FORMAT format = ECF_A8R8G8B8, u32 mipLevels = 1) _IRR_OVERRIDE_
+			{
+				return ImmediateDriver->addUAVTexture3D(size, name, format, mipLevels);
+			}
+			virtual ITilePool* createTilePool(u32 tileCount) _IRR_OVERRIDE_ { return ImmediateDriver->createTilePool(tileCount); }
+			virtual ITexture* addTiledTexture(const core::dimension2d<u32>& size, const io::path& name,
+				ECOLOR_FORMAT format, u32 mipLevels = 0, u32 arraySlices = 1, bool isRenderTarget = false) _IRR_OVERRIDE_
+			{
+				return ImmediateDriver->addTiledTexture(size, name, format, mipLevels, arraySlices, isRenderTarget);
+			}
+			virtual bool addTransientTargets(const core::array<STransientTarget>& wanted, core::array<ITexture*>& targets,
+				STransientMemory* memory = 0) _IRR_OVERRIDE_ { return ImmediateDriver->addTransientTargets(wanted, targets, memory); }
+			virtual IAccelerationStructure* createMeshAccelerationStructure(const core::array<SRayGeometry>& parts, bool allowUpdate = false) _IRR_OVERRIDE_
+			{
+				return ImmediateDriver->createMeshAccelerationStructure(parts, allowUpdate);
+			}
+			virtual IAccelerationStructure* createSceneAccelerationStructure(u32 maxInstances) _IRR_OVERRIDE_ { return ImmediateDriver->createSceneAccelerationStructure(maxInstances); }
+			virtual const CNullDriverCommon* getRayOwner() const _IRR_OVERRIDE_ { return ImmediateDriver; }
 			virtual void removeTexture(ITexture* texture) _IRR_OVERRIDE_ { ImmediateDriver->removeTexture(texture); }
 			virtual void removeAllTextures() _IRR_OVERRIDE_ { ImmediateDriver->removeAllTextures(); }
+
+			//! At once, not at execute(): a recording cannot hold a queue operation.
+			virtual bool updateTileMappings(ITexture* texture, const STileRegion* regions, u32 regionCount,
+				ITilePool* pool, const u32* poolTileIndices) _IRR_OVERRIDE_
+			{
+				return ImmediateDriver->updateTileMappings(texture, regions, regionCount, pool, poolTileIndices);
+			}
+			virtual bool updateTiles(ITexture* texture, const STileRegion& region, const void* data) _IRR_OVERRIDE_ { return ImmediateDriver->updateTiles(texture, region, data); }
+
+			virtual void setAnisotropyLimit(u8 limit) _IRR_OVERRIDE_ { ImmediateDriver->setAnisotropyLimit(limit); }
+			virtual u8 getAnisotropyLimit() const _IRR_OVERRIDE_ { return ImmediateDriver->getAnisotropyLimit(); }
+
+			//! Refused: the swapchain belongs to the immediate driver.
+			virtual bool setSwapchainColorSpace(E_SWAPCHAIN_COLOR_SPACE space) _IRR_OVERRIDE_ { return false; }
+			virtual E_SWAPCHAIN_COLOR_SPACE getSwapchainColorSpace() const _IRR_OVERRIDE_ { return ImmediateDriver->getSwapchainColorSpace(); }
+			virtual bool getDisplayColorInfo(SDisplayColorInfo& out) const _IRR_OVERRIDE_ { return ImmediateDriver->getDisplayColorInfo(out); }
+			virtual bool setVsync(bool enabled) _IRR_OVERRIDE_ { return false; }
+			virtual bool getVsync() const _IRR_OVERRIDE_ { return ImmediateDriver->getVsync(); }
+			virtual bool setMaxFrameLatency(u32 frames) _IRR_OVERRIDE_ { return false; }
+			virtual void waitForNextFrame() _IRR_OVERRIDE_ {}
+			virtual bool setHDRMetadata(const SHDRMetadata& metadata) _IRR_OVERRIDE_ { return false; }
+			virtual bool getVideoMemoryInfo(SVideoMemoryInfo& out) const _IRR_OVERRIDE_ { return ImmediateDriver->getVideoMemoryInfo(out); }
+			// The copies are submitted on their own, between two scenes of the immediate driver.
+			virtual ITexture* addSharedTexture(const core::dimension2d<u32>& size, const io::path& name,
+				ECOLOR_FORMAT format, SSharedTexture& out) _IRR_OVERRIDE_ { return 0; }
+			virtual ITexture* openSharedTexture(const SSharedTexture& shared, const io::path& name) _IRR_OVERRIDE_ { return 0; }
+			virtual u64 sendSharedTexture(ITexture* texture, u64 after = 0) _IRR_OVERRIDE_ { return 0; }
+			virtual u64 receiveSharedTexture(ITexture* texture, u64 after) _IRR_OVERRIDE_ { return 0; }
+
+			//! Refused: readbacks are fetched on the immediate driver, the recording has to be executed first.
+			virtual bool tryReadTexture(ITexture* texture, u32 slot, void* dst, u32 bytes, bool wait = false) _IRR_OVERRIDE_;
+
+			//! Refused: the commands recorded here have no place on the GPU yet.
+			virtual u64 insertFence() _IRR_OVERRIDE_ { return CNullDriver::insertFence(); }
+			virtual bool isTicketDone(u64 ticket) _IRR_OVERRIDE_ { return CNullDriver::isTicketDone(ticket); }
+			virtual bool waitForTicket(u64 ticket) _IRR_OVERRIDE_ { return CNullDriver::waitForTicket(ticket); }
+			virtual bool beginQueue(E_GPU_QUEUE queue) _IRR_OVERRIDE_ { return CNullDriver::beginQueue(queue); }
+			virtual u64 endQueue() _IRR_OVERRIDE_ { return CNullDriver::endQueue(); }
 
 			// --- Material renderer registry: delegated to the immediate driver, same reason ---
 			//! Not a copy: a material registered on the immediate driver AFTER this context was
@@ -152,6 +228,10 @@ namespace irr
 		private:
 			CD3D12Driver* ImmediateDriver;
 			ITexture* Target = nullptr;
+			ITexture* NextTarget = nullptr; //!< From OnResize(), taken by the next beginRecording().
+			//! Replaced targets, removed from the owner's cache by the next execute().
+			std::vector<ITexture*> OldTargets;
+			bool WarnedReadInRecording = false;
 
 			//! Resets the ring cursors (constants/vertex/shader-visible SRV) of the current frame
 			//! slot, (re)binds its shader-visible SRV heap on CommandList, and targets this

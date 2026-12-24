@@ -4,11 +4,16 @@
 
 #include "CVulkanUserMaterial.h"
 #ifdef _IRR_COMPILE_WITH_VULKAN_
+#include "BindlessShaderInclude.h"
+#include "CVulkanCompute.h" // the register-to-binding convention
 #include "CVulkanShaderCompiler.h"
 #include "CVulkanSpirvXfb.h"
+#include "CNullDriver.h"
 #include "matrix4.h"
 #include "os.h"
 #include <algorithm>
+#include <map>
+#include <stdlib.h>
 #include <string.h>
 
 namespace irr
@@ -25,24 +30,29 @@ namespace irr
 			// understand the instruction it is stepping over.
 			enum
 			{
-				SpvOpName = 5, SpvOpMemberName = 6,
+				SpvOpName = 5, SpvOpMemberName = 6, SpvOpExtension = 10, SpvOpCapability = 17,
 				SpvOpTypeBool = 20, SpvOpTypeInt = 21, SpvOpTypeFloat = 22, SpvOpTypeVector = 23,
 				SpvOpTypeMatrix = 24, SpvOpTypeImage = 25, SpvOpTypeSampler = 26,
 				SpvOpTypeSampledImage = 27, SpvOpTypeArray = 28, SpvOpTypeRuntimeArray = 29,
-				SpvOpTypeStruct = 30, SpvOpTypePointer = 32, SpvOpConstant = 43, SpvOpVariable = 59,
-				SpvOpDecorate = 71, SpvOpMemberDecorate = 72
+				SpvOpTypeStruct = 30, SpvOpTypePointer = 32, SpvOpConstant = 43, SpvOpFunctionCall = 57,
+				SpvOpVariable = 59, SpvOpImageTexelPointer = 60, SpvOpLoad = 61, SpvOpAccessChain = 65,
+				SpvOpInBoundsAccessChain = 66, SpvOpArrayLength = 68, SpvOpCopyObject = 83,
+				SpvOpDecorate = 71, SpvOpMemberDecorate = 72, SpvOpTypeAccelerationStructureKHR = 5341
 			};
 
 			enum
 			{
 				SpvDecorationBlock = 2, SpvDecorationBufferBlock = 3, SpvDecorationRowMajor = 4,
 				SpvDecorationColMajor = 5, SpvDecorationArrayStride = 6, SpvDecorationMatrixStride = 7,
-				SpvDecorationBinding = 33, SpvDecorationDescriptorSet = 34, SpvDecorationOffset = 35
+				SpvDecorationBuiltIn = 11, SpvBuiltInLayer = 9, SpvDecorationLocation = 30,
+				SpvDecorationBinding = 33, SpvDecorationDescriptorSet = 34, SpvDecorationOffset = 35,
+				SpvDecorationPerPrimitive = 5271
 			};
+			const u32 SpvCapabilityMeshShading = 5283;
 
 			enum
 			{
-				SpvStorageClassUniformConstant = 0, SpvStorageClassUniform = 2,
+				SpvStorageClassUniformConstant = 0, SpvStorageClassInput = 1, SpvStorageClassUniform = 2,
 				SpvStorageClassPushConstant = 9, SpvStorageClassStorageBuffer = 12
 			};
 
@@ -67,9 +77,13 @@ namespace irr
 				u32 Value = 0;
 				u32 Set = SpirvNoValue;
 				u32 Binding = SpirvNoValue;
+				u32 Location = SpirvNoValue;
+				bool BuiltIn = false;
 				u32 ArrayStride = 0;
 				bool IsBlock = false;
 				bool IsBufferBlock = false;
+				bool Used = false; //!< of a variable: a function touches it
+				SVulkanSpirvImage Image; //!< of an OpTypeImage
 				core::stringc Name;
 				std::vector<u32> MemberTypes;
 				std::vector<core::stringc> MemberNames;
@@ -121,7 +135,113 @@ namespace irr
 				return text;
 			}
 
-			//! Size in bytes a type occupies inside a std140/std430 block. `matrixStride` and `major`
+			//! "TexCoord2" is TEXCOORD and 2, "COLOR" is COLOR and 0.
+			u32 splitSemantic(const core::stringc& semantic, core::stringc& outName)
+			{
+				u32 digits = 0;
+				while (digits < semantic.size() && semantic[semantic.size() - 1 - digits] >= '0' &&
+					semantic[semantic.size() - 1 - digits] <= '9')
+					++digits;
+				outName = semantic.subString(0, (s32)(semantic.size() - digits));
+				outName.make_upper();
+				return (digits && digits < semantic.size()) ? (u32)atoi(semantic.c_str() + semantic.size() - digits) : 0;
+			}
+
+			//! An input or output between two stages, by the semantic in the name DXC gives it.
+			struct SStageAttribute
+			{
+				u32 Id = 0;
+				size_t LocationWord = 0; //!< where the module has its location, 0 for a system value
+				bool PerPrimitive = false;
+			};
+
+			//! The variables called `prefix`<SEMANTIC> of a module that reflectSpirv() can walk.
+			std::map<core::stringc, SStageAttribute> readStageAttributes(const std::vector<u32>& spirv, const c8* prefix)
+			{
+				const u32 prefixLength = (u32)strlen(prefix);
+				std::map<u32, core::stringc> names;
+				std::map<core::stringc, SStageAttribute> attributes;
+				// The names of a module stand before its decorations.
+				for (size_t i = SpirvHeaderSize / sizeof(u32), words = 0; i < spirv.size(); i += words)
+				{
+					words = spirv[i] >> 16;
+					if (!words || i + words > spirv.size())
+						break;
+					const u32 opcode = spirv[i] & 0xFFFFu;
+					if (opcode == SpvOpName && words >= 3)
+					{
+						const core::stringc name = decodeSpirvString(&spirv[i + 2], (u32)words - 2);
+						if (name.size() > prefixLength && name.subString(0, prefixLength) == prefix)
+						{
+							core::stringc semantic;
+							const u32 index = splitSemantic(name.subString(prefixLength, (s32)(name.size() - prefixLength)), semantic);
+							semantic += core::stringc(index);
+							names[spirv[i + 1]] = semantic;
+							attributes[semantic].Id = spirv[i + 1];
+						}
+					}
+					else if (opcode == SpvOpDecorate && words >= 3 && names.count(spirv[i + 1]))
+					{
+						SStageAttribute& attribute = attributes[names[spirv[i + 1]]];
+						if (spirv[i + 2] == SpvDecorationLocation && words >= 4)
+							attribute.LocationWord = i + 3;
+						else if (spirv[i + 2] == SpvDecorationPerPrimitive)
+							attribute.PerPrimitive = true;
+					}
+				}
+				return attributes;
+			}
+
+			//! What the signatures do on D3D12: a pixel shader finds its inputs in the outputs of the mesh
+			//! shader by semantic. DXC compiles it alone, so it numbers them in the order of declaration, and
+			//! does not know which ones are per primitive.
+			bool linkToMeshShader(const std::vector<u32>& mesh, std::vector<u32>& pixel, core::stringc& outError)
+			{
+				const std::map<core::stringc, SStageAttribute> outputs = readStageAttributes(mesh, "out.var.");
+				std::vector<u32> decorations;
+				size_t decorationsAt = 0;
+				bool declared = false;
+				for (const auto& input : readStageAttributes(pixel, "in.var."))
+				{
+					if (!input.second.LocationWord)
+						continue;
+					const auto output = outputs.find(input.first);
+					if (output == outputs.end() || !output->second.LocationWord)
+					{
+						outError = "the mesh shader does not write ";
+						outError += input.first;
+						return false;
+					}
+					pixel[input.second.LocationWord] = mesh[output->second.LocationWord];
+					declared = declared || input.second.PerPrimitive;
+					if (output->second.PerPrimitive && !input.second.PerPrimitive)
+					{
+						const u32 decorate[3] = { (3u << 16) | SpvOpDecorate, input.second.Id, SpvDecorationPerPrimitive };
+						decorations.insert(decorations.end(), decorate, decorate + 3);
+						decorationsAt = core::max_(decorationsAt, input.second.LocationWord + 1);
+					}
+				}
+				if (decorations.empty())
+					return true;
+
+				// From the back, so that the earlier positions stay right.
+				pixel.insert(pixel.begin() + decorationsAt, decorations.begin(), decorations.end());
+				if (!declared)
+				{
+					const c8 name[20] = "SPV_EXT_mesh_shader";
+					u32 extension[6] = { (6u << 16) | SpvOpExtension };
+					memcpy(extension + 1, name, sizeof(name));
+					const u32 capability[2] = { (2u << 16) | SpvOpCapability, SpvCapabilityMeshShading };
+					size_t at = SpirvHeaderSize / sizeof(u32);
+					while (at < pixel.size() && (pixel[at] & 0xFFFFu) == SpvOpCapability)
+						at += pixel[at] >> 16;
+					pixel.insert(pixel.begin() + at, extension, extension + 6);
+					pixel.insert(pixel.begin() + at, capability, capability + 2);
+				}
+				return true;
+			}
+
+			//! Size in bytes a type occupies inside a block. `matrixStride` and `major`
 			//! are the decorations of the MEMBER being measured, which is where SPIR-V puts them.
 			u32 spirvTypeSize(const std::vector<SSpirvId>& ids, u32 typeId, u32 matrixStride, u8 major, u32 depth)
 			{
@@ -148,17 +268,20 @@ namespace irr
 					if (type.Word0 < ids.size() && ids[type.Word0].Op == SpvOpTypeVector)
 						rows = ids[type.Word0].Word1;
 					const u32 stride = matrixStride ? matrixStride : 16;
-					return stride * ((major == SpirvMajorRow) ? rows : columns);
+					const u32 vectors = (major == SpirvMajorRow) ? rows : columns, components = (major == SpirvMajorRow) ? columns : rows;
+					const u32 component = type.Word0 < ids.size() ?
+						spirvTypeSize(ids, ids[type.Word0].Word0, 0, (u8)SpirvMajorUndecorated, depth + 1) : 4;
+					return vectors ? stride * (vectors - 1) + components * component : 0;
 				}
 				case SpvOpTypeArray:
 				{
 					u32 length = 0;
 					if (type.Word1 < ids.size() && ids[type.Word1].Op == SpvOpConstant)
 						length = ids[type.Word1].Value;
-					u32 stride = type.ArrayStride;
-					if (!stride)
-						stride = spirvTypeSize(ids, type.Word0, matrixStride, major, depth + 1);
-					return stride * length;
+					// D3D packing lets the next member start right behind the last element.
+					const u32 element = spirvTypeSize(ids, type.Word0, matrixStride, major, depth + 1);
+					const u32 stride = type.ArrayStride ? type.ArrayStride : element;
+					return length ? stride * (length - 1) + element : 0;
 				}
 				case SpvOpTypeStruct:
 				{
@@ -177,30 +300,30 @@ namespace irr
 							size = end;
 					}
 
-					return (size + 15u) & ~15u; // std140 rounds a block up to a vec4
+					return depth ? size : (size + 15u) & ~15u; // a block is whole registers
 				}
 				default:
 					return 0;
 				}
 			}
 
-			//! The one shape core::matrix4 knows how to transpose: a 32-bit float 4x4 laid out the
+			//! The floats of a matrix a core::matrix4 fills transposed, or 0: a 32-bit float4x4 or float4x3 laid out the
 			//! way DXC lays out HLSL's default column_major. See SVulkanUserShaderVariable.
-			bool spirvIsTransposableMatrix(const std::vector<SSpirvId>& ids, u32 typeId, u8 major)
+			u8 spirvTransposeFloats(const std::vector<SSpirvId>& ids, u32 typeId, u8 major)
 			{
 				if (major != SpirvMajorRow || typeId >= ids.size())
-					return false;
+					return 0;
 
 				const SSpirvId& matrix = ids[typeId];
 				if (matrix.Op != SpvOpTypeMatrix || matrix.Word1 != 4 || matrix.Word0 >= ids.size())
-					return false;
+					return 0;
 
 				const SSpirvId& column = ids[matrix.Word0];
-				if (column.Op != SpvOpTypeVector || column.Word1 != 4 || column.Word0 >= ids.size())
-					return false;
+				if (column.Op != SpvOpTypeVector || (column.Word1 != 4 && column.Word1 != 3) || column.Word0 >= ids.size())
+					return 0;
 
 				const SSpirvId& component = ids[column.Word0];
-				return component.Op == SpvOpTypeFloat && component.Word0 == 32;
+				return (component.Op == SpvOpTypeFloat && component.Word0 == 32) ? (u8)(4 * column.Word1) : 0;
 			}
 
 			//! Per-stage constants: the E_SHADER_TYPE the compiler front end wants, the bit a
@@ -220,6 +343,9 @@ namespace irr
 				{ EST_HULL_SHADER, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, "hull" },
 				{ EST_DOMAIN_SHADER, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, "domain" },
 			};
+			//! In the places of the vertex and the hull shader, see CVulkanUserMaterial::Mesh.
+			const SVulkanUserStageInfo MeshStageInfo = { EST_MESH_SHADER, VK_SHADER_STAGE_MESH_BIT_EXT, "mesh" };
+			const SVulkanUserStageInfo AmplificationStageInfo = { EST_AMPLIFICATION_SHADER, VK_SHADER_STAGE_TASK_BIT_EXT, "amplification" };
 
 			//! "CVulkanUserMaterial: <stage> shader: <what><detail>", the shape of every log below.
 			void logStage(const c8* stageName, const c8* what, const c8* detail, ELOG_LEVEL level)
@@ -323,9 +449,23 @@ namespace irr
 			}
 		}
 
-		void CVulkanUserMaterial::addDescriptorBinding(u32 set, u32 binding, VkDescriptorType type,
-			u32 count, VkShaderStageFlags stageBit, const core::stringc& name)
+		bool CVulkanUserMaterial::addDescriptorBinding(u32 set, u32 binding, VkDescriptorType type,
+			u32 count, VkShaderStageFlags stageBit, const core::stringc& name, const SVulkanSpirvImage* image,
+			bool anyTexelFormat)
 		{
+			CNullDriver::E_SHADER_RESOURCE_KIND kind = CNullDriver::ESRK_NONE;
+			if (type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+				kind = CNullDriver::ESRK_TEXTURE;
+			else if (type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER)
+				kind = CNullDriver::ESRK_TYPED_BUFFER;
+			else if (type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+				kind = CNullDriver::ESRK_BUFFER;
+			else if (type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR)
+				kind = CNullDriver::ESRK_ACCELERATION_STRUCTURE;
+			for (u32 slot = binding; kind && set == 0 && slot < binding + count && slot < MATERIAL_MAX_TEXTURES; ++slot)
+				if (!CNullDriver::mergeResourceKind(ResourceKinds, slot, kind))
+					return false;
+
 			for (size_t i = 0; i < DescriptorBindings.size(); ++i)
 			{
 				SVulkanUserDescriptorBinding& existing = DescriptorBindings[i];
@@ -341,7 +481,8 @@ namespace irr
 				existing.StageFlags |= stageBit;
 				if (count > existing.Count)
 					existing.Count = count;
-				return;
+				existing.AnyTexelFormat = existing.AnyTexelFormat && anyTexelFormat;
+				return true;
 			}
 
 			SVulkanUserDescriptorBinding entry;
@@ -351,12 +492,47 @@ namespace irr
 			entry.Count = count;
 			entry.StageFlags = stageBit;
 			entry.Name = name;
+			entry.AnyTexelFormat = anyTexelFormat;
+			if (image && image->isTexelBuffer())
+				entry.TexelFormat = image->getFormat(VK_FORMAT_R32_SFLOAT);
+			else if (image)
+			{
+				entry.ViewType = image->getViewType();
+				entry.TexelKind = image->Kind;
+			}
+			// DXC's hidden append/consume counter, "counter.var.<buffer>": a one-uint storage buffer on
+			// a binding of its own, which stands for no register.
+			const c8* const counterPrefix = "counter.var.";
+			const u32 counterPrefixLength = 12;
+			if (type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && name.size() > counterPrefixLength &&
+				name.subString(0, counterPrefixLength) == counterPrefix)
+				entry.CounterOf = name.subString(counterPrefixLength, (s32)(name.size() - counterPrefixLength));
+
+			const bool unorderedAccess = binding >= VulkanComputeUavBindingBase && binding < VulkanComputeCbvBindingBase;
+			if (entry.CounterOf.size() || type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+				type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER ||
+				(type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && unorderedAccess))
+				UsesUnorderedAccess = true;
+			else if (type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER)
+				ReadsStorageBuffers = true;
+			else if (type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR)
+				ReadsAccelerationStructures = true;
+
 			DescriptorBindings.push_back(entry);
 			UsedSetMask |= (1u << set);
+			return true;
+		}
+
+		const SVulkanUserDescriptorBinding* CVulkanUserMaterial::findDescriptorBinding(const c8* name) const
+		{
+			for (size_t i = 0; i < DescriptorBindings.size(); ++i)
+				if (DescriptorBindings[i].Name == name)
+					return &DescriptorBindings[i];
+			return nullptr;
 		}
 
 		bool CVulkanUserMaterial::reflectSpirv(const std::vector<u32>& spirv, E_VULKAN_USER_STAGE stage,
-			VkShaderStageFlagBits stageBit, const c8* stageName)
+			VkShaderStageFlagBits stageBit, const c8* stageName, const std::set<u32>& anyFormat)
 		{
 			if (spirv.size() < SpirvHeaderSize / sizeof(u32) || spirv[0] != SpirvMagicWord)
 			{
@@ -416,6 +592,11 @@ namespace irr
 						case SpvDecorationArrayStride: if (wordCount >= 4) id.ArrayStride = words[3]; break;
 						case SpvDecorationBinding: if (wordCount >= 4) id.Binding = words[3]; break;
 						case SpvDecorationDescriptorSet: if (wordCount >= 4) id.Set = words[3]; break;
+						case SpvDecorationLocation: if (wordCount >= 4) id.Location = words[3]; break;
+						case SpvDecorationBuiltIn:
+							id.BuiltIn = true;
+							NamesSlice = NamesSlice || (wordCount >= 4 && words[3] == SpvBuiltInLayer);
+							break;
 						default: break;
 						}
 					}
@@ -437,18 +618,29 @@ namespace irr
 					break;
 				case SpvOpTypeBool:
 				case SpvOpTypeSampler:
+				case SpvOpTypeAccelerationStructureKHR:
 					if (wordCount >= 2 && words[1] < bound)
 						ids[words[1]].Op = opcode;
 					break;
 				case SpvOpTypeImage:
-					// Word0 keeps the Sampled operand: 2 is a storage image (RWTexture*), 1 a sampled one.
-					if (wordCount >= 2 && words[1] < bound)
+					// Result, sampled type, Dim, Depth, Arrayed, MS, Sampled, Format.
+					if (wordCount >= 9 && words[1] < bound)
 					{
 						ids[words[1]].Op = opcode;
-						ids[words[1]].Word0 = wordCount >= 8 ? words[7] : 1;
+						ids[words[1]].Image.read(words);
+						if (words[2] < bound && ids[words[2]].Op == SpvOpTypeInt)
+							ids[words[1]].Image.Kind = ids[words[2]].Word1 ? SVulkanSpirvImage::ETK_SINT : SVulkanSpirvImage::ETK_UINT;
 					}
 					break;
 				case SpvOpTypeInt:
+					// Width, then signedness: an unfed vertex input is aliased with a matching format.
+					if (wordCount >= 4 && words[1] < bound)
+					{
+						ids[words[1]].Op = opcode;
+						ids[words[1]].Word0 = words[2];
+						ids[words[1]].Word1 = words[3];
+					}
+					break;
 				case SpvOpTypeFloat:
 				case SpvOpTypeRuntimeArray:
 				case SpvOpTypeSampledImage:
@@ -504,6 +696,20 @@ namespace irr
 						variables.push_back(variable);
 					}
 					break;
+				case SpvOpFunctionCall:
+					for (u32 w = 4; w < wordCount; ++w)
+						if (words[w] < bound)
+							ids[words[w]].Used = true;
+					break;
+				case SpvOpImageTexelPointer:
+				case SpvOpLoad:
+				case SpvOpAccessChain:
+				case SpvOpInBoundsAccessChain:
+				case SpvOpArrayLength:
+				case SpvOpCopyObject:
+					if (wordCount >= 4 && words[3] < bound)
+						ids[words[3]].Used = true;
+					break;
 				default:
 					break;
 				}
@@ -513,6 +719,8 @@ namespace irr
 
 			// Pass two: every variable is now complete -- its pointer type, its decorations and the
 			// names of the struct it points at have all been seen, wherever they appeared.
+			u32 vertexInputCount = 0;
+			u32 semanticInputCount = 0;
 			for (size_t v = 0; v < variables.size(); ++v)
 			{
 				const SSpirvVariable& variable = variables[v];
@@ -542,45 +750,56 @@ namespace irr
 				const u32 set = (self.Set == SpirvNoValue) ? 0 : self.Set;
 				const u32 binding = self.Binding;
 
+				if (type.Op == SpvOpTypeRuntimeArray && (set == BindlessTextureSet || set == BindlessBufferSet))
+				{
+					UsesBindless = true;
+					continue;
+				}
+
 				if (variable.StorageClass == SpvStorageClassUniform ||
-					variable.StorageClass == SpvStorageClassStorageBuffer)
+					variable.StorageClass == SpvStorageClassStorageBuffer ||
+					variable.StorageClass == SpvStorageClassPushConstant)
 				{
 					if (type.Op != SpvOpTypeStruct)
 						continue;
 
+					// A push constant block is written by the same setters as any other, it only
+					// travels differently: no binding, no descriptor.
+					const bool pushConstant = variable.StorageClass == SpvStorageClassPushConstant;
+
 					if (variable.StorageClass == SpvStorageClassStorageBuffer || type.IsBufferBlock)
 					{
-						// A storage buffer (RWStructuredBuffer/RWByteAddressBuffer): declared in the set
-						// layout and filled per draw from the pixel-stage UAV slots, binding 16 + slot
-						// (the u-register shift the compiler applies, see CVulkanShaderCompiler).
+						const core::stringc& bufferName = self.Name.size() ? self.Name : type.Name;
 						if (binding == SpirvNoValue)
 						{
 							logStage(stageName, "storage buffer without a binding decoration, skipped: ",
-								type.Name.c_str(), ELL_WARNING);
+								bufferName.c_str(), ELL_WARNING);
 							continue;
 						}
 						if (set >= MaxUserDescriptorSets)
 						{
 							logStage(stageName, "storage buffer declared in a descriptor set outside the user "
-								"range 0..3, which belongs to the driver: ", type.Name.c_str(), ELL_ERROR);
+								"range 0..3, which belongs to the driver: ", bufferName.c_str(), ELL_ERROR);
 							return false;
 						}
-						addDescriptorBinding(set, binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, stageBit,
-							self.Name.size() ? self.Name : type.Name);
+						// A declaration that nothing uses does not count, as in D3D's reflection.
+						if (self.Used && !addDescriptorBinding(set, binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+							descriptorCount, stageBit, bufferName))
+							return false;
 						continue;
 					}
 
 					if (!type.IsBlock)
 						continue;
 
-					if (binding == SpirvNoValue)
+					if (!pushConstant && binding == SpirvNoValue)
 					{
 						logStage(stageName, "uniform block without a binding decoration, skipped: ",
 							type.Name.c_str(), ELL_WARNING);
 						continue;
 					}
 
-					if (set >= MaxUserDescriptorSets)
+					if (!pushConstant && set >= MaxUserDescriptorSets)
 					{
 						// Sets 0..MaxUserDescriptorSets-1 are the user range; the next one is the
 						// driver's own uniforms, and sharing it would collide with them.
@@ -589,25 +808,21 @@ namespace irr
 						return false;
 					}
 
-					if (descriptorCount != 1)
-					{
-						logStage(stageName, "arrays of uniform blocks are not supported, skipped: ",
-							type.Name.c_str(), ELL_WARNING);
-						continue;
-					}
-
 					// The block name is the struct's, not the variable's: that is the cbuffer name on
 					// the HLSL side (DXC prefixes it with "type.") and the block name on the GLSL one.
 					core::stringc blockName = type.Name;
 					if (blockName.size() > 5 && blockName.subString(0, 5) == "type.")
 						blockName = blockName.subString(5, (s32)blockName.size() - 5);
-					if (blockName.size() == 0)
+					// "ConstantBuffer<T> x" and a push constant are known by their variable, as D3D
+					// reflects them: the struct behind them is only a type and may serve several.
+					if (blockName.size() == 0 || ((descriptorCount != 1 || pushConstant ||
+						(blockName.size() > 15 && blockName.subString(0, 15) == "ConstantBuffer.")) && self.Name.size()))
 						blockName = self.Name;
 
 					SVulkanUserUniformBlock block;
 					block.Name = blockName;
-					block.Set = set;
-					block.Binding = binding;
+					block.Set = pushConstant ? VulkanPushConstantSet : set;
+					block.Binding = pushConstant ? 0 : binding;
 					block.Size = spirvTypeSize(ids, typeId, 0, (u8)SpirvMajorUndecorated, 0);
 
 					if (block.Size == 0)
@@ -617,9 +832,19 @@ namespace irr
 						continue;
 					}
 
-					block.Scratch.assign(block.Size, 0);
-					Blocks[stage].push_back(block);
-					const s32 blockIndex = (s32)(Blocks[stage].size() - 1);
+					const s32 blockIndex = (s32)Blocks[stage].size();
+					for (u32 element = 0; element < descriptorCount; ++element)
+					{
+						block.Element = element;
+						if (descriptorCount != 1)
+						{
+							block.Name = blockName;
+							block.Name += "[";
+							block.Name += core::stringc(element);
+							block.Name += "]";
+						}
+						Blocks[stage].push_back(block);
+					}
 
 					for (size_t m = 0; m < type.MemberTypes.size(); ++m)
 					{
@@ -636,42 +861,91 @@ namespace irr
 						const u8 memberMajor = (m < type.MemberMajor.size()) ? type.MemberMajor[m] : (u8)SpirvMajorUndecorated;
 						member.Block = blockIndex;
 						member.Offset = memberOffset;
-						member.Size = spirvTypeSize(ids, type.MemberTypes[m], memberStride, memberMajor, 0);
-						member.TransposeOnSet = spirvIsTransposableMatrix(ids, type.MemberTypes[m], memberMajor);
+						member.Size = spirvTypeSize(ids, type.MemberTypes[m], memberStride, memberMajor, 1);
+						member.TransposeFloats = spirvTransposeFloats(ids, type.MemberTypes[m], memberMajor);
 						Variables[stage].push_back(member);
+
+						// In an array of blocks the plain name is element 0's; every element has
+						// "block[i].member".
+						const core::stringc memberName = member.Name;
+						for (u32 element = 0; descriptorCount != 1 && element < descriptorCount; ++element)
+						{
+							member.Block = blockIndex + (s32)element;
+							member.Name = Blocks[stage][member.Block].Name;
+							member.Name += ".";
+							member.Name += memberName;
+							Variables[stage].push_back(member);
+						}
 					}
 
-					addDescriptorBinding(set, binding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, stageBit, blockName);
+					if (pushConstant)
+					{
+						PushConstantStages |= stageBit;
+						PushConstantSize = std::max<u32>(PushConstantSize, block.Size);
+					}
+					else
+						addDescriptorBinding(set, binding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, descriptorCount,
+							stageBit, blockName);
+				}
+				else if (variable.StorageClass == SpvStorageClassInput)
+				{
+					if (stage != EVUS_VERTEX || self.BuiltIn || self.Location == SpirvNoValue)
+						continue;
+					++vertexInputCount;
+					// DXC names a stage input "in.var.<SEMANTIC>"; a matrix or array spans consecutive indices.
+					if (self.Name.size() <= 7 || self.Name.subString(0, 7) != "in.var.")
+						continue;
+					++semanticInputCount;
+
+					u32 locations = descriptorCount;
+					u32 scalarType = typeId;
+					if (type.Op == SpvOpTypeMatrix)
+					{
+						locations *= type.Word1;
+						scalarType = type.Word0;
+					}
+					if (scalarType < ids.size() && ids[scalarType].Op == SpvOpTypeVector)
+						scalarType = ids[scalarType].Word0;
+					u32 numericClass = 0;
+					if (scalarType < ids.size() && ids[scalarType].Op == SpvOpTypeInt)
+						numericClass = ids[scalarType].Word1 ? 1 : 2;
+
+					core::stringc name;
+					const u32 index = splitSemantic(self.Name.subString(7, (s32)self.Name.size() - 7), name);
+					for (u32 l = 0; l < locations; ++l)
+					{
+						SVulkanVertexSemanticInput input;
+						input.Name = name;
+						input.Index = index + l;
+						input.Location = self.Location + l;
+						input.NumericClass = numericClass;
+						VertexInputs.push_back(input);
+					}
 				}
 				else if (variable.StorageClass == SpvStorageClassUniformConstant)
 				{
-					// A storage image (RWTexture*, Sampled == 2): the pixel-stage UAV slots, binding
-					// 16 + slot, like the storage buffers above.
-					if (type.Op == SpvOpTypeImage && type.Word0 == 2)
+					// Texture2D and SamplerState arrive separately from HLSL: t# and s# are their own bindings.
+					VkDescriptorType descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+					const SVulkanSpirvImage* image = nullptr;
+					if (type.Op == SpvOpTypeSampler)
+						descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+					else if (type.Op == SpvOpTypeAccelerationStructureKHR)
+						descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+					else if (type.Op == SpvOpTypeImage)
 					{
-						if (binding == SpirvNoValue)
-						{
-							logStage(stageName, "storage image without a binding decoration, skipped: ",
-								self.Name.c_str(), ELL_WARNING);
-							continue;
-						}
-						if (set >= MaxUserDescriptorSets)
-						{
-							logStage(stageName, "storage image declared in a descriptor set outside the user "
-								"range 0..3, which belongs to the driver: ", self.Name.c_str(), ELL_ERROR);
-							return false;
-						}
-						addDescriptorBinding(set, binding, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, descriptorCount,
-							stageBit, self.Name);
-						continue;
+						image = &type.Image;
+						descriptorType = image->getDescriptorType();
 					}
-					if (type.Op != SpvOpTypeSampledImage)
+					else if (type.Op == SpvOpTypeSampledImage)
 					{
-						if (type.Op == SpvOpTypeImage || type.Op == SpvOpTypeSampler)
-							logStage(stageName, "separate images and samplers are not supported, only "
-								"combined image samplers, skipped: ", self.Name.c_str(), ELL_WARNING);
-						continue;
+						if (type.Word0 < ids.size() && ids[type.Word0].Op == SpvOpTypeImage)
+							image = &ids[type.Word0].Image;
+						// GLSL's samplerBuffer.
+						if (image && image->isTexelBuffer())
+							descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
 					}
+					else
+						continue;
 
 					if (binding == SpirvNoValue)
 					{
@@ -687,23 +961,28 @@ namespace irr
 						return false;
 					}
 
-					addDescriptorBinding(set, binding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-						descriptorCount, stageBit, self.Name);
-				}
-				else if (variable.StorageClass == SpvStorageClassPushConstant)
-				{
-					logStage(stageName, "push constants are not exposed by the shader-constant API, "
-						"ignored: ", self.Name.c_str(), ELL_WARNING);
+					const u32 imageType = type.Op == SpvOpTypeSampledImage ? type.Word0 : typeId;
+					if (self.Used && !addDescriptorBinding(set, binding, descriptorType, descriptorCount, stageBit,
+						self.Name, image, anyFormat.count(imageType) != 0))
+						return false;
 				}
 			}
 
+			if (stage == EVUS_VERTEX && !Mesh)
+			{
+				// Every input named by DXC: matched by semantic. Otherwise the fixed GLSL location table applies.
+				SemanticVertexInputs = semanticInputCount == vertexInputCount && (HlslSource || vertexInputCount > 0);
+				if (!SemanticVertexInputs)
+					VertexInputs.clear();
+			}
 			return true;
 		}
 
 		bool CVulkanUserMaterial::compileStage(const SVulkanContext& context, E_GPU_SHADING_LANGUAGE lang,
 			const SVulkanUserShaderStageSource& source, E_VULKAN_USER_STAGE stage)
 		{
-			const SVulkanUserStageInfo& info = StageInfos[stage];
+			const SVulkanUserStageInfo& info = !Mesh || stage == EVUS_FRAGMENT ? StageInfos[stage] :
+				stage == EVUS_VERTEX ? MeshStageInfo : AmplificationStageInfo;
 			const c8* entryPoint = (source.EntryPoint && source.EntryPoint[0]) ? source.EntryPoint : "main";
 
 			std::vector<u32> spirv;
@@ -713,8 +992,31 @@ namespace irr
 			// given the transform feedback layout the vertexTypeOut descriptor describes.
 			const bool streamOutput = (stage == EVUS_GEOMETRY && StreamOutputLayout && context.HasTransformFeedback);
 
+			core::stringc directory;
+			if (source.FileName)
+			{
+				directory = source.FileName;
+				directory.replace('\\', '/');
+				const s32 slash = directory.findLast('/');
+				directory = (slash >= 0) ? directory.subString(0, slash + 1) : core::stringc();
+			}
+			SVulkanHlslStageOptions options;
+			// A captured stream keeps D3D's clip space: nothing rasterizes it, a later draw reads it as data.
+			options.InvertY = stage == LastPreRasterStage && !streamOutput;
+			options.PreferFlowControl = PreferFlowControl;
+			options.IeeeStrict = IeeeStrict;
+			options.SourceName = source.FileName;
+			options.FormatlessStorage = context.HasFormatlessStorage;
+			options.DirectXLayout = context.HasScalarBlockLayout;
+			options.DrawParameters = context.HasDrawParameters;
+			options.Bindless = context.HasBindless;
+			options.Target = context.HlslTarget;
+			if (Mesh)
+				options.Target.Model = 5; // the first one with mesh shaders
+
 			if (!CVulkanShaderCompiler::compileToSpirv(source.Source, source.SourceLength, entryPoint,
-				info.ShaderType, lang, spirv, compileError, 0, 0, streamOutput))
+				info.ShaderType, lang, spirv, compileError, FileSystem, directory.size() ? directory.c_str() : 0,
+				streamOutput, &options))
 			{
 				core::stringc message = "compilation failed (";
 				message += CVulkanShaderCompiler::getLanguageName(lang);
@@ -727,6 +1029,12 @@ namespace irr
 			if (streamOutput)
 			{
 				core::stringc patchError, patchWarnings;
+				for (u32 buffer = 0; buffer < 4; ++buffer)
+					if (StreamOutputLayout->getOutputStream(buffer) && !context.HasStreamOutputBuffers)
+					{
+						logStage(info.Name, "stream output: streams above 0 need EVDF_STREAM_OUTPUT_BUFFERS", nullptr, ELL_ERROR);
+						return false;
+					}
 				if (!decorateSpirvForStreamOutput(spirv, StreamOutputLayout, patchError, &patchWarnings))
 				{
 					logStage(info.Name, patchError.c_str(), nullptr, ELL_ERROR);
@@ -737,15 +1045,30 @@ namespace irr
 				StreamOutput = true;
 			}
 
+			if (Mesh && stage == EVUS_VERTEX)
+				MeshSpirv = spirv;
+			else if (Mesh && stage == EVUS_FRAGMENT)
+			{
+				core::stringc linkError;
+				if (!linkToMeshShader(MeshSpirv, spirv, linkError))
+				{
+					logStage(info.Name, linkError.c_str(), nullptr, ELL_ERROR);
+					return false;
+				}
+				MeshSpirv = std::vector<u32>();
+			}
+
 			// Reflect before creating the module: a set outside the user range is a hard error, and
 			// there is no point holding a VkShaderModule that can never get a pipeline layout.
-			if (!reflectSpirv(spirv, stage, info.Bit, info.Name))
+			std::set<u32> anyFormat;
+			const std::vector<u32> relaxed = relaxTexelBufferFormats(spirv, context.HasFormatlessStorage, anyFormat);
+			if (!reflectSpirv(spirv, stage, info.Bit, info.Name, anyFormat))
 				return false;
 
 			VkShaderModuleCreateInfo createInfo = {};
 			createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-			createInfo.codeSize = spirv.size() * sizeof(u32); // bytes, not words
-			createInfo.pCode = spirv.data();
+			createInfo.codeSize = relaxed.size() * sizeof(u32); // bytes, not words
+			createInfo.pCode = relaxed.data();
 
 			VkShaderModule module = VK_NULL_HANDLE;
 			if (vulkanFailed("CVulkanUserMaterial: vkCreateShaderModule",
@@ -793,12 +1116,20 @@ namespace irr
 
 			// Tessellation is a pair: a control shader without an evaluation shader (or the reverse)
 			// cannot produce a pipeline, same rule as the D3D12 hull/domain pair.
-			if (hasStageSource(stages[EVUS_HULL]) != hasStageSource(stages[EVUS_DOMAIN]))
+			if (!Mesh && hasStageSource(stages[EVUS_HULL]) != hasStageSource(stages[EVUS_DOMAIN]))
 			{
 				os::Printer::log("CVulkanUserMaterial: hull and domain shaders must be supplied "
 					"together or not at all", ELL_ERROR);
 				return false;
 			}
+
+			HlslSource = lang == EGSL_DEFAULT && strcmp(CVulkanShaderCompiler::getLanguageName(lang), "HLSL") == 0;
+			LastPreRasterStage = hasStageSource(stages[EVUS_GEOMETRY]) ? EVUS_GEOMETRY :
+				(hasStageSource(stages[EVUS_DOMAIN]) ? EVUS_DOMAIN : EVUS_VERTEX);
+			PreferFlowControl = CVulkanShaderCompiler::prefersFlowControl(stages[EVUS_FRAGMENT].Source,
+				stages[EVUS_FRAGMENT].SourceLength, stages[EVUS_FRAGMENT].EntryPoint);
+			IeeeStrict = CVulkanShaderCompiler::requiresIeeeStrictness(stages[EVUS_FRAGMENT].Source,
+				stages[EVUS_FRAGMENT].SourceLength);
 
 			for (u32 stage = 0; stage < EVUS_COUNT; ++stage)
 			{
@@ -824,10 +1155,28 @@ namespace irr
 				if (Blocks[userStage][i].Name == name)
 					return (s32)i;
 
+			// An array of blocks answers to its bare name with its first element.
+			core::stringc first = name;
+			first += "[0]";
+			for (size_t i = 0; i < Blocks[userStage].size(); ++i)
+				if (Blocks[userStage][i].Name == first)
+					return (s32)i;
+
 			return -1;
 		}
 
-		bool CVulkanUserMaterial::setConstantBuffer(s32 id, const void* data, size_t dataSizeBytes, E_SHADER_TYPE stage)
+		void CVulkanUserMaterial::initConstants(SVulkanUserConstants& constants) const
+		{
+			for (u32 stage = 0; stage < EVUS_COUNT; ++stage)
+			{
+				constants.Blocks[stage].resize(Blocks[stage].size());
+				for (size_t b = 0; b < Blocks[stage].size(); ++b)
+					constants.Blocks[stage][b].assign(Blocks[stage][b].Size, 0);
+			}
+		}
+
+		bool CVulkanUserMaterial::setConstantBuffer(SVulkanUserConstants& constants, s32 id, const void* data,
+			size_t dataSizeBytes, E_SHADER_TYPE stage) const
 		{
 			E_VULKAN_USER_STAGE userStage = EVUS_VERTEX;
 			if (!data || !stageFromShaderType(stage, userStage))
@@ -835,10 +1184,10 @@ namespace irr
 			if (id < 0 || (size_t)id >= Blocks[userStage].size())
 				return false;
 
-			std::vector<u8>& scratch = Blocks[userStage][(size_t)id].Scratch;
+			std::vector<u8>& scratch = constants.Blocks[userStage][(size_t)id];
 			const size_t bytes = std::min<size_t>(dataSizeBytes, scratch.size());
 			memcpy(scratch.data(), data, bytes);
-			mirrorBlockWrite(userStage, (size_t)id, 0, scratch.data(), (u32)bytes);
+			mirrorBlockWrite(constants, userStage, (size_t)id, 0, scratch.data(), (u32)bytes);
 			return true;
 		}
 
@@ -855,13 +1204,14 @@ namespace irr
 			return -1;
 		}
 
-		void CVulkanUserMaterial::mirrorBlockWrite(E_VULKAN_USER_STAGE stage, size_t blockIndex, u32 offset,
-			const void* data, u32 byteCount)
+		void CVulkanUserMaterial::mirrorBlockWrite(SVulkanUserConstants& constants, E_VULKAN_USER_STAGE stage,
+			size_t blockIndex, u32 offset, const void* data, u32 byteCount) const
 		{
 			// Copied by (set, binding) rather than by name: that pair is what the descriptor actually
 			// is, and two stages may well spell the same block differently.
 			const u32 set = Blocks[stage][blockIndex].Set;
 			const u32 binding = Blocks[stage][blockIndex].Binding;
+			const u32 element = Blocks[stage][blockIndex].Element;
 
 			for (u32 other = 0; other < EVUS_COUNT; ++other)
 			{
@@ -870,12 +1220,14 @@ namespace irr
 
 				for (size_t b = 0; b < Blocks[other].size(); ++b)
 				{
-					SVulkanUserUniformBlock& target = Blocks[other][b];
-					if (target.Set != set || target.Binding != binding || offset >= target.Scratch.size())
+					const SVulkanUserUniformBlock& target = Blocks[other][b];
+					std::vector<u8>& scratch = constants.Blocks[other][b];
+					if (target.Set != set || target.Binding != binding || target.Element != element ||
+						offset >= scratch.size())
 						continue;
 
-					const size_t bytes = std::min<size_t>(byteCount, target.Scratch.size() - offset);
-					memcpy(target.Scratch.data() + offset, data, bytes);
+					const size_t bytes = std::min<size_t>(byteCount, scratch.size() - offset);
+					memcpy(scratch.data() + offset, data, bytes);
 				}
 			}
 		}
@@ -884,7 +1236,8 @@ namespace irr
 		// variable smaller than what the caller supplies -- same defensive spirit as the rest of the
 		// backend, and the same behaviour as the D3D12 one.
 
-		bool CVulkanUserMaterial::setVariable(s32 id, const f32* floats, int count, E_SHADER_TYPE stage)
+		bool CVulkanUserMaterial::setVariable(SVulkanUserConstants& constants, s32 id, const f32* floats, int count,
+			E_SHADER_TYPE stage) const
 		{
 			E_VULKAN_USER_STAGE userStage = EVUS_VERTEX;
 			if (!floats || count <= 0 || !stageFromShaderType(stage, userStage))
@@ -896,7 +1249,7 @@ namespace irr
 			if (variable.Block < 0 || (size_t)variable.Block >= Blocks[userStage].size())
 				return false;
 
-			std::vector<u8>& scratch = Blocks[userStage][(size_t)variable.Block].Scratch;
+			std::vector<u8>& scratch = constants.Blocks[userStage][(size_t)variable.Block];
 			if (variable.Offset >= scratch.size())
 				return false;
 
@@ -905,44 +1258,36 @@ namespace irr
 			if (bytes > available)
 				bytes = available;
 
-			if (variable.TransposeOnSet && count >= 16 && bytes >= sizeof(f32) * 16)
+			if (variable.TransposeFloats && count >= variable.TransposeFloats && bytes >= sizeof(f32) * variable.TransposeFloats)
 			{
 				// Transposed into a local copy, never in place: rewriting the caller's array would
 				// silently corrupt the matrix it still holds.
 				core::matrix4 source;
 				memcpy(source.pointer(), floats, sizeof(f32) * 16);
 				const core::matrix4 transposed = source.getTransposed();
-				memcpy(scratch.data() + variable.Offset, transposed.pointer(), sizeof(f32) * 16);
+				memcpy(scratch.data() + variable.Offset, transposed.pointer(), sizeof(f32) * variable.TransposeFloats);
 				bytes = sizeof(f32) * 16;
 			}
 			else
 				memcpy(scratch.data() + variable.Offset, floats, bytes);
 
-			mirrorBlockWrite(userStage, (size_t)variable.Block, variable.Offset,
+			mirrorBlockWrite(constants, userStage, (size_t)variable.Block, variable.Offset,
 				scratch.data() + variable.Offset, (u32)bytes);
 			return true;
 		}
 
-		bool CVulkanUserMaterial::setVariable(s32 id, const s32* ints, int count, E_SHADER_TYPE stage)
+		bool CVulkanUserMaterial::setVariable(SVulkanUserConstants& constants, s32 id, const s32* ints, int count,
+			E_SHADER_TYPE stage) const
 		{
 			// Straight to the raw writer: an integer variable is never a matrix, so the transpose
 			// branch above would only be a trap here.
 			if (count <= 0)
 				return false;
-			return setVariableRaw(id, ints, (u32)((size_t)count * sizeof(s32)), stage);
+			return setVariableRaw(constants, id, ints, (u32)((size_t)count * sizeof(s32)), stage);
 		}
 
-		bool CVulkanUserMaterial::setVariable(const c8* name, const f32* floats, int count, E_SHADER_TYPE stage)
-		{
-			return setVariable(getVariableID(name, stage), floats, count, stage);
-		}
-
-		bool CVulkanUserMaterial::setVariable(const c8* name, const s32* ints, int count, E_SHADER_TYPE stage)
-		{
-			return setVariable(getVariableID(name, stage), ints, count, stage);
-		}
-
-		bool CVulkanUserMaterial::setVariableRaw(s32 id, const void* data, u32 byteCount, E_SHADER_TYPE stage)
+		bool CVulkanUserMaterial::setVariableRaw(SVulkanUserConstants& constants, s32 id, const void* data,
+			u32 byteCount, E_SHADER_TYPE stage) const
 		{
 			E_VULKAN_USER_STAGE userStage = EVUS_VERTEX;
 			if (!data || byteCount == 0 || !stageFromShaderType(stage, userStage))
@@ -954,13 +1299,13 @@ namespace irr
 			if (variable.Block < 0 || (size_t)variable.Block >= Blocks[userStage].size())
 				return false;
 
-			std::vector<u8>& scratch = Blocks[userStage][(size_t)variable.Block].Scratch;
+			std::vector<u8>& scratch = constants.Blocks[userStage][(size_t)variable.Block];
 			if (variable.Offset >= scratch.size())
 				return false;
 
 			const size_t bytes = std::min<size_t>(byteCount, scratch.size() - variable.Offset);
 			memcpy(scratch.data() + variable.Offset, data, bytes);
-			mirrorBlockWrite(userStage, (size_t)variable.Block, variable.Offset,
+			mirrorBlockWrite(constants, userStage, (size_t)variable.Block, variable.Offset,
 				scratch.data() + variable.Offset, (u32)bytes);
 			return true;
 		}

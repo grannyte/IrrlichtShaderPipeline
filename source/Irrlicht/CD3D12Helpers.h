@@ -9,16 +9,34 @@
 #include "IrrCompileConfig.h"
 #ifdef _IRR_COMPILE_WITH_DIRECT3D_12_
 #include <d3d12.h>
+#include "SSamplePositions.h"
 #include <d3d12sdklayers.h>
 #include <dxgi.h>
 #include <stdio.h>
 #include <vector>
 #include "os.h"
+#include "CLiveDeviceObjects.h"
 
 namespace irr
 {
 	namespace video
 	{
+
+		class CD3D12Driver;
+		//! For the headers that only see a forward declaration of the driver.
+		const std::shared_ptr<CLiveDeviceObjects>& getLiveObjects(const CD3D12Driver* driver);
+
+		//! When the open scene's command list last touched a resource, as CD3D12Driver scene segments.
+		struct SD3D12SceneUse
+		{
+			UINT64 Used = 0;
+			UINT64 Written = 0;
+			//! The same on the compute queue, as values of its fence; 0 once the GPU is past them.
+			UINT64 AsyncUsed = 0;
+			UINT64 AsyncWritten = 0;
+			//! It has a bindless index, or a view of it: shaders may read it unknown to the driver.
+			bool Indexed = false;
+		};
 
 		struct CD3DX12_DEFAULT {};
 		struct CD3DX12_CPU_DESCRIPTOR_HANDLE : public D3D12_CPU_DESCRIPTOR_HANDLE
@@ -193,6 +211,57 @@ namespace irr
 			// E_INVALIDARG: the HRESULT alone doesn't say WHAT is invalid -- the debug layer does.
 			drainD3D12DebugMessages(device);
 		}
+
+		//! Whether a depth format has a stencil plane.
+		inline bool hasStencil(DXGI_FORMAT format)
+		{
+			return format == DXGI_FORMAT_D24_UNORM_S8_UINT || format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+		}
+
+		//! {1B5C7E0D-6E3B-4C0B-9A55-3C1D0F6F2A41}
+		static const GUID D3D12SamplePositionsKey = { 0x1b5c7e0d, 0x6e3b, 0x4c0b, { 0x9a, 0x55, 0x3c, 0x1d, 0x0f, 0x6f, 0x2a, 0x41 } };
+
+		//! Sets the sample positions of a command list, and leaves a copy with the list for SD3D12SamplePositionScope.
+		inline void recordSamplePositions(ID3D12GraphicsCommandList* list, const SSamplePositions& positions)
+		{
+			ID3D12GraphicsCommandList1* list1 = nullptr;
+			if (FAILED(list->QueryInterface(IID_PPV_ARGS(&list1))))
+				return;
+			D3D12_SAMPLE_POSITION samples[16];
+			for (u32 i = 0; i < positions.Count; ++i)
+				samples[i] = { positions.At[i][0], positions.At[i][1] };
+			list1->SetSamplePositions(positions.Count, positions.Count ? 1 : 0, positions.Count ? samples : nullptr);
+			list1->Release();
+			list->SetPrivateData(D3D12SamplePositionsKey, sizeof(positions), &positions);
+		}
+
+		//! Clears, barriers and copies of a depth buffer need the sample positions it was drawn with.
+		class SD3D12SamplePositionScope
+		{
+		public:
+			SD3D12SamplePositionScope(ID3D12GraphicsCommandList* list, const SSamplePositions& positions) : List(list)
+			{
+				UINT size = sizeof(Before);
+				if (FAILED(list->GetPrivateData(D3D12SamplePositionsKey, &size, &Before)))
+					Before = SSamplePositions();
+				if (Before == positions)
+					List = nullptr;
+				else
+					recordSamplePositions(list, positions);
+			}
+			~SD3D12SamplePositionScope()
+			{
+				if (List)
+					recordSamplePositions(List, Before);
+			}
+			SD3D12SamplePositionScope(const SD3D12SamplePositionScope&) = delete;
+			SD3D12SamplePositionScope& operator=(const SD3D12SamplePositionScope&) = delete;
+
+		private:
+			ID3D12GraphicsCommandList* List;
+			SSamplePositions Before;
+		};
+
 	} // end namespace video
 } // end namespace irr
 

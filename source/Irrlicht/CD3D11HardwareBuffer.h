@@ -35,6 +35,9 @@ public:
 
 	bool update(const scene::E_HARDWARE_MAPPING mapping, const u32 size, const void* data) _IRR_OVERRIDE_;
 
+	//! Partial UpdateSubresource on a DEFAULT-usage buffer; any other shape re-uploads whole.
+	bool updateRange(const scene::E_HARDWARE_MAPPING mapping, const u32 size, const void* data) _IRR_OVERRIDE_;
+
 	//! Lock function.
 	void* lock(bool readOnly = false) override;
 
@@ -44,6 +47,9 @@ public:
 	//! Copy data from system memory
 	void copyFromMemory(const void* sysData, u32 offset, u32 length);
 
+	//! Context copyFromMemory uploads on: the driver about to draw, not the one that created the buffer.
+	void setUploadDriver(CD3D11Driver* driver) { UploadDriver = driver; }
+
 	//! Copy data from another buffer
 	void copyFromBuffer(const std::shared_ptr<IHardwareBuffer>& buffer, u32 srcOffset, u32 descOffset, u32 length);
 
@@ -52,6 +58,9 @@ public:
 
 	//! return shader resource view
 	ID3D11ShaderResourceView* getShaderResourceView() const;
+
+	//! Whether the views are those of a Buffer<T>/RWBuffer<T>, see IComputeBuffer::setElementFormat().
+	bool isTyped() const { return ElementSize != 0; }
 
 	//! return DX 11 buffer
 	ID3D11Buffer* getBuffer() const;
@@ -67,6 +76,12 @@ public:
 private:
 	bool createInternalBuffer(const void* initialData);
 
+	//! A compute buffer is writable by the GPU, which D3D11 has for default usage only.
+	scene::E_HARDWARE_MAPPING usableMapping(scene::E_HARDWARE_MAPPING mapping) const;
+
+	//! Stride a staging copy of this buffer must be created with; 0 unless the source is structured.
+	u32 stagingStride() const;
+
 	ID3D11Device* Device;
 	ID3D11DeviceContext* Context;
 	ID3D11Buffer* Buffer;
@@ -74,11 +89,14 @@ private:
 	ID3D11ShaderResourceView* SRView;
 
 	CD3D11Driver* Driver;
+	CD3D11Driver* UploadDriver = nullptr;
 	std::shared_ptr<CD3D11HardwareBuffer> TempStagingBuffer;   // kept across locks; freed on resize
 	std::shared_ptr<CD3D11HardwareBuffer> AsyncStaging[ASYNC_READBACK_SLOTS];   // recreated when Size changes
 	bool StagingLocked = false;
 	D3D11_MAP LastMapDirection;
 	irr::scene::IBuffer* LinkedBuffer;
+	DXGI_FORMAT ElementFormat = DXGI_FORMAT_UNKNOWN;
+	u32 ElementSize = 0;
 };
 
 }

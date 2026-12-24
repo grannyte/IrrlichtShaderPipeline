@@ -118,6 +118,9 @@ namespace irr
 			return CIrrDeviceStub::checkSuccessiveClicks(mouseX, mouseY, inputEvent );
 		}
 
+		//! Switches between windowed, borderless fullscreen and fullscreen.
+		virtual bool setWindowMode(E_WINDOW_MODE mode, const core::dimension2d<u32>& size) _IRR_OVERRIDE_;
+
 		//! switchs to fullscreen
 		bool switchToFullScreen(bool reset=false);
 
@@ -278,25 +281,15 @@ namespace irr
 					InvWindowSize.Height = 0.f;
 			}
 
-			/** Used to notify the cursor that the window resizable settings changed. */
-			void updateBorderSize(bool fullscreen, bool resizable)
+			/** Measures the client origin's offset inside the window rect after a style or size change. */
+			void updateBorderSize()
 			{
-				if (!fullscreen)
+				RECT windowRect;
+				POINT clientOrigin = { 0, 0 };
+				if (GetWindowRect(HWnd, &windowRect) && ClientToScreen(HWnd, &clientOrigin))
 				{
-					if (resizable)
-					{
-						BorderX = GetSystemMetrics(SM_CXSIZEFRAME);
-						BorderY = GetSystemMetrics(SM_CYCAPTION) + GetSystemMetrics(SM_CYSIZEFRAME);
-					}
-					else
-					{
-						BorderX = GetSystemMetrics(SM_CXDLGFRAME);
-						BorderY = GetSystemMetrics(SM_CYCAPTION) + GetSystemMetrics(SM_CYDLGFRAME);
-					}
-				}
-				else
-				{
-					BorderX = BorderY = 0;
+					BorderX = clientOrigin.x - windowRect.left;
+					BorderY = clientOrigin.y - windowRect.top;
 				}
 			}
 
@@ -410,6 +403,9 @@ namespace irr
 
 		void resizeIfNecessary();
 
+		//! Styles and places the window for CreationParams.WindowMode on the window's monitor.
+		void placeWindowForMode(const core::dimension2d<u32>& windowedClientSize);
+
 		HWND HWnd;
 
 		bool ChangedToFullScreen;
@@ -417,6 +413,11 @@ namespace irr
 		bool ExternalWindow;
 		CCursorControl* Win32CursorControl;
 		DEVMODE DesktopMode;
+		//! Monitor whose display mode switchToFullScreen() changed, restored on reset.
+		TCHAR FullscreenDeviceName[CCHDEVICENAME];
+		//! Last windowed placement, restored when leaving a fullscreen mode.
+		RECT WindowedRect;
+		bool HasWindowedRect;
 
 		SJoystickWin32Control* JoyControl;
 	};

@@ -1,8 +1,13 @@
 #include "CCommandBufferDriver.h"
+#include "CAccelerationStructure.h"
 
 #include "IImageLoader.h"
 #include "IImageWriter.h"
+#include "IComputebuffer.h"
+#include "CTextureRegionHelpers.h"
+#include "os.h"
 #include <array>
+#include <vector>
 
 
 using namespace irr;
@@ -85,6 +90,14 @@ IImageWriter* CCommandBufferDriver::getImageWriter(u32 n)
 	return Driver->getImageWriter(n);
 }
 
+//! Holds a reference for as long as a recorded call exists, executed or discarded.
+template <class T> static std::shared_ptr<T> hold(T* object)
+{
+	if (object)
+		object->grab();
+	return std::shared_ptr<T>(object, [](T* held) { if (held) held->drop(); });
+}
+
 // FIX: SMaterial holds raw ITexture* in TextureLayer[]. grab() every
 // non-null one before pushing so the material's textures can't be deleted
 // out from under the recorded call, drop() them all after replay.
@@ -155,9 +168,20 @@ ITexture* CCommandBufferDriver::addTexture(const io::path& name, IImage* image, 
 	return Driver->addTexture(name, image, mipmapData);
 }
 
+ITexture* CCommandBufferDriver::addTextureArray(const core::array<IImage*>& images, E_TEXTURE_TYPE type, const io::path& name)
+{
+	return Driver->addTextureArray(images, type, name);
+}
+
 ITexture* CCommandBufferDriver::addRenderTargetTexture(const core::dimension2d<u32>& size, const io::path& name, const ECOLOR_FORMAT format)
 {
 	return Driver->addRenderTargetTexture(size, name, format);
+}
+
+ITexture* CCommandBufferDriver::addRenderTargetTexture(const core::dimension2d<u32>& size, const io::path& name, const ECOLOR_FORMAT format,
+	u32 multiSamples, bool mipmap)
+{
+	return Driver->addRenderTargetTexture(size, name, format, multiSamples, mipmap);
 }
 
 // FIX: grab/drop the texture around the deferred call.
@@ -302,6 +326,7 @@ void CCommandBufferDriver::makeNormalMapTexture(video::ITexture* texture, f32 am
 bool CCommandBufferDriver::setRenderTarget(video::ITexture* texture, bool clearBackBuffer, bool clearZBuffer, SColor color, video::ITexture* depthStencil)
 {
 	CurrentRenderTarget = texture;
+	CurrentPassSize = core::dimension2d<u32>();
 
 	if (texture) texture->grab();
 	if (depthStencil) depthStencil->grab();
@@ -330,6 +355,58 @@ bool CCommandBufferDriver::setRenderTarget(const core::array<video::IRenderTarge
 	return true;
 }
 
+ITexture* CCommandBufferDriver::createTextureView(ITexture* texture, const STextureViewDesc& desc)
+{
+	return Driver->createTextureView(texture, desc);
+}
+
+bool CCommandBufferDriver::addTransientTargets(const core::array<STransientTarget>& wanted, core::array<ITexture*>& targets,
+	STransientMemory* memory)
+{
+	return Driver->addTransientTargets(wanted, targets, memory);
+}
+
+bool CCommandBufferDriver::startTransientTarget(ITexture* target)
+{
+	if (!target)
+		return Driver->startTransientTarget(target); // logs once
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([target = hold(target)](IVideoDriver* driver) {
+		driver->startTransientTarget(target.get());
+		});
+	return true;
+}
+
+bool CCommandBufferDriver::setRenderPass(const SRenderPassDesc& desc)
+{
+	if (!Driver->queryFeature(EVDF_RENDER_PASS))
+		return false;
+
+	core::array<ITexture*> textures;
+	for (u32 i = 0; i < desc.Color.size(); ++i)
+		textures.push_back(desc.Color[i].Texture);
+	textures.push_back(desc.DepthStencil.Texture);
+	textures.push_back(desc.ShadingRateImage);
+	for (u32 i = 0; i < textures.size(); ++i)
+		if (textures[i])
+			textures[i]->grab();
+
+	const SRenderPassTarget& first = desc.Color.empty() ? desc.DepthStencil : desc.Color[0];
+	CurrentRenderTarget = 0;
+	CurrentPassSize = first.Texture ? first.Texture->getSize() : desc.Size;
+	if (first.Texture)
+		CurrentPassSize.set(core::max_(CurrentPassSize.Width >> first.MipLevel, 1u), core::max_(CurrentPassSize.Height >> first.MipLevel, 1u));
+
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([desc, textures](IVideoDriver* driver) {
+		driver->setRenderPass(desc);
+		for (u32 i = 0; i < textures.size(); ++i)
+			if (textures[i])
+				textures[i]->drop();
+		});
+	return true;
+}
+
 bool CCommandBufferDriver::setRenderTarget(E_RENDER_TARGET target, bool clearTarget, bool clearZBuffer, SColor color)
 {
 	if (ERT_FRAME_BUFFER == target)
@@ -343,10 +420,30 @@ bool CCommandBufferDriver::setRenderTarget(E_RENDER_TARGET target, bool clearTar
 bool CCommandBufferDriver::setStreamOutputBuffer(scene::IVertexBuffer* buffer)
 {
 	std::lock_guard<std::mutex> lock(QueueMutex);
-	deferedcalls.push([buffer](IVideoDriver* driver) {
-		driver->setStreamOutputBuffer(buffer);
+	deferedcalls.push([buffer = hold(buffer)](IVideoDriver* driver) {
+		driver->setStreamOutputBuffer(buffer.get());
 		});
 	return true;
+}
+
+bool CCommandBufferDriver::setStreamOutputBuffers(const core::array<scene::IVertexBuffer*>& buffers)
+{
+	const bool accepted = resolveStreamOutput(buffers);
+	const core::array<scene::IVertexBuffer*> bound = accepted ? buffers : core::array<scene::IVertexBuffer*>();
+	for (u32 i = 0; i < bound.size(); ++i)
+		bound[i]->grab();
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([bound](IVideoDriver* driver) {
+		driver->setStreamOutputBuffers(bound);
+		for (u32 i = 0; i < bound.size(); ++i)
+			bound[i]->drop();
+		});
+	return accepted;
+}
+
+bool CCommandBufferDriver::getStreamOutputResult(SStreamOutputResult&, u32, bool)
+{
+	return refuse("getStreamOutputResult", "a deferred context has no results");
 }
 
 void CCommandBufferDriver::setViewPort(const core::rect<s32>& area)
@@ -357,6 +454,201 @@ void CCommandBufferDriver::setViewPort(const core::rect<s32>& area)
 	deferedcalls.push([areab = area](IVideoDriver* driver) {
 		driver->setViewPort(areab);
 		});
+}
+
+void CCommandBufferDriver::setViewPorts(const core::array<core::rect<s32> >& areas)
+{
+	if (areas.empty())
+		return;
+	ViewPortCache = areas[0];
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([areas](IVideoDriver* driver) {
+		driver->setViewPorts(areas);
+		});
+}
+
+bool CCommandBufferDriver::setViewPortRanges(const core::array<SViewport>& viewports)
+{
+	if (!Driver->queryFeature(EVDF_SCISSOR) || !areViewPortRangesValid(viewports))
+		return false;
+	ViewPortCache = viewports[0].Area;
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([viewports](IVideoDriver* driver) {
+		driver->setViewPortRanges(viewports);
+		});
+	return true;
+}
+
+bool CCommandBufferDriver::queryTextureFormat(ECOLOR_FORMAT format, u32 usage) const
+{
+	return Driver->queryTextureFormat(format, usage);
+}
+
+bool CCommandBufferDriver::setScissorRects(const core::array<core::rect<s32> >& rects)
+{
+	if (!Driver->queryFeature(EVDF_SCISSOR) || rects.size() > 16)
+		return false;
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([rects](IVideoDriver* driver) {
+		driver->setScissorRects(rects);
+		});
+	return true;
+}
+
+bool CCommandBufferDriver::bindGraphicsBuffer(u32 slot, scene::IComputeBuffer* buffer)
+{
+	if (!Driver->queryFeature(EVDF_GRAPHICS_BUFFERS))
+		return Driver->bindGraphicsBuffer(slot, buffer); // logs once
+	if (slot >= EMCS_MAX_COMPUTE_SRV_SLOTS)
+	{
+		os::Printer::log("bindGraphicsBuffer: slot out of range", ELL_ERROR);
+		return false;
+	}
+	SResourceSlot held;
+	held.set(buffer, 0);
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([slot, held](IVideoDriver* driver) {
+		driver->bindGraphicsBuffer(slot, held.Buffer);
+		});
+	return true;
+}
+
+void CCommandBufferDriver::unbindGraphicsBuffers()
+{
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([](IVideoDriver* driver) {
+		driver->unbindGraphicsBuffers();
+		});
+}
+
+u32 CCommandBufferDriver::getBindlessIndex(ITexture* texture)
+{
+	return Driver->getBindlessIndex(texture);
+}
+
+u32 CCommandBufferDriver::getBindlessIndex(scene::IComputeBuffer* buffer)
+{
+	return Driver->getBindlessIndex(buffer);
+}
+
+bool CCommandBufferDriver::bindPixelShaderBuffer(u32 slot, scene::IComputeBuffer* buffer)
+{
+	if (!Driver->queryFeature(EVDF_PIXEL_SHADER_UAV))
+		return Driver->bindPixelShaderBuffer(slot, buffer);
+	SResourceSlot held;
+	held.set(buffer, 0);
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([slot, held](IVideoDriver* driver) {
+		driver->bindPixelShaderBuffer(slot, held.Buffer);
+		});
+	return true;
+}
+
+bool CCommandBufferDriver::bindPixelShaderTexture(u32 slot, ITexture* texture)
+{
+	if (!Driver->queryFeature(EVDF_PIXEL_SHADER_UAV))
+		return Driver->bindPixelShaderTexture(slot, texture);
+	SResourceSlot held;
+	held.set(0, texture);
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([slot, held](IVideoDriver* driver) {
+		driver->bindPixelShaderTexture(slot, held.Texture);
+		});
+	return true;
+}
+
+void CCommandBufferDriver::unbindPixelShaderResources()
+{
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([](IVideoDriver* driver) {
+		driver->unbindPixelShaderResources();
+		});
+}
+
+bool CCommandBufferDriver::updateTextureRegion(ITexture* texture, const STextureRegion& where, const void* data,
+	u32 rowPitch, u32 slicePitch)
+{
+	if (!texture || !data || !Driver->queryFeature(EVDF_TEXTURE_REGIONS))
+		return false;
+	// What an ITexture tells about itself has to do for the copy of the texels, replaying checks the rest.
+	const ECOLOR_FORMAT format = texture->getColorFormat();
+	STextureShape shape;
+	shape.Width = texture->getSize().Width;
+	shape.Height = texture->getSize().Height;
+	shape.Depth = ~0u;
+	shape.MipLevels = 32;
+	shape.Slices = ~0u;
+	shape.IsDepth = IImage::isDepthFormat(format);
+	shape.BlockBytes = IImage::getBlockBytes(format);
+	if (shape.BlockBytes)
+		shape.BlockSize = 4;
+	else
+		shape.BlockBytes = IImage::getBitsPerPixelFromFormat(format) / 8;
+	STextureRegion region = where;
+	if (!region.Depth || !shape.resolve(region, "CCommandBufferDriver::updateTextureRegion"))
+		return false;
+
+	const STextureRegionLayout layout = shape.getLayout(region);
+	if (!rowPitch)
+		rowPitch = layout.RowBytes;
+	if (!slicePitch)
+		slicePitch = rowPitch * layout.Rows;
+	std::shared_ptr<std::vector<u8>> texels = std::make_shared<std::vector<u8>>(static_cast<size_t>(layout.getTotalBytes()));
+	layout.copy(texels->data(), layout.RowBytes, static_cast<size_t>(layout.RowBytes) * layout.Rows, data, rowPitch, slicePitch);
+
+	texture->grab();
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([texture, region, texels](IVideoDriver* driver) {
+		driver->updateTextureRegion(texture, region, texels->data());
+		texture->drop();
+		});
+	return true;
+}
+
+bool CCommandBufferDriver::copyTextureRegion(ITexture* dst, const STextureRegion& dstRegion, ITexture* src,
+	const STextureRegion& srcRegion)
+{
+	if (!dst || !src || !Driver->queryFeature(EVDF_TEXTURE_REGIONS))
+		return false;
+	dst->grab();
+	src->grab();
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([dst, dstRegion, src, srcRegion](IVideoDriver* driver) {
+		driver->copyTextureRegion(dst, dstRegion, src, srcRegion);
+		dst->drop();
+		src->drop();
+		});
+	return true;
+}
+
+bool CCommandBufferDriver::beginTextureReadback(ITexture* texture, const STextureRegion& region, u32 slot)
+{
+	if (!texture || slot >= EMCS_MAX_READBACK_SLOTS || !Driver->queryFeature(EVDF_TEXTURE_REGIONS))
+		return false;
+	texture->grab();
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([texture, region, slot](IVideoDriver* driver) {
+		driver->beginTextureReadback(texture, region, slot);
+		texture->drop();
+		});
+	return true;
+}
+
+bool CCommandBufferDriver::tryReadTexture(ITexture*, u32, void*, u32, bool)
+{
+	return false; // on the immediate driver, as with the native contexts
+}
+
+bool CCommandBufferDriver::setSamplePositions(const core::vector2df* positions, u32 count)
+{
+	if (count && (!positions || !Driver->queryFeature(EVDF_SAMPLE_POSITIONS)))
+		return Driver->setSamplePositions(positions, count); // logs once
+	const std::vector<core::vector2df> copy(positions, positions + count);
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([copy](IVideoDriver* driver) {
+		driver->setSamplePositions(copy.data(), (u32)copy.size());
+		});
+	return true;
 }
 
 const core::rect<s32>& CCommandBufferDriver::getViewPort() const
@@ -606,6 +898,135 @@ void CCommandBufferDriver::drawMeshBuffer(const scene::IMeshBuffer* mb)
 		});
 }
 
+bool CCommandBufferDriver::drawMeshBufferRange(const scene::IMeshBuffer* mb, const SDrawRange& range)
+{
+	SDrawRange draw = range;
+	if (!resolveDrawRange(mb, draw))
+		return false;
+	mb->grab();
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([mb, draw](IVideoDriver* driver) {
+		driver->drawMeshBufferRange(mb, draw);
+		mb->drop();
+		});
+	return true;
+}
+
+bool CCommandBufferDriver::drawMeshBufferIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw)
+{
+	SIndirectDraw resolved = draw;
+	if (!resolveIndirectDraw(mb, resolved))
+		return false;
+	const IReferenceCounted* const used[] = { mb, resolved.Arguments, resolved.Count, resolved.InstanceBuffer };
+	for (const IReferenceCounted* object : used)
+		if (object)
+			object->grab();
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([mb, resolved](IVideoDriver* driver) {
+		driver->drawMeshBufferIndirect(mb, resolved);
+		mb->drop();
+		resolved.Arguments->drop();
+		if (resolved.Count) resolved.Count->drop();
+		if (resolved.InstanceBuffer) resolved.InstanceBuffer->drop();
+		});
+	return true;
+}
+
+bool CCommandBufferDriver::dispatchMesh(const core::vector3d<u32>& groupCount)
+{
+	if (!resolveMeshDispatch(groupCount))
+		return false;
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([groupCount](IVideoDriver* driver) { driver->dispatchMesh(groupCount); });
+	return true;
+}
+
+bool CCommandBufferDriver::dispatchMeshIndirect(const SIndirectDraw& draw)
+{
+	SIndirectDraw resolved = draw;
+	if (!resolveIndirectMeshDispatch(resolved))
+		return false;
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([resolved, arguments = hold(resolved.Arguments), count = hold(resolved.Count)](IVideoDriver* driver) {
+		driver->dispatchMeshIndirect(resolved);
+		});
+	return true;
+}
+
+IAccelerationStructure* CCommandBufferDriver::createMeshAccelerationStructure(const core::array<SRayGeometry>& parts, bool allowUpdate)
+{
+	return Driver->createMeshAccelerationStructure(parts, allowUpdate);
+}
+
+IAccelerationStructure* CCommandBufferDriver::createSceneAccelerationStructure(u32 maxInstances)
+{
+	return Driver->createSceneAccelerationStructure(maxInstances);
+}
+
+bool CCommandBufferDriver::updateAccelerationStructure(IAccelerationStructure* mesh, bool rebuild)
+{
+	const c8* const call = "updateAccelerationStructure";
+	if (!hasRayQuery(call) || !ownRayStructure(call, mesh, false))
+		return false;
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([mesh = hold(mesh), rebuild](IVideoDriver* driver) { driver->updateAccelerationStructure(mesh.get(), rebuild); });
+	return true;
+}
+
+bool CCommandBufferDriver::buildSceneAccelerationStructure(IAccelerationStructure* scene, const SRayInstance* instances, u32 count)
+{
+	const c8* const call = "buildSceneAccelerationStructure";
+	CAccelerationStructure* const own = hasRayQuery(call) ? ownRayStructure(call, scene, true) : 0;
+	if (!own || !resolveRayInstances(call, *own, instances, count))
+		return false;
+	std::vector<std::shared_ptr<IAccelerationStructure>> meshes;
+	for (u32 i = 0; i < count; ++i)
+		meshes.push_back(hold(instances[i].Mesh));
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([scene = hold(scene), copy = std::vector<SRayInstance>(instances, instances + count), meshes](IVideoDriver* driver) {
+		driver->buildSceneAccelerationStructure(scene.get(), copy.data(), (u32)copy.size());
+		});
+	return true;
+}
+
+bool CCommandBufferDriver::bindAccelerationStructure(u32 slot, IAccelerationStructure* scene)
+{
+	const c8* const call = "bindAccelerationStructure";
+	if (!hasRayQuery(call) || (scene && !ownRayStructure(call, scene, true)))
+		return false;
+	if (slot >= EMCS_MAX_COMPUTE_SRV_SLOTS)
+		return refuse(call, "slot out of range");
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([slot, scene = hold(scene)](IVideoDriver* driver) { driver->bindAccelerationStructure(slot, scene.get()); });
+	return true;
+}
+
+bool CCommandBufferDriver::dispatchRays(const core::vector3d<u32>& size)
+{
+	if (!resolveRayDispatch(size))
+		return false;
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([size](IVideoDriver* driver) { driver->dispatchRays(size); });
+	return true;
+}
+
+void CCommandBufferDriver::drawMeshBufferInstancedIndirect(const scene::IMeshBuffer* mb,
+	scene::IComputeBuffer* instanceBuffer, u32 instanceStride, scene::IComputeBuffer* argBuffer, u32 byteOffset)
+{
+	if (!mb || !instanceBuffer || !argBuffer)
+		return;
+	mb->grab();
+	instanceBuffer->grab();
+	argBuffer->grab();
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([=](IVideoDriver* driver) {
+		driver->drawMeshBufferInstancedIndirect(mb, instanceBuffer, instanceStride, argBuffer, byteOffset);
+		mb->drop();
+		instanceBuffer->drop();
+		argBuffer->drop();
+		});
+}
+
 void CCommandBufferDriver::drawMeshBufferNormals(const scene::IMeshBuffer* mb, f32 length, SColor color)
 {
 	if (!mb) return;
@@ -655,6 +1076,8 @@ const core::dimension2d<u32>& CCommandBufferDriver::getScreenSize() const
 
 const core::dimension2d<u32>& CCommandBufferDriver::getCurrentRenderTargetSize() const
 {
+	if (CurrentPassSize.Width)
+		return CurrentPassSize;
 	if (CurrentRenderTarget)
 		return CurrentRenderTarget->getSize();
 	else
@@ -1041,24 +1464,28 @@ std::shared_ptr<IHardwareBuffer> CCommandBufferDriver::createHardwareBuffer(scen
 void CCommandBufferDriver::dispatchComputeShader(const core::vector3d<u32>& groupCount, scene::IComputeBuffer* Src, scene::IComputeBuffer* Dst)
 {
 	std::lock_guard<std::mutex> lock(QueueMutex);
-	deferedcalls.push([groupCount, Src, Dst](IVideoDriver* driver) {
-		driver->dispatchComputeShader(groupCount, Src, Dst);
+	deferedcalls.push([groupCount, Src = hold(Src), Dst = hold(Dst)](IVideoDriver* driver) {
+		driver->dispatchComputeShader(groupCount, Src.get(), Dst.get());
 		});
 }
 
 void CCommandBufferDriver::bindComputeBuffer(u32 slot, scene::IComputeBuffer* buffer, E_HARDWARE_BUFFER_TYPE binding)
 {
+	SResourceSlot held;
+	held.set(buffer, 0);
 	std::lock_guard<std::mutex> lock(QueueMutex);
-	deferedcalls.push([slot, buffer, binding](IVideoDriver* driver) {
-		driver->bindComputeBuffer(slot, buffer, binding);
+	deferedcalls.push([slot, held, binding](IVideoDriver* driver) {
+		driver->bindComputeBuffer(slot, held.Buffer, binding);
 		});
 }
 
-void CCommandBufferDriver::bindComputeTexture(u32 slot, ITexture* texture, bool asUAV)
+void CCommandBufferDriver::bindComputeTexture(u32 slot, ITexture* texture, bool asUAV, u32 mipSlice)
 {
+	SResourceSlot held;
+	held.set(0, texture);
 	std::lock_guard<std::mutex> lock(QueueMutex);
-	deferedcalls.push([slot, texture, asUAV](IVideoDriver* driver) {
-		driver->bindComputeTexture(slot, texture, asUAV);
+	deferedcalls.push([slot, held, asUAV, mipSlice](IVideoDriver* driver) {
+		driver->bindComputeTexture(slot, held.Texture, asUAV, mipSlice);
 		});
 }
 
@@ -1081,8 +1508,32 @@ void CCommandBufferDriver::unbindComputeResources()
 void CCommandBufferDriver::computeBarrier(scene::IComputeBuffer* buffer)
 {
 	std::lock_guard<std::mutex> lock(QueueMutex);
-	deferedcalls.push([buffer](IVideoDriver* driver) {
-		driver->computeBarrier(buffer);
+	deferedcalls.push([buffer = hold(buffer)](IVideoDriver* driver) {
+		driver->computeBarrier(buffer.get());
+		});
+}
+
+void CCommandBufferDriver::dispatchComputeShaderIndirect(scene::IComputeBuffer* argBuffer, u32 byteOffset)
+{
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([argBuffer = hold(argBuffer), byteOffset](IVideoDriver* driver) {
+		driver->dispatchComputeShaderIndirect(argBuffer.get(), byteOffset);
+		});
+}
+
+void CCommandBufferDriver::copyStructureCount(scene::IComputeBuffer* dst, u32 dstByteOffset, scene::IComputeBuffer* appendBuffer)
+{
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([dst = hold(dst), dstByteOffset, appendBuffer = hold(appendBuffer)](IVideoDriver* driver) {
+		driver->copyStructureCount(dst.get(), dstByteOffset, appendBuffer.get());
+		});
+}
+
+void CCommandBufferDriver::resetStructureCount(scene::IComputeBuffer* appendBuffer, u32 value)
+{
+	std::lock_guard<std::mutex> lock(QueueMutex);
+	deferedcalls.push([appendBuffer = hold(appendBuffer), value](IVideoDriver* driver) {
+		driver->resetStructureCount(appendBuffer.get(), value);
 		});
 }
 
@@ -1097,8 +1548,8 @@ void CCommandBufferDriver::computeBarrierAll()
 bool CCommandBufferDriver::beginComputeReadback(scene::IComputeBuffer* buffer, u32 slot)
 {
 	std::lock_guard<std::mutex> lock(QueueMutex);
-	deferedcalls.push([buffer, slot](IVideoDriver* driver) {
-		driver->beginComputeReadback(buffer, slot);
+	deferedcalls.push([buffer = hold(buffer), slot](IVideoDriver* driver) {
+		driver->beginComputeReadback(buffer.get(), slot);
 		});
 	return true;
 }
@@ -1292,6 +1743,16 @@ s32 CCommandBufferDriver::addComputeShader(const c8* computeShaderProgram, const
 {
 	return Driver->getGPUProgrammingServices()->addComputeShader(
 		computeShaderProgram, computeShaderEntryPointName, csCompileTarget, callback, userData);
+}
+
+s32 CCommandBufferDriver::addMeshShaderMaterial(const SMeshShaderDesc& desc)
+{
+	return Driver->getGPUProgrammingServices()->addMeshShaderMaterial(desc);
+}
+
+s32 CCommandBufferDriver::addRayTracingMaterial(const SRayTracingDesc& desc)
+{
+	return Driver->getGPUProgrammingServices()->addRayTracingMaterial(desc);
 }
 
 s32 CCommandBufferDriver::addComputeShaderFromFile(const io::path& computeShaderProgramFileName, const c8* computeShaderEntryPointName,

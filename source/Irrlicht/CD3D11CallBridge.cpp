@@ -8,6 +8,22 @@
 #include "CD3D11VertexDescriptor.h"
 
 #include <d3d11.h>
+#include <mutex>
+#include <vector>
+
+namespace
+{
+	//! In StageTextures: no texture has this address, so the slot is bound again whatever is wanted.
+	irr::video::ITexture* const UnknownTexture = reinterpret_cast<irr::video::ITexture*>(~static_cast<size_t>(0));
+
+	// Function-local statics: no init-order dependency, and no member added to any class.
+	std::mutex& liveBridgeMutex() { static std::mutex m; return m; }
+	std::vector<irr::video::CD3D11CallBridge*>& liveBridges()
+	{
+		static std::vector<irr::video::CD3D11CallBridge*> v;
+		return v;
+	}
+}
 
 namespace irr
 {
@@ -15,8 +31,7 @@ namespace irr
 	{
 		CD3D11CallBridge::CD3D11CallBridge(ID3D11Device* device, CD3D11Driver* driver, ID3D11DeviceContext* explicitContext)
 			: Context(NULL), Device(device), Device1(NULL), Device3(NULL), Driver(driver), InputLayout(NULL),
-			Topology(D3D_PRIMITIVE_TOPOLOGY_UNDEFINED), VtxDescriptor(NULL), ShaderByteCode(NULL), ShaderByteCodeSize(0),
-			samplersChanged(0), texturesChanged(0)
+			Topology(D3D_PRIMITIVE_TOPOLOGY_UNDEFINED), VtxDescriptor(NULL), ShaderByteCode(NULL), ShaderByteCodeSize(0)
 		{
 			if (Device)
 			{
@@ -47,9 +62,20 @@ namespace irr
 				shaders[i] = NULL;
 
 			ZeroMemory(CurrentTextures, sizeof(CurrentTextures[0]) * MATERIAL_MAX_TEXTURES);
+			CurrentMultisampled = 0;
 			ZeroMemory(SamplerStates, sizeof(SamplerStates[0]) * MATERIAL_MAX_TEXTURES);
+			ZeroMemory(StageTextures, sizeof(StageTextures));
+			ZeroMemory(StageSamplers, sizeof(StageSamplers));
 
 			applyInitialStates();
+			// The same for samplers: the context starts with none, whatever a default description says.
+			memset(&SamplerDesc, 0xFF, sizeof(SamplerDesc));
+
+			// Self-registration rather than a registry on the driver: no creation site can forget it.
+			{
+				std::lock_guard<std::mutex> lock(liveBridgeMutex());
+				liveBridges().push_back(this);
+			}
 		}
 
 		//! Pousse une premiere fois les etats caches vers le device.
@@ -82,13 +108,26 @@ namespace irr
 			memset(&BlendDesc, 0xFF, sizeof(BlendDesc));
 			memset(&RasterizerDesc, 0xFF, sizeof(RasterizerDesc));
 
-			setDepthStencilState(depthStencil);
-			setBlendState(blend);
+			setDepthStencilState(depthStencil, 0);
+			setBlendState(blend, SColorf());
 			setRasterizerState(rasterizer);
 		}
 
 		CD3D11CallBridge::~CD3D11CallBridge()
 		{
+			{
+				std::lock_guard<std::mutex> lock(liveBridgeMutex());
+				std::vector<CD3D11CallBridge*>& live = liveBridges();
+				for (size_t i = 0; i < live.size(); ++i)
+				{
+					if (live[i] == this)
+					{
+						live.erase(live.begin() + i);
+						break;
+					}
+				}
+			}
+
 			// release blend states
 			core::map<SD3D11_BLEND_DESC, ID3D11BlendState*>::Iterator bldIt = BlendMap.getIterator();
 			while (!bldIt.atEnd())
@@ -130,12 +169,10 @@ namespace irr
 			SamplerMap.clear();
 
 			// release input states
-			core::map<size_t, ID3D11InputLayout*>::Iterator layIt = LayoutMap.getIterator();
-			while (!layIt.atEnd())
+			for (auto& layout : LayoutMap)
 			{
-				if (layIt->getValue())
-					layIt->getValue()->Release();
-				layIt++;
+				if (layout.second)
+					layout.second->Release();
 			}
 			LayoutMap.clear();
 
@@ -149,7 +186,105 @@ namespace irr
 			if (Device)
 				Device->Release();
 		}
-		///FUCK UP DE TEXTURE probablement lie au fait que lors qu'on met le shader  NULL on skipp de retirer les texture
+
+		//! By E_SHADER_TYPE.
+		typedef void (STDMETHODCALLTYPE ID3D11DeviceContext::*SetTextures)(UINT, UINT, ID3D11ShaderResourceView* const*);
+		static const SetTextures setTextures[] = { &ID3D11DeviceContext::VSSetShaderResources,
+			&ID3D11DeviceContext::GSSetShaderResources, &ID3D11DeviceContext::PSSetShaderResources,
+			&ID3D11DeviceContext::HSSetShaderResources, &ID3D11DeviceContext::DSSetShaderResources,
+			&ID3D11DeviceContext::CSSetShaderResources };
+
+		void CD3D11CallBridge::bindBuffers(E_SHADER_TYPE stage, const SShader* shader)
+		{
+			for (u32 i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
+			{
+				if (!(shader->buffersUsed & (1u << i)))
+					continue;
+				ID3D11ShaderResourceView* view = NULL;
+				// A dispatch sets its own buffers afterwards; only a texture must not stay there.
+				if (stage != EST_COMPUTE_SHADER)
+					view = Driver->getGraphicsBufferView(i, (shader->typedBuffersUsed & (1u << i)) != 0);
+				else if (StageTextures[stage][i] == UnknownTexture)
+					continue;
+				if (!view && !StageTextures[stage][i])
+					continue;
+				(Context->*setTextures[stage])(i, 1, &view);
+				StageTextures[stage][i] = view ? UnknownTexture : NULL;
+				HoldsBuffers = HoldsBuffers || view;
+			}
+		}
+
+		void CD3D11CallBridge::unbindBuffers()
+		{
+			if (!HoldsBuffers)
+				return;
+			HoldsBuffers = false;
+			ID3D11ShaderResourceView* const none = NULL;
+			for (u32 stage = 0; stage < EST_COMPUTE_SHADER; ++stage)
+				for (u32 i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
+					if (StageTextures[stage][i] == UnknownTexture)
+					{
+						(Context->*setTextures[stage])(i, 1, &none);
+						StageTextures[stage][i] = NULL;
+					}
+		}
+
+		void CD3D11CallBridge::bindResources(E_SHADER_TYPE stage, const SShader* shader, u32 textures, u32 samplers)
+		{
+			if (shader->buffersUsed)
+			{
+				bindBuffers(stage, shader);
+				textures &= ~shader->buffersUsed;
+			}
+
+			typedef void (STDMETHODCALLTYPE ID3D11DeviceContext::*SetSamplers)(UINT, UINT, ID3D11SamplerState* const*);
+			static const SetSamplers setSamplers[] = { &ID3D11DeviceContext::VSSetSamplers,
+				&ID3D11DeviceContext::GSSetSamplers, &ID3D11DeviceContext::PSSetSamplers,
+				&ID3D11DeviceContext::HSSetSamplers, &ID3D11DeviceContext::DSSetSamplers,
+				&ID3D11DeviceContext::CSSetSamplers };
+
+			// The runtime does not compare the kind of a texture with its declaration, and what is read then is anybody's guess.
+			const u32 wrong = (CurrentMultisampled ^ shader->multisampledUsed) & textures;
+			ITexture* current[MATERIAL_MAX_TEXTURES];
+			for (u32 i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
+			{
+				current[i] = CurrentTextures[i];
+				if (current[i] && (wrong & (1u << i)))
+				{
+					if (shader->texturesUsed & (1u << i))
+						Driver->warnMultisampleMismatch(current[i]->getName().getPath());
+					current[i] = NULL;
+				}
+			}
+			ID3D11ShaderResourceView* views[MATERIAL_MAX_TEXTURES];
+			for (u32 i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
+			{
+				// One call for each run of slots that differ.
+				const u32 first = i;
+				for (; i < MATERIAL_MAX_TEXTURES && (textures & (1u << i)) && StageTextures[stage][i] != current[i]; ++i)
+				{
+					views[i] = current[i] ? static_cast<CD3D11Texture*>(current[i])->getShaderResourceView(Context) : NULL;
+					StageTextures[stage][i] = current[i];
+				}
+				if (i > first)
+					(Context->*setTextures[stage])(first, i - first, &views[first]);
+			}
+			for (u32 i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
+			{
+				const u32 first = i;
+				for (; i < MATERIAL_MAX_TEXTURES && (samplers & (1u << i)) && StageSamplers[stage][i] != SamplerStates[i]; ++i)
+					StageSamplers[stage][i] = SamplerStates[i];
+				if (i > first)
+					(Context->*setSamplers[stage])(first, i - first, &SamplerStates[first]);
+			}
+		}
+
+		void CD3D11CallBridge::forgetComputeTextures(u32 count)
+		{
+			for (u32 i = 0; i < count && i < MATERIAL_MAX_TEXTURES; ++i)
+				StageTextures[EST_COMPUTE_SHADER][i] = UnknownTexture;
+		}
+
 		void CD3D11CallBridge::setVertexShader(SShader* shader)
 		{
 			if (shaders[EST_VERTEX_SHADER] != shader)
@@ -166,7 +301,7 @@ namespace irr
 					if (size != 0)
 					{
 						shader->RealocateBufferPointers();
-						Context->VSSetConstantBuffers(0, size, &shader->buffs[0]);
+						Context->VSSetConstantBuffers(0, (UINT)shader->buffs.size(), &shader->buffs[0]);
 					}
 				}
 				else
@@ -177,39 +312,7 @@ namespace irr
 				}
 			}
 			if (shader)
-			{
-				// only set samplers and textures if a shader is set and if samplers / textures are used, setted and changed
-				u32 samplersToSet = shader->samplersUsed & samplersChanged;
-				u32 texturesToSet = texturesChanged;
-
-				//irr::core::stringc texchange = "Vertex texture changed : ";
-				//texchange += texturesChanged;
-				//texchange += " texture used : ";
-				//texchange += shader->texturesUsed;
-				//texchange += " texture to Set : ";
-				//texchange += texturesToSet;
-				if (samplersToSet || texturesToSet)
-				{
-					for (u32 i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
-					{
-						if (samplersToSet & (1 << i))
-							Context->VSSetSamplers(i, 1, &SamplerStates[i]);
-
-						if (texturesChanged & (1 << i))
-						{
-							ID3D11ShaderResourceView* views = NULL;
-
-							if (CurrentTextures[i])
-								views = ((CD3D11Texture*)CurrentTextures[i])->getShaderResourceView();
-
-							Context->VSSetShaderResources(i, 1, &views);
-							//texchange += "\n texture Set : ";
-							//texchange += i;
-						}
-					}
-				}
-				//os::Printer::log(texchange.c_str());
-			}
+				bindResources(EST_VERTEX_SHADER, shader, ~0u, shader->samplersUsed);
 		}
 
 		void CD3D11CallBridge::setPixelShader(SShader* shader)
@@ -228,7 +331,7 @@ namespace irr
 					if (size != 0)
 					{
 						shader->RealocateBufferPointers();
-						Context->PSSetConstantBuffers(0, size, &shader->buffs[0]);
+						Context->PSSetConstantBuffers(0, (UINT)shader->buffs.size(), &shader->buffs[0]);
 					}
 				}
 				else {
@@ -238,41 +341,7 @@ namespace irr
 			}
 
 			if (shader)
-			{
-				// only set samplers and textures if a shader is set and if samplers / textures are used, setted and changed
-				u32 samplersToSet = samplersChanged;
-				u32 texturesToSet = texturesChanged;
-
-				//irr::core::stringc texchange = "Pixel texture changed : ";
-				//texchange += texturesChanged;
-				//texchange += " texture used : ";
-				//texchange += shader->texturesUsed;
-				//texchange += " texture to Set : ";
-				//texchange += texturesToSet;
-
-				if (samplersToSet || texturesToSet)
-				{
-					ID3D11ShaderResourceView* views[MATERIAL_MAX_TEXTURES];
-					if (samplersToSet)
-						Context->PSSetSamplers(0, MATERIAL_MAX_TEXTURES, &SamplerStates[0]);
-
-					for (u32 i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
-					{
-						if ((shader->texturesUsed | texturesChanged) & (1 << i) && CurrentTextures[i])
-						{
-							views[i] = ((CD3D11Texture*)CurrentTextures[i])->getShaderResourceView();
-
-							//texchange += "\n texture Set : ";
-							//texchange += i;
-						}
-						else
-							views[i] = 0;
-					}
-					if (texturesToSet)
-						Context->PSSetShaderResources(0, MATERIAL_MAX_TEXTURES, &views[0]);
-				}
-				//os::Printer::log(texchange.c_str());
-			}
+				bindResources(EST_PIXEL_SHADER, shader, ~0u, ~0u);
 		}
 
 		void CD3D11CallBridge::setGeometryShader(SShader* shader)
@@ -292,7 +361,7 @@ namespace irr
 					{
 						shader->RealocateBufferPointers();
 
-						Context->GSSetConstantBuffers(0, size, &shader->buffs[0]);
+						Context->GSSetConstantBuffers(0, (UINT)shader->buffs.size(), &shader->buffs[0]);
 					}
 				}
 				else
@@ -304,36 +373,12 @@ namespace irr
 			}
 
 			if (shader)
-			{
-				// only set samplers and textures if a shader is set and if samplers / textures are used, setted and changed
-				u32 samplersToSet = shader->samplersUsed & samplersChanged;
-				u32 texturesToSet = shader->texturesUsed & texturesChanged;
-
-				if (samplersToSet || texturesToSet)
-				{
-					for (u32 i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
-					{
-						if (samplersToSet & (1 << i))
-							Context->GSSetSamplers(i, 1, &SamplerStates[i]);
-
-						if (texturesChanged & (1 << i))
-						{
-							ID3D11ShaderResourceView* views = NULL;
-
-							if (CurrentTextures[i])
-								views = ((CD3D11Texture*)CurrentTextures[i])->getShaderResourceView();
-
-							Context->GSSetShaderResources(i, 1, &views);
-						}
-					}
-				}
-			}
+				bindResources(EST_GEOMETRY_SHADER, shader, shader->texturesUsed, shader->samplersUsed);
 		}
 
 		void CD3D11CallBridge::setHullShader(SShader* shader)
 		{
-			const bool stageChanged = (shaders[EST_HULL_SHADER] != shader);
-			if (stageChanged)
+			if (shaders[EST_HULL_SHADER] != shader)
 			{
 				shaders[EST_HULL_SHADER] = shader;
 
@@ -346,7 +391,7 @@ namespace irr
 					if (size != 0)
 					{
 						shader->RealocateBufferPointers();
-						Context->HSSetConstantBuffers(0, size, &shader->buffs[0]);
+						Context->HSSetConstantBuffers(0, (UINT)shader->buffs.size(), &shader->buffs[0]);
 					}
 				}
 				else
@@ -354,36 +399,12 @@ namespace irr
 			}
 
 			if (shader)
-			{
-				// Same newly-bound-stage rebind as setDomainShader -- see there.
-				const u32 samplersToSet = stageChanged ? shader->samplersUsed : (shader->samplersUsed & samplersChanged);
-				const u32 texturesToSet = stageChanged ? shader->texturesUsed : (shader->texturesUsed & texturesChanged);
-
-				if (samplersToSet || texturesToSet)
-				{
-					for (u32 i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
-					{
-						if (samplersToSet & (1 << i))
-							Context->HSSetSamplers(i, 1, &SamplerStates[i]);
-
-						if (texturesToSet & (1 << i))
-						{
-							ID3D11ShaderResourceView* views = NULL;
-
-							if (CurrentTextures[i])
-								views = ((CD3D11Texture*)CurrentTextures[i])->getShaderResourceView();
-
-							Context->HSSetShaderResources(i, 1, &views);
-						}
-					}
-				}
-			}
+				bindResources(EST_HULL_SHADER, shader, shader->texturesUsed, shader->samplersUsed);
 		}
 
 		void CD3D11CallBridge::setDomainShader(SShader* shader)
 		{
-			const bool stageChanged = (shaders[EST_DOMAIN_SHADER] != shader);
-			if (stageChanged)
+			if (shaders[EST_DOMAIN_SHADER] != shader)
 			{
 				shaders[EST_DOMAIN_SHADER] = shader;
 
@@ -396,7 +417,7 @@ namespace irr
 					if (size != 0)
 					{
 						shader->RealocateBufferPointers();
-						Context->DSSetConstantBuffers(0, size, &shader->buffs[0]);
+						Context->DSSetConstantBuffers(0, (UINT)shader->buffs.size(), &shader->buffs[0]);
 					}
 				}
 				else
@@ -404,31 +425,7 @@ namespace irr
 			}
 
 			if (shader)
-			{
-				// texturesChanged tracks texture IDENTITY changes, not per-stage binding state, so a
-				// newly bound stage would inherit nothing and sample zeros. Bind all it uses instead.
-				const u32 samplersToSet = stageChanged ? shader->samplersUsed : (shader->samplersUsed & samplersChanged);
-				const u32 texturesToSet = stageChanged ? shader->texturesUsed : (shader->texturesUsed & texturesChanged);
-
-				if (samplersToSet || texturesToSet)
-				{
-					for (u32 i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
-					{
-						if (samplersToSet & (1 << i))
-							Context->DSSetSamplers(i, 1, &SamplerStates[i]);
-
-						if (texturesToSet & (1 << i))
-						{
-							ID3D11ShaderResourceView* views = NULL;
-
-							if (CurrentTextures[i])
-								views = ((CD3D11Texture*)CurrentTextures[i])->getShaderResourceView();
-
-							Context->DSSetShaderResources(i, 1, &views);
-						}
-					}
-				}
-			}
+				bindResources(EST_DOMAIN_SHADER, shader, shader->texturesUsed, shader->samplersUsed);
 		}
 
 		void CD3D11CallBridge::setComputeShader(SShader* shader)
@@ -447,7 +444,7 @@ namespace irr
 					{
 						shader->RealocateBufferPointers();
 
-						Context->CSSetConstantBuffers(0, size, &shader->buffs[0]);
+						Context->CSSetConstantBuffers(0, (UINT)shader->buffs.size(), &shader->buffs[0]);
 					}
 				}
 				else
@@ -455,37 +452,15 @@ namespace irr
 			}
 
 			if (shader)
-			{
-				// only set samplers and textures if a shader is set and if samplers / textures are used, setted and changed
-				u32 samplersToSet = shader->samplersUsed & samplersChanged;
-				u32 texturesToSet = shader->texturesUsed & texturesChanged;
-
-				if (samplersToSet || texturesToSet)
-				{
-					for (u32 i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
-					{
-						if (samplersToSet & (1 << i))
-							Context->CSSetSamplers(i, 1, &SamplerStates[i]);
-
-						if (texturesChanged & (1 << i))
-						{
-							ID3D11ShaderResourceView* views = NULL;
-
-							if (CurrentTextures[i])
-								views = ((CD3D11Texture*)CurrentTextures[i])->getShaderResourceView();
-
-							Context->CSSetShaderResources(i, 1, &views);
-						}
-					}
-				}
-			}
+				bindResources(EST_COMPUTE_SHADER, shader, shader->texturesUsed, shader->samplersUsed);
 		}
 
-		void CD3D11CallBridge::setDepthStencilState(const SD3D11_DEPTH_STENCIL_DESC& depthStencilDesc)
+		void CD3D11CallBridge::setDepthStencilState(const SD3D11_DEPTH_STENCIL_DESC& depthStencilDesc, u8 stencilRef)
 		{
-			if (DepthStencilDesc != depthStencilDesc)
+			if (DepthStencilDesc != depthStencilDesc || StencilRef != stencilRef)
 			{
 				DepthStencilDesc = depthStencilDesc;
+				StencilRef = stencilRef;
 				ID3D11DepthStencilState* state = NULL;
 				core::map<SD3D11_DEPTH_STENCIL_DESC, ID3D11DepthStencilState*>::Node* dsIt = DepthStencilMap.find(DepthStencilDesc);
 
@@ -507,15 +482,17 @@ namespace irr
 						return;
 					}
 				}
-				Context->OMSetDepthStencilState(state, 1);
+				Context->OMSetDepthStencilState(state, StencilRef);
 			}
 		}
 
 		void CD3D11CallBridge::setRasterizerState(const SD3D11_RASTERIZER_DESC& rasterizerDesc)
 		{
-			if (RasterizerDesc != rasterizerDesc)
+			SD3D11_RASTERIZER_DESC wanted = rasterizerDesc;
+			wanted.ScissorEnable = ScissorCount != 0;
+			if (RasterizerDesc != wanted)
 			{
-				RasterizerDesc = rasterizerDesc;
+				RasterizerDesc = wanted;
 
 				// Rasterizer state
 				ID3D11RasterizerState* state = 0;
@@ -527,9 +504,9 @@ namespace irr
 				else	// if not found, create and insert into map
 				{
 					HRESULT hr;
-					if (RasterizerDesc.ConservativeRaster && Device3)
+					if ((RasterizerDesc.ConservativeRaster || RasterizerDesc.ForcedSampleCount) && Device3)
 					{
-						// The 11.3 description carries the flag; an ID3D11RasterizerState2 is an
+						// The 11.3 description carries both; an ID3D11RasterizerState2 is an
 						// ID3D11RasterizerState, so the map stores it like any other.
 						D3D11_RASTERIZER_DESC2 desc2 = {};
 						desc2.FillMode = RasterizerDesc.FillMode;
@@ -542,8 +519,9 @@ namespace irr
 						desc2.ScissorEnable = RasterizerDesc.ScissorEnable;
 						desc2.MultisampleEnable = RasterizerDesc.MultisampleEnable;
 						desc2.AntialiasedLineEnable = RasterizerDesc.AntialiasedLineEnable;
-						desc2.ForcedSampleCount = 0;
-						desc2.ConservativeRaster = D3D11_CONSERVATIVE_RASTERIZATION_MODE_ON;
+						desc2.ForcedSampleCount = RasterizerDesc.ForcedSampleCount;
+						desc2.ConservativeRaster = RasterizerDesc.ConservativeRaster ?
+							D3D11_CONSERVATIVE_RASTERIZATION_MODE_ON : D3D11_CONSERVATIVE_RASTERIZATION_MODE_OFF;
 						ID3D11RasterizerState2* state2 = NULL;
 						hr = Device3->CreateRasterizerState2(&desc2, &state2);
 						state = state2;
@@ -566,11 +544,12 @@ namespace irr
 			}
 		}
 
-		void CD3D11CallBridge::setBlendState(const SD3D11_BLEND_DESC& blendDesc)
+		void CD3D11CallBridge::setBlendState(const SD3D11_BLEND_DESC& blendDesc, const SColorf& constant)
 		{
-			if (BlendDesc != blendDesc)
+			if (BlendDesc != blendDesc || !(BlendConstant == constant))
 			{
 				BlendDesc = blendDesc;
+				BlendConstant = constant;
 
 				ID3D11BlendState* state = 0;
 				core::map<SD3D11_BLEND_DESC, ID3D11BlendState*>::Node* bldIt = BlendMap.find(BlendDesc);
@@ -622,37 +601,68 @@ namespace irr
 					}
 				}
 
-				Context->OMSetBlendState(state, 0, BlendDesc.SampleMask);
+				const FLOAT factor[4] = { constant.r, constant.g, constant.b, constant.a };
+				Context->OMSetBlendState(state, factor, BlendDesc.SampleMask);
 			}
 		}
 
 		void CD3D11CallBridge::setShaderResources(SD3D11_SAMPLER_DESC samplerDesc[MATERIAL_MAX_TEXTURES], ITexture* currentTextures[MATERIAL_MAX_TEXTURES])
 		{
-			texturesChanged = 0;
-			samplersChanged = 0;
+			const UINT anisotropyLimit = Driver->getAnisotropyLimit();
 
 			for (u32 i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
 			{
-				if (SamplerDesc[i] != samplerDesc[i])
+				const SD3D11_SAMPLER_DESC* wanted = &samplerDesc[i];
+				SD3D11_SAMPLER_DESC limited;
+				if (wanted->MaxAnisotropy > anisotropyLimit && D3D11_DECODE_IS_ANISOTROPIC_FILTER(wanted->Filter))
 				{
-					SamplerDesc[i] = samplerDesc[i];
+					limited = *wanted;
+					limited.MaxAnisotropy = anisotropyLimit;
+					// Clearing the bit leaves min/mag/mip linear and keeps the reduction type.
+					if (anisotropyLimit <= 1)
+					{
+						limited.Filter = static_cast<D3D11_FILTER>(limited.Filter & ~D3D11_ANISOTROPIC_FILTERING_BIT);
+						limited.MaxAnisotropy = 0;
+					}
+					wanted = &limited;
+				}
+
+				if (SamplerDesc[i] != *wanted)
+				{
+					SamplerDesc[i] = *wanted;
 
 					SamplerStates[i] = getSamplerState(i);
-
-					samplersChanged |= (1 << i);
 				}
 
-				if (CurrentTextures[i] != currentTextures[i])
-				{
-					CurrentTextures[i] = currentTextures[i];
+				CurrentTextures[i] = currentTextures[i];
+				CurrentMultisampled &= ~(1u << i);
+				if (CurrentTextures[i] && CurrentTextures[i]->getNumMultiSamples())
+					CurrentMultisampled |= 1u << i;
+			}
+		}
 
-					texturesChanged |= (1 << i);
+		//! Whether what a slot has is `texture`, or both are views of one texture.
+		static bool sharesMemory(ITexture* bound, ITexture* texture)
+		{
+			return bound && bound != UnknownTexture &&
+				static_cast<CD3D11Texture*>(bound)->getOwner() == static_cast<CD3D11Texture*>(texture)->getOwner();
+		}
+
+		void CD3D11CallBridge::unbindTexture(ITexture* texture)
+		{
+			ID3D11ShaderResourceView* const none = NULL;
+			for (u32 i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
+			{
+				if (sharesMemory(CurrentTextures[i], texture))
+					CurrentTextures[i] = NULL;
+				for (u32 stage = 0; stage < EST_COUNT; ++stage)
+				{
+					if (!sharesMemory(StageTextures[stage][i], texture))
+						continue;
+					(Context->*setTextures[stage])(i, 1, &none);
+					StageTextures[stage][i] = NULL;
 				}
 			}
-
-			//irr::core::stringc texchange = "texture changed : ";
-			//texchange += texturesChanged;
-			//os::Printer::log(texchange.c_str());
 		}
 
 		void CD3D11CallBridge::invalidateTextureBinding(ITexture* texture)
@@ -664,9 +674,25 @@ namespace irr
 			// binding here no longer matches the context and would suppress the next rebind.
 			for (u32 i = 0; i < MATERIAL_MAX_TEXTURES; ++i)
 			{
-				if (CurrentTextures[i] == texture)
+				if (sharesMemory(CurrentTextures[i], texture))
 					CurrentTextures[i] = NULL;
+				for (u32 stage = 0; stage < EST_COUNT; ++stage)
+				{
+					if (sharesMemory(StageTextures[stage][i], texture))
+						StageTextures[stage][i] = UnknownTexture;
+				}
 			}
+		}
+
+		void CD3D11CallBridge::invalidateTextureBindingEverywhere(ITexture* texture)
+		{
+			if (!texture)
+				return;
+
+			std::lock_guard<std::mutex> lock(liveBridgeMutex());
+			std::vector<CD3D11CallBridge*>& live = liveBridges();
+			for (size_t i = 0; i < live.size(); ++i)
+				live[i]->invalidateTextureBinding(texture);
 		}
 
 		void CD3D11CallBridge::setPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY topology)
@@ -683,20 +709,21 @@ namespace irr
 		{
 			CD3D11MaterialRenderer* renderer = (CD3D11MaterialRenderer*)r;
 
-			if (VtxDescriptor != vtxDescriptor || renderer->getShaderByteCode() != ShaderByteCode || renderer->getShaderByteCodeSize() != ShaderByteCodeSize)
+			const size_t stepRates = vtxDescriptor ? static_cast<CD3D11VertexDescriptor*>(vtxDescriptor)->getStepRateHash() : 0;
+			if (VtxDescriptor != vtxDescriptor || StepRateHash != stepRates || renderer->getShaderByteCode() != ShaderByteCode || renderer->getShaderByteCodeSize() != ShaderByteCodeSize)
 			{
 				VtxDescriptor = vtxDescriptor;
+				StepRateHash = stepRates;
 				ShaderByteCode = renderer->getShaderByteCode();
 				ShaderByteCodeSize = renderer->getShaderByteCodeSize();
 
 				ID3D11InputLayout* state = NULL;
 
-				size_t signature = reinterpret_cast<size_t>(renderer->getShaderByteCode());
-
-				core::map<size_t, ID3D11InputLayout*>::Node* layIt = LayoutMap.find(signature);
-				if (layIt)
+				const std::tuple<IVertexDescriptor*, size_t, void*> signature(vtxDescriptor, stepRates, ShaderByteCode);
+				auto layIt = LayoutMap.find(signature);
+				if (layIt != LayoutMap.end())
 				{
-					state = layIt->getValue();
+					state = layIt->second;
 				}
 				else	// if not found, create and insert into layout
 				{
@@ -706,7 +733,7 @@ namespace irr
 					if (SUCCEEDED(hr = Device->CreateInputLayout(inputLayoutDesc.pointer(), inputLayoutDesc.size(),
 						renderer->getShaderByteCode(), renderer->getShaderByteCodeSize(), &state)))
 					{
-						LayoutMap.insert(signature, state);
+						LayoutMap[signature] = state;
 					}
 					else
 					{
@@ -747,21 +774,24 @@ namespace irr
 			return state;
 		}
 
-		void CD3D11CallBridge::setViewPort(const core::rect<s32>& vp)
+		void CD3D11CallBridge::setViewPorts(const D3D11_VIEWPORT* viewports, u32 count)
 		{
-			if (ViewPort != vp)
+			if (ViewportCount != count || memcmp(Viewports, viewports, count * sizeof(*viewports)) != 0)
 			{
-				D3D11_VIEWPORT viewPort;
-				viewPort.TopLeftX = (FLOAT)vp.UpperLeftCorner.X;
-				viewPort.TopLeftY = (FLOAT)vp.UpperLeftCorner.Y;
-				viewPort.Width = (FLOAT)vp.getWidth();
-				viewPort.Height = (FLOAT)vp.getHeight();
-				viewPort.MinDepth = 0.0f;
-				viewPort.MaxDepth = 1.0f;
-
-				Context->RSSetViewports(1, &viewPort);
-				ViewPort = vp;
+				Context->RSSetViewports(count, viewports);
+				memcpy(Viewports, viewports, count * sizeof(*viewports));
+				ViewportCount = count;
 			}
+		}
+
+		void CD3D11CallBridge::setScissors(const D3D11_RECT* scissors, u32 count)
+		{
+			if (count)
+			{
+				Context->RSSetScissorRects(count, scissors);
+				memcpy(Scissors, scissors, count * sizeof(*scissors));
+			}
+			ScissorCount = count;
 		}
 
 		void CD3D11CallBridge::invalidateCache()
@@ -779,16 +809,19 @@ namespace irr
 			memset(&SamplerDesc, 0xFF, sizeof(SamplerDesc));
 
 			ZeroMemory(CurrentTextures, sizeof(CurrentTextures[0]) * MATERIAL_MAX_TEXTURES);
+			CurrentMultisampled = 0;
 			ZeroMemory(SamplerStates, sizeof(SamplerStates[0]) * MATERIAL_MAX_TEXTURES);
-			texturesChanged = 0;
-			samplersChanged = 0;
+			ZeroMemory(StageTextures, sizeof(StageTextures));
+			ZeroMemory(StageSamplers, sizeof(StageSamplers));
+			HoldsBuffers = false;
 
 			InputLayout = NULL;
 			VtxDescriptor = NULL;
 			ShaderByteCode = NULL;
 			ShaderByteCodeSize = 0;
 			Topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
-			ViewPort = core::rect<s32>(0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF);
+			ViewportCount = 0;
+			ScissorCount = 0;
 		}
 
 		void CD3D11CallBridge::forceReapplyAll()
@@ -806,28 +839,25 @@ namespace irr
 				memset(&BlendDesc, 0xFF, sizeof(BlendDesc));
 				memset(&RasterizerDesc, 0xFF, sizeof(RasterizerDesc));
 
-				setDepthStencilState(depthStencil);
-				setBlendState(blend);
+				setDepthStencilState(depthStencil, StencilRef);
+				setBlendState(blend, SColorf(BlendConstant));
 				setRasterizerState(rasterizer);
 			}
 
-			// Same trick via an out-of-range sentinel -- ViewPort has no bit pattern guaranteed invalid.
-			{
-				const core::rect<s32> vp = ViewPort;
-				ViewPort = core::rect<s32>(0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF);
-				setViewPort(vp);
-			}
+			if (ViewportCount)
+				Context->RSSetViewports(ViewportCount, Viewports);
+			if (ScissorCount)
+				Context->RSSetScissorRects(ScissorCount, Scissors);
 
 			// Topology -- unconditional, no cached device call to skip re-issuing.
 			Context->IASetPrimitiveTopology(Topology);
 
-			// Re-derive setInputLayout()'s signature (the bytecode pointer) -- no IMaterialRenderer* here.
+			// Re-derive setInputLayout()'s signature -- no IMaterialRenderer* here.
 			if (ShaderByteCode)
 			{
-				size_t signature = reinterpret_cast<size_t>(ShaderByteCode);
-				core::map<size_t, ID3D11InputLayout*>::Node* layIt = LayoutMap.find(signature);
-				if (layIt)
-					Context->IASetInputLayout(layIt->getValue());
+				auto layIt = LayoutMap.find(std::make_tuple(VtxDescriptor, StepRateHash, ShaderByteCode));
+				if (layIt != LayoutMap.end())
+					Context->IASetInputLayout(layIt->second);
 			}
 
 			// Shaders/textures/samplers deliberately NOT force-reapplied here (tried, reverted --

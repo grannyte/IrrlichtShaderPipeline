@@ -18,8 +18,13 @@
 #include "EProfileIDs.h"
 #include "IProfiler.h"
 #include "IInstancedMeshSceneNode.h"
+#include "IMeshSceneNode.h"
+#include "SDriverProfileCounters.h"
 
 #include "os.h"
+#include <atomic>
+#include <chrono>
+#include <typeinfo>
 
 // We need this include for the case of skinned mesh support without
 // any such loader
@@ -1465,6 +1470,73 @@ namespace irr
 			IRR_PROFILE(getProfiler().stop(EPID_SM_ANIMATE));
 		}
 
+		namespace
+		{
+			std::atomic<video::SceneNodeRenderHook> NodeRenderHook{ nullptr };
+			std::atomic<video::SceneNodeRenderBeginHook> NodeRenderBeginHook{ nullptr };
+
+			//! Brackets one node's render() in a capture-tool event: "<pass> <class> '<name>' mesh=<file> mt=<id>".
+			class SNodeDebugEvent
+			{
+			public:
+				SNodeDebugEvent(video::IVideoDriver* driver, IMeshCache* cache, ISceneNode* node, const c8* pass)
+					: Driver((driver && node && driver->areDebugEventsActive()) ? driver : 0),
+					Hook(node ? NodeRenderHook.load(std::memory_order_relaxed) : nullptr), Node(node), Pass(pass)
+				{
+					if (node)
+						if (video::SceneNodeRenderBeginHook begin = NodeRenderBeginHook.load(std::memory_order_relaxed))
+							begin(node, pass);
+					if (Hook)
+						Start = std::chrono::steady_clock::now();
+					if (!Driver)
+						return;
+					core::stringc label(pass);
+					label += " ";
+					core::stringc cls(typeid(*node).name());
+					cls.remove("class ");
+					cls.remove("struct ");
+					label += cls;
+					if (node->getName() && node->getName()[0])
+					{
+						label += " '";
+						label += node->getName();
+						label += "'";
+					}
+					IMeshSceneNode* meshNode = dynamic_cast<IMeshSceneNode*>(node);
+					if (cache && meshNode && meshNode->getMesh())
+					{
+						const io::path& file = cache->getMeshName(meshNode->getMesh()).getPath();
+						if (!file.empty())
+						{
+							label += " mesh=";
+							label += core::stringc(file.c_str());
+						}
+					}
+					if (node->getMaterialCount() > 0)
+					{
+						label += " mt=";
+						label += (s32)node->getMaterial(0).MaterialType;
+					}
+					Driver->beginDebugEvent(label);
+				}
+
+				~SNodeDebugEvent()
+				{
+					if (Driver)
+						Driver->endDebugEvent();
+					if (Hook)
+						Hook(Node, Pass, u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - Start).count()));
+				}
+
+			private:
+				video::IVideoDriver* Driver;
+				video::SceneNodeRenderHook Hook;
+				ISceneNode* Node;
+				const c8* Pass;
+				std::chrono::steady_clock::time_point Start;
+			};
+		}
+
 		void CSceneManager::RenderCamera()
 		{
 			IRR_PROFILE(getProfiler().start(EPID_SM_RENDER_CAMERAS));
@@ -1571,6 +1643,7 @@ namespace irr
 				{
 					auto node = SkyBoxList[i];
 					LightManager->OnNodePreRender(node);
+					SNodeDebugEvent ev(Driver, MeshCache, node.get(), "sky");
 					node->render();
 					LightManager->OnNodePostRender(node);
 				}
@@ -1579,6 +1652,7 @@ namespace irr
 			{
 				for (u32 i = 0; i < SkyBoxList.size(); ++i)
 				{
+					SNodeDebugEvent ev(Driver, MeshCache, SkyBoxList[i].get(), "sky");
 					SkyBoxList[i]->render();
 				}
 			}
@@ -1604,6 +1678,7 @@ namespace irr
 				{
 					auto node = SolidNodeList[i].Node;
 					LightManager->OnNodePreRender(node);
+					SNodeDebugEvent ev(Driver, MeshCache, node.get(), "solid");
 					node->render();
 					LightManager->OnNodePostRender(node);
 				}
@@ -1612,6 +1687,7 @@ namespace irr
 			{
 				for (u32 i = 0; i < SolidNodeList.size(); ++i)
 				{
+					SNodeDebugEvent ev(Driver, MeshCache, SolidNodeList[i].Node.get(), "solid");
 					SolidNodeList[i].Node->render();
 				}
 			}
@@ -1638,6 +1714,7 @@ namespace irr
 				{
 					auto node = ShadowNodeList[i];
 					LightManager->OnNodePreRender(node);
+					SNodeDebugEvent ev(Driver, MeshCache, node.get(), "shadow");
 					node->render();
 					LightManager->OnNodePostRender(node);
 				}
@@ -1646,6 +1723,7 @@ namespace irr
 			{
 				for (u32 i = 0; i < ShadowNodeList.size(); ++i)
 				{
+					SNodeDebugEvent ev(Driver, MeshCache, ShadowNodeList[i].get(), "shadow");
 					ShadowNodeList[i]->render();
 				}
 			}
@@ -1673,6 +1751,7 @@ namespace irr
 				{
 					auto node = VolumetricEffectNodeList[i];
 					LightManager->OnNodePreRender(node);
+					SNodeDebugEvent ev(Driver, MeshCache, node.get(), "volumetric");
 					node->render();
 					LightManager->OnNodePostRender(node);
 				}
@@ -1681,6 +1760,7 @@ namespace irr
 			{
 				for (u32 i = 0; i < VolumetricEffectNodeList.size(); ++i)
 				{
+					SNodeDebugEvent ev(Driver, MeshCache, VolumetricEffectNodeList[i].get(), "volumetric");
 					VolumetricEffectNodeList[i]->render();
 				}
 			}
@@ -1704,6 +1784,7 @@ namespace irr
 				{
 					auto node = DisplacementEffectNodeList[i];
 					LightManager->OnNodePreRender(node);
+					SNodeDebugEvent ev(Driver, MeshCache, node.get(), "displacement");
 					node->render();
 					LightManager->OnNodePostRender(node);
 				}
@@ -1712,6 +1793,7 @@ namespace irr
 			{
 				for (u32 i = 0; i < DisplacementEffectNodeList.size(); ++i)
 				{
+					SNodeDebugEvent ev(Driver, MeshCache, DisplacementEffectNodeList[i].get(), "displacement");
 					DisplacementEffectNodeList[i]->render();
 				}
 			}
@@ -1735,6 +1817,7 @@ namespace irr
 				{
 					auto node = ReachOverlayNodeList[i];
 					LightManager->OnNodePreRender(node);
+					SNodeDebugEvent ev(Driver, MeshCache, node.get(), "reach");
 					node->render();
 					LightManager->OnNodePostRender(node);
 				}
@@ -1743,6 +1826,7 @@ namespace irr
 			{
 				for (u32 i = 0; i < ReachOverlayNodeList.size(); ++i)
 				{
+					SNodeDebugEvent ev(Driver, MeshCache, ReachOverlayNodeList[i].get(), "reach");
 					ReachOverlayNodeList[i]->render();
 				}
 			}
@@ -1761,6 +1845,7 @@ namespace irr
 
 			for (u32 i = 0; i < CloudVolumeNodeList.size(); ++i)
 			{
+				SNodeDebugEvent ev(Driver, MeshCache, CloudVolumeNodeList[i].get(), "cloud");
 				CloudVolumeNodeList[i]->render();
 			}
 
@@ -1782,6 +1867,7 @@ namespace irr
 				{
 					auto node = TransparentNodeList[i].Node;
 					LightManager->OnNodePreRender(node);
+					SNodeDebugEvent ev(Driver, MeshCache, node.get(), "transparent");
 					node->render();
 					LightManager->OnNodePostRender(node);
 				}
@@ -1789,7 +1875,10 @@ namespace irr
 			else
 			{
 				for (u32 i = 0; i < TransparentNodeList.size(); ++i)
+				{
+					SNodeDebugEvent ev(Driver, MeshCache, TransparentNodeList[i].Node.get(), "transparent");
 					TransparentNodeList[i].Node->render();
+				}
 			}
 
 #ifdef _IRR_SCENEMANAGER_DEBUG
@@ -1818,6 +1907,7 @@ namespace irr
 				{
 					auto node = TransparentEffectNodeList[i].Node;
 					LightManager->OnNodePreRender(node);
+					SNodeDebugEvent ev(Driver, MeshCache, node.get(), "effect");
 					node->render();
 					LightManager->OnNodePostRender(node);
 				}
@@ -1825,7 +1915,10 @@ namespace irr
 			else
 			{
 				for (u32 i = 0; i < TransparentEffectNodeList.size(); ++i)
+				{
+					SNodeDebugEvent ev(Driver, MeshCache, TransparentEffectNodeList[i].Node.get(), "effect");
 					TransparentEffectNodeList[i].Node->render();
+				}
 			}
 #ifdef _IRR_SCENEMANAGER_DEBUG
 			Parameters->setAttribute("drawn_transparent_effect", (s32)TransparentEffectNodeList.size());
@@ -2770,4 +2863,17 @@ namespace irr
 			return mgr;
 		}
 	} // end namespace scene
+
+	namespace video
+	{
+		void IRRCALLCONV setSceneNodeRenderHook(SceneNodeRenderHook hook)
+		{
+			scene::NodeRenderHook.store(hook, std::memory_order_relaxed);
+		}
+
+		void IRRCALLCONV setSceneNodeRenderBeginHook(SceneNodeRenderBeginHook hook)
+		{
+			scene::NodeRenderBeginHook.store(hook, std::memory_order_relaxed);
+		}
+	} // end namespace video
 } // end namespace irr

@@ -25,6 +25,32 @@ namespace irr
 				return format == VK_FORMAT_S8_UINT || format == VK_FORMAT_D16_UNORM_S8_UINT ||
 					format == VK_FORMAT_D24_UNORM_S8_UINT || format == VK_FORMAT_D32_SFLOAT_S8_UINT;
 			}
+
+			// For structures of 32-bit fields only: no padding to compare.
+			template <class T>
+			bool sameContent(const std::vector<T>& a, const T* b, u32 count)
+			{
+				return a.size() == count && (!count || !memcmp(a.data(), b, count * sizeof(T)));
+			}
+
+			//! The only structure SVulkanVertexInputState chains.
+			VkPipelineVertexInputDivisorStateCreateInfoEXT getDivisors(const VkPipelineVertexInputStateCreateInfo& vertexInput)
+			{
+				return vertexInput.pNext ? *static_cast<const VkPipelineVertexInputDivisorStateCreateInfoEXT*>(vertexInput.pNext) :
+					VkPipelineVertexInputDivisorStateCreateInfoEXT();
+			}
+
+			bool sameBindings(const std::vector<VkDescriptorSetLayoutBinding>& a,
+				const VkDescriptorSetLayoutBinding* b, u32 count)
+			{
+				if (a.size() != count)
+					return false;
+				for (u32 i = 0; i < count; ++i)
+					if (a[i].binding != b[i].binding || a[i].descriptorType != b[i].descriptorType ||
+						a[i].descriptorCount != b[i].descriptorCount || a[i].stageFlags != b[i].stageFlags)
+						return false;
+				return true;
+			}
 		}
 
 		size_t hashVertexInputState(const VkPipelineVertexInputStateCreateInfo& vertexInput)
@@ -45,6 +71,12 @@ namespace irr
 				combineHash(h, static_cast<size_t>(attribute.binding));
 				combineHash(h, static_cast<size_t>(attribute.format));
 				combineHash(h, static_cast<size_t>(attribute.offset));
+			}
+			const VkPipelineVertexInputDivisorStateCreateInfoEXT divisors = getDivisors(vertexInput);
+			for (u32 i = 0; i < divisors.vertexBindingDivisorCount; ++i)
+			{
+				combineHash(h, static_cast<size_t>(divisors.pVertexBindingDivisors[i].binding));
+				combineHash(h, static_cast<size_t>(divisors.pVertexBindingDivisors[i].divisor));
 			}
 			return h;
 		}
@@ -84,9 +116,11 @@ namespace irr
 			const SVulkanContext& context, const VkDescriptorSetLayoutBinding* bindings, u32 bindingCount)
 		{
 			const size_t hash = hashDescriptorSetLayoutBindings(bindings, bindingCount);
-			auto cached = DescriptorSetLayouts.find(hash);
-			if (cached != DescriptorSetLayouts.end())
-				return cached->second;
+			std::lock_guard<std::mutex> lock(Mutex);
+			std::vector<SSetLayout>& bucket = DescriptorSetLayouts[hash];
+			for (const SSetLayout& entry : bucket)
+				if (sameBindings(entry.Bindings, bindings, bindingCount))
+					return entry.Layout;
 
 			if (!context.Device)
 			{
@@ -106,7 +140,8 @@ namespace irr
 				return VK_NULL_HANDLE;
 
 			Device = context.Device;
-			DescriptorSetLayouts[hash] = layout;
+			const SSetLayout entry = { std::vector<VkDescriptorSetLayoutBinding>(bindings, bindings + bindingCount), layout };
+			bucket.push_back(entry);
 			return layout;
 		}
 
@@ -115,9 +150,13 @@ namespace irr
 			const VkPushConstantRange* pushConstantRange)
 		{
 			const size_t hash = hashPipelineLayoutKey(setLayouts, setLayoutCount, pushConstantRange);
-			auto cached = PipelineLayouts.find(hash);
-			if (cached != PipelineLayouts.end())
-				return cached->second;
+			const VkPushConstantRange pushConstants = pushConstantRange ? *pushConstantRange : VkPushConstantRange();
+			std::lock_guard<std::mutex> lock(Mutex);
+			std::vector<SPipelineLayout>& bucket = PipelineLayouts[hash];
+			for (const SPipelineLayout& entry : bucket)
+				if (sameContent(entry.SetLayouts, setLayouts, setLayoutCount) &&
+					!memcmp(&entry.PushConstants, &pushConstants, sizeof(pushConstants)))
+					return entry.Layout;
 
 			if (!context.Device)
 			{
@@ -138,7 +177,9 @@ namespace irr
 				return VK_NULL_HANDLE;
 
 			Device = context.Device;
-			PipelineLayouts[hash] = layout;
+			const SPipelineLayout entry = { std::vector<VkDescriptorSetLayout>(setLayouts, setLayouts + setLayoutCount),
+				pushConstants, layout };
+			bucket.push_back(entry);
 			return layout;
 		}
 
@@ -146,46 +187,39 @@ namespace irr
 		{
 			if (Device)
 			{
-				for (auto& entry : PipelineLayouts)
-					vk::DestroyPipelineLayout(Device, entry.second, nullptr);
-				for (auto& entry : DescriptorSetLayouts)
-					vk::DestroyDescriptorSetLayout(Device, entry.second, nullptr);
+				for (auto& bucket : PipelineLayouts)
+					for (SPipelineLayout& entry : bucket.second)
+						vk::DestroyPipelineLayout(Device, entry.Layout, nullptr);
+				for (auto& bucket : DescriptorSetLayouts)
+					for (SSetLayout& entry : bucket.second)
+						vk::DestroyDescriptorSetLayout(Device, entry.Layout, nullptr);
 			}
 			PipelineLayouts.clear();
 			DescriptorSetLayouts.clear();
 			Device = VK_NULL_HANDLE;
 		}
 
-		void CVulkanPipelineCache::ensurePipelineCache(const SVulkanContext& context)
-		{
-			if (PipelineCache != VK_NULL_HANDLE || !context.Device)
-				return;
-
-			VkPipelineCacheCreateInfo info = {};
-			info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
-			if (vulkanFailed("CVulkanPipelineCache: vkCreatePipelineCache",
-				vk::CreatePipelineCache(context.Device, &info, nullptr, &PipelineCache)))
-				PipelineCache = VK_NULL_HANDLE;
-			else
-				Device = context.Device;
-		}
-
 		VkPipeline CVulkanPipelineCache::getOrCreate(const SVulkanContext& context,
 			const SVulkanPipelineKey& key, VkShaderModule vertexShader, VkShaderModule fragmentShader,
 			const VkPipelineVertexInputStateCreateInfo& vertexInput, VkPipelineLayout pipelineLayout,
 			VkShaderModule geometryShader, VkShaderModule tessControlShader, VkShaderModule tessEvalShader,
-			u32 patchControlPoints, const SVulkanStageEntryPoints* entryPoints)
+			const SVulkanStageEntryPoints* entryPoints)
 		{
 			const SVulkanStageEntryPoints defaultEntryPoints;
 			if (!entryPoints)
 				entryPoints = &defaultEntryPoints;
-			// Keyed on the hash alone, with no comparison of the keys themselves: two distinct keys
-			// hashing to the same value would silently share a pipeline. Same known limitation as
-			// CD3D12PSOCache::getOrCreate().
+			const VkPipelineVertexInputDivisorStateCreateInfoEXT divisors = getDivisors(vertexInput);
 			const size_t hash = key.computeHash();
 			auto it = Cache.find(hash);
 			if (it != Cache.end())
-				return it->second;
+				for (const SEntry& entry : it->second)
+					if (entry.Key == key &&
+						sameContent(entry.Bindings, vertexInput.pVertexBindingDescriptions,
+							vertexInput.vertexBindingDescriptionCount) &&
+						sameContent(entry.Attributes, vertexInput.pVertexAttributeDescriptions,
+							vertexInput.vertexAttributeDescriptionCount) &&
+						sameContent(entry.Divisors, divisors.pVertexBindingDivisors, divisors.vertexBindingDivisorCount))
+						return entry.Pipeline;
 
 			if (!context.Device || !vertexShader || !fragmentShader || !pipelineLayout)
 			{
@@ -199,8 +233,6 @@ namespace irr
 					" pipeline not created", ELL_ERROR);
 				return VK_NULL_HANDLE;
 			}
-
-			ensurePipelineCache(context);
 
 			// At most five stages, packed contiguously: an absent optional module simply adds nothing,
 			// which is how Vulkan expresses what D3D12 expresses with an empty bytecode slot.
@@ -216,22 +248,29 @@ namespace irr
 				info.module = module;
 				info.pName = (entryPoint && entryPoint[0]) ? entryPoint : "main";
 			};
-			addStage(VK_SHADER_STAGE_VERTEX_BIT, vertexShader, entryPoints->Vertex);
-			addStage(VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, tessControlShader, entryPoints->TessControl);
+			addStage(key.Mesh ? VK_SHADER_STAGE_MESH_BIT_EXT : VK_SHADER_STAGE_VERTEX_BIT, vertexShader, entryPoints->Vertex);
+			addStage(key.Mesh ? VK_SHADER_STAGE_TASK_BIT_EXT : VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, tessControlShader,
+				entryPoints->TessControl);
 			addStage(VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, tessEvalShader, entryPoints->TessEval);
 			addStage(VK_SHADER_STAGE_GEOMETRY_BIT, geometryShader, entryPoints->Geometry);
-			addStage(VK_SHADER_STAGE_FRAGMENT_BIT, fragmentShader, entryPoints->Fragment);
+			// Without rasterization a pipeline has no fragment state, and may not have the stage either.
+			if (!key.RasterizerDiscard)
+				addStage(VK_SHADER_STAGE_FRAGMENT_BIT, fragmentShader, entryPoints->Fragment);
 
 			VkPipelineInputAssemblyStateCreateInfo inputAssembly = {};
 			inputAssembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
 			inputAssembly.topology = key.Topology;
-			// Strips are cut by the 0xFFFF/0xFFFFFFFF index the same way D3D12 cuts them, and a list
-			// topology ignores the flag entirely, so it can stay on unconditionally.
-			inputAssembly.primitiveRestartEnable = VK_TRUE;
+			// Restart on a list or patch topology is a validation error without VK_EXT_primitive_topology_list_restart.
+			inputAssembly.primitiveRestartEnable =
+				(key.Topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
+				key.Topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
+				key.Topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY ||
+				key.Topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY ||
+				key.Topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) ? VK_TRUE : VK_FALSE;
 
 			VkPipelineTessellationStateCreateInfo tessellation = {};
 			tessellation.sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO;
-			tessellation.patchControlPoints = patchControlPoints;
+			tessellation.patchControlPoints = key.PatchControlPoints;
 
 			// Viewport and scissor are dynamic (vkCmdSetViewport/vkCmdSetScissor), so the pipeline only
 			// declares their count: one each, or the setViewPorts() count when the multiViewport
@@ -241,15 +280,27 @@ namespace irr
 			viewportState.viewportCount = key.ViewportCount ? key.ViewportCount : 1;
 			viewportState.scissorCount = viewportState.viewportCount;
 
-			const VkDynamicState dynamicStates[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+			VkDynamicState dynamicStates[7] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+			u32 dynamicStateCount = 2;
+			// Only where they are read, since a draw has to set every state its pipeline declares.
+			if (key.StencilTestEnable)
+				dynamicStates[dynamicStateCount++] = VK_DYNAMIC_STATE_STENCIL_REFERENCE;
+			if (key.usesBlendConstants())
+				dynamicStates[dynamicStateCount++] = VK_DYNAMIC_STATE_BLEND_CONSTANTS;
+			if (key.DepthBounds)
+				dynamicStates[dynamicStateCount++] = VK_DYNAMIC_STATE_DEPTH_BOUNDS;
+			if (key.ShadingRate)
+				dynamicStates[dynamicStateCount++] = VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR;
+			if (key.SampleLocations)
+				dynamicStates[dynamicStateCount++] = VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_EXT;
 			VkPipelineDynamicStateCreateInfo dynamicState = {};
 			dynamicState.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
-			dynamicState.dynamicStateCount = 2;
+			dynamicState.dynamicStateCount = dynamicStateCount;
 			dynamicState.pDynamicStates = dynamicStates;
 
 			VkPipelineRasterizationStateCreateInfo rasterization = {};
 			rasterization.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
-			rasterization.depthClampEnable = VK_FALSE;
+			rasterization.depthClampEnable = key.DepthClamp ? VK_TRUE : VK_FALSE;
 			// A stream-output material captures its primitives and rasterizes nothing.
 			rasterization.rasterizerDiscardEnable = key.RasterizerDiscard ? VK_TRUE : VK_FALSE;
 			rasterization.polygonMode = key.PolygonMode;
@@ -258,7 +309,7 @@ namespace irr
 			rasterization.depthBiasEnable = (key.DepthBiasConstant != 0.0f || key.DepthBiasSlope != 0.0f) ?
 				VK_TRUE : VK_FALSE;
 			rasterization.depthBiasConstantFactor = key.DepthBiasConstant;
-			rasterization.depthBiasClamp = 0.0f;
+			rasterization.depthBiasClamp = key.DepthBiasClamp;
 			rasterization.depthBiasSlopeFactor = key.DepthBiasSlope;
 			rasterization.lineWidth = 1.0f;
 
@@ -281,15 +332,20 @@ namespace irr
 			// SMaterial::SampleMask; one 32-bit word covers every sample count the driver creates.
 			const VkSampleMask sampleMask = key.SampleMask;
 			multisample.pSampleMask = &sampleMask;
+			const SVulkanSampleLocations locations(SSamplePositions(), key.SampleCount); // the draws replace them
+			VkPipelineSampleLocationsStateCreateInfoEXT sampleLocations = {};
+			sampleLocations.sType = VK_STRUCTURE_TYPE_PIPELINE_SAMPLE_LOCATIONS_STATE_CREATE_INFO_EXT;
+			sampleLocations.sampleLocationsEnable = VK_TRUE;
+			sampleLocations.sampleLocationsInfo = locations.Info;
+			if (key.SampleLocations)
+				multisample.pNext = &sampleLocations;
 
-			// Depth/stencil. The stencil ops support shadow volumes; front and back faces get the same
-			// ops, since a pipeline needing them already culls one face.
 			VkPipelineDepthStencilStateCreateInfo depthStencil = {};
 			depthStencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
 			depthStencil.depthTestEnable = key.DepthTestEnable ? VK_TRUE : VK_FALSE;
 			depthStencil.depthWriteEnable = key.DepthWriteEnable ? VK_TRUE : VK_FALSE;
 			depthStencil.depthCompareOp = key.DepthCompareOp;
-			depthStencil.depthBoundsTestEnable = VK_FALSE;
+			depthStencil.depthBoundsTestEnable = key.DepthBounds ? VK_TRUE : VK_FALSE;
 			depthStencil.stencilTestEnable = key.StencilTestEnable ? VK_TRUE : VK_FALSE;
 			depthStencil.front.failOp = key.StencilFailOp;
 			depthStencil.front.passOp = key.StencilPassOp;
@@ -297,13 +353,14 @@ namespace irr
 			depthStencil.front.compareOp = key.StencilCompareOp;
 			depthStencil.front.compareMask = key.StencilReadMask;
 			depthStencil.front.writeMask = key.StencilWriteMask;
-			// Baked into the pipeline rather than set per draw: VK_DYNAMIC_STATE_STENCIL_REFERENCE is
-			// deliberately not among the dynamic states above.
-			depthStencil.front.reference = 0;
 			depthStencil.back = depthStencil.front;
+			depthStencil.back.failOp = key.StencilBackFailOp;
+			depthStencil.back.passOp = key.StencilBackPassOp;
+			depthStencil.back.depthFailOp = key.StencilBackDepthFailOp;
+			depthStencil.back.compareOp = key.StencilBackCompareOp;
 
 			// Blend - one set of parameters from the material, replicated to every active attachment
-			// unless an IRenderTarget override (TargetOverrideMask) replaces it on that slot, the
+			// unless a blend of its own (TargetOverrideMask) replaces it on that slot, the
 			// per-target form CD3D11Driver::setRenderTarget(array) offers. Four material modes are
 			// covered (see SVulkanPipelineKey::EBlendMode); anything else falls back to None.
 			VkPipelineColorBlendAttachmentState blendAttachment = {};
@@ -330,15 +387,14 @@ namespace irr
 				blendAttachment.alphaBlendOp = VK_BLEND_OP_ADD;
 				break;
 			case SVulkanPipelineKey::EBlendMode::Custom:
-				// EMT_ONETEXTURE_BLEND: source * sourceFactor + dest * destFactor, factors decoded
-				// from SMaterial::MaterialTypeParam by the caller.
+				// EMT_ONETEXTURE_BLEND, or SMaterial::BlendFactor, decoded by the caller.
 				blendAttachment.blendEnable = VK_TRUE;
 				blendAttachment.srcColorBlendFactor = key.CustomSrcColorFactor;
 				blendAttachment.dstColorBlendFactor = key.CustomDstColorFactor;
 				blendAttachment.colorBlendOp = key.CustomBlendOp;
 				blendAttachment.srcAlphaBlendFactor = key.CustomSrcAlphaFactor;
 				blendAttachment.dstAlphaBlendFactor = key.CustomDstAlphaFactor;
-				blendAttachment.alphaBlendOp = key.CustomBlendOp;
+				blendAttachment.alphaBlendOp = key.CustomAlphaBlendOp;
 				break;
 			case SVulkanPipelineKey::EBlendMode::None:
 			default:
@@ -365,12 +421,29 @@ namespace irr
 				target.blendEnable = key.TargetBlendEnable[i] ? VK_TRUE : VK_FALSE;
 				target.srcColorBlendFactor = key.TargetSrcFactor[i];
 				target.dstColorBlendFactor = key.TargetDstFactor[i];
-				target.colorBlendOp = VK_BLEND_OP_ADD;
-				target.srcAlphaBlendFactor = key.TargetSrcFactor[i];
-				target.dstAlphaBlendFactor = key.TargetDstFactor[i];
-				target.alphaBlendOp = VK_BLEND_OP_ADD;
+				target.colorBlendOp = key.TargetBlendOp[i];
+				target.srcAlphaBlendFactor = key.TargetSrcAlphaFactor[i];
+				target.dstAlphaBlendFactor = key.TargetDstAlphaFactor[i];
+				target.alphaBlendOp = key.TargetAlphaBlendOp[i];
 				target.colorWriteMask = key.TargetWriteMask[i];
 			}
+			for (u32 i = 0; i < colorCount; ++i)
+			{
+				if (!blendAttachments[i].blendEnable)
+					continue;
+				VkFormatProperties properties = {};
+				vk::GetPhysicalDeviceFormatProperties(context.PhysicalDevice, key.ColorFormats[i], &properties);
+				if (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT)
+					continue;
+				// An integer format, say. Without independentBlend all have to stay the same.
+				blendAttachments[i].blendEnable = VK_FALSE;
+				for (u32 other = 0; other < colorCount && !context.HasIndependentBlend; ++other)
+					blendAttachments[other].blendEnable = VK_FALSE;
+			}
+
+			// The mask of the pass on top. Without independentBlend that of the first target serves for all.
+			for (u32 i = 0; i < colorCount; ++i)
+				blendAttachments[i].colorWriteMask &= (key.PassColorMask >> (context.HasIndependentBlend ? 4 * i : 0)) & 15;
 
 			VkPipelineColorBlendStateCreateInfo colorBlend = {};
 			colorBlend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
@@ -393,6 +466,7 @@ namespace irr
 
 			VkPipelineRenderingCreateInfo renderingInfo = {};
 			renderingInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+			renderingInfo.viewMask = key.ViewMask;
 			renderingInfo.colorAttachmentCount = colorCount;
 			renderingInfo.pColorAttachmentFormats = colorCount ? colorFormats : nullptr;
 			renderingInfo.depthAttachmentFormat = key.DepthFormat;
@@ -402,10 +476,12 @@ namespace irr
 			VkGraphicsPipelineCreateInfo desc = {};
 			desc.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
 			desc.pNext = &renderingInfo;
+			if (key.RateImage)
+				desc.flags |= VK_PIPELINE_CREATE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
 			desc.stageCount = stageCount;
 			desc.pStages = stages;
-			desc.pVertexInputState = &vertexInput;
-			desc.pInputAssemblyState = &inputAssembly;
+			desc.pVertexInputState = key.Mesh ? nullptr : &vertexInput;
+			desc.pInputAssemblyState = key.Mesh ? nullptr : &inputAssembly;
 			desc.pTessellationState = (tessControlShader && tessEvalShader) ? &tessellation : nullptr;
 			desc.pViewportState = &viewportState;
 			desc.pRasterizationState = &rasterization;
@@ -419,26 +495,29 @@ namespace irr
 
 			VkPipeline pipeline = VK_NULL_HANDLE;
 			if (vulkanFailed("CVulkanPipelineCache::getOrCreate: vkCreateGraphicsPipelines",
-				vk::CreateGraphicsPipelines(context.Device, PipelineCache, 1, &desc, nullptr, &pipeline)))
+				vk::CreateGraphicsPipelines(context.Device, context.PipelineCache, 1, &desc, nullptr, &pipeline)))
 				return VK_NULL_HANDLE;
 
 			Device = context.Device;
-			Cache[hash] = pipeline;
+			SEntry entry;
+			entry.Key = key;
+			entry.Bindings.assign(vertexInput.pVertexBindingDescriptions,
+				vertexInput.pVertexBindingDescriptions + vertexInput.vertexBindingDescriptionCount);
+			entry.Attributes.assign(vertexInput.pVertexAttributeDescriptions,
+				vertexInput.pVertexAttributeDescriptions + vertexInput.vertexAttributeDescriptionCount);
+			entry.Divisors.assign(divisors.pVertexBindingDivisors, divisors.pVertexBindingDivisors + divisors.vertexBindingDivisorCount);
+			entry.Pipeline = pipeline;
+			Cache[hash].push_back(std::move(entry));
 			return pipeline;
 		}
 
 		void CVulkanPipelineCache::clear()
 		{
-			// Pipelines first, then the object that cached their compilation - never the other way.
 			if (Device)
-			{
-				for (auto& entry : Cache)
-					vk::DestroyPipeline(Device, entry.second, nullptr);
-				if (PipelineCache != VK_NULL_HANDLE)
-					vk::DestroyPipelineCache(Device, PipelineCache, nullptr);
-			}
+				for (auto& bucket : Cache)
+					for (SEntry& entry : bucket.second)
+						vk::DestroyPipeline(Device, entry.Pipeline, nullptr);
 			Cache.clear();
-			PipelineCache = VK_NULL_HANDLE;
 			Device = VK_NULL_HANDLE;
 		}
 

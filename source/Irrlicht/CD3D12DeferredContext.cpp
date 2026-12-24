@@ -70,6 +70,14 @@ namespace irr
 			// cache (CD3D12Driver::createNullTexture()): ~CNullDriver() on THIS context therefore
 			// drops nothing and cannot destroy a texture still used elsewhere.
 
+			// The registry's fence, not a private one: dynamic buffer versions stamp draws by slot.
+			RecorderSlot = MaxRecorderSlots;
+			if (!ResourceOwner->acquireRecorderSlot(RecorderSlot, Fence, FenceValue))
+			{
+				os::Printer::log("CD3D12DeferredContext: no free recorder fence slot (too many live deferred contexts)", ELL_ERROR);
+				return;
+			}
+
 			// One allocator per ring slot: beginRecording() rotates through them so it never resets
 			// one the GPU may still be executing, which is the only way to avoid blocking on the
 			// previous submission (the caller cannot wait -- see beginRecording).
@@ -106,6 +114,10 @@ namespace irr
 				CommandList = nullptr;
 				return;
 			}
+			CommandList.As(&CommandList5);
+			CommandList.As(&CommandList6);
+			ResourceOwner->RecordedStates[RecorderSlot].List = CommandList.Get();
+			++ResourceOwner->RecordedListCount;
 			// An ID3D12GraphicsCommandList is created already open (ready to record) --
 			// unlike ID3D11DeviceContext::CreateDeferredContext(), no initial reset is required
 			// before the first recording.
@@ -130,14 +142,6 @@ namespace irr
 				os::Printer::log("CD3D12DeferredContext: createDepthStencilBuffer failed"
 					" (no depth/stencil on this context's target)", ELL_WARNING);
 
-			// Completion fence owned by this context -- NOT the immediate driver's, which tracks
-			// its own swapchain frames on a potentially different thread (concurrent draws are
-			// allowed, see CD3D12Driver.h). Distinct from UploadFence (shared with `immediate`,
-			// see the base constructor above): endUploadAndWait() never touches this Fence.
-			hr = Device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&Fence));
-			if (FAILED(hr))
-				os::Printer::log("CD3D12DeferredContext: CreateFence failed"
-					" (waitForCompletion() will not be able to wait on the GPU)", ELL_ERROR);
 			FenceEvent = ::CreateEvent(nullptr, FALSE, FALSE, nullptr);
 
 			prepareRecordingState();
@@ -145,11 +149,16 @@ namespace irr
 
 		CD3D12DeferredContext::~CD3D12DeferredContext()
 		{
+			finishRecordedRayScenes(false);
 			// No explicit cleanup here: ImmediateDriver is not owned (no drop()), and waiting for
 			// the GPU to finish the last submission before freeing resources (allocator/rings/
 			// heaps) is already handled by ~CD3D12Driver() -- its `if (DirectQueue && Fence)`
 			// guard is true for this context (shared DirectQueue non-null, our own Fence), so the
 			// base destructor waits correctly.
+			if (NextTarget)
+				ImmediateDriver->removeTexture(NextTarget);
+			for (size_t i = 0; i < OldTargets.size(); ++i)
+				ImmediateDriver->removeTexture(OldTargets[i]);
 		}
 
 		bool CD3D12DeferredContext::beginScene(bool, bool, SColor, const SExposedVideoData&, core::rect<s32>*)
@@ -162,10 +171,20 @@ namespace irr
 			return true;
 		}
 
-		void CD3D12DeferredContext::OnResize(const core::dimension2d<u32>&)
+		void CD3D12DeferredContext::OnResize(const core::dimension2d<u32>& size)
 		{
-			os::Printer::log("CD3D12DeferredContext::OnResize: no swapchain on a deferred"
-				" context -- ignored", ELL_WARNING);
+			if (!Target || size.Width == 0 || size.Height == 0 ||
+				size == (NextTarget ? NextTarget : Target)->getSize())
+				return;
+			if (NextTarget)
+				ImmediateDriver->removeTexture(NextTarget);
+			NextTarget = nullptr;
+			if (size == Target->getSize())
+				return;
+			NextTarget = addRenderTargetTexture(size, "CD3D12DeferredContext_Target", ECF_A8R8G8B8);
+			if (!NextTarget)
+				os::Printer::log("CD3D12DeferredContext::OnResize: render target creation failed, keeping"
+					" the current one", ELL_ERROR);
 		}
 
 		void CD3D12DeferredContext::prepareRecordingState()
@@ -179,9 +198,13 @@ namespace irr
 
 			frame.ConstantRingOffset = 0;
 			frame.ShaderVisibleSRVNext = 0;
+			BindlessTable.Heap = nullptr;
 			frame.VertexRingOffset = 0;
-			ID3D12DescriptorHeap* heaps[] = { frame.ShaderVisibleSRVHeap.Get() };
-			CommandList->SetDescriptorHeaps(1, heaps);
+			// Both heaps, same as CD3D12Driver's own SetDescriptorHeaps calls -- omitting the sampler
+			// heap here left it unbound on this command list, so any draw needing a sampler (i.e. any
+			// textured material) hit D3D12 EXECUTION ERROR #708 SET_DESCRIPTOR_TABLE_INVALID.
+			ID3D12DescriptorHeap* heaps[] = { frame.ShaderVisibleSRVHeap.Get(), ShaderVisibleSamplerHeap.Get() };
+			CommandList->SetDescriptorHeaps(2, heaps);
 
 			if (!Target)
 				return;
@@ -190,6 +213,10 @@ namespace irr
 			// (its "draw outside beginScene()" guard), and this context's beginScene() is a no-op,
 			// so the recording itself is the open scene here.
 			SceneOpen = true;
+			Recording = std::make_shared<std::atomic<u64>>(0);
+			PredicationActive = false;
+			PixelUAVWritten = false;
+			StreamOutputCounterState = D3D12_RESOURCE_STATE_COMMON;
 
 			// Clears on every (re)start of recording -- makes an execute() reproducible even
 			// with no draw calls (useful for tests), and resets the target to a clean state
@@ -202,51 +229,21 @@ namespace irr
 			// Draws into its OWN offscreen render target texture -- see the .h file header
 			// comment for why this context doesn't target the immediate driver's back buffer.
 			CD3D12Texture* target = static_cast<CD3D12Texture*>(Target);
-			// Created in RENDER_TARGET, but the immediate driver drawing the previous recording's
-			// result as a texture left it in PIXEL_SHADER_RESOURCE; a no-op the first time round.
-			target->transitionTo(CommandList.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET);
-
-			// The same bookkeeping CD3D12Driver::setRenderTarget() keeps: buildPSOKeyFromMaterial()
-			// reads the formats and sample count, the 2D projection reads the size. Without it a
-			// recording that bound a user texture leaves those describing that texture, and the next
-			// recording into this target draws with the wrong size (nothing visible) or a rejected PSO.
-			const core::dimension2d<u32>& size = Target->getSize();
-			CurrentRenderTarget = Target;
-			CurrentRenderTargetSize = size;
-			CurrentRTVCount = 1;
-			CurrentRTVFormats[0] = target->getDxgiFormat();
-			CurrentRTVSampleCount = 1;
-			MrtBlend.reset();
-
-			D3D12_CPU_DESCRIPTOR_HANDLE* dsvPtr = nullptr;
+			SD3D12Pass pass;
+			pass.ColorCount = 1;
+			pass.Size = Target->getSize();
+			attachPart(pass.Color[0], target, 0, 0, 1);
+			if (clearColor)
+				pass.Color[0].clear(SColorf(color));
 			if (HasDepthStencilBuffer)
 			{
-				CurrentDSVHandle = DSVHandle;
-				CurrentDSVFormat = DepthStencilFormat;
-				dsvPtr = &CurrentDSVHandle;
+				pass.Depth.View = DSVHandle;
+				pass.Depth.SamplePositions = &DepthSamplePositions;
 			}
-			else
-				CurrentDSVHandle = {};
-			CurrentSceneHasDepthStencil = (dsvPtr != nullptr);
-
-			D3D12_CPU_DESCRIPTOR_HANDLE rtv = target->getRenderTargetView();
-			if (clearColor)
-			{
-				FLOAT clear[4] = { color.getRed() / 255.0f, color.getGreen() / 255.0f,
-					color.getBlue() / 255.0f, color.getAlpha() / 255.0f };
-				CommandList->ClearRenderTargetView(rtv, clear, 0, nullptr);
-			}
-			if (dsvPtr && clearDepth)
-				CommandList->ClearDepthStencilView(*dsvPtr,
-					D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 1.0f, 0, 0, nullptr);
-			CommandList->OMSetRenderTargets(1, &rtv, FALSE, dsvPtr);
-			CurrentRTVHandles[0] = rtv;
-
-			D3D12_VIEWPORT viewport = { 0.0f, 0.0f, static_cast<float>(size.Width),
-				static_cast<float>(size.Height), 0.0f, 1.0f };
-			CommandList->RSSetViewports(1, &viewport);
-			ViewPort = core::rect<s32>(0, 0, static_cast<s32>(size.Width), static_cast<s32>(size.Height));
-			setScissorFromClip(nullptr);
+			pass.Depth.Format = DepthStencilFormat;
+			if (clearDepth)
+				pass.ClearDepth = D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL; // reversed-Z: far = 0
+			bindPass(pass);
 		}
 
 		bool CD3D12DeferredContext::setRenderTarget(video::ITexture* texture, bool clearBackBuffer,
@@ -301,8 +298,37 @@ namespace irr
 				}
 			}
 
+			if (NextTarget)
+			{
+				// The old one stays in the cache until execute(), which runs on the owner's thread.
+				OldTargets.push_back(Target);
+				Target = NextTarget;
+				NextTarget = nullptr;
+				WindowSize = Target->getSize();
+				// The depth buffer is replaced in place, so nothing in flight may still use it.
+				waitForCompletion();
+				if (!createDepthStencilBuffer(WindowSize.Width, WindowSize.Height))
+					os::Printer::log("CD3D12DeferredContext::beginRecording: createDepthStencilBuffer failed"
+						" (no depth/stencil on this context's target)", ELL_WARNING);
+			}
+
+			if (SceneOpen)
+			{
+				// Never executed: discarded, and its queries with it.
+				CommandList->Close();
+				ResourceOwner->closeRecordedStates(RecorderSlot, false);
+				finishRecordedRayScenes(false);
+				for (auto& query : OcclusionQueries)
+					if (query.second.PendingFenceValue > FenceValue)
+					{
+						query.second.PendingFenceValue = 0;
+						query.second.HasRun = false;
+					}
+			}
 			frame.CommandAllocator->Reset();
+			frame.Keep.clear();
 			CommandList->Reset(frame.CommandAllocator.Get(), nullptr);
+			forgetListState();
 			prepareRecordingState();
 		}
 
@@ -322,17 +348,46 @@ namespace irr
 				return;
 			}
 
+			if (SceneOpen && StreamOutputCount)
+				setStreamOutputBuffer(nullptr); // readable for whoever draws it next
+			if (SceneOpen)
+				finishPixelUAVs();
 			// Closed either way: nothing may be recorded until beginRecording() reopens it.
 			SceneOpen = false;
 			HRESULT hr = CommandList->Close();
 			if (FAILED(hr))
 			{
 				os::Printer::log("CD3D12DeferredContext::execute: Close failed", ELL_ERROR);
+				ResourceOwner->closeRecordedStates(RecorderSlot, false);
+				finishRecordedRayScenes(false);
 				return;
 			}
 
+			target->wantAllAsync();
+			// What the target recorded before this call runs before it, as on D3D11.
+			target->followScene();
+			if (target->canSplitScene())
+			{
+				if (ResourceOwner->RecordedStates[RecorderSlot].BindlessSerial.load())
+					ResourceOwner->readyBindless(target->CommandList.Get(), true, true, false);
+				ResourceOwner->openRecordedStates(RecorderSlot, target->CommandList.Get());
+				target->flushCommandList(false);
+			}
+			else
+			{
+				{
+					PendingComputeScope pending(target);
+					if (ResourceOwner->RecordedStates[RecorderSlot].BindlessSerial.load())
+						ResourceOwner->readyBindless(pending.commandList(), true, true, false);
+					ResourceOwner->openRecordedStates(RecorderSlot, pending.commandList());
+				}
+				target->flushPendingCompute();
+			}
 			ID3D12CommandList* lists[] = { CommandList.Get() };
+			target->waitForAsync();
 			target->DirectQueue->ExecuteCommandLists(1, lists);
+			ResourceOwner->closeRecordedStates(RecorderSlot, true);
+			finishRecordedRayScenes(true);
 
 			if (Fence)
 			{
@@ -341,7 +396,12 @@ namespace irr
 				// Stamp the slot this submission used, so beginRecording() knows when it may be
 				// reset. Without this the ring rotates but never actually waits for anything.
 				Frames[CurrentFrameIndex].FenceValue = FenceValue;
+				*Recording = FenceValue;
 			}
+
+			for (size_t i = 0; i < OldTargets.size(); ++i)
+				ImmediateDriver->removeTexture(OldTargets[i]);
+			OldTargets.clear();
 		}
 
 		void CD3D12DeferredContext::waitForCompletion()
@@ -354,6 +414,14 @@ namespace irr
 				Fence->SetEventOnCompletion(FenceValue, FenceEvent);
 				::WaitForSingleObject(FenceEvent, INFINITE);
 			}
+		}
+
+		bool CD3D12DeferredContext::tryReadTexture(ITexture*, u32, void*, u32, bool)
+		{
+			if (!WarnedReadInRecording)
+				os::Printer::log("CD3D12DeferredContext::tryReadTexture: a readback is fetched on the immediate driver", ELL_WARNING);
+			WarnedReadInRecording = true;
+			return false;
 		}
 
 		IVideoDriver* CD3D12DeferredContext::createDeferredContext()

@@ -5,11 +5,6 @@
 #include "CVulkanOcclusionQuery.h"
 #ifdef _IRR_COMPILE_WITH_VULKAN_
 
-#include "IMesh.h"
-#include "IMeshBuffer.h"
-#include "IVertexBuffer.h"
-#include "IIndexBuffer.h"
-#include "S3DVertex.h"
 #include "os.h"
 
 namespace irr
@@ -28,8 +23,11 @@ namespace irr
 
 		bool CVulkanOcclusionQuery::create()
 		{
-			if (QueryPool != VK_NULL_HANDLE)
-				return true;
+			return isValid() || addPool();
+		}
+
+		bool CVulkanOcclusionQuery::addPool()
+		{
 			if (Context.Device == VK_NULL_HANDLE || !vk::CreateQueryPool)
 			{
 				os::Printer::log("CVulkanOcclusionQuery: no Vulkan device to create the query pool on", ELL_ERROR);
@@ -39,21 +37,18 @@ namespace irr
 			VkQueryPoolCreateInfo poolInfo = {};
 			poolInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
 			poolInfo.queryType = VK_QUERY_TYPE_OCCLUSION;
-			poolInfo.queryCount = QueryCapacity;
+			poolInfo.queryCount = QueriesPerPool;
 
-			VkResult result = vk::CreateQueryPool(Context.Device, &poolInfo, nullptr, &QueryPool);
-			if (vulkanFailed("CVulkanOcclusionQuery: vkCreateQueryPool (occlusion)", result))
-			{
-				QueryPool = VK_NULL_HANDLE;
+			VkQueryPool pool = VK_NULL_HANDLE;
+			if (vulkanFailed("CVulkanOcclusionQuery: vkCreateQueryPool (occlusion)",
+				vk::CreateQueryPool(Context.Device, &poolInfo, nullptr, &pool)))
 				return false;
-			}
 
-			// Handed out from the back, so the first node registered lands on slot 0.
-			FreeSlots.clear();
-			FreeSlots.reserve(QueryCapacity);
-			for (u32 i = 0; i < QueryCapacity; ++i)
-				FreeSlots.push_back(QueryCapacity - 1 - i);
-
+			// Handed out from the back, so the first node registered lands on the pool's first slot.
+			const u32 firstSlot = static_cast<u32>(Pools.size()) * QueriesPerPool;
+			Pools.push_back(pool);
+			for (u32 i = QueriesPerPool; i-- > 0;)
+				FreeSlots.push_back(firstSlot + i);
 			return true;
 		}
 
@@ -62,77 +57,28 @@ namespace irr
 			Queries.clear();
 			FreeSlots.clear();
 
-			if (QueryPool != VK_NULL_HANDLE)
-			{
+			for (size_t i = 0; i < Pools.size(); ++i)
 				if (vk::DestroyQueryPool && Context.Device != VK_NULL_HANDLE)
-					vk::DestroyQueryPool(Context.Device, QueryPool, nullptr);
-				QueryPool = VK_NULL_HANDLE;
-			}
+					vk::DestroyQueryPool(Context.Device, Pools[i], nullptr);
+			Pools.clear();
 		}
 
 		// ================================ Registration ================================
 
-		void CVulkanOcclusionQuery::addQuery(std::shared_ptr<scene::ISceneNode> node, const scene::IMesh* mesh)
+		bool CVulkanOcclusionQuery::addQuery(std::shared_ptr<scene::ISceneNode> node)
 		{
 			if (!node)
-				return;
-			if (!mesh)
-			{
-				os::Printer::log("CVulkanOcclusionQuery::addQuery: a null mesh is not supported"
-					" (the node's mesh is not looked up automatically)", ELL_WARNING);
-				return;
-			}
+				return false;
 			if (Queries.find(node) != Queries.end())
-				return; // already registered
-
-			if (FreeSlots.empty())
-			{
-				os::Printer::log("CVulkanOcclusionQuery::addQuery: occlusion query capacity reached"
-					" (see QueryCapacity)", ELL_WARNING);
-				return;
-			}
+				return true; // already registered
+			if (FreeSlots.empty() && !addPool())
+				return false;
 
 			SVulkanOcclusionQuery query;
 			query.Slot = FreeSlots.back();
 			FreeSlots.pop_back();
-
-			// Every mesh buffer flattened into one position-only triangle list, indices expanded:
-			// the driver draws it non-indexed, and the per-buffer materials are deliberately dropped
-			// (the query volume is drawn with the driver's own occlusion material).
-			for (u32 mbIdx = 0; mbIdx < mesh->getMeshBufferCount(); ++mbIdx)
-			{
-				scene::IMeshBuffer* buffer = mesh->getMeshBuffer(mbIdx);
-				if (!buffer || buffer->getVertexBufferCount() == 0)
-					continue;
-				scene::IVertexBuffer* vb = buffer->getVertexBuffer(0);
-				scene::IIndexBuffer* ib = buffer->getIndexBuffer();
-				if (!vb || vb->getVertexCount() == 0)
-					continue;
-				const S3DVertex* verts = static_cast<const S3DVertex*>(vb->getVertices());
-
-				if (ib && ib->getIndexCount() > 0)
-				{
-					if (ib->getType() == EIT_32BIT)
-					{
-						const u32* idx = static_cast<const u32*>(ib->getIndices());
-						for (u32 i = 0; i < ib->getIndexCount(); ++i)
-							query.Positions.push_back(verts[idx[i]].Pos);
-					}
-					else
-					{
-						const u16* idx = static_cast<const u16*>(ib->getIndices());
-						for (u32 i = 0; i < ib->getIndexCount(); ++i)
-							query.Positions.push_back(verts[idx[i]].Pos);
-					}
-				}
-				else
-				{
-					for (u32 i = 0; i < vb->getVertexCount(); ++i)
-						query.Positions.push_back(verts[i].Pos);
-				}
-			}
-
-			Queries[node] = std::move(query);
+			Queries[node] = query;
+			return true;
 		}
 
 		void CVulkanOcclusionQuery::removeQuery(std::shared_ptr<scene::ISceneNode> node)
@@ -142,13 +88,6 @@ namespace irr
 				return;
 			FreeSlots.push_back(it->second.Slot);
 			Queries.erase(it);
-		}
-
-		void CVulkanOcclusionQuery::removeAll()
-		{
-			for (auto& kv : Queries)
-				FreeSlots.push_back(kv.second.Slot);
-			Queries.clear();
 		}
 
 		bool CVulkanOcclusionQuery::hasQuery(const std::shared_ptr<scene::ISceneNode>& node) const
@@ -164,15 +103,6 @@ namespace irr
 			return it->second.Slot;
 		}
 
-		const std::vector<core::vector3df>* CVulkanOcclusionQuery::getPositions(
-			const std::shared_ptr<scene::ISceneNode>& node) const
-		{
-			auto it = Queries.find(node);
-			if (it == Queries.end())
-				return nullptr;
-			return &it->second.Positions;
-		}
-
 		std::vector<std::shared_ptr<scene::ISceneNode>> CVulkanOcclusionQuery::getNodes() const
 		{
 			std::vector<std::shared_ptr<scene::ISceneNode>> nodes;
@@ -186,46 +116,35 @@ namespace irr
 
 		void CVulkanOcclusionQuery::resetQuery(VkCommandBuffer commandBuffer, u32 slot) const
 		{
-			// Mandatory before every begin, and illegal inside a dynamic-rendering instance --
-			// see the header. The driver records this before vk::CmdBeginRendering.
-			if (QueryPool == VK_NULL_HANDLE || commandBuffer == VK_NULL_HANDLE ||
-				slot >= QueryCapacity || !vk::CmdResetQueryPool)
-				return;
-			vk::CmdResetQueryPool(commandBuffer, QueryPool, slot, 1);
-		}
-
-		void CVulkanOcclusionQuery::resetPool(VkCommandBuffer commandBuffer) const
-		{
-			if (QueryPool == VK_NULL_HANDLE || commandBuffer == VK_NULL_HANDLE || !vk::CmdResetQueryPool)
-				return;
-			vk::CmdResetQueryPool(commandBuffer, QueryPool, 0, QueryCapacity);
+			const VkQueryPool pool = getPool(slot);
+			if (pool != VK_NULL_HANDLE && commandBuffer != VK_NULL_HANDLE && vk::CmdResetQueryPool)
+				vk::CmdResetQueryPool(commandBuffer, pool, getPoolIndex(slot), 1);
 		}
 
 		void CVulkanOcclusionQuery::beginQuery(VkCommandBuffer commandBuffer, u32 slot) const
 		{
-			if (QueryPool == VK_NULL_HANDLE || commandBuffer == VK_NULL_HANDLE ||
-				slot >= QueryCapacity || !vk::CmdBeginQuery)
+			const VkQueryPool pool = getPool(slot);
+			if (pool == VK_NULL_HANDLE || commandBuffer == VK_NULL_HANDLE || !vk::CmdBeginQuery)
 				return;
 			// PRECISE only when the driver confirmed the feature is enabled, otherwise the result is
 			// merely "non-zero if anything was visible" -- enough for a binary visibility test.
 			const VkQueryControlFlags flags = PreciseCounts ? VK_QUERY_CONTROL_PRECISE_BIT : 0;
-			vk::CmdBeginQuery(commandBuffer, QueryPool, slot, flags);
+			vk::CmdBeginQuery(commandBuffer, pool, getPoolIndex(slot), flags);
 		}
 
 		void CVulkanOcclusionQuery::endQuery(VkCommandBuffer commandBuffer, u32 slot) const
 		{
-			if (QueryPool == VK_NULL_HANDLE || commandBuffer == VK_NULL_HANDLE ||
-				slot >= QueryCapacity || !vk::CmdEndQuery)
-				return;
-			vk::CmdEndQuery(commandBuffer, QueryPool, slot);
+			const VkQueryPool pool = getPool(slot);
+			if (pool != VK_NULL_HANDLE && commandBuffer != VK_NULL_HANDLE && vk::CmdEndQuery)
+				vk::CmdEndQuery(commandBuffer, pool, getPoolIndex(slot));
 		}
 
-		void CVulkanOcclusionQuery::markPending(const std::shared_ptr<scene::ISceneNode>& node, u64 frameMarker)
+		void CVulkanOcclusionQuery::markPending(const std::shared_ptr<scene::ISceneNode>& node, u64 record)
 		{
 			auto it = Queries.find(node);
 			if (it == Queries.end())
 				return;
-			it->second.PendingFrame = frameMarker ? frameMarker : 1; // 0 is reserved for "not in flight"
+			it->second.PendingRecord = record;
 			it->second.EverRecorded = true;
 		}
 
@@ -235,48 +154,40 @@ namespace irr
 			return it != Queries.end() && it->second.EverRecorded;
 		}
 
-		u64 CVulkanOcclusionQuery::getPendingFrame(const std::shared_ptr<scene::ISceneNode>& node) const
+		void CVulkanOcclusionQuery::cancelPending(u64 record)
+		{
+			for (auto& entry : Queries)
+			{
+				if (entry.second.PendingRecord != record)
+					continue;
+				entry.second.PendingRecord = 0;
+				entry.second.EverRecorded = false;
+			}
+		}
+
+		u64 CVulkanOcclusionQuery::getPendingRecord(const std::shared_ptr<scene::ISceneNode>& node) const
 		{
 			auto it = Queries.find(node);
-			return (it == Queries.end()) ? 0 : it->second.PendingFrame;
+			return (it == Queries.end()) ? 0 : it->second.PendingRecord;
 		}
 
 		// ================================ Readback ================================
 
-		void CVulkanOcclusionQuery::updateResult(const std::shared_ptr<scene::ISceneNode>& node, bool block)
+		void CVulkanOcclusionQuery::updateResult(const std::shared_ptr<scene::ISceneNode>& node)
 		{
-			if (!node || QueryPool == VK_NULL_HANDLE || !vk::GetQueryPoolResults)
-				return;
 			auto it = Queries.find(node);
-			if (it == Queries.end())
+			if (it == Queries.end() || !it->second.PendingRecord || !vk::GetQueryPoolResults)
 				return;
 			SVulkanOcclusionQuery& q = it->second;
-			if (q.PendingFrame == 0)
-				return; // never recorded; WAIT_BIT on an unsubmitted query would never return
-
-			VkQueryResultFlags flags = VK_QUERY_RESULT_64_BIT;
-			if (block)
-				flags |= VK_QUERY_RESULT_WAIT_BIT;
 
 			u64 samples = 0;
-			VkResult result = vk::GetQueryPoolResults(Context.Device, QueryPool, q.Slot, 1,
-				sizeof(samples), &samples, sizeof(samples), flags);
-
-			// VK_NOT_READY without WAIT_BIT: the GPU has not reached the query yet. Keep the previous
-			// result and stay pending -- "update might not occur in this case", as IVideoDriver.h says.
-			if (result == VK_NOT_READY)
-				return;
-			if (vulkanFailed("CVulkanOcclusionQuery: vkGetQueryPoolResults", result))
+			const VkResult result = vk::GetQueryPoolResults(Context.Device, getPool(q.Slot), getPoolIndex(q.Slot), 1,
+				sizeof(samples), &samples, sizeof(samples), VK_QUERY_RESULT_64_BIT);
+			if (result == VK_NOT_READY || vulkanFailed("CVulkanOcclusionQuery: vkGetQueryPoolResults", result))
 				return;
 
 			q.LastResult = static_cast<u32>(samples);
-			q.PendingFrame = 0;
-		}
-
-		void CVulkanOcclusionQuery::updateAllResults(bool block)
-		{
-			for (auto& kv : Queries)
-				updateResult(kv.first, block);
+			q.PendingRecord = 0;
 		}
 
 		u32 CVulkanOcclusionQuery::getResult(const std::shared_ptr<scene::ISceneNode>& node) const

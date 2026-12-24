@@ -10,16 +10,18 @@
 //   SPIRV-Tools, SPIRV-Tools-opt and glslang-default-resource-limits.
 //
 // _IRR_COMPILE_WITH_VULKAN_DXC_ (HLSL)
-//   Install the Khronos build of DXC (https://github.com/microsoft/DirectXShaderCompiler) and add
-//   its inc/ directory to the project, for dxcapi.h. No .lib is needed: dxcompiler.dll is opened
-//   with LoadLibrary at run time and must sit beside the executable or on PATH. The dxcompiler.dll
-//   shipped in the Windows SDK has no SPIR-V back end and will fail on -spirv.
+//   The vendored DXC at $(SolutionDir)dxc: dxcapi.h from dxc/inc, and dxcompiler.dll + dxil.dll copied
+//   beside Irrlicht.dll by the build. No .lib is needed: dxcompiler.dll is opened at run time. The
+//   copy in the Windows SDK has no SPIR-V back end and fails on -spirv.
 
 #include "CVulkanShaderCompiler.h"
+#include "CVulkanHelpers.h"
+#include "BindlessShaderInclude.h"
 #ifdef _IRR_COMPILE_WITH_VULKAN_
 
 #include <string.h>
 #include <stdio.h>
+#include <string>
 #include "os.h"
 #include "IFileSystem.h"
 #include "IReadFile.h"
@@ -31,9 +33,8 @@
 #endif
 
 #ifdef _IRR_COMPILE_WITH_VULKAN_DXC_
-#include <windows.h>
-#include <dxcapi.h>
-#include <string>
+#include "CDxcLibrary.h"
+#include "CVulkanHlslLegacy.h"
 #endif
 
 namespace irr
@@ -191,337 +192,331 @@ namespace irr
 #endif // _IRR_COMPILE_WITH_VULKAN_GLSLANG_
 
 #ifdef _IRR_COMPILE_WITH_VULKAN_DXC_
-			//! dxcompiler.dll is resolved at run time rather than linked, so a build with this macro
-			//! on still starts on a machine without DXC -- the shader compile fails, nothing else.
-			HMODULE DxcLibrary = 0;
-			DxcCreateInstanceProc DxcCreateInstanceFn = 0;
-
-			bool loadDxcLibrary(core::stringc& outError)
-			{
-				if (DxcCreateInstanceFn)
-					return true;
-
-				DxcLibrary = LoadLibraryA("dxcompiler.dll");
-
-				if (!DxcLibrary)
-				{
-					outError = "dxcompiler.dll could not be loaded; HLSL shaders cannot be compiled.";
-					return false;
-				}
-
-				DxcCreateInstanceFn = (DxcCreateInstanceProc)GetProcAddress(DxcLibrary, "DxcCreateInstance");
-
-				if (!DxcCreateInstanceFn)
-				{
-					FreeLibrary(DxcLibrary);
-					DxcLibrary = 0;
-					outError = "dxcompiler.dll exports no DxcCreateInstance; it is not a DXC library.";
-					return false;
-				}
-
-				return true;
-			}
-
-			//! E_SHADER_TYPE -> DXC target profile. Shader Model 6.0 throughout: the lowest model the
-			//! DXIL-era compiler accepts, and the SPIR-V back end ignores the number anyway.
+			//! E_SHADER_TYPE -> DXC target profile without its minor version; 6.0 is the lowest DXC takes.
 			const wchar_t* dxcTargetProfile(E_SHADER_TYPE stage)
 			{
 				switch (stage)
 				{
-				case EST_VERTEX_SHADER: return L"vs_6_0";
-				case EST_GEOMETRY_SHADER: return L"gs_6_0";
-				case EST_PIXEL_SHADER: return L"ps_6_0";
-				case EST_HULL_SHADER: return L"hs_6_0";
-				case EST_DOMAIN_SHADER: return L"ds_6_0";
-				case EST_COMPUTE_SHADER: return L"cs_6_0";
+				case EST_VERTEX_SHADER: return L"vs_6_";
+				case EST_GEOMETRY_SHADER: return L"gs_6_";
+				case EST_PIXEL_SHADER: return L"ps_6_";
+				case EST_HULL_SHADER: return L"hs_6_";
+				case EST_DOMAIN_SHADER: return L"ds_6_";
+				case EST_COMPUTE_SHADER: return L"cs_6_";
+				case EST_MESH_SHADER: return L"ms_6_";
+				case EST_AMPLIFICATION_SHADER: return L"as_6_";
+				case EST_RAY_TRACING_SHADER: return L"lib_6_";
 				default: return 0;
 				}
 			}
 
-			//! DXC takes wide strings only, and the entry point arrives as c8*.
-			std::wstring widen(const c8* text)
+			//! The capabilities come first in a module, one instruction of two words each.
+			bool declaresCapability(const std::vector<u32>& spirv, u32 capability)
 			{
-				const int needed = MultiByteToWideChar(CP_UTF8, 0, text, -1, 0, 0);
-
-				if (needed <= 1)
-					return std::wstring();
-
-				std::wstring result((size_t)(needed - 1), L'\0');
-				MultiByteToWideChar(CP_UTF8, 0, text, -1, &result[0], needed);
-				return result;
+				const u32 instruction = (2u << 16) | 17;
+				for (size_t i = SpirvHeaderSize / 4; i + 1 < spirv.size() && spirv[i] == instruction; i += 2)
+					if (spirv[i + 1] == capability)
+						return true;
+				return false;
 			}
 
-			core::stringc narrow(const wchar_t* text)
+			//! One DXC run: the SPIR-V words, or the compiler's own diagnostics untouched.
+			bool runDxc(IDxcCompiler3* compiler, const std::string& text, const std::vector<const wchar_t*>& arguments,
+				IDxcIncludeHandler* includeHandler, std::vector<u32>& outSpirv, core::stringc& outError)
 			{
-				const int needed = WideCharToMultiByte(CP_UTF8, 0, text, -1, 0, 0, 0, 0);
-				if (needed <= 1)
-					return core::stringc();
-
-				std::string result((size_t)(needed - 1), '\0');
-				WideCharToMultiByte(CP_UTF8, 0, text, -1, &result[0], needed, 0, 0);
-				return core::stringc(result.c_str());
-			}
-
-			//! Resolves an HLSL `#include "x"` the way CD3D12ShaderInclude does, through the engine's
-			//! file system (so an archive-mounted shader tree works too): the including file's own
-			//! directory first, then the name as written, then media/shaders/. Without a file system
-			//! the same candidates go through fopen().
-			class CIrrDxcIncludeHandler : public IDxcIncludeHandler
-			{
-			public:
-				CIrrDxcIncludeHandler(IDxcUtils* utils, io::IFileSystem* fileSystem, const c8* baseDirectory)
-					: Utils(utils), FileSystem(fileSystem), BaseDirectory(baseDirectory ? baseDirectory : ""),
-					RefCount(1)
-				{
-					if (BaseDirectory.size() && BaseDirectory.lastChar() != '/' && BaseDirectory.lastChar() != '\\')
-						BaseDirectory += '/';
-				}
-
-				HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override
-				{
-					if (!ppvObject)
-						return E_POINTER;
-					if (riid == __uuidof(IUnknown) || riid == __uuidof(IDxcIncludeHandler))
-					{
-						*ppvObject = static_cast<IDxcIncludeHandler*>(this);
-						AddRef();
-						return S_OK;
-					}
-					*ppvObject = 0;
-					return E_NOINTERFACE;
-				}
-
-				ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&RefCount); }
-
-				ULONG STDMETHODCALLTYPE Release() override
-				{
-					// Stack-allocated by the caller, which holds the initial reference: never deleted here.
-					return (ULONG)InterlockedDecrement(&RefCount);
-				}
-
-				HRESULT STDMETHODCALLTYPE LoadSource(LPCWSTR pFilename, IDxcBlob** ppIncludeSource) override
-				{
-					if (!ppIncludeSource)
-						return E_POINTER;
-					*ppIncludeSource = 0;
-
-					// DXC hands over "./name" for a quoted include and may have joined it with its own
-					// notion of the current directory; only the name the shader wrote matters here.
-					core::stringc name = narrow(pFilename);
-					name.replace('\\', '/');
-					while (name.size() > 2 && name[0] == '.' && name[1] == '/')
-						name = name.subString(2, (s32)name.size() - 2);
-					core::stringc baseName = name;
-					const s32 slash = name.findLast('/');
-					if (slash >= 0)
-						baseName = name.subString(slash + 1, (s32)name.size() - slash - 1);
-
-					core::stringc candidates[4];
-					candidates[0] = BaseDirectory + baseName;
-					candidates[1] = name;
-					candidates[2] = core::stringc("media/shaders/") + baseName;
-					candidates[3] = BaseDirectory + name;
-
-					std::vector<c8> bytes;
-					for (u32 i = 0; i < 4; ++i)
-					{
-						if (candidates[i].size() == 0 || !readFile(candidates[i], bytes))
-							continue;
-
-						IDxcBlobEncoding* blob = 0;
-						if (FAILED(Utils->CreateBlob(bytes.data(), (UINT32)bytes.size(), DXC_CP_UTF8, &blob)) || !blob)
-							return E_OUTOFMEMORY;
-						*ppIncludeSource = blob;
-						return S_OK;
-					}
-
-					os::Printer::log("CVulkanShaderCompiler: could not open included shader file", name.c_str(), ELL_ERROR);
-					return E_FAIL;
-				}
-
-			private:
-				bool readFile(const core::stringc& path, std::vector<c8>& out)
-				{
-					out.clear();
-					if (FileSystem)
-					{
-						if (!FileSystem->existFile(io::path(path.c_str())))
-							return false;
-						io::IReadFile* file = FileSystem->createAndOpenFile(io::path(path.c_str()));
-						if (!file)
-							return false;
-						const long size = file->getSize();
-						if (size > 0)
-						{
-							out.resize((size_t)size);
-							if (file->read(out.data(), (u32)size) != (s32)size)
-								out.clear();
-						}
-						file->drop();
-						return size >= 0;
-					}
-
-					FILE* file = fopen(path.c_str(), "rb");
-					if (!file)
-						return false;
-					fseek(file, 0, SEEK_END);
-					const long size = ftell(file);
-					fseek(file, 0, SEEK_SET);
-					if (size > 0)
-					{
-						out.resize((size_t)size);
-						if (fread(out.data(), 1, (size_t)size, file) != (size_t)size)
-							out.clear();
-					}
-					fclose(file);
-					return true;
-				}
-
-				IDxcUtils* Utils;
-				io::IFileSystem* FileSystem;
-				core::stringc BaseDirectory;
-				LONG RefCount;
-			};
-
-			bool compileHlslWithDxc(const c8* source, u32 length, const c8* entryPoint,
-				E_SHADER_TYPE stage, std::vector<u32>& outSpirv, core::stringc& outError,
-				io::IFileSystem* includeFileSystem, const c8* includeDirectory, bool reflectSemantics)
-			{
-				const wchar_t* const profile = dxcTargetProfile(stage);
-
-				if (!profile)
-				{
-					outError = "No HLSL target profile corresponds to this E_SHADER_TYPE.";
-					return false;
-				}
-
-				if (!loadDxcLibrary(outError))
-					return false;
-
-				IDxcCompiler3* compiler = 0;
-
-				if (FAILED(DxcCreateInstanceFn(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler))) || !compiler)
-				{
-					outError = "DxcCreateInstance(CLSID_DxcCompiler) failed.";
-					return false;
-				}
-
-				// The utils object only serves the include handler (it builds the blobs an include
-				// resolves to); without it includes are simply refused by DXC.
-				IDxcUtils* utils = 0;
-				if (FAILED(DxcCreateInstanceFn(CLSID_DxcUtils, IID_PPV_ARGS(&utils))))
-					utils = 0;
-				CIrrDxcIncludeHandler includeHandler(utils, includeFileSystem, includeDirectory);
-
 				DxcBuffer sourceBuffer;
-				sourceBuffer.Ptr = source;
-				sourceBuffer.Size = length;
+				sourceBuffer.Ptr = text.data();
+				sourceBuffer.Size = text.size();
 				sourceBuffer.Encoding = DXC_CP_UTF8;
 
-				const std::wstring entry = widen(entryPoint);
-
-				// -spirv is what makes this a Vulkan compile at all; without it DXC emits DXIL.
-				//
-				// Compute stages get the register shifts the driver's slot convention relies on
-				// (see CVulkanCompute.h): t# -> binding #, u# -> 16 + #, b# -> 32 + #, s# -> 48 + #.
-				// Without them DXC puts t0, u0 and b0 all on binding 0 and a D3D11-style compute
-				// shader cannot get a valid descriptor set layout. An explicit [[vk::binding()]]
-				// still wins over the shift. Graphics stages keep their existing numbering.
-				std::vector<const wchar_t*> arguments;
-				arguments.push_back(L"-E");
-				arguments.push_back(entry.c_str());
-				arguments.push_back(L"-T");
-				arguments.push_back(profile);
-				arguments.push_back(L"-spirv");
-				arguments.push_back(L"-fspv-target-env=vulkan1.0");
-				// So one HLSL source can carry the Vulkan-only attributes (dual-source
-				// [[vk::location(0), vk::index(1)]], explicit bindings) behind #ifdef IRR_VULKAN;
-				// FXC on the D3D drivers never sees them.
-				arguments.push_back(L"-D");
-				arguments.push_back(L"IRR_VULKAN=1");
-				// UserSemantic decorations on the stage variables, for the stream-output patch.
-				if (reflectSemantics)
-					arguments.push_back(L"-fspv-reflect");
-				if (stage == EST_COMPUTE_SHADER)
-				{
-					static const wchar_t* const shifts[] =
-					{
-						L"-fvk-t-shift", L"0", L"all",
-						L"-fvk-u-shift", L"16", L"all",
-						L"-fvk-b-shift", L"32", L"all",
-						L"-fvk-s-shift", L"48", L"all",
-					};
-					for (size_t i = 0; i < sizeof(shifts) / sizeof(shifts[0]); ++i)
-						arguments.push_back(shifts[i]);
-				}
-				else
-				{
-					// Graphics stages keep t#/b#/s# where they are; only the UAV registers move, to
-					// 16 + u#, so a pixel-stage RWTexture/RWStructuredBuffer never collides with a
-					// texture at the same number and maps straight onto the driver's UAV slot table
-					// (bindPixelShaderBuffer()/bindPixelShaderTexture(): slot s = binding 16 + s).
-					static const wchar_t* const uavShift[] = { L"-fvk-u-shift", L"16", L"all" };
-					for (size_t i = 0; i < sizeof(uavShift) / sizeof(uavShift[0]); ++i)
-						arguments.push_back(uavShift[i]);
-				}
-
 				IDxcResult* result = 0;
-				const HRESULT compiled = compiler->Compile(&sourceBuffer, arguments.data(),
-					(UINT32)arguments.size(), utils ? &includeHandler : 0, IID_PPV_ARGS(&result));
-				if (utils)
-					utils->Release();
-
+				const HRESULT compiled = compiler->Compile(&sourceBuffer, const_cast<LPCWSTR*>(arguments.data()),
+					(UINT32)arguments.size(), includeHandler, IID_PPV_ARGS(&result));
 				if (FAILED(compiled) || !result)
 				{
-					compiler->Release();
 					outError = "IDxcCompiler3::Compile() failed before it could report diagnostics.";
 					return false;
 				}
 
 				HRESULT status = S_OK;
 				result->GetStatus(&status);
-
 				if (FAILED(status))
 				{
-					// The error blob is the compiler's own message, so pass it through untouched.
 					IDxcBlobUtf8* errors = 0;
 					result->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(&errors), 0);
-
 					if (errors && errors->GetStringLength() > 0)
 						outError = errors->GetStringPointer();
 					else
 						outError = "DXC rejected the shader but produced no error text.";
-
 					if (errors)
 						errors->Release();
-
 					result->Release();
-					compiler->Release();
 					return false;
 				}
 
 				IDxcBlob* object = 0;
 				result->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(&object), 0);
-
 				const bool haveWords = object && object->GetBufferSize() >= SpirvHeaderSize
 					&& (object->GetBufferSize() & 3) == 0;
-
 				if (haveWords)
 				{
 					outSpirv.resize(object->GetBufferSize() / 4);
 					memcpy(&outSpirv[0], object->GetBufferPointer(), object->GetBufferSize());
 				}
 				else
-				{
 					outError = "DXC reported success but returned no usable SPIR-V object.";
-				}
-
 				if (object)
 					object->Release();
-
 				result->Release();
-				compiler->Release();
 				return haveWords;
+			}
+
+			//! Position of a graphics stage in the per-stage b# binding ranges. As the constant setters, a mesh
+			//! shader takes that of the vertex shader and an amplification shader that of the hull shader.
+			u32 graphicsStageIndex(E_SHADER_TYPE stage)
+			{
+				switch (stage)
+				{
+				case EST_PIXEL_SHADER: return 1;
+				case EST_GEOMETRY_SHADER: return 2;
+				case EST_HULL_SHADER: case EST_AMPLIFICATION_SHADER: return 3;
+				case EST_DOMAIN_SHADER: return 4;
+				default: return 0;
+				}
+			}
+
+			bool containsText(const c8* source, u32 length, const c8* what)
+			{
+				if (!source || !what)
+					return false;
+				const std::string text(source, length ? length : (u32)strlen(source));
+				return text.find(what) != std::string::npos;
+			}
+
+#ifndef _DEBUG
+			//! What FXC does with AVOID_FLOW_CONTROL/PREFER_FLOW_CONTROL, which DXC ignores for SPIR-V: a
+			//! hint on every branch without a [branch] or [flatten] of its own. As with FXC, a branch
+			//! around a loop or a side effect is not asked to be flattened.
+			void hintSelections(std::vector<u32>& spirv, bool preferFlowControl)
+			{
+				const u32 headerWords = SpirvHeaderSize / 4, flatten = 1, dontFlatten = 2;
+				if (spirv.size() < headerWords)
+					return;
+				std::vector<bool> local(spirv[3], false); // pointers to memory of the invocation alone
+				struct SOpenSelection { size_t Control; u32 Merge; bool Movable; };
+				std::vector<SOpenSelection> open;
+				u32 words = 0;
+				for (size_t i = headerWords; i < spirv.size(); i += words)
+				{
+					const u32* const op = &spirv[i];
+					words = op[0] >> 16;
+					if (!words || i + words > spirv.size())
+						return;
+					bool fixed = false;
+					switch (op[0] & 0xffff)
+					{
+					case 59: // OpVariable: Private or Function
+						if (words >= 4 && op[2] < local.size())
+							local[op[2]] = op[3] == 6 || op[3] == 7;
+						break;
+					case 65: case 66: // OpAccessChain, OpInBoundsAccessChain
+						if (words >= 4 && op[2] < local.size() && op[3] < local.size())
+							local[op[2]] = local[op[3]];
+						break;
+					case 62: case 63: // OpStore, OpCopyMemory
+						fixed = op[1] >= local.size() || !local[op[1]];
+						break;
+					case 57: case 99: // OpFunctionCall, OpImageWrite
+					case 218: case 219: case 220: case 221: // geometry stream
+					case 224: case 225: // barriers
+					case 246: case 251: case 252: // OpLoopMerge, OpSwitch, OpKill
+					case 4416: case 5364: case 5365: case 5380: // terminate, interlock, demote
+					case 5294: case 5295: // OpEmitMeshTasksEXT, OpSetMeshOutputsEXT
+					case 4473: case 4474: case 4475: case 4476: case 4477: // ray query
+						fixed = true;
+						break;
+					case 247: // OpSelectionMerge
+						if (words >= 3 && !op[2])
+						{
+							if (preferFlowControl)
+								spirv[i + 2] = dontFlatten;
+							else
+							{
+								const SOpenSelection selection = { i + 2, op[1], true };
+								open.push_back(selection);
+							}
+						}
+						break;
+					case 248: // OpLabel
+					case 56: // OpFunctionEnd
+						while (!open.empty() && ((op[0] & 0xffff) == 56 || open.back().Merge == op[1]))
+						{
+							if (open.back().Movable)
+								spirv[open.back().Control] = flatten;
+							open.pop_back();
+						}
+						break;
+					default:
+						fixed = ((op[0] & 0xffff) >= 227 && (op[0] & 0xffff) <= 242) || // atomics
+							((op[0] & 0xffff) >= 333 && (op[0] & 0xffff) <= 366); // wave intrinsics
+						break;
+					}
+					for (size_t s = 0; fixed && s < open.size(); ++s)
+						open[s].Movable = false;
+				}
+			}
+#endif
+
+			bool compileHlslWithDxc(const c8* source, u32 length, const c8* entryPoint,
+				E_SHADER_TYPE stage, std::vector<u32>& outSpirv, core::stringc& outError,
+				io::IFileSystem* includeFileSystem, const c8* includeDirectory, bool reflectSemantics,
+				const SVulkanHlslStageOptions* options = 0)
+			{
+				const wchar_t* const profilePrefix = dxcTargetProfile(stage);
+				if (!profilePrefix)
+				{
+					outError = "No HLSL target profile corresponds to this E_SHADER_TYPE.";
+					return false;
+				}
+				const SVulkanHlslTarget target = options ? options->Target : SVulkanHlslTarget();
+				const std::wstring profile = profilePrefix + std::to_wstring(target.Model);
+				const std::wstring environment = L"-fspv-target-env=vulkan1." + std::to_wstring(target.Environment % 10);
+
+				const DxcCreateInstanceProc DxcCreateInstanceFn = loadDxcLibrary(outError);
+				if (!DxcCreateInstanceFn)
+					return false;
+
+				IDxcCompiler3* compiler = 0;
+				if (FAILED(DxcCreateInstanceFn(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler))) || !compiler)
+				{
+					outError = "DxcCreateInstance(CLSID_DxcCompiler) failed.";
+					return false;
+				}
+
+				// Without a utils object DXC refuses every #include.
+				IDxcUtils* utils = 0;
+				if (FAILED(DxcCreateInstanceFn(CLSID_DxcUtils, IID_PPV_ARGS(&utils))))
+					utils = 0;
+
+				const bool rays = stage == EST_RAY_TRACING_SHADER;
+				const bool graphics = stage != EST_COMPUTE_SHADER && !rays;
+				const bool legacy = graphics && stage != EST_MESH_SHADER && stage != EST_AMPLIFICATION_SHADER;
+				std::string text(source, length);
+				CVulkanHlslLegacyRewriter rewriter(stage, entryPoint);
+				if (legacy)
+					rewriter.rewriteMain(text, options ? options->SourceName : 0);
+				CIrrDxcIncludeHandler includeHandler(utils, includeFileSystem, includeDirectory,
+					legacy ? [&rewriter](std::string& text) { rewriter.rewriteInclude(text); } : std::function<void(std::string&)>());
+
+				const std::wstring entry = widen(entryPoint);
+				const std::wstring maxTextures = L"MAX_TEXTURES=" + std::to_wstring(_IRR_MATERIAL_MAX_TEXTURES_);
+				// t#/s# are the material layer in every stage, b# per stage in graphics (see VulkanGraphicsCbvBindingBase).
+				const std::wstring cbvShift = std::to_wstring(graphics ?
+					VulkanGraphicsCbvBindingBase + VulkanGraphicsCbvBindingsPerStage * graphicsStageIndex(stage) : 32u);
+
+				// -HV 2018: FXC's language rules (non-short-circuit vector logic) rather than HLSL 2021's.
+				std::vector<const wchar_t*> arguments =
+				{
+					L"-T", profile.c_str(), L"-spirv", environment.c_str(), L"-HV", L"2018",
+					L"-D", L"IRR_VULKAN=1", L"-D", maxTextures.c_str(),
+					L"-fvk-t-shift", L"0", L"all", L"-fvk-u-shift", L"16", L"all",
+					L"-fvk-b-shift", cbvShift.c_str(), L"all", L"-fvk-s-shift", L"48", L"all",
+				};
+				if (!rays) // whose functions tell their stage
+				{
+					arguments.push_back(L"-E");
+					arguments.push_back(entry.c_str());
+				}
+				if (graphics)
+					arguments.push_back(L"-fvk-auto-shift-bindings");
+				if (stage == EST_PIXEL_SHADER)
+				{
+					arguments.push_back(L"-D");
+					arguments.push_back(L"IRR_VULKAN_PIXEL=1");
+					arguments.push_back(L"-fvk-use-dx-position-w");
+				}
+				const bool bindless = options && options->Bindless && namesBindless(text.c_str());
+				if (bindless)
+				{
+					arguments.push_back(L"-D");
+					arguments.push_back(L"IRR_BINDLESS=1");
+				}
+				if (options && options->InvertY)
+					arguments.push_back(L"-fvk-invert-y");
+				if (options && options->DrawParameters && stage == EST_VERTEX_SHADER)
+				{
+					arguments.push_back(L"-fvk-support-nonzero-base-vertex");
+					arguments.push_back(L"-fvk-support-nonzero-base-instance");
+				}
+				if (options && options->DirectXLayout)
+					arguments.push_back(L"-fvk-use-dx-layout");
+				if (reflectSemantics)
+					arguments.push_back(L"-fspv-reflect");
+				// As on D3D12: it makes `half` 16 bits wide too, so only for a source that names the types.
+				if (target.Native16Bit && (text.find("float16_t") != std::string::npos || text.find("int16_t") != std::string::npos))
+					arguments.push_back(L"-enable-16bit-types");
+
+				// The FXC flags of CD3D11MaterialRenderer::init(); for -Gfa/-Gfp see hintSelections().
+#ifdef _DEBUG
+				const size_t optimization = arguments.size();
+				arguments.push_back(rewriter.usesLegacySamplers() ? L"-O1" : L"-Od");
+				arguments.push_back(L"-Zi");
+#else
+				// Not every descriptor of the bindless arrays is there: no read without its condition.
+				const bool preferFlowControl = bindless || (graphics ? (options && options->PreferFlowControl) :
+					containsText(source, length, "PREFER_FLOW_CONTROL"));
+				arguments.push_back(L"-O3");
+#endif
+				// IEEE_STRICT, as on D3D11/D3D12: no contraction, so a CPU twin can match the shader bit for bit.
+				if (graphics ? (options && options->IeeeStrict) : containsText(source, length, "IEEE_STRICT"))
+					arguments.push_back(L"-Gis");
+
+				const bool formatless = options && options->FormatlessStorage;
+				if (formatless)
+					arguments.push_back(L"-fspv-use-unknown-image-format");
+
+				bool compiled = runDxc(compiler, text, arguments, utils ? &includeHandler : 0, outSpirv, outError);
+#ifdef _DEBUG
+				// A D3D9 sampler met only in an include: -Od cannot legalize its emulating struct.
+				if (!compiled && rewriter.usesLegacySamplers() && arguments[optimization] != std::wstring(L"-O1"))
+				{
+					arguments[optimization] = L"-O1";
+					compiled = runDxc(compiler, text, arguments, utils ? &includeHandler : 0, outSpirv, outError);
+				}
+#endif
+				// An atomic on a storage image is the one access that needs a format; DXC's validator says so.
+				// The view of a Buffer<T> is chosen by the declared format, which the flag drops as well.
+				if (formatless && (compiled ? hasFormatlessTexelBuffer(outSpirv) :
+					outError.find("OpImageTexelPointer") >= 0))
+				{
+					arguments.pop_back();
+					compiled = runDxc(compiler, text, arguments, utils ? &includeHandler : 0, outSpirv, outError);
+				}
+				if (utils)
+					utils->Release();
+				compiler->Release();
+				if (compiled && !target.StageIO16 && declaresCapability(outSpirv, 4436)) // StorageInputOutput16
+				{
+					outError = "this device passes no 16 bit values between two stages, use 32 bit ones there";
+					return false;
+				}
+				// What shader model 6.5 adds and the device was not asked for.
+				if (compiled && target.Model >= 5 && declaresCapability(outSpirv, 5297))
+				{
+					outError = "WaveMultiPrefix*() is not supported";
+					return false;
+				}
+				if (compiled && !target.RayQuery && declaresCapability(outSpirv, 4472))
+				{
+					outError = "ray queries need EVDF_RAY_QUERY";
+					return false;
+				}
+#ifndef _DEBUG
+				// A branch around TraceRay() can not be flattened.
+				if (compiled && (!rays || preferFlowControl))
+					hintSelections(outSpirv, preferFlowControl);
+#endif
+				return compiled;
 			}
 #endif // _IRR_COMPILE_WITH_VULKAN_DXC_
 		}
@@ -529,11 +524,13 @@ namespace irr
 		bool CVulkanShaderCompiler::compileToSpirv(const c8* source, u32 sourceLength,
 			const c8* entryPoint, E_SHADER_TYPE stage, E_GPU_SHADING_LANGUAGE lang,
 			std::vector<u32>& outSpirv, core::stringc& outError,
-			io::IFileSystem* includeFileSystem, const c8* includeDirectory, bool reflectSemantics)
+			io::IFileSystem* includeFileSystem, const c8* includeDirectory, bool reflectSemantics,
+			const SVulkanHlslStageOptions* hlslOptions)
 		{
 			(void)includeFileSystem;
 			(void)includeDirectory;
 			(void)reflectSemantics;
+			(void)hlslOptions;
 			outSpirv.clear();
 			outError = "";
 
@@ -564,7 +561,7 @@ namespace irr
 				// Only DXC is built in, so EGSL_DEFAULT falls back to meaning HLSL -- the same
 				// sources the Direct3D backends take, which is the useful reading of "default" here.
 				if (compileHlslWithDxc(source, length, effectiveEntryPoint(entryPoint), stage,
-						outSpirv, outError, includeFileSystem, includeDirectory, reflectSemantics))
+						outSpirv, outError, includeFileSystem, includeDirectory, reflectSemantics, hlslOptions))
 					return true;
 #else
 				outError = "The Vulkan driver was built without a shader source compiler. Define "
@@ -586,6 +583,37 @@ namespace irr
 			outSpirv.clear();
 			os::Printer::log(outError.c_str(), ELL_ERROR);
 			return false;
+		}
+
+		bool CVulkanShaderCompiler::probeHlsl(core::stringc& outError)
+		{
+#ifdef _IRR_COMPILE_WITH_VULKAN_DXC_
+			static const c8 probe[] = "float4 main() : SV_Target { return float4(1.0, 0.0, 1.0, 1.0); }";
+			std::vector<u32> spirv;
+			return compileHlslWithDxc(probe, (u32)(sizeof(probe) - 1), "main", EST_PIXEL_SHADER, spirv, outError, 0, 0, false);
+#else
+			outError = "the Vulkan driver was built without _IRR_COMPILE_WITH_VULKAN_DXC_";
+			return false;
+#endif
+		}
+
+		bool CVulkanShaderCompiler::prefersFlowControl(const c8* pixelSource, u32 pixelSourceLength, const c8* pixelEntry)
+		{
+			// The marker must sit in the top-level file, as on D3D11; pixelNoiseMain predates it.
+			if (pixelEntry && strstr(pixelEntry, "pixelNoiseMain"))
+				return true;
+			if (!pixelSource)
+				return false;
+			const std::string text(pixelSource, pixelSourceLength ? pixelSourceLength : (u32)strlen(pixelSource));
+			return text.find("PREFER_FLOW_CONTROL") != std::string::npos;
+		}
+
+		bool CVulkanShaderCompiler::requiresIeeeStrictness(const c8* pixelSource, u32 pixelSourceLength)
+		{
+			if (!pixelSource)
+				return false;
+			const std::string text(pixelSource, effectiveLength(pixelSource, pixelSourceLength));
+			return text.find("IEEE_STRICT") != std::string::npos;
 		}
 
 		bool CVulkanShaderCompiler::isLanguageSupported(E_GPU_SHADING_LANGUAGE lang)
@@ -637,15 +665,6 @@ namespace irr
 			{
 				glslang::FinalizeProcess();
 				GlslangInitialised = false;
-			}
-#endif
-
-#ifdef _IRR_COMPILE_WITH_VULKAN_DXC_
-			if (DxcLibrary)
-			{
-				FreeLibrary(DxcLibrary);
-				DxcLibrary = 0;
-				DxcCreateInstanceFn = 0;
 			}
 #endif
 		}

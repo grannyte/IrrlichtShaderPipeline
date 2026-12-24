@@ -49,6 +49,8 @@ CD3D11DeferredContext::CD3D11DeferredContext(CD3D11Driver* immediate)
 		return;
 	}
 
+	Recording = std::make_shared<std::atomic<u64>>(0);
+
 	// Fresh CallBridge targeting the deferred context -- empty state cache,
 	// so the first setBlendState/setRasterizerState/etc. during recording
 	// always actually emits the D3D11 call. See CD3D11CallBridge's
@@ -63,6 +65,7 @@ CD3D11DeferredContext::CD3D11DeferredContext(CD3D11Driver* immediate)
 	// access level, add a small protected/public accessor to CD3D11Driver
 	// for that specific field.
 	DriverType = immediate->DriverType;
+	FeatureLevel = immediate->FeatureLevel;
 	ColorFormat = immediate->ColorFormat;
 	D3DColorFormat = immediate->D3DColorFormat;
 	DepthStencilFormat = immediate->DepthStencilFormat;
@@ -148,11 +151,16 @@ void CD3D11DeferredContext::execute(IVideoDriver* driver)
 
 	target->getContext()->ExecuteCommandList(commandList, FALSE);
 	commandList->Release();
+	*Recording = 1;
+	Recording = std::make_shared<std::atomic<u64>>(0);
 
 	// FinishCommandList reset THIS context to default state, and ExecuteCommandList left the target
 	// holding whatever the list ended with -- neither went through a bridge, so both caches now lie.
 	BridgeCalls->invalidateCache();
 	target->getBridgeCalls()->invalidateCache();
+	// The pixel-stage UAVs went with the render targets; the next target change binds them again.
+	PixelUAVBoundCount = 0;
+	target->PixelUAVBoundCount = 0;
 
 	createCompletionQuery();
 	if (CompletionQuery)
@@ -164,6 +172,14 @@ void CD3D11DeferredContext::beginRecording()
 	// FinishCommandList (in execute()) already resets the deferred D3D11
 	// context to a clean recording state as a side effect. No-op, present
 	// only to satisfy IDeferredContext's contract.
+}
+
+bool CD3D11DeferredContext::tryReadTexture(ITexture*, u32, void*, u32, bool)
+{
+	if (!WarnedReadInRecording)
+		os::Printer::log("CD3D11DeferredContext::tryReadTexture: a readback is fetched on the immediate driver", ELL_WARNING);
+	WarnedReadInRecording = true;
+	return false;
 }
 
 IVideoDriver* CD3D11DeferredContext::createDeferredContext()

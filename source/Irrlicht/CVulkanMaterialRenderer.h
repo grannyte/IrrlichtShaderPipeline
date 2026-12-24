@@ -3,8 +3,8 @@
 // For conditions of distribution and use, see copyright notice in irrlicht.h
 
 // A registered built-in material -- one E_MATERIAL_TYPE, same role as CD3D12MaterialRenderer on the
-// D3D12 side. Only built-in types live here: addHighLevelShaderMaterial() is not served by this
-// backend, so there is no shader compiler and no reflection anywhere below. A renderer carries the
+// D3D12 side. Only built-in types live here: what addHighLevelShaderMaterial() registers is a
+// CVulkanUserMaterial, with a compiler and reflection these have no use for. A renderer carries the
 // SPIR-V modules its type draws with plus the blend state baked at registration, both read directly
 // by CVulkanDriver when it builds an SVulkanPipelineKey; the modules are borrowed from a
 // CVulkanShaderModuleCache, so all 24 renderers share a handful of them. OnSetMaterial()/OnRender()

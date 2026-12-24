@@ -86,6 +86,16 @@ enum E_TEXTURE_LOCK_MODE
 	ETLM_WRITE_ONLY
 };
 
+//! Flags of ITexture::lock().
+enum E_TEXTURE_LOCK_FLAGS
+{
+	ETLF_NONE = 0,
+
+	//! Render targets hand out their top row first on every driver.
+	/** Only concerns OpenGL, which stores them the other way around. */
+	ETLF_FLIP_Y_UP_RTT = 1
+};
+
 //! Where did the last IVideoDriver::getTexture call find this texture
 enum E_TEXTURE_SOURCE
 {
@@ -127,6 +137,25 @@ enum E_TEXTURE_TYPE
 	ETT_FORCE_32BIT = 0x7fffffff
 };
 
+//! A box of texels in one mip level of one slice, see IVideoDriver::updateTextureRegion().
+/** The default is the whole of level 0 of the first slice. A box of a block-compressed texture starts at
+multiples of 4, and its width and height are multiples of 4 or reach the edge of the level. */
+struct STextureRegion
+{
+	STextureRegion() {}
+	STextureRegion(u32 x, u32 y, u32 width, u32 height, u32 mipLevel = 0, u32 arraySlice = 0)
+		: MipLevel(mipLevel), ArraySlice(arraySlice), X(x), Y(y), Width(width), Height(height) {}
+
+	u32 MipLevel = 0;
+	u32 ArraySlice = 0;	//!< slice of an array, face of a cube map; 0 for a volume
+	u32 X = 0;
+	u32 Y = 0;
+	u32 Z = 0;			//!< first depth slice in a volume
+	u32 Width = 0;		//!< 0: up to the edge of the level
+	u32 Height = 0;		//!< 0: up to the edge of the level
+	u32 Depth = 1;		//!< depth slices of a volume; 0: up to the last
+};
+
 //! Interface of a Video Driver dependent Texture.
 /** An ITexture is created by an IVideoDriver by using IVideoDriver::addTexture
 or IVideoDriver::getTexture. After that, the texture may only be used by this
@@ -163,10 +192,18 @@ public:
 	texture being write-protected when locking with read-only, etc.
 	\param mipmapLevel Number of the mipmapLevel to lock. 0 is main texture.
 	Non-existing levels will silently fail and return 0.
+	\param layer Slice of a texture array, or face of a cube map (6 per cube of
+	a cube array). Nothing else of the texture is read or written. All of a
+	volume's level is locked, the pointer starts at this depth slice of it. The
+	drivers without texture arrays have layer 0 only and return 0 for others.
+	A render target whose samples are averaged gives the average, to ETLM_READ_ONLY only: D3D11 and D3D12 can't
+	write to it and return 0. One with getNumMultiSamples() above 0 can not be locked.
+	\param lockFlags Combination of E_TEXTURE_LOCK_FLAGS.
 	\return Returns a pointer to the pixel data. The format of the pixel can
 	be determined by using getColorFormat(). 0 is returned, if
 	the texture cannot be locked. */
-	virtual void* lock(E_TEXTURE_LOCK_MODE mode=ETLM_READ_WRITE, u32 mipmapLevel=0) = 0;
+	virtual void* lock(E_TEXTURE_LOCK_MODE mode=ETLM_READ_WRITE, u32 mipmapLevel=0, u32 layer=0,
+		E_TEXTURE_LOCK_FLAGS lockFlags=ETLF_FLIP_Y_UP_RTT) = 0;
 
 	//! Unlock function. Must be called after a lock() to the texture.
 	/** One should avoid to call unlock more than once before another lock.
@@ -181,6 +218,9 @@ public:
 	1x1 pixel. Each mipmap has to be half the width and height of the previous
 	level. At least one pixel will be always kept.*/
 	virtual void regenerateMipMapLevels(void* mipmapData = 0) = 0;
+
+	//! Regenerates the mip levels of array slices [firstSlice, firstSlice + sliceCount) only.
+	virtual void regenerateMipMapLevels(u32 firstSlice, u32 sliceCount) { regenerateMipMapLevels(); }
 
 	//! Get original size of the texture.
 	/** The texture is usually scaled, if it was created with an unoptimal
@@ -242,6 +282,11 @@ public:
 
 	//! Returns the type of texture
 	virtual E_TEXTURE_TYPE getTextureType() const  { return TextureType; };
+
+	//! Samples per texel that a shader reads one by one, as Texture2DMS. 0 for every texture it reads as another kind.
+	/** Not 0 for the textures of IVideoDriver::addRenderTargetTexture() with multiSamples, and for a depth texture with
+	more than one sample. A color target created with a sampleCount is averaged for the shader and returns 0. */
+	virtual u32 getNumMultiSamples() const { return 0; }
 protected:
 
 	//! Helper function, helps to get the desired texture creation format from the flags.

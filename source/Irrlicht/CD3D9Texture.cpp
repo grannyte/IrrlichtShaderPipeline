@@ -867,8 +867,11 @@ bool CD3D9Texture::copyTexture(ITexture * image, int layer)
 }
 
 //! lock function
-void* CD3D9Texture::lock(E_TEXTURE_LOCK_MODE mode, u32 mipmapLevel)
+void* CD3D9Texture::lock(E_TEXTURE_LOCK_MODE mode, u32 mipmapLevel, u32 layer,
+	E_TEXTURE_LOCK_FLAGS lockFlags)
 {
+	if (layer)
+		return 0;
 	if (TextureType == ETT_2D)
 	{
 		if (!Texture.Texture)
