@@ -128,6 +128,22 @@ namespace irr
 		{
 			// Default heap whatever the hint: a compute buffer must be able to carry UNORDERED_ACCESS.
 			IsDefaultHeapPath = true;
+			if (computeBuffer->getElementFormat() != ECF_UNKNOWN)
+			{
+				ElementSize = CNullDriver::getElementFormatSize(computeBuffer->getElementFormat());
+				D3D12_FEATURE_DATA_FORMAT_SUPPORT support = {};
+				if (ElementSize)
+					support.Format = getD3D12ColorFormat(computeBuffer->getElementFormat());
+				if (!ElementSize || FAILED(Driver->getDevice()->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) ||
+					!(support.Support1 & D3D12_FORMAT_SUPPORT1_BUFFER))
+				{
+					os::Printer::log("CD3D12HardwareBuffer: the element format can not be used for a buffer", ELL_ERROR);
+					ElementSize = 0;
+				}
+				else
+					ElementFormat = support.Format;
+				ElementWritable = (support.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) != 0;
+			}
 			createStaticOrComputeResource(computeBuffer->getBufferPointer(), true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 			createComputeViews();
 		}
@@ -135,14 +151,19 @@ namespace irr
 		// Everything goes through the fenced retirement queue: an in-flight list may still read it.
 		CD3D12HardwareBuffer::~CD3D12HardwareBuffer()
 		{
+			if (Link.leave())
+				CD3D12HardwareBuffer::releaseDeviceObjects();
+		}
+
+		void CD3D12HardwareBuffer::releaseDeviceObjects()
+		{
+			DriverType = EDT_NULL;
+			Driver->forgetRecordedStates(this);
 			for (SVersionBlock& block : Blocks)
 			{
 				if (block.Resource)
 					block.Resource->Unmap(0, nullptr);
 			}
-
-			if (!Driver)
-				return;
 
 			if (HasUAV)
 				Driver->retireDescriptor(Driver->getSRVHeap(), UAVHeapIndex);
@@ -158,6 +179,7 @@ namespace irr
 			Driver->retireResource(std::move(CounterResource));
 			for (u32 i = 0; i < ReadbackSlotCount; ++i)
 				Driver->retireResource(std::move(Readback[i].Resource));
+			Driver = nullptr;
 		}
 
 		bool CD3D12HardwareBuffer::createCounterResource()
@@ -200,7 +222,10 @@ namespace irr
 
 		void CD3D12HardwareBuffer::transitionCounterTo(ID3D12GraphicsCommandList* cmdList, D3D12_RESOURCE_STATES newState)
 		{
-			if (!cmdList || !CounterResource || CounterState == newState)
+			if (!cmdList || !CounterResource)
+				return;
+			Driver->noteUse(SceneUse, cmdList, newState, false);
+			if (CounterState == newState)
 				return;
 
 			CD3DX12_RESOURCE_BARRIER barrier = CD3DX12_RESOURCE_BARRIER::Transition(
@@ -250,17 +275,21 @@ namespace irr
 				readback.Size = Size;
 			}
 
-			CD3D12Driver::PendingComputeScope pending(Driver);
+			orderAfterScene(D3D12_RESOURCE_STATE_COPY_SOURCE);
+			CD3D12Driver::PendingComputeScope pending(Driver, true);
 			ID3D12GraphicsCommandList* cmdList = pending.commandList();
 			if (!cmdList)
 				return false;
 
+			if (readback.Async && !pending.isAsync())
+				Driver->wantAsync(readback.FenceValue); // the slot's previous copy
 			const D3D12_RESOURCE_STATES previous = CurrentState;
 			transitionTo(cmdList, D3D12_RESOURCE_STATE_COPY_SOURCE);
 			cmdList->CopyBufferRegion(readback.Resource.Get(), 0, Resources[0].Get(), 0, Size);
-			transitionTo(cmdList, previous);
+			transitionTo(cmdList, Driver->getBufferState(cmdList, previous));
 
 			readback.FenceValue = Driver->pendingComputeFenceLocked();
+			readback.Async = pending.isAsync();
 			readback.Ready = true;
 			if (profile::on())
 				profile::add(profile::Counters.AsyncReadbacks, 1);
@@ -276,7 +305,7 @@ namespace irr
 			if (!readback.Ready || !readback.Resource)
 				return false;
 			// Not reached yet: dst stays untouched, as a D3D11 DO_NOT_WAIT map.
-			if (readback.FenceValue && !Driver->reachUploadFence(readback.FenceValue, wait))
+			if (readback.FenceValue && !Driver->reachUploadFence(readback.FenceValue, wait, readback.Async))
 				return false;
 			readback.FenceValue = 0;
 
@@ -595,7 +624,13 @@ namespace irr
 		D3D12_GPU_VIRTUAL_ADDRESS CD3D12HardwareBuffer::bindCurrent(const CD3D12Driver* recorder)
 		{
 			if (IsDefaultHeapPath)
-				return (!Resources.empty() && Resources[0]) ? Resources[0]->GetGPUVirtualAddress() : 0;
+			{
+				if (Resources.empty() || !Resources[0])
+					return 0;
+				if (recorder == Driver)
+					Driver->noteUse(SceneUse, Driver->getSceneCommandList(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, false);
+				return Resources[0]->GetGPUVirtualAddress();
+			}
 			if (Versions.empty())
 				return 0;
 
@@ -672,7 +707,7 @@ namespace irr
 				if (dedicated)
 					dedicated->Unmap(0, nullptr);
 				cmdList->CopyBufferRegion(Resources[0].Get(), 0, staging, stagingOffset, Size);
-				Driver->retireResource(std::move(dedicated));
+				pending.keep(std::move(dedicated));
 			}
 			transitionTo(cmdList, finalState);
 
@@ -738,32 +773,37 @@ namespace irr
 			// Same view shapes as CD3D11HardwareBuffer::createInternalBuffer() picks from the flags: an
 			// indirect-args / vertex-bindable / raw buffer is addressed by byte (RWByteAddressBuffer),
 			// everything else by structure.
-			const bool raw = (Flags & (EHBF_COMPUTE_RAW | EHBF_DRAW_INDIRECT_ARGS |
+			const bool raw = !isTyped() && (Flags & (EHBF_COMPUTE_RAW | EHBF_DRAW_INDIRECT_ARGS |
 				EHBF_VERTEX_ADDITIONAL_BIND | EHBF_INDEX_ADDITIONAL_BIND)) != 0;
-			const bool counted = !raw && (Flags & (EHBF_COMPUTE_APPEND | EHBF_COMPUTE_CONSUME)) != 0;
-			const UINT elementCount = raw ? (Size / 4) : ((Stride > 0) ? (Size / Stride) : 0);
+			const bool structured = !raw && !isTyped();
+			const bool counted = structured && (Flags & (EHBF_COMPUTE_APPEND | EHBF_COMPUTE_CONSUME)) != 0;
+			const UINT elementCount = raw ? (Size / 4) : isTyped() ? (Size / ElementSize) : ((Stride > 0) ? (Size / Stride) : 0);
+			const DXGI_FORMAT format = raw ? DXGI_FORMAT_R32_TYPELESS : ElementFormat;
 
 			if (counted && !createCounterResource())
 				return false;
 
-			CD3DX12_CPU_DESCRIPTOR_HANDLE uavHandle;
-			if (!Driver->getSRVHeap().allocate(UAVHeapIndex, uavHandle))
+			if (!isTyped() || ElementWritable)
 			{
-				os::Printer::log("CD3D12HardwareBuffer: CBV/SRV/UAV heap full (UAV)", ELL_ERROR);
-				return false;
+				CD3DX12_CPU_DESCRIPTOR_HANDLE uavHandle;
+				if (!Driver->getSRVHeap().allocate(UAVHeapIndex, uavHandle))
+				{
+					os::Printer::log("CD3D12HardwareBuffer: CBV/SRV/UAV heap full (UAV)", ELL_ERROR);
+					return false;
+				}
+				D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc = {};
+				uavDesc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+				uavDesc.Format = format;
+				uavDesc.Buffer.FirstElement = 0;
+				uavDesc.Buffer.NumElements = elementCount;
+				uavDesc.Buffer.StructureByteStride = structured ? Stride : 0;
+				uavDesc.Buffer.CounterOffsetInBytes = 0;
+				uavDesc.Buffer.Flags = raw ? D3D12_BUFFER_UAV_FLAG_RAW : D3D12_BUFFER_UAV_FLAG_NONE;
+				device->CreateUnorderedAccessView(Resources[0].Get(), counted ? CounterResource.Get() : nullptr,
+					&uavDesc, uavHandle);
+				UAVHandle = uavHandle;
+				HasUAV = true;
 			}
-			D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc = {};
-			uavDesc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-			uavDesc.Format = raw ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_UNKNOWN;
-			uavDesc.Buffer.FirstElement = 0;
-			uavDesc.Buffer.NumElements = elementCount;
-			uavDesc.Buffer.StructureByteStride = raw ? 0 : Stride;
-			uavDesc.Buffer.CounterOffsetInBytes = 0;
-			uavDesc.Buffer.Flags = raw ? D3D12_BUFFER_UAV_FLAG_RAW : D3D12_BUFFER_UAV_FLAG_NONE;
-			device->CreateUnorderedAccessView(Resources[0].Get(), counted ? CounterResource.Get() : nullptr,
-				&uavDesc, uavHandle);
-			UAVHandle = uavHandle;
-			HasUAV = true;
 
 			CD3DX12_CPU_DESCRIPTOR_HANDLE srvHandle;
 			if (!Driver->getSRVHeap().allocate(SRVHeapIndex, srvHandle))
@@ -773,11 +813,11 @@ namespace irr
 			}
 			D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
 			srvDesc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-			srvDesc.Format = raw ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_UNKNOWN;
+			srvDesc.Format = format;
 			srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 			srvDesc.Buffer.FirstElement = 0;
 			srvDesc.Buffer.NumElements = elementCount;
-			srvDesc.Buffer.StructureByteStride = raw ? 0 : Stride;
+			srvDesc.Buffer.StructureByteStride = structured ? Stride : 0;
 			srvDesc.Buffer.Flags = raw ? D3D12_BUFFER_SRV_FLAG_RAW : D3D12_BUFFER_SRV_FLAG_NONE;
 			device->CreateShaderResourceView(Resources[0].Get(), &srvDesc, srvHandle);
 			SRVHandle = srvHandle;
@@ -788,15 +828,25 @@ namespace irr
 
 		void CD3D12HardwareBuffer::transitionTo(ID3D12GraphicsCommandList* cmdList, D3D12_RESOURCE_STATES newState)
 		{
-			if (!cmdList || Resources.empty() || !Resources[0] || CurrentState == newState)
+			if (!cmdList || Resources.empty() || !Resources[0])
+				return;
+			// A buffer may be read in several states, and has none between two lists.
+			Driver->noteUse(SceneUse, cmdList, newState, false);
+			D3D12_RESOURCE_STATES before = newState;
+			if (!Driver->changeState(cmdList, this, newState, CurrentState, before))
 				return;
 
 			CD3DX12_RESOURCE_BARRIER barrier = CD3DX12_RESOURCE_BARRIER::Transition(
-				Resources[0].Get(), CurrentState, newState);
+				Resources[0].Get(), Driver->getBufferState(cmdList, before), newState);
 			cmdList->ResourceBarrier(1, &barrier);
-			CurrentState = newState;
 			if (profile::on())
 				profile::add(profile::Counters.Barriers, 1);
+		}
+
+		void CD3D12HardwareBuffer::orderAfterScene(D3D12_RESOURCE_STATES newState)
+		{
+			Driver->orderAfterScene(SceneUse, CurrentState != newState,
+				(newState & (D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_COPY_DEST)) != 0);
 		}
 
 		bool CD3D12HardwareBuffer::recordPendingCopy(u32 offset, const void* data, u32 length)
@@ -804,7 +854,8 @@ namespace irr
 			if (!Driver || !data || length == 0 || Resources.empty() || !Resources[0] || offset + length > Size)
 				return false;
 
-			CD3D12Driver::PendingComputeScope pending(Driver);
+			orderAfterScene(D3D12_RESOURCE_STATE_COPY_DEST);
+			CD3D12Driver::PendingComputeScope pending(Driver, true);
 			ID3D12GraphicsCommandList* cmdList = pending.commandList();
 			ID3D12Resource* staging = nullptr;
 			UINT64 stagingOffset = 0;
@@ -816,7 +867,7 @@ namespace irr
 			const D3D12_RESOURCE_STATES restore = CurrentState;
 			transitionTo(cmdList, D3D12_RESOURCE_STATE_COPY_DEST);
 			cmdList->CopyBufferRegion(Resources[0].Get(), offset, staging, stagingOffset, length);
-			transitionTo(cmdList, restore);
+			transitionTo(cmdList, Driver->getBufferState(cmdList, restore));
 			return true;
 		}
 
@@ -912,15 +963,16 @@ namespace irr
 			memcpy(mapped, (const u8*)data + begin, length);
 			uploadBuffer->Unmap(0, nullptr);
 
-			CD3D12Driver::UploadScope upload(Driver, EDSS_BUFFER_RANGE);
-			ID3D12GraphicsCommandList* cmdList = upload.commandList();
+			orderAfterScene(D3D12_RESOURCE_STATE_COPY_DEST);
+			CD3D12Driver::PendingComputeScope pending(Driver);
+			ID3D12GraphicsCommandList* cmdList = pending.commandList();
 			if (!cmdList)
 				return false;
 			const D3D12_RESOURCE_STATES restore = CurrentState;
 			transitionTo(cmdList, D3D12_RESOURCE_STATE_COPY_DEST);
 			cmdList->CopyBufferRegion(Resources[0].Get(), begin, uploadBuffer.Get(), 0, length);
 			transitionTo(cmdList, restore);
-			upload.endAndWait();
+			pending.keep(std::move(uploadBuffer));
 
 			Mapping = mapping;
 			RequiredUpdate = false;
@@ -976,6 +1028,7 @@ namespace irr
 				if (FAILED(hr))
 					return nullptr;
 
+				orderAfterScene(D3D12_RESOURCE_STATE_COPY_SOURCE);
 				CD3D12Driver::UploadScope upload(Driver, EDSS_BUFFER_READBACK);
 				ID3D12GraphicsCommandList* cmdList = upload.commandList();
 				if (!cmdList)
@@ -1028,15 +1081,16 @@ namespace irr
 				D3D12_RANGE writtenRange = { 0, Size };
 				StagingResource->Unmap(0, &writtenRange);
 
-				CD3D12Driver::UploadScope upload(Driver, EDSS_BUFFER_UNLOCK);
-				ID3D12GraphicsCommandList* cmdList = upload.commandList();
+				orderAfterScene(D3D12_RESOURCE_STATE_COPY_DEST);
+				CD3D12Driver::PendingComputeScope pending(Driver);
+				ID3D12GraphicsCommandList* cmdList = pending.commandList();
 				if (cmdList)
 				{
 					D3D12_RESOURCE_STATES stateBeforeCopy = CurrentState;
 					transitionTo(cmdList, D3D12_RESOURCE_STATE_COPY_DEST);
 					cmdList->CopyBufferRegion(Resources[0].Get(), 0, StagingResource.Get(), 0, Size);
 					transitionTo(cmdList, stateBeforeCopy);
-					upload.endAndWait();
+					pending.keep(std::move(StagingResource));
 				}
 			}
 

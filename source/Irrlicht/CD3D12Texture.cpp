@@ -5,6 +5,7 @@
 #include "CD3D12Texture.h"
 #ifdef _IRR_COMPILE_WITH_DIRECT3D_12_
 #include "CD3D12Driver.h"
+#include "CDXGIFormats.h"
 #include "DDSTextureLoader12.h"
 #include "CImage.h"
 #include "coreutil.h"
@@ -17,78 +18,10 @@ namespace irr
 	{
 		DXGI_FORMAT getD3D12ColorFormat(ECOLOR_FORMAT format)
 		{
-			switch (format)
-			{
-				// Returns R8G8B8A8_UNORM for ECF_A8R8G8B8; not final for an ordinary
-				// texture, applyNonRenderTargetChannelOrder() below swaps it to BGRA.
-				case ECF_A8R8G8B8:       return DXGI_FORMAT_R8G8B8A8_UNORM;
-				case ECF_A1R5G5B5:       return DXGI_FORMAT_B5G5R5A1_UNORM;
-				case ECF_R5G6B5:         return DXGI_FORMAT_B5G6R5_UNORM;
-				case ECF_R16F:           return DXGI_FORMAT_R16_FLOAT;
-				case ECF_G16R16F:        return DXGI_FORMAT_R16G16_FLOAT;
-				case ECF_A16B16G16R16F:  return DXGI_FORMAT_R16G16B16A16_FLOAT;
-				case ECF_R32F:           return DXGI_FORMAT_R32_FLOAT;
-				case ECF_G32R32F:        return DXGI_FORMAT_R32G32_FLOAT;
-				case ECF_A32B32G32R32F:  return DXGI_FORMAT_R32G32B32A32_FLOAT;
-				// R,G,B memory order matches DXGI_FORMAT_R32G32B32_FLOAT directly, no
-				// conversion needed on upload (unlike ECF_R8G8B8 below).
-				case ECF_B32G32R32F:     return DXGI_FORMAT_R32G32B32_FLOAT;
-				// No 24-bit DXGI equivalent: promoted to R8G8B8A8_UNORM (alpha=0xFF on
-				// upload). Caller must update ColorFormat to ECF_A8R8G8B8 accordingly.
-				case ECF_R8G8B8:         return DXGI_FORMAT_R8G8B8A8_UNORM;
-				// Block-compressed formats. ECF_DXT2/4 (premultiplied alpha) share DXT3/5's
-				// DXGI format; there's no dedicated one for them.
-				case ECF_DXT1:           return DXGI_FORMAT_BC1_UNORM;
-				case ECF_DXT1_SRGB:      return DXGI_FORMAT_BC1_UNORM_SRGB;
-				case ECF_DXT2:
-				case ECF_DXT3:           return DXGI_FORMAT_BC2_UNORM;
-				case ECF_DXT3_SRGB:      return DXGI_FORMAT_BC2_UNORM_SRGB;
-				case ECF_DXT4:
-				case ECF_DXT5:           return DXGI_FORMAT_BC3_UNORM;
-				case ECF_DXT5_SRGB:      return DXGI_FORMAT_BC3_UNORM_SRGB;
-				case ECF_BC4_U:          return DXGI_FORMAT_BC4_UNORM;
-				case ECF_BC4_S:          return DXGI_FORMAT_BC4_SNORM;
-				case ECF_BC5_U:          return DXGI_FORMAT_BC5_UNORM;
-				case ECF_BC5_S:          return DXGI_FORMAT_BC5_SNORM;
-				case ECF_BC6_U:          return DXGI_FORMAT_BC6H_UF16;
-				case ECF_BC6_S:          return DXGI_FORMAT_BC6H_SF16;
-				case ECF_BC7_U:          return DXGI_FORMAT_BC7_UNORM;
-				case ECF_BC7_S:          return DXGI_FORMAT_BC7_UNORM_SRGB;
-				// Extended engine formats used by the deferred renderer's G-buffer.
-				case ECF_A8R8G8B8S:      return DXGI_FORMAT_R8G8B8A8_SNORM;
-				case ECF_R8:             return DXGI_FORMAT_R8_UNORM;
-				case ECF_R8S:            return DXGI_FORMAT_R8_SNORM;
-				case ECF_R8G8:           return DXGI_FORMAT_R8G8_UNORM;
-				case ECF_R16:            return DXGI_FORMAT_R16_UNORM;
-				case ECF_R16G16:         return DXGI_FORMAT_R16G16_UNORM;
-				// Depth formats. A depth/stencil resource is created typeless and viewed via
-				// a DSV (typed) + SRV (read format); this table returns the view's typed format.
-				case ECF_D16:            return DXGI_FORMAT_D16_UNORM;
-				case ECF_D32:            return DXGI_FORMAT_D32_FLOAT;
-				case ECF_D24S8:          return DXGI_FORMAT_D24_UNORM_S8_UINT;
-				case ECF_DF32S8:         return DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
-				default:
-					// R10G10B10A2/R11G11B10_FLOAT/R9G9B9E5_SHAREDEXP have no corresponding
-					// ECOLOR_FORMAT value in SColor.h.
-					os::Printer::log("getD3D12ColorFormat: unsupported ECOLOR_FORMAT", ELL_ERROR);
-				return DXGI_FORMAT_UNKNOWN;
-			}
-		}
-
-		//! A non-render-target texture goes from R8G8B8A8_UNORM to B8G8R8A8_UNORM.
-		//! A render target texture keeps R8G8B8A8_UNORM, like the back buffer.
-		//!
-		//! This is the channel-order convention engine content is written against:
-		//!   - an ordinary texture arrives at the shader in true RGB order (ECF_A8R8G8B8
-		//!     is 0xAARRGGBB, i.e. B,G,R,A in memory, and B8G8R8A8_UNORM reads byte 0 as
-		//!     blue); no shader swizzles a texture.
-		//!   - the vertex color attribute stays R8G8B8A8_UNORM, so it arrives at the
-		//!     shader with R and B swapped - hence the ".bgra" every engine shader that
-		//!     reads vertex color carries (IrrRocketRenderer, Star, noise2...). The
-		//!     built-in shaders (CD3D12DefaultShaders.h) don't need it.
-		DXGI_FORMAT applyNonRenderTargetChannelOrder(DXGI_FORMAT format)
-		{
-			return (format == DXGI_FORMAT_R8G8B8A8_UNORM) ? DXGI_FORMAT_B8G8R8A8_UNORM : format;
+			const DXGI_FORMAT result = getDXGIFormat(format);
+			if (result == DXGI_FORMAT_UNKNOWN)
+				os::Printer::log("getD3D12ColorFormat: unsupported ECOLOR_FORMAT", ELL_ERROR);
+			return result;
 		}
 
 		//! True if `format` is a depth/stencil format. Such textures need
@@ -122,25 +55,9 @@ namespace irr
 			}
 		}
 
-		//! SRV read format matching a depth format; stencil, if present, isn't exposed.
-		DXGI_FORMAT getDepthSRVFormat(DXGI_FORMAT depthFormat)
-		{
-			switch (depthFormat)
-			{
-			case DXGI_FORMAT_D16_UNORM:            return DXGI_FORMAT_R16_UNORM;
-			case DXGI_FORMAT_D32_FLOAT:            return DXGI_FORMAT_R32_FLOAT;
-			case DXGI_FORMAT_D24_UNORM_S8_UINT:    return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
-			case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
-			default:                               return depthFormat;
-			}
-		}
-
-		//! True if the device can use `format` as a render target. Queries the device
-		//! instead of hard-coding a list, since support varies by hardware. Used to
-		//! decide whether a mip chain is possible, and to avoid requesting
-		//! ALLOW_RENDER_TARGET on a format that doesn't support it (e.g. R32G32B32_FLOAT,
-		//! which would fail CreateCommittedResource).
-		static bool supportsRenderTarget(CD3D12Driver* driver, DXGI_FORMAT format)
+		//! True if generateMips() can fill a mip chain of `format`: it filters and renders to it, which
+		//! integer formats and R32G32B32_FLOAT, for example, do not allow.
+		static bool supportsMipBlit(CD3D12Driver* driver, DXGI_FORMAT format)
 		{
 			if (!driver || format == DXGI_FORMAT_UNKNOWN)
 				return false;
@@ -153,57 +70,8 @@ namespace irr
 			if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))))
 				return false;
 
-			return (support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0;
-		}
-
-		//! Reverse mapping restricted to formats DDSTextureLoader12 can produce, used
-		//! only to populate ITexture::ColorFormat for the .dds loading path. An
-		//! "exotic" uncompressed .dds format falls back to ECF_UNKNOWN.
-		static ECOLOR_FORMAT getColorFormatFromD3D12Format(DXGI_FORMAT format)
-		{
-			switch (format)
-			{
-			case DXGI_FORMAT_BC1_TYPELESS:
-			case DXGI_FORMAT_BC1_UNORM:       return ECF_DXT1;
-			case DXGI_FORMAT_BC1_UNORM_SRGB:  return ECF_DXT1_SRGB;
-			case DXGI_FORMAT_BC2_TYPELESS:
-			case DXGI_FORMAT_BC2_UNORM:       return ECF_DXT3;
-			case DXGI_FORMAT_BC2_UNORM_SRGB:  return ECF_DXT3_SRGB;
-			case DXGI_FORMAT_BC3_TYPELESS:
-			case DXGI_FORMAT_BC3_UNORM:       return ECF_DXT5;
-			case DXGI_FORMAT_BC3_UNORM_SRGB:  return ECF_DXT5_SRGB;
-			case DXGI_FORMAT_BC4_TYPELESS:
-			case DXGI_FORMAT_BC4_UNORM:       return ECF_BC4_U;
-			case DXGI_FORMAT_BC4_SNORM:       return ECF_BC4_S;
-			case DXGI_FORMAT_BC5_TYPELESS:
-			case DXGI_FORMAT_BC5_UNORM:       return ECF_BC5_U;
-			case DXGI_FORMAT_BC5_SNORM:       return ECF_BC5_S;
-			case DXGI_FORMAT_BC6H_TYPELESS:
-			case DXGI_FORMAT_BC6H_UF16:       return ECF_BC6_U;
-			case DXGI_FORMAT_BC6H_SF16:       return ECF_BC6_S;
-			case DXGI_FORMAT_BC7_TYPELESS:
-			case DXGI_FORMAT_BC7_UNORM:       return ECF_BC7_U;
-			case DXGI_FORMAT_BC7_UNORM_SRGB:  return ECF_BC7_S;
-			case DXGI_FORMAT_B8G8R8A8_UNORM:
-			case DXGI_FORMAT_B8G8R8X8_UNORM:
-			case DXGI_FORMAT_R8G8B8A8_UNORM:  return ECF_A8R8G8B8;
-			case DXGI_FORMAT_R8G8B8A8_SNORM:  return ECF_A8R8G8B8S;
-			case DXGI_FORMAT_B5G5R5A1_UNORM:  return ECF_A1R5G5B5;
-			case DXGI_FORMAT_B5G6R5_UNORM:    return ECF_R5G6B5;
-			case DXGI_FORMAT_R8_UNORM:        return ECF_R8;
-			case DXGI_FORMAT_R8_SNORM:        return ECF_R8S;
-			case DXGI_FORMAT_R8G8_UNORM:      return ECF_R8G8;
-			case DXGI_FORMAT_R16_UNORM:       return ECF_R16;
-			case DXGI_FORMAT_R16G16_UNORM:    return ECF_R16G16;
-			case DXGI_FORMAT_R16_FLOAT:       return ECF_R16F;
-			case DXGI_FORMAT_R16G16_FLOAT:    return ECF_G16R16F;
-			case DXGI_FORMAT_R16G16B16A16_FLOAT: return ECF_A16B16G16R16F;
-			case DXGI_FORMAT_R32_FLOAT:       return ECF_R32F;
-			case DXGI_FORMAT_R32G32_FLOAT:    return ECF_G32R32F;
-			case DXGI_FORMAT_R32G32B32A32_FLOAT: return ECF_A32B32G32R32F;
-			default:
-				return ECF_UNKNOWN;
-			}
+			const UINT needed = D3D12_FORMAT_SUPPORT1_RENDER_TARGET | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE;
+			return (support.Support1 & needed) == needed;
 		}
 
 		// ------------------------------------------------------------------------------
@@ -247,8 +115,7 @@ namespace irr
 			OriginalSize = Size = image->getDimension();
 			const ECOLOR_FORMAT sourceFormat = image->getColorFormat();
 			DxgiFormat = getD3D12ColorFormat(sourceFormat);
-			HasAlpha = (sourceFormat == ECF_A8R8G8B8 || sourceFormat == ECF_A1R5G5B5 ||
-				sourceFormat == ECF_A16B16G16R16F || sourceFormat == ECF_A32B32G32R32F);
+			HasAlpha = IImage::hasAlphaFormat(sourceFormat);
 
 			if (DxgiFormat == DXGI_FORMAT_UNKNOWN)
 				return; // error already logged by getD3D12ColorFormat
@@ -261,7 +128,7 @@ namespace irr
 
 			// Non-render-target texture: applied after expandR8G8B8, which tests the
 			// pre-correction format.
-			DxgiFormat = applyNonRenderTargetChannelOrder(DxgiFormat);
+			DxgiFormat = getSampledDXGIFormat(DxgiFormat);
 
 			// Reads Driver->getTextureCreationFlag(), not this constructor's flags
 			// parameter (unused).
@@ -271,7 +138,7 @@ namespace irr
 			// support that (e.g. R32G32B32_FLOAT, on any hardware), and requesting it
 			// anyway fails CreateCommittedResource. Query the device instead of assuming.
 			MipMaps = Driver->getTextureCreationFlag(video::ETCF_CREATE_MIP_MAPS)
-				&& supportsRenderTarget(Driver, DxgiFormat);
+				&& supportsMipBlit(Driver, DxgiFormat);
 			MipLevelCount = MipMaps ? computeMipLevels(Size.Width, Size.Height) : 1;
 
 			if (!createResource(false))
@@ -298,14 +165,15 @@ namespace irr
 			MipLevelCount = ddsResult.MipLevels;
 			MipMaps = MipLevelCount > 1;
 			NumberOfArraySlices = ddsResult.ArraySize;
-			CurrentState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+			States.reset(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, MipLevelCount,
+				(ddsResult.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? 1 : NumberOfArraySlices);
 			TextureType = ddsResult.IsCubeMap ?
 				((ddsResult.ArraySize > 6) ? ETT_CUBE_ARRAY : ETT_CUBE) :
 				(ddsResult.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? ETT_3D :
 				((ddsResult.ArraySize > 1) ? ETT_2D_ARRAY : ETT_2D);
 			// ECF_UNKNOWN for an exotic DXGI format, still sampleable. Pitch stays unset: lock() sets it.
 			// The loader's format wins for DXT2/DXT4, which share BC2/BC3 with DXT3/DXT5.
-			ColorFormat = getColorFormatFromD3D12Format(DxgiFormat);
+			ColorFormat = getColorFormatOfDXGI(DxgiFormat);
 			if (loaded == ECF_DXT2 || loaded == ECF_DXT4)
 				ColorFormat = loaded;
 			HasAlpha = IImage::hasAlphaFormat(ColorFormat);
@@ -315,7 +183,7 @@ namespace irr
 
 		CD3D12Texture::CD3D12Texture(CD3D12Driver* driver, const core::dimension2d<u32>& size,
 			const io::path& name, ECOLOR_FORMAT format, bool renderTarget,
-			u32 sampleCount, u32 sampleQuality, u32 arraySlices, bool unorderedAccess, E_TEXTURE_TYPE type, u32 mipLevels)
+			u32 sampleCount, u32 sampleQuality, u32 arraySlices, bool unorderedAccess, E_TEXTURE_TYPE type, u32 mipLevels, bool readSamples)
 			: ITexture(name), Driver(driver)
 		{
 			if (unorderedAccess && renderTarget)
@@ -327,7 +195,9 @@ namespace irr
 			// rejected upstream by CD3D12Driver::addRenderTargetTexture().
 			NumberOfArraySlices = (renderTarget && arraySlices > 1) ? arraySlices : 1;
 			TextureType = (NumberOfArraySlices > 1) ? ETT_2D_ARRAY : ETT_2D;
-			if (renderTarget && type == ETT_CUBE && NumberOfArraySlices == 6)
+			if (renderTarget && type == ETT_3D)
+				TextureType = ETT_3D;
+			else if (renderTarget && type == ETT_CUBE && NumberOfArraySlices == 6)
 				TextureType = ETT_CUBE;
 			else if (renderTarget && type == ETT_CUBE_ARRAY && NumberOfArraySlices % 6 == 0 && NumberOfArraySlices > 0)
 				TextureType = ETT_CUBE_ARRAY;
@@ -346,16 +216,17 @@ namespace irr
 			ColorFormat = (requestedFormat == ECF_R8G8B8 && DxgiFormat == DXGI_FORMAT_R8G8B8A8_UNORM)
 				? ECF_A8R8G8B8 : requestedFormat;
 			IsRenderTarget = renderTarget;
-			// Only a non-render-target texture reorders its channels; an RTT keeps
-			// R8G8B8A8_UNORM, like the back buffer.
-			if (!renderTarget)
-				DxgiFormat = applyNonRenderTargetChannelOrder(DxgiFormat);
+			// Only a plain texture reorders its channels; a render target or UAV texture keeps
+			// R8G8B8A8_UNORM, like the back buffer and like the other drivers.
+			if (!renderTarget && !IsUnorderedAccess)
+				DxgiFormat = getSampledDXGIFormat(DxgiFormat);
 			Pitch = size.Width * (video::IImage::getBitsPerPixelFromFormat(ColorFormat) / 8);
 
 			// Multisampling only applies to a render-target-texture; an empty texture
 			// (e.g. a compute-shader write target) stays single-sample.
 			SampleCount = (renderTarget && sampleCount > 1) ? sampleCount : 1;
 			SampleQuality = (SampleCount > 1) ? sampleQuality : 0;
+			ReadSamples = SampleCount > 1 && (readSamples || isDepthFormat(DxgiFormat));
 			if (sampleCount > 1 && !renderTarget)
 				os::Printer::log("CD3D12Texture: sampleCount > 1 ignore (texture non render-target)", ELL_WARNING);
 
@@ -363,15 +234,51 @@ namespace irr
 				return;
 
 			// generateMips() blits through an RTV per mip, so only a single-sample colour target qualifies.
-			if (renderTarget && mipLevels != 1 && SampleCount == 1 && !isDepthFormat(DxgiFormat)
-				&& supportsRenderTarget(Driver, DxgiFormat))
+			// The mips of a depth buffer or a volume are drawn by the caller, who asks for them by number.
+			const bool drawnMips = isDepthFormat(DxgiFormat) || TextureType == ETT_3D;
+			if (renderTarget && SampleCount == 1 && (drawnMips ? mipLevels > 1 :
+				mipLevels != 1 && supportsMipBlit(Driver, DxgiFormat)))
 			{
-				const UINT fullChain = computeMipLevels(Size.Width, Size.Height);
+				const UINT fullChain = computeMipLevels(Size.Width, core::max_(Size.Height, TextureType == ETT_3D ? NumberOfArraySlices : 1u));
 				MipLevelCount = (mipLevels && mipLevels < fullChain) ? mipLevels : fullChain;
 				MipMaps = MipLevelCount > 1;
 			}
 
 			createResource(renderTarget);
+		}
+
+		CD3D12Texture::CD3D12Texture(CD3D12Texture* texture, const STextureViewDesc& desc)
+			: ITexture(texture->getName().getPath()), Driver(texture->Driver),
+			Owner(const_cast<CD3D12Texture*>(texture->getOwner()))
+		{
+			Owner->grab();
+			const bool volume = desc.Type == ETT_3D;
+			Part = SSubresourceRange(desc.FirstMip, desc.MipCount, volume ? 0 : desc.FirstSlice, volume ? 1 : desc.SliceCount);
+			Part = texture->getOwnerRange(Part);
+
+			DriverType = EDT_DIRECT3D12;
+			TextureType = desc.Type;
+			OriginalSize = Size = core::dimension2d<u32>(core::max_(texture->Size.Width >> desc.FirstMip, 1u),
+				core::max_(texture->Size.Height >> desc.FirstMip, 1u));
+			MipLevelCount = desc.MipCount;
+			MipMaps = MipLevelCount > 1;
+			NumberOfArraySlices = volume ? core::max_(desc.SliceCount >> desc.FirstMip, 1u) : desc.SliceCount;
+			ColorFormat = desc.Format;
+			DxgiFormat = texture->DxgiFormat;
+			if (ColorFormat != texture->ColorFormat)
+			{
+				DxgiFormat = getD3D12ColorFormat(ColorFormat);
+				if (texture->DxgiFormat == DXGI_FORMAT_B8G8R8A8_UNORM || texture->DxgiFormat == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)
+					DxgiFormat = getSampledDXGIFormat(DxgiFormat);
+			}
+			HasAlpha = texture->HasAlpha;
+			IsRenderTarget = texture->IsRenderTarget;
+			IsDepthStencil = texture->IsDepthStencil;
+			IsDepth = texture->IsDepth;
+			Pitch = texture->Pitch >> desc.FirstMip;
+			Resource = Owner->Resource;
+			if (Resource)
+				createShaderResourceView();
 		}
 
 		CD3D12Texture::CD3D12Texture(CD3D12Driver* driver, const core::vector3d<u32>& size,
@@ -394,6 +301,33 @@ namespace irr
 			createResource(false);
 		}
 
+		CD3D12Texture::CD3D12Texture(CD3D12Driver* driver, const core::dimension2d<u32>& size,
+			const io::path& name, ECOLOR_FORMAT format, u32 mipLevels, u32 arraySlices, bool renderTarget,
+			STiledTextureTag)
+			: ITexture(name), Driver(driver), Tiled(std::make_unique<STiledTextureRecord>())
+		{
+			DriverType = EDT_DIRECT3D12;
+			NumberOfArraySlices = arraySlices ? arraySlices : 1;
+			TextureType = (NumberOfArraySlices > 1) ? ETT_2D_ARRAY : ETT_2D;
+			Source = ETS_UNKNOWN;
+			OriginalSize = Size = size;
+			MipLevelCount = mipLevels ? mipLevels : computeMipLevels(size.Width, size.Height);
+			MipMaps = MipLevelCount > 1;
+
+			// The format rules of an empty texture, see the constructor above.
+			const ECOLOR_FORMAT requestedFormat = (format == ECF_UNKNOWN) ? ECF_A8R8G8B8 : format;
+			DxgiFormat = getD3D12ColorFormat(requestedFormat);
+			ColorFormat = (requestedFormat == ECF_R8G8B8 && DxgiFormat == DXGI_FORMAT_R8G8B8A8_UNORM)
+				? ECF_A8R8G8B8 : requestedFormat;
+			IsRenderTarget = renderTarget;
+			if (!renderTarget)
+				DxgiFormat = getSampledDXGIFormat(DxgiFormat);
+			Pitch = size.Width * (video::IImage::getBitsPerPixelFromFormat(ColorFormat) / 8);
+
+			if (DxgiFormat != DXGI_FORMAT_UNKNOWN)
+				createResource(renderTarget);
+		}
+
 		// Every texture release passes through this destructor, regardless of origin
 		// (removeTexture(), a replaced render target, a caller's drop()...), so this
 		// is where GPU-side lifetime is decided.
@@ -405,28 +339,39 @@ namespace irr
 		// CD3D12Driver::retireResource()).
 		CD3D12Texture::~CD3D12Texture()
 		{
-			if (!Driver)
-				return;
+			if (Link.leave())
+				CD3D12Texture::releaseDeviceObjects();
+			if (Owner)
+				Owner->drop();
+			// Not above: this may delete a pool, which the driver could still be about to empty.
+			if (Tiled)
+				Tiled->release();
+		}
 
-			if (HasRTV)
-				Driver->retireDescriptor(Driver->getRTVHeap(), RTVHeapIndex);
-			for (size_t i = 0; i < SliceRTVs.size(); ++i)
-				if (SliceRTVs[i].Valid)
-					Driver->retireDescriptor(Driver->getRTVHeap(), SliceRTVs[i].HeapIndex);
+		void CD3D12Texture::releaseDeviceObjects()
+		{
+			DriverType = EDT_NULL;
+			Driver->forgetRecordedStates(this);
+			for (const STargetView& view : TargetViews)
+				Driver->retireDescriptor(IsDepth ? Driver->getDSVHeap() : Driver->getRTVHeap(), view.HeapIndex);
 			if (HasSRV)
 				Driver->retireDescriptor(Driver->getSRVHeap(), SRVHeapIndex);
 			if (HasUAV)
 				Driver->retireDescriptor(Driver->getSRVHeap(), UAVHeapIndex);
 			for (size_t i = 1; i < MipUAVHeapIndices.size(); ++i)
 				Driver->retireDescriptor(Driver->getSRVHeap(), MipUAVHeapIndices[i]);
-			if (HasDSV)
-				Driver->retireDescriptor(Driver->getDSVHeap(), DSVHeapIndex);
 
 			// StagingResource (lock()'s upload/readback) and ResolvedResource (MSAA companion)
 			// may also be referenced by a copy still in flight.
 			Driver->retireResource(std::move(Resource));
 			Driver->retireResource(std::move(ResolvedResource));
+			for (SReadbackSlot& readback : Readbacks)
+				readback = SReadbackSlot();
 			Driver->retireResource(std::move(StagingResource));
+			if (Shared)
+				Driver->retireResource(std::move(Shared->Memory));
+			Shared.reset();
+			Driver = nullptr;
 		}
 
 		bool CD3D12Texture::createResource(bool asRenderTarget)
@@ -452,12 +397,13 @@ namespace irr
 			desc.MipLevels = static_cast<UINT16>(MipLevelCount);
 			// A depth texture is created typeless so it can carry both a DSV (write) and
 			// an SRV (read, for deferred passes). DxgiFormat keeps the typed format for the views.
-			IsDepth = isDepthFormat(DxgiFormat);
+			IsDepth = IsDepthStencil = isDepthFormat(DxgiFormat);
 			desc.Format = IsDepth ? getTypelessDepthFormat(DxgiFormat) : DxgiFormat;
 			// SampleCount > 1 only for a render-target-texture (see the
 			// constructor's comment) -- SampleQuality stays 0 for any other resource.
 			desc.SampleDesc = { SampleCount, SampleQuality };
-			desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN; // let the driver choose the optimal tiling
+			// Required of a reserved resource; otherwise the driver chooses the optimal tiling.
+			desc.Layout = Tiled ? D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE : D3D12_TEXTURE_LAYOUT_UNKNOWN;
 
 			// ALLOW_RENDER_TARGET is also needed when MipLevelCount > 1, even for a
 			// normal loaded texture: generateMips() creates a transient RTV per mip.
@@ -468,9 +414,9 @@ namespace irr
 			//
 			// A depth format wants ALLOW_DEPTH_STENCIL and specifically not
 			// ALLOW_RENDER_TARGET; combining them is an E_INVALIDARG.
-			const bool mipBlitCapable = !IsDepth
+			const bool mipBlitCapable = !IsDepth && !Tiled
 				&& !IImage::isCompressedFormat(ColorFormat)
-				&& supportsRenderTarget(Driver, DxgiFormat);
+				&& supportsMipBlit(Driver, DxgiFormat);
 			if (IsDepth)
 				desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
 			else
@@ -501,14 +447,19 @@ namespace irr
 				// only a debug-layer warning, not an error.
 			}
 
-			CurrentState = IsDepth ? D3D12_RESOURCE_STATE_DEPTH_WRITE :
+			const D3D12_RESOURCE_STATES state = IsDepth ? D3D12_RESOURCE_STATE_DEPTH_WRITE :
 				(asRenderTarget ? D3D12_RESOURCE_STATE_RENDER_TARGET : D3D12_RESOURCE_STATE_COPY_DEST);
+			States.reset(state, MipLevelCount,
+				(desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? 1 : NumberOfArraySlices, hasStencil(DxgiFormat) ? 2 : 1);
 
-			HRESULT hr = device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc,
-				CurrentState, pClearValue, IID_PPV_ARGS(&Resource));
+			HRESULT hr = Tiled ?
+				device->CreateReservedResource(&desc, state, pClearValue, IID_PPV_ARGS(&Resource)) :
+				device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc,
+					state, pClearValue, IID_PPV_ARGS(&Resource));
 			if (FAILED(hr))
 			{
-				os::Printer::log("CD3D12Texture: CreateCommittedResource a echoue", ELL_ERROR);
+				os::Printer::log(Tiled ? "CD3D12Texture: CreateReservedResource failed" :
+					"CD3D12Texture: CreateCommittedResource a echoue", ELL_ERROR);
 				return false;
 			}
 
@@ -516,26 +467,26 @@ namespace irr
 			// `asRenderTarget`.
 			if (IsDepth)
 			{
-				if (!createDepthStencilView())
-					return false;
-				return createShaderResourceView();
+				DSVHandle = getTargetView(0, 0, NumberOfArraySlices);
+				return DSVHandle.ptr && createShaderResourceView();
 			}
 
 			if (asRenderTarget)
 			{
-				if (!createRenderTargetView())
+				RTVHandle = getTargetView(0, 0, NumberOfArraySlices);
+				if (!RTVHandle.ptr)
 					return false;
 				// A multisampled resource has no SRV usable by PSMain (Texture2D, not
 				// Texture2DMS): createResolveResource() creates a single-sample companion
 				// resource to carry the SRV, filled by resolveIfNeeded().
-				if (SampleCount > 1)
+				if (SampleCount > 1 && !ReadSamples)
 				{
 					if (!createResolveResource())
 						return false;
 				}
 				else if (!createShaderResourceView())
 					return false;
-				// Initial state already RENDER_TARGET, consistent with CurrentState above.
+				// Initial state already RENDER_TARGET, consistent with States above.
 			}
 			else
 			{
@@ -561,46 +512,56 @@ namespace irr
 			D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
 			// On a depth resource (typeless), the SRV must use the matching read format;
 			// a D32_FLOAT SRV on an R32_TYPELESS resource is invalid.
-			srvDesc.Format = IsDepth ? getDepthSRVFormat(DxgiFormat) : DxgiFormat;
+			srvDesc.Format = IsDepth ? getDepthViewDXGIFormat(ColorFormat) : DxgiFormat;
 			srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 			// Exposes the full mip chain (MipLevelCount, always 1 outside
 			// ETCF_CREATE_MIP_MAPS) rather than a hard-coded mip 0, so an LOD-aware
 			// sampler can read past mip 0. MipLevelCount stays 1 for non-ETT_2D types.
-			switch (TextureType)
+			// Part is all of the texture but for a view. A plain 2D or cube view starts at slice 0, so
+			// another slice takes the array kind, which a shader reads as Texture2D or TextureCube too.
+			E_TEXTURE_TYPE type = TextureType;
+			if (Owner && type == ETT_2D && Owner->NumberOfArraySlices > 1)
+				type = ETT_2D_ARRAY;
+			else if (type == ETT_CUBE && Part.FirstSlice)
+				type = ETT_CUBE_ARRAY;
+			switch (type)
 			{
 			case ETT_2D_ARRAY:
 				srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
 				srvDesc.Texture2DArray.MipLevels = MipLevelCount;
 				srvDesc.Texture2DArray.ArraySize = NumberOfArraySlices;
-				srvDesc.Texture2DArray.FirstArraySlice = 0;
-				srvDesc.Texture2DArray.MostDetailedMip = 0;
+				srvDesc.Texture2DArray.FirstArraySlice = Part.FirstSlice;
+				srvDesc.Texture2DArray.MostDetailedMip = Part.FirstMip;
 				break;
 			case ETT_CUBE:
 				srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
 				srvDesc.TextureCube.MipLevels = MipLevelCount;
-				srvDesc.TextureCube.MostDetailedMip = 0;
+				srvDesc.TextureCube.MostDetailedMip = Part.FirstMip;
 				break;
 			case ETT_CUBE_ARRAY:
 				srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
 				srvDesc.TextureCubeArray.MipLevels = MipLevelCount;
-				srvDesc.TextureCubeArray.First2DArrayFace = 0;
+				srvDesc.TextureCubeArray.First2DArrayFace = Part.FirstSlice;
 				// NumCubes is the number of 6-face cubes; NumberOfArraySlices is the total
 				// face count, not the cube count.
 				srvDesc.TextureCubeArray.NumCubes = NumberOfArraySlices / 6;
-				srvDesc.TextureCubeArray.MostDetailedMip = 0;
+				srvDesc.TextureCubeArray.MostDetailedMip = Part.FirstMip;
 				break;
 			case ETT_3D:
 			case ETT_3D_ARRAY: // alias of ETT_3D, see the array<IImage*>& constructor
 				srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
 				srvDesc.Texture3D.MipLevels = MipLevelCount;
-				srvDesc.Texture3D.MostDetailedMip = 0;
+				srvDesc.Texture3D.MostDetailedMip = Part.FirstMip;
 				break;
 			default: // ETT_2D
 				srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
 				srvDesc.Texture2D.MipLevels = MipLevelCount;
-				srvDesc.Texture2D.MostDetailedMip = 0;
+				srvDesc.Texture2D.MostDetailedMip = Part.FirstMip;
 				break;
 			}
+
+			if (SampleCount > 1)
+				srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
 
 			device->CreateShaderResourceView(Resource.Get(), &srvDesc, handle);
 			SRVHandle = handle;
@@ -664,107 +625,77 @@ namespace irr
 			return true;
 		}
 
-		// DSV of a depth texture created via addRenderTargetTexture(ECF_D32/D24S8/...).
-		// The resource is TYPELESS (see createResource()): the view is what carries the typed format.
-		bool CD3D12Texture::createDepthStencilView()
+		SSubresourceRange CD3D12Texture::getTargetRange(u32 mip, u32 firstSlice, u32 sliceCount) const
 		{
-			ID3D12Device2* device = Driver->getDevice();
+			return TextureType == ETT_3D ? SSubresourceRange(mip, 1, 0, 1) : SSubresourceRange(mip, 1, firstSlice, sliceCount);
+		}
+
+		D3D12_CPU_DESCRIPTOR_HANDLE CD3D12Texture::getTargetView(u32 mip, u32 firstSlice, u32 sliceCount, u32 readOnly)
+		{
+			std::lock_guard<std::mutex> lock(TargetViewMutex); // deferred contexts ask as well
+			for (const STargetView& view : TargetViews)
+				if (view.Mip == mip && view.FirstSlice == firstSlice && view.SliceCount == sliceCount && view.ReadOnly == readOnly)
+					return view.Handle;
+
+			STargetView view = { mip, firstSlice, sliceCount, readOnly };
 			CD3DX12_CPU_DESCRIPTOR_HANDLE handle;
-			if (!Driver->getDSVHeap().allocate(DSVHeapIndex, handle))
+			if (!(IsDepth ? Driver->getDSVHeap().allocate(view.HeapIndex, handle) : Driver->getRTVHeap().allocate(view.HeapIndex, handle)))
 			{
-				os::Printer::log("CD3D12Texture: heap DSV plein", ELL_ERROR);
-				return false;
+				os::Printer::log("CD3D12Texture: no descriptor left for a render target view", getName().getPath(), ELL_ERROR);
+				return {};
 			}
 
-			D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc = {};
-			dsvDesc.Format = DxgiFormat;
-			dsvDesc.Flags = D3D12_DSV_FLAG_NONE;
-			if (IsArrayLikeType(TextureType))
+			// From here on of the texture itself, see createTextureView().
+			mip += Part.FirstMip;
+			firstSlice += Part.FirstSlice;
+			// The array views keep an array dimension for a single slice too: the resource is an array.
+			const bool array = IsArrayLikeType(getOwner()->TextureType);
+			if (IsDepth)
 			{
-				dsvDesc.ViewDimension = (SampleCount > 1) ?
-					D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY : D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
-				dsvDesc.Texture2DArray.MipSlice = 0;
-				dsvDesc.Texture2DArray.FirstArraySlice = 0;
-				dsvDesc.Texture2DArray.ArraySize = NumberOfArraySlices;
+				D3D12_DEPTH_STENCIL_VIEW_DESC desc = {};
+				desc.Format = DxgiFormat; // the resource itself is typeless
+				desc.Flags = (D3D12_DSV_FLAGS)readOnly;
+				if (array)
+				{
+					desc.ViewDimension = SampleCount > 1 ? D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY : D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+					if (SampleCount > 1)
+						desc.Texture2DMSArray = { firstSlice, sliceCount };
+					else
+						desc.Texture2DArray = { mip, firstSlice, sliceCount };
+				}
+				else
+				{
+					desc.ViewDimension = SampleCount > 1 ? D3D12_DSV_DIMENSION_TEXTURE2DMS : D3D12_DSV_DIMENSION_TEXTURE2D;
+					if (SampleCount == 1)
+						desc.Texture2D.MipSlice = mip;
+				}
+				Driver->getDevice()->CreateDepthStencilView(Resource.Get(), &desc, handle);
 			}
 			else
 			{
-				dsvDesc.ViewDimension = (SampleCount > 1) ?
-					D3D12_DSV_DIMENSION_TEXTURE2DMS : D3D12_DSV_DIMENSION_TEXTURE2D;
-				dsvDesc.Texture2D.MipSlice = 0;
+				D3D12_RENDER_TARGET_VIEW_DESC desc = {};
+				desc.Format = DxgiFormat;
+				if (TextureType == ETT_3D)
+				{
+					desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
+					desc.Texture3D = { mip, firstSlice, sliceCount };
+				}
+				else if (array)
+				{
+					desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+					desc.Texture2DArray = { mip, firstSlice, sliceCount, 0 };
+				}
+				else
+				{
+					desc.ViewDimension = SampleCount > 1 ? D3D12_RTV_DIMENSION_TEXTURE2DMS : D3D12_RTV_DIMENSION_TEXTURE2D;
+					if (SampleCount == 1)
+						desc.Texture2D.MipSlice = mip;
+				}
+				Driver->getDevice()->CreateRenderTargetView(Resource.Get(), &desc, handle);
 			}
-
-			device->CreateDepthStencilView(Resource.Get(), &dsvDesc, handle);
-			DSVHandle = handle;
-			HasDSV = true;
-			return true;
-		}
-
-		bool CD3D12Texture::createRenderTargetView()
-		{
-			ID3D12Device2* device = Driver->getDevice();
-			CD3DX12_CPU_DESCRIPTOR_HANDLE handle;
-			if (!Driver->getRTVHeap().allocate(RTVHeapIndex, handle))
-			{
-				os::Printer::log("CD3D12Texture: heap RTV plein", ELL_ERROR);
-				return false;
-			}
-
-			if (IsArrayLikeType(TextureType))
-			{
-				// A view covering all NumberOfArraySlices slices at once, so a single draw
-				// with a geometry shader writing SV_RenderTargetArrayIndex can route each
-				// primitive to its own slice.
-				D3D12_RENDER_TARGET_VIEW_DESC rtvDesc = {};
-				rtvDesc.Format = DxgiFormat;
-				rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
-				rtvDesc.Texture2DArray.MipSlice = 0;
-				rtvDesc.Texture2DArray.FirstArraySlice = 0;
-				rtvDesc.Texture2DArray.ArraySize = NumberOfArraySlices;
-				device->CreateRenderTargetView(Resource.Get(), &rtvDesc, handle);
-			}
-			else
-			{
-				device->CreateRenderTargetView(Resource.Get(), nullptr, handle);
-			}
-			RTVHandle = handle;
-			HasRTV = true;
-			return true;
-		}
-
-		D3D12_CPU_DESCRIPTOR_HANDLE CD3D12Texture::getRenderTargetView(u32 arraySlice)
-		{
-			const D3D12_CPU_DESCRIPTOR_HANDLE none = {};
-			if (!HasRTV || arraySlice >= NumberOfArraySlices)
-				return none;
-			if (NumberOfArraySlices == 1)
-				return RTVHandle;
-
-			if (SliceRTVs.size() < NumberOfArraySlices)
-				SliceRTVs.resize(NumberOfArraySlices);
-			SSliceRTV& slice = SliceRTVs[arraySlice];
-			if (slice.Valid)
-				return slice.Handle;
-
-			CD3DX12_CPU_DESCRIPTOR_HANDLE handle;
-			if (!Driver->getRTVHeap().allocate(slice.HeapIndex, handle))
-			{
-				os::Printer::log("CD3D12Texture: RTV heap full (slice view)", ELL_ERROR);
-				return none;
-			}
-
-			// A one-slice array view rather than a plain 2D view: the resource is an array and
-			// the whole-array RTV of createRenderTargetView() is TEXTURE2DARRAY too.
-			D3D12_RENDER_TARGET_VIEW_DESC rtvDesc = {};
-			rtvDesc.Format = DxgiFormat;
-			rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
-			rtvDesc.Texture2DArray.MipSlice = 0;
-			rtvDesc.Texture2DArray.FirstArraySlice = arraySlice;
-			rtvDesc.Texture2DArray.ArraySize = 1;
-			Driver->getDevice()->CreateRenderTargetView(Resource.Get(), &rtvDesc, handle);
-			slice.Handle = handle;
-			slice.Valid = true;
-			return slice.Handle;
+			view.Handle = handle;
+			TargetViews.push_back(view);
+			return handle;
 		}
 
 		bool CD3D12Texture::createResolveResource()
@@ -835,10 +766,10 @@ namespace irr
 
 			cmdList->ResolveSubresource(ResolvedResource.Get(), 0, Resource.Get(), 0, DxgiFormat);
 
+			ResolvedState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 			CD3DX12_RESOURCE_BARRIER toShaderResource = CD3DX12_RESOURCE_BARRIER::Transition(
-				ResolvedResource.Get(), D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+				ResolvedResource.Get(), D3D12_RESOURCE_STATE_RESOLVE_DEST, ResolvedState);
 			cmdList->ResourceBarrier(1, &toShaderResource);
-			ResolvedState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 
 			// Falls back to RENDER_TARGET, the state CD3D12Driver::setRenderTarget()
 			// expects when this texture is bound again.
@@ -891,7 +822,7 @@ namespace irr
 			if (expandR8G8B8ToRGBA8)
 			{
 				// Source is ECF_R8G8B8 (3 bytes/pixel, R,G,B order). DxgiFormat was already
-				// switched to B8G8R8A8_UNORM by applyNonRenderTargetChannelOrder(), so the
+				// switched to B8G8R8A8_UNORM by getSampledDXGIFormat(), so the
 				// destination expects B,G,R,A order - hence the swap below (alpha forced to 0xFF).
 				for (UINT row = 0; row < numRows; ++row)
 				{
@@ -917,8 +848,8 @@ namespace irr
 			}
 			uploadBuffer->Unmap(0, nullptr);
 
-			CD3D12Driver::UploadScope upload(Driver, EDSS_TEXTURE_UPLOAD);
-			ID3D12GraphicsCommandList* cmdList = upload.commandList();
+			CD3D12Driver::PendingComputeScope pending(Driver);
+			ID3D12GraphicsCommandList* cmdList = pending.commandList();
 			if (!cmdList)
 				return;
 
@@ -932,39 +863,119 @@ namespace irr
 			srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
 			srcLoc.PlacedFootprint = footprint;
 
-			// CurrentState is already COPY_DEST from creation, so no barrier is needed
+			// The state is already COPY_DEST from creation, so no barrier is needed
 			// before the copy. Only mip 0/subresource 0 uses this function today.
 			cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
 
 			// Exit barrier: the texture must end up readable by a shader.
 			transitionTo(cmdList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
-			upload.endAndWait(); // blocking -- see comment in CD3D12Driver.h
-			// uploadBuffer is freed here, safe since endAndWait() already waited for
-			// the GPU transfer to finish.
+			pending.keep(std::move(uploadBuffer));
 		}
 
-		void CD3D12Texture::transitionTo(ID3D12GraphicsCommandList* cmdList, D3D12_RESOURCE_STATES newState)
+		void CD3D12Texture::transitionTo(ID3D12GraphicsCommandList* cmdList, D3D12_RESOURCE_STATES newState,
+			const SSubresourceRange& range, const SSamplePositions* opening)
 		{
-			if (!cmdList || !Resource || CurrentState == newState)
+			if (!cmdList || !Resource)
 				return;
+			if (Owner)
+			{
+				Owner->transitionTo(cmdList, newState, getOwnerRange(range), opening);
+				return;
+			}
+			const bool changes = opening ? !States.is(newState, range) : needsTransition(newState, range);
+			Driver->noteUse(SceneUse, cmdList, newState, changes);
 
-			CD3DX12_RESOURCE_BARRIER barrier = CD3DX12_RESOURCE_BARRIER::Transition(
-				Resource.Get(), CurrentState, newState);
-			cmdList->ResourceBarrier(1, &barrier);
-			if (profile::on())
-				profile::add(profile::Counters.Barriers, 1);
-			CurrentState = newState;
+			const auto record = [&](const D3D12_RESOURCE_BARRIER& barrier)
+			{
+				if (IsDepth)
+				{
+					const SD3D12SamplePositionScope scope(cmdList, opening ? *opening : SamplePositions);
+					cmdList->ResourceBarrier(1, &barrier);
+				}
+				else
+					cmdList->ResourceBarrier(1, &barrier);
+			};
+			const auto barrier = [&](D3D12_RESOURCE_STATES before, const SSubresourceRange& part)
+			{
+				const SSubresourceRange& whole = States.whole();
+				if (States.isWhole(part))
+				{
+					record(CD3DX12_RESOURCE_BARRIER::Transition(Resource.Get(), before, newState));
+				}
+				else for (u32 plane = part.FirstPlane; plane < part.FirstPlane + part.PlaneCount; ++plane)
+					for (u32 slice = part.FirstSlice; slice < part.FirstSlice + part.SliceCount; ++slice)
+						for (u32 mip = part.FirstMip; mip < part.FirstMip + part.MipCount; ++mip)
+							record(CD3DX12_RESOURCE_BARRIER::Transition(Resource.Get(), before,
+								newState, mip + (slice + plane * whole.SliceCount) * whole.MipCount));
+				if (profile::on())
+					profile::add(profile::Counters.Barriers, 1);
+			};
+
+			if (CD3D12Driver::SRecordedStates* recorded = Driver->findRecordedStates(cmdList))
+			{
+				std::lock_guard<std::mutex> lock(recorded->Mutex);
+				CD3D12Driver::SRecordedStates::STexture fresh;
+				fresh.First.reset(CD3D12Driver::SRecordedStates::Untouched, States.whole().MipCount,
+					States.whole().SliceCount, States.whole().PlaneCount);
+				fresh.Last = fresh.First;
+				fresh.SamplePositions = SamplePositions;
+				CD3D12Driver::SRecordedStates::STexture& own = recorded->Textures.emplace(this, fresh).first->second;
+				own.Last.set(range, newState, [&](D3D12_RESOURCE_STATES before, const SSubresourceRange& part)
+				{
+					if (before == CD3D12Driver::SRecordedStates::Untouched)
+						own.First.set(part, newState);
+					else
+						barrier(before, part);
+				});
+				return;
+			}
+			if (changes)
+				States.set(range, newState, barrier);
 		}
 
-		void* CD3D12Texture::lock(E_TEXTURE_LOCK_MODE mode, u32 mipmapLevel)
+		bool CD3D12Texture::needsTransition(D3D12_RESOURCE_STATES state, const SSubresourceRange& range) const
 		{
-			// mipmapLevel is the flat subresource index, mip + slice * MipLevelCount: a
-			// plain mip level for ETT_2D, and for ETT_2D_ARRAY/CUBE/CUBE_ARRAY a slice/face
-			// (times MipLevelCount when the array has mips, e.g. a mipped render target). ETT_3D
-			// stays bounded by MipLevelCount alone: a D3D12 volume has one subresource
-			// per mip (all Z slices combined), so reading an individual slice means
-			// indexing into the blob from lock(0) (RowPitch*Height per slice).
+			bool needs = false;
+			getOwner()->States.forEach(getOwnerRange(range), [&](D3D12_RESOURCE_STATES current, const SSubresourceRange&)
+				{ needs = needs || CD3D12Driver::needsTransition(current, state); });
+			return needs;
+		}
+
+		STextureShape CD3D12Texture::getShape() const
+		{
+			const D3D12_RESOURCE_DESC desc = Resource->GetDesc();
+			STextureShape shape;
+			shape.Width = static_cast<u32>(desc.Width);
+			shape.Height = desc.Height;
+			shape.MipLevels = desc.MipLevels;
+			shape.IsVolume = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+			(shape.IsVolume ? shape.Depth : shape.Slices) = desc.DepthOrArraySize;
+			shape.Samples = desc.SampleDesc.Count;
+			shape.BlockSize = IImage::isCompressedFormat(ColorFormat) ? 4 : 1;
+			shape.NativeFormat = desc.Format;
+			shape.IsDepth = IsDepth;
+			UINT64 rowBytes = 0;
+			Driver->getDevice()->GetCopyableFootprints(&desc, 0, 1, 0, nullptr, nullptr, &rowBytes, nullptr);
+			shape.BlockBytes = static_cast<u32>(rowBytes / (shape.alignToBlocks(shape.Width) / shape.BlockSize));
+			return shape;
+		}
+
+		void CD3D12Texture::orderAfterScene(D3D12_RESOURCE_STATES newState, const SSubresourceRange& range)
+		{
+			if (Owner)
+			{
+				Owner->orderAfterScene(newState, getOwnerRange(range));
+				return;
+			}
+			Driver->orderAfterScene(SceneUse, needsTransition(newState, range),
+				(newState & (D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_COPY_DEST)) != 0);
+		}
+
+		void* CD3D12Texture::lock(E_TEXTURE_LOCK_MODE mode, u32 mipmapLevel, u32 layer, E_TEXTURE_LOCK_FLAGS lockFlags)
+		{
+			// A level past the last one goes on in the next slice: callers from before `layer` pass
+			// mip + slice * MipLevelCount. A volume has one subresource per mip, `layer` moves the pointer.
 			//
 			// A null Resource should never reach here, but is checked as a safety net:
 			// dereferencing it would be an access violation.
@@ -974,14 +985,31 @@ namespace irr
 				return nullptr;
 			}
 
-			const UINT subresourceIndex = mipmapLevel;
-			const UINT maxSubresource = (TextureType == ETT_3D || TextureType == ETT_3D_ARRAY) ?
-				MipLevelCount : (MipLevelCount * NumberOfArraySlices);
-			if (subresourceIndex >= maxSubresource)
+			if (ReadSamples)
 			{
-				os::Printer::log("CD3D12Texture::lock: mipmapLevel hors bornes", ELL_WARNING);
+				os::Printer::log("CD3D12Texture::lock: a multisampled texture cannot be read", getName().getPath(), ELL_WARNING);
 				return nullptr;
 			}
+
+			const bool volume = TextureType == ETT_3D || TextureType == ETT_3D_ARRAY;
+			if (!volume)
+			{
+				layer += mipmapLevel / MipLevelCount;
+				mipmapLevel %= MipLevelCount;
+			}
+			if (mipmapLevel >= MipLevelCount ||
+				layer >= (volume ? core::max_(NumberOfArraySlices >> mipmapLevel, 1u) : NumberOfArraySlices))
+			{
+				os::Printer::log("CD3D12Texture::lock: no such level or slice", getName().getPath(), ELL_WARNING);
+				return nullptr;
+			}
+			if (Owner)
+			{
+				void* const data = Owner->lock(mode, Part.FirstMip + mipmapLevel, Part.FirstSlice + layer);
+				Pitch = Owner->Pitch;
+				return data;
+			}
+			const UINT subresourceIndex = mipmapLevel + (volume ? 0 : layer * MipLevelCount);
 
 			ID3D12Device2* device = Driver->getDevice();
 			D3D12_RESOURCE_DESC destDesc = Resource->GetDesc();
@@ -994,6 +1022,7 @@ namespace irr
 			// Pitch must reflect the mip actually locked - a non-zero mip has a
 			// smaller (still 256-byte-aligned) footprint than mip 0.
 			Pitch = StagingRowPitch;
+			const size_t volumeOffset = volume ? static_cast<size_t>(StagingRowPitch) * numRows * layer : 0;
 
 			D3D12_HEAP_PROPERTIES stagingHeapProps = {};
 			D3D12_RESOURCE_DESC stagingDesc = {};
@@ -1007,7 +1036,7 @@ namespace irr
 			stagingDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
 
 			LastLockMode = mode;
-			LastLockMipLevel = mipmapLevel;
+			LastLockSubresource = subresourceIndex;
 
 			if (LastLockMode == ETLM_READ_ONLY || LastLockMode == ETLM_READ_WRITE)
 			{
@@ -1015,8 +1044,8 @@ namespace irr
 				// command list, not yet submitted. The readback copy goes straight onto the
 				// queue, so without this flush it would outrun those draws and read stale
 				// data - this broke screen capture (SaveFrame() draws then immediately reads
-				// back). D3D11's immediate context has no such gap.
-				Driver->flushCommandList();
+				// back). D3D11's immediate context has no such gap. The copy's own wait covers them.
+				Driver->flushCommandList(false);
 
 				// GPU readback uses a D3D12_HEAP_TYPE_READBACK resource, which must stay in
 				// COPY_DEST permanently and can't serve as a copy source for unlock()'s
@@ -1034,20 +1063,20 @@ namespace irr
 				if (!cmdList)
 					return nullptr;
 
-				D3D12_RESOURCE_STATES stateBeforeCopy = CurrentState;
-				transitionTo(cmdList, D3D12_RESOURCE_STATE_COPY_SOURCE);
+				const D3D12_RESOURCE_STATES stateBeforeCopy = getCurrentState(subresource(subresourceIndex));
+				transitionTo(cmdList, D3D12_RESOURCE_STATE_COPY_SOURCE, subresource(subresourceIndex));
 
 				D3D12_TEXTURE_COPY_LOCATION srcLoc = {};
 				srcLoc.pResource = Resource.Get();
 				srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-				srcLoc.SubresourceIndex = mipmapLevel;
+				srcLoc.SubresourceIndex = subresourceIndex;
 				D3D12_TEXTURE_COPY_LOCATION dstLoc = {};
 				dstLoc.pResource = readback.Get();
 				dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
 				dstLoc.PlacedFootprint = footprint;
 				cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
 
-				transitionTo(cmdList, stateBeforeCopy); // restores the original state (e.g. PIXEL_SHADER_RESOURCE)
+				transitionTo(cmdList, stateBeforeCopy, subresource(subresourceIndex)); // restores the original state (e.g. PIXEL_SHADER_RESOURCE)
 				upload.endAndWait();
 
 				void* readMapped = nullptr;
@@ -1060,7 +1089,7 @@ namespace irr
 					// unlock() just does an Unmap().
 					StagingResource = readback;
 					MappedStagingData = readMapped;
-					return MappedStagingData;
+					return static_cast<u8*>(MappedStagingData) + volumeOffset;
 				}
 
 				// READ_WRITE: copies the content into an UPLOAD resource (CPU-writable, and
@@ -1095,11 +1124,13 @@ namespace irr
 				StagingResource->Map(0, &noRead, &MappedStagingData);
 			}
 
-			return MappedStagingData;
+			return static_cast<u8*>(MappedStagingData) + volumeOffset;
 		}
 
 		void CD3D12Texture::unlock()
 		{
+			if (Owner)
+				Owner->unlock();
 			if (!StagingResource || !MappedStagingData)
 				return;
 
@@ -1118,19 +1149,23 @@ namespace irr
 				UINT numRows = 0;
 				UINT64 rowSizeBytes = 0;
 				UINT64 totalBytes = 0;
-				device->GetCopyableFootprints(&destDesc, LastLockMipLevel, 1, 0, &footprint, &numRows, &rowSizeBytes, &totalBytes);
+				device->GetCopyableFootprints(&destDesc, LastLockSubresource, 1, 0, &footprint, &numRows, &rowSizeBytes, &totalBytes);
 
-				CD3D12Driver::UploadScope upload(Driver, EDSS_TEXTURE_UNLOCK);
-			ID3D12GraphicsCommandList* cmdList = upload.commandList();
+				orderAfterScene(D3D12_RESOURCE_STATE_COPY_DEST);
+				CD3D12Driver::PendingComputeScope pending(Driver);
+				ID3D12GraphicsCommandList* cmdList = pending.commandList();
 				if (cmdList)
 				{
-					D3D12_RESOURCE_STATES stateBeforeCopy = CurrentState;
-					transitionTo(cmdList, D3D12_RESOURCE_STATE_COPY_DEST);
+					// An upload that fills a new texture mip by mip leaves all of it readable, written or not.
+					const bool fresh = States.is(D3D12_RESOURCE_STATE_COPY_DEST);
+					const SSubresourceRange written = fresh ? SSubresourceRange() : subresource(LastLockSubresource);
+					const D3D12_RESOURCE_STATES stateBeforeCopy = getCurrentState(written);
+					transitionTo(cmdList, D3D12_RESOURCE_STATE_COPY_DEST, written);
 
 					D3D12_TEXTURE_COPY_LOCATION dstLoc = {};
 					dstLoc.pResource = Resource.Get();
 					dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-					dstLoc.SubresourceIndex = LastLockMipLevel;
+					dstLoc.SubresourceIndex = LastLockSubresource;
 					D3D12_TEXTURE_COPY_LOCATION srcLoc = {};
 					srcLoc.pResource = StagingResource.Get();
 					srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
@@ -1140,9 +1175,8 @@ namespace irr
 					D3D12_RESOURCE_STATES restoreState =
 						(stateBeforeCopy == D3D12_RESOURCE_STATE_COPY_DEST) ?
 						D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE : stateBeforeCopy;
-					transitionTo(cmdList, restoreState);
-
-					upload.endAndWait();
+					transitionTo(cmdList, restoreState, written);
+					pending.keep(std::move(StagingResource));
 				}
 			}
 
@@ -1152,8 +1186,15 @@ namespace irr
 
 		void CD3D12Texture::regenerateMipMapLevels(void* mipmapData)
 		{
+			if (Owner)
+			{
+				os::Printer::log("CD3D12Texture::regenerateMipMapLevels: not for a view, only for the texture it shows", ELL_ERROR);
+				return;
+			}
 			// mipmapData is ignored: regeneration always re-reads the GPU resource's
 			// current mip 0, not an external CPU source.
+			if (Tiled)
+				return; // its mips are the caller's, any of their tiles may be unmapped
 			if (MipLevelCount <= 1)
 			{
 				os::Printer::log("CD3D12Texture::regenerateMipMapLevels: texture sans chaine de "
@@ -1165,7 +1206,9 @@ namespace irr
 
 		void CD3D12Texture::regenerateMipMapLevels(u32 firstSlice, u32 sliceCount)
 		{
-			if (MipLevelCount <= 1)
+			if (Owner)
+				regenerateMipMapLevels(); // refuses
+			if (Owner || MipLevelCount <= 1 || Tiled)
 				return;
 			if (sliceCount == 0 || firstSlice >= NumberOfArraySlices || sliceCount > NumberOfArraySlices - firstSlice)
 			{
@@ -1202,7 +1245,7 @@ namespace irr
 			// Not a real limitation: a compressed texture's mip chain always arrives
 			// complete from the source file, so there's nothing to regenerate. D3D11's
 			// GenerateMips() has the same no-op behavior without BIND_RENDER_TARGET.
-			if (IImage::isCompressedFormat(ColorFormat) || !supportsRenderTarget(Driver, DxgiFormat))
+			if (IImage::isCompressedFormat(ColorFormat) || !supportsMipBlit(Driver, DxgiFormat))
 			{
 				os::Printer::log("CD3D12Texture::generateMips: format non utilisable en render target"
 					" (bloc-compresse ?) -- mipmaps deja fournies par le fichier source, rien a faire",
@@ -1226,23 +1269,16 @@ namespace irr
 				return;
 			}
 
-			// A render target's mip 0 was drawn on the open frame command list; the blits below go straight to the queue.
-			if (IsRenderTarget)
-				Driver->flushCommandList();
+			// Mip 0 may have been drawn, and the old mips read, on the open scene's list. By any thread; a
+			// texture that is only loaded may get its mips beside it.
+			if (IsRenderTarget || IsUnorderedAccess)
+				Driver->followScene();
+			orderAfterScene(D3D12_RESOURCE_STATE_COPY_DEST);
 
-			// "Resting" state shared by all subresources before/after this loop. Each
-			// iteration transitions only the destination subresource, reads the source mip
-			// without a barrier (already in that state), then restores the destination.
-			// A resting state no shader can read (a render target's) moves to one first.
-			const D3D12_RESOURCE_STATES restState = (CurrentState & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) ? CurrentState
-				: (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+			// The state the whole texture is in between the blits and after them: what a draw reads it in.
+			const D3D12_RESOURCE_STATES restState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+				D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
-			// One upload submission per mip level, not one for the whole loop:
-			// MipGenSRVHeap has a single descriptor, rewritten every iteration. A D3D12
-			// descriptor table isn't snapshotted at recording time, so recording all
-			// iterations on one command list would make every draw read the last
-			// iteration's descriptor. Submitting synchronously each time guarantees the
-			// previous draw finished reading before the descriptor is rewritten.
 			for (UINT slice = firstSlice; slice < firstSlice + sliceCount; ++slice)
 			{
 				for (UINT level = 1; level < MipLevelCount; ++level)
@@ -1253,14 +1289,15 @@ namespace irr
 					if (dstWidth < 1) dstWidth = 1;
 					if (dstHeight < 1) dstHeight = 1;
 
-					// Transient single-mip, single-slice SRV on the source: allocated in the CPU-only
-					// heap, copied to the mip-gen's shader-visible heap, then freed - it only
-					// needs to survive this one draw. An array view, as PSMipGen reads a Texture2DArray.
-					UINT srvIndex = 0;
-					CD3DX12_CPU_DESCRIPTOR_HANDLE srvHandle;
-					if (!Driver->getSRVHeap().allocate(srvIndex, srvHandle))
+					// Each blit has its own descriptor on the list: a table is not snapshotted when
+					// recorded. A single-mip, single-slice view on the source, an array one as PSMipGen
+					// reads a Texture2DArray.
+					D3D12_CPU_DESCRIPTOR_HANDLE srvHandle;
+					D3D12_GPU_DESCRIPTOR_HANDLE srvTable;
+					CD3D12Driver::PendingComputeScope pending(Driver);
+					if (!pending.allocateDescriptors(srvHandle, srvTable))
 					{
-						os::Printer::log("CD3D12Texture::generateMips: heap SRV plein", ELL_WARNING);
+						os::Printer::log("CD3D12Texture::generateMips: no descriptor for the source mip", ELL_WARNING);
 						return;
 					}
 					D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
@@ -1272,10 +1309,6 @@ namespace irr
 					srvDesc.Texture2DArray.FirstArraySlice = slice;
 					srvDesc.Texture2DArray.ArraySize = 1;
 					device->CreateShaderResourceView(Resource.Get(), &srvDesc, srvHandle);
-
-					device->CopyDescriptorsSimple(1, Driver->getMipGenSRVHeapCPU(), srvHandle,
-						D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-					Driver->getSRVHeap().free(srvIndex);
 
 					// Transient RTV on the destination mip of this slice alone.
 					UINT rtvIndex = 0;
@@ -1293,28 +1326,17 @@ namespace irr
 					rtvDesc.Texture2DArray.ArraySize = 1;
 					device->CreateRenderTargetView(Resource.Get(), &rtvDesc, rtvHandle);
 
-					CD3D12Driver::UploadScope upload(Driver, EDSS_MIPGEN);
-					ID3D12GraphicsCommandList* cmdList = upload.commandList();
-					if (!cmdList)
-					{
-						Driver->getRTVHeap().free(rtvIndex);
-						return;
-					}
+					ID3D12GraphicsCommandList* cmdList = pending.commandList();
 
 					// No-op once the resource rests in restState, i.e. after the first iteration.
 					transitionTo(cmdList, restState);
 
-					ID3D12DescriptorHeap* heaps[] = { Driver->getMipGenSRVHeap() };
-					cmdList->SetDescriptorHeaps(1, heaps);
 					cmdList->SetGraphicsRootSignature(Driver->getMipGenRootSignature());
 					cmdList->SetPipelineState(pso);
 					cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-					// D3D12CalcSubresource(level, slice, 0, MipLevelCount, NumberOfArraySlices).
-					const UINT subresource = level + slice * MipLevelCount;
-					CD3DX12_RESOURCE_BARRIER toRT = CD3DX12_RESOURCE_BARRIER::Transition(
-						Resource.Get(), restState, D3D12_RESOURCE_STATE_RENDER_TARGET, subresource);
-					cmdList->ResourceBarrier(1, &toRT);
+					const SSubresourceRange target(level, 1, slice, 1);
+					transitionTo(cmdList, D3D12_RESOURCE_STATE_RENDER_TARGET, target);
 
 					D3D12_CPU_DESCRIPTOR_HANDLE rtvCpu = rtvHandle;
 					cmdList->OMSetRenderTargets(1, &rtvCpu, FALSE, nullptr);
@@ -1325,15 +1347,12 @@ namespace irr
 					cmdList->RSSetViewports(1, &viewport);
 					cmdList->RSSetScissorRects(1, &scissor);
 
-					cmdList->SetGraphicsRootDescriptorTable(0, Driver->getMipGenSRVHeapGPU());
+					cmdList->SetGraphicsRootDescriptorTable(0, srvTable);
 					cmdList->DrawInstanced(3, 1, 0, 0);
 
-					CD3DX12_RESOURCE_BARRIER toRest = CD3DX12_RESOURCE_BARRIER::Transition(
-						Resource.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, restState, subresource);
-					cmdList->ResourceBarrier(1, &toRest);
+					transitionTo(cmdList, restState, target);
 
-					upload.endAndWait();
-
+					// OMSetRenderTargets() read the descriptor when it was recorded.
 					Driver->getRTVHeap().free(rtvIndex);
 				}
 			}
@@ -1402,8 +1421,7 @@ namespace irr
 
 			const ECOLOR_FORMAT sourceFormat = first->getColorFormat();
 			DxgiFormat = getD3D12ColorFormat(sourceFormat);
-			HasAlpha = (sourceFormat == ECF_A8R8G8B8 || sourceFormat == ECF_A1R5G5B5 ||
-				sourceFormat == ECF_A16B16G16R16F || sourceFormat == ECF_A32B32G32R32F);
+			HasAlpha = IImage::hasAlphaFormat(sourceFormat);
 
 			if (DxgiFormat == DXGI_FORMAT_UNKNOWN)
 				return; // error already logged by getD3D12ColorFormat
@@ -1413,7 +1431,7 @@ namespace irr
 			Pitch = expandR8G8B8 ? Size.Width * 4 : Size.Width * (IImage::getBitsPerPixelFromFormat(ColorFormat) / 8);
 			// Non-render-target: same channel reorientation as the plain IImage*
 			// constructor.
-			DxgiFormat = applyNonRenderTargetChannelOrder(DxgiFormat);
+			DxgiFormat = getSampledDXGIFormat(DxgiFormat);
 
 			if (!createResource(false))
 				return;
@@ -1427,14 +1445,13 @@ namespace irr
 			D3D12_RESOURCE_DESC destDesc = Resource->GetDesc();
 			const bool isVolume = (TextureType == ETT_3D);
 
-			CD3D12Driver::UploadScope upload(Driver, EDSS_TEXTURE_UPLOAD);
-			ID3D12GraphicsCommandList* cmdList = upload.commandList();
+			CD3D12Driver::PendingComputeScope pending(Driver);
+			ID3D12GraphicsCommandList* cmdList = pending.commandList();
 			if (!cmdList)
 				return;
 
 			// Keeps each upload buffer alive until the single submission at the end:
-			// all copies are recorded on the same command list so CurrentState (one
-			// scalar for the whole resource) is transitioned only once.
+			// all copies are recorded on the same command list, with one barrier after them.
 			std::vector<ComPtr<ID3D12Resource>> uploadBuffers(images.size());
 
 			// A 3D volume has one subresource per mip (all Z slices combined), so
@@ -1613,7 +1630,7 @@ namespace irr
 				srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
 				srcLoc.PlacedFootprint = footprint;
 
-				// CurrentState is already COPY_DEST from creation, so no barrier is needed
+				// The state is already COPY_DEST from creation, so no barrier is needed
 				// before each copy.
 				cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
 			}
@@ -1622,9 +1639,8 @@ namespace irr
 			// faces/slices are copied.
 			transitionTo(cmdList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
-			upload.endAndWait();
-			// uploadBuffers are freed here, safe since endAndWait() already waited for
-			// the GPU transfer to finish.
+			for (ComPtr<ID3D12Resource>& buffer : uploadBuffers)
+				pending.keep(std::move(buffer));
 		}
 
 		// ============================ combine N already-uploaded textures ============================
@@ -1673,8 +1689,14 @@ namespace irr
 			if (!createResource(false))
 				return;
 
-			CD3D12Driver::UploadScope upload(Driver, EDSS_TEXTURE_UPLOAD);
-			ID3D12GraphicsCommandList* cmdList = upload.commandList();
+			for (u32 i = 0; i < surfaces.size(); ++i)
+			{
+				if (surfaces[i]->isRenderTarget() || surfaces[i]->isUnorderedAccess())
+					Driver->followScene();
+				static_cast<CD3D12Texture*>(surfaces[i])->orderAfterScene(D3D12_RESOURCE_STATE_COPY_SOURCE);
+			}
+			CD3D12Driver::PendingComputeScope pending(Driver);
+			ID3D12GraphicsCommandList* cmdList = pending.commandList();
 			if (!cmdList)
 				return;
 
@@ -1684,7 +1706,6 @@ namespace irr
 			for (u32 i = 0; i < surfaces.size(); ++i)
 			{
 				CD3D12Texture* slice = static_cast<CD3D12Texture*>(surfaces[i]);
-				const D3D12_RESOURCE_STATES sliceRestState = slice->getCurrentState();
 				slice->transitionTo(cmdList, D3D12_RESOURCE_STATE_COPY_SOURCE);
 
 				for (UINT mip = 0; mip < MipLevelCount; ++mip)
@@ -1706,11 +1727,10 @@ namespace irr
 					cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
 				}
 
-				slice->transitionTo(cmdList, sliceRestState);
+				slice->transitionTo(cmdList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 			}
 
 			transitionTo(cmdList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-			upload.endAndWait();
 
 			createShaderResourceView();
 		}

@@ -19,9 +19,10 @@ namespace irr
 			const VkMemoryPropertyFlags RingMemoryFlags =
 				VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 
-			//! Both bind points on one buffer: a single ring serves 2D quads and index data alike.
+			//! One ring for 2D quads, index data and texels to upload.
 			const VkBufferUsageFlags RingUsageFlags =
-				VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+				VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+				VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
 
 			//! Rounds up to a power-of-two boundary.
 			inline VkDeviceSize alignUp(VkDeviceSize value, VkDeviceSize alignment)
@@ -219,11 +220,17 @@ namespace irr
 			VkDeviceSize alignment)
 		{
 			SVulkanTransientRange range;
-			if (!data || !sizeBytes)
-				return range;
+			if (data)
+				if (u8* const mapped = reserve(sizeBytes, alignment, range))
+					memcpy(mapped, data, static_cast<size_t>(sizeBytes));
+			return range;
+		}
 
-			if (Buffer == VK_NULL_HANDLE && !init())
-				return range;
+		u8* CVulkanImmediateRing::reserve(VkDeviceSize sizeBytes, VkDeviceSize alignment, SVulkanTransientRange& range)
+		{
+			range = SVulkanTransientRange();
+			if (!sizeBytes || (Buffer == VK_NULL_HANDLE && !init()))
+				return 0;
 
 			VkDeviceSize offset = alignUp(Cursor, alignment);
 			if (offset + sizeBytes > Capacity)
@@ -232,18 +239,17 @@ namespace irr
 				{
 					os::Printer::log("CVulkanImmediateRing: transient ring full for this frame and"
 						" growing it failed, draw skipped", ELL_WARNING);
-					return range;
+					return 0;
 				}
 				offset = alignUp(Cursor, alignment); // Cursor is back at 0 in the new buffer
 			}
 
-			memcpy(Mapped + offset, data, static_cast<size_t>(sizeBytes));
 			Cursor = offset + sizeBytes;
 
 			range.Buffer = Buffer;
 			range.Offset = offset;
 			range.SizeBytes = sizeBytes;
-			return range;
+			return Mapped + offset;
 		}
 
 		SVulkanTransientRange CVulkanImmediateRing::allocateVertices(const void* data, u32 count, u32 stride)

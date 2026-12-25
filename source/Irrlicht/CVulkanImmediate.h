@@ -68,6 +68,8 @@ namespace irr
 
 			//! Raw form behind both of the above; `alignment` must be a power of two.
 			SVulkanTransientRange allocate(const void* data, VkDeviceSize sizeBytes, VkDeviceSize alignment);
+			//! allocate() without the copy: returns where to write, null when it failed.
+			u8* reserve(VkDeviceSize sizeBytes, VkDeviceSize alignment, SVulkanTransientRange& range);
 
 			//! Frame start: rewinds the cursor. Pass true only per the lifetime rule above.
 			void reset(bool retiredBuffersAreFree);

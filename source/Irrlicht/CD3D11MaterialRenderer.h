@@ -121,6 +121,8 @@ namespace irr
 			{
 				samplersUsed = 0;
 				texturesUsed = 0;
+				buffersUsed = 0;
+				typedBuffersUsed = 0;
 			}
 
 			~SShader()
@@ -186,18 +188,15 @@ namespace irr
 			}
 			void RealocateBufferPointers()
 			{
-				u32 BuffCnt = bufferArray.size();
+				// one slot per register up to the highest one used
+				u32 BuffCnt = 0;
 
 				for (int i = 0; i < bufferArray.size(); ++i)
 				{
-					BuffCnt = std::max<u32>(bufferArray[i]->bindPoint, BuffCnt + 1);
+					BuffCnt = std::max<u32>(bufferArray[i]->bindPoint + 1, BuffCnt);
 				}
 
-				buffs.resize(BuffCnt);
-				for (int i = 0; i < buffs.size(); ++i)
-				{
-					buffs[i] = 0;
-				}
+				buffs.assign(BuffCnt, 0);
 
 				for (int i = 0; i < bufferArray.size(); ++i)
 				{
@@ -211,6 +210,11 @@ namespace irr
 			//
 			u32 samplersUsed;
 			u32 texturesUsed;
+			//! t# registers of a StructuredBuffer, ByteAddressBuffer or Buffer<T>; the last kind again apart.
+			u32 buffersUsed;
+			u32 typedBuffersUsed;
+			u32 multisampledUsed = 0;	//!< The textures declared as Texture2DMS.
+			bool StreamOutput = false;	//!< A geometry shader whose primitives are captured and never drawn.
 
 			// all vars in all buffers
 			// all vars are in one array for quicker access (no searching is needed)

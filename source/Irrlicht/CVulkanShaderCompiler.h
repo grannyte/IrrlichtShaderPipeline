@@ -3,8 +3,8 @@
 // For conditions of distribution and use, see copyright notice in irrlicht.h
 
 // Source-to-SPIR-V front end for the Vulkan driver's user shader materials, the ones
-// addHighLevelShaderMaterial() and friends create. Pure translation: no VkDevice, no vk::* call and
-// no Vulkan header, so turning the words into a VkShaderModule stays the caller's job.
+// addHighLevelShaderMaterial() and friends create. Pure translation: no VkDevice and no vk::* call,
+// so turning the words into a VkShaderModule stays the caller's job.
 //
 // E_GPU_SHADING_LANGUAGE picks the language, and every language but the pre-compiled one is
 // optional and macro-gated, the way _IRR_COMPILE_WITH_CG_ gates Cg:
@@ -25,6 +25,7 @@
 #include "irrString.h"
 #include "EShaderTypes.h"
 #include "IGPUProgrammingServices.h" // E_GPU_SHADING_LANGUAGE
+#include "CVulkanHelpers.h"
 
 namespace irr
 {
@@ -46,15 +47,26 @@ namespace irr
 		static const u32 VulkanGraphicsCbvBindingBase = 64;
 		static const u32 VulkanGraphicsCbvBindingsPerStage = 16;
 
-		//! What a graphics stage needs from DXC beyond its profile; ignored by every other front end.
+		//! What a stage needs from DXC beyond its profile; ignored by every other front end.
 		struct SVulkanHlslStageOptions
 		{
 			//! -fvk-invert-y: set on the last stage before rasterization only, D3D's y-up clip space.
 			bool InvertY = false;
-			//! Release: -Gfp instead of -Gfa, decided for the whole material as CD3D11MaterialRenderer::init() does.
+			//! Release: keep branches rather than flatten them, decided for the whole material as CD3D11MaterialRenderer::init() does.
 			bool PreferFlowControl = false;
 			//! -Gis in every configuration, decided for the whole material as CD3D11MaterialRenderer::init() does.
 			bool IeeeStrict = false;
+			//! Storage images take the format of the texture bound instead of one guessed from the
+			//! element type (SVulkanContext::HasFormatlessStorage).
+			bool FormatlessStorage = false;
+			//! Constant and structured buffers packed as D3D packs them, so one C++ struct serves every
+			//! driver (SVulkanContext::HasScalarBlockLayout).
+			bool DirectXLayout = false;
+			//! -fvk-support-nonzero-base-vertex/-instance: SV_VertexID and SV_InstanceID leave the first
+			//! values of the draw out, as on D3D (SVulkanContext::HasDrawParameters).
+			bool DrawParameters = false;
+			//! SVulkanContext::HlslTarget.
+			SVulkanHlslTarget Target;
 			//! Diagnostics name of an in-memory source; 0 for none.
 			const c8* SourceName = 0;
 		};
@@ -114,8 +126,8 @@ namespace irr
 			//! SPIR-V", ...), for log messages. Never 0.
 			static const c8* getLanguageName(E_GPU_SHADING_LANGUAGE lang);
 
-			//! Releases what the optional back ends hold process-wide: glslang's per-process pools
-			//! and the DXC library handle. Call at driver shutdown; a later compile re-acquires both.
+			//! Releases what the optional back ends hold process-wide: glslang's per-process pools.
+			//! Call at driver shutdown; a later compile sets them up again.
 			static void shutdown();
 		};
 

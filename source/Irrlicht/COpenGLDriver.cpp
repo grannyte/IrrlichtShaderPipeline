@@ -134,7 +134,10 @@ bool COpenGLVertexDescriptor::addAttribute(const core::stringc& name, u32 elemen
 		VertexSize.push_back(0);
 
 	for (u32 i = EInstanceDataStepRate.size(); i <= bufferID; ++i)
+	{
 		EInstanceDataStepRate.push_back(EIDSR_PER_VERTEX);
+		InstanceDataStepRate.push_back(0);
+	}
 
 	COpenGLVertexAttribute* attribute = new COpenGLVertexAttribute(name, elementCount, semantic, type, VertexSize[bufferID], bufferID, LayerCount);
 	Attribute.push_back(attribute);

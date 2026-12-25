@@ -14,6 +14,7 @@
 
 #include "CD3D12Driver.h"
 #include "CDriverProfile.h"
+#include "CDXGIFormats.h"
 #include <vector>
 #include <algorithm>
 
@@ -146,7 +147,11 @@ namespace irr
 			case DXGI_FORMAT_BC7_UNORM_SRGB:
 				return 8;
 			default:
-				return 0;
+			{
+				// The other uncompressed formats the engine has.
+				const ECOLOR_FORMAT format = getColorFormatOfDXGI(fmt);
+				return format == ECF_UNKNOWN || IImage::isCompressedFormat(format) ? 0 : IImage::getBitsPerPixelFromFormat(format);
+			}
 			}
 		}
 
@@ -310,10 +315,11 @@ namespace irr
 				return false;
 			}
 
-			CD3D12Driver::UploadScope upload(driver);
+			CD3D12Driver::PendingComputeScope upload(driver);
 			ID3D12GraphicsCommandList* cmdList = upload.commandList();
 			if (!cmdList)
 				return false;
+			upload.keep(outResource); // the copies recorded before a failure still write to it
 
 			std::vector<ComPtr<ID3D12Resource>> uploadBuffers;
 			uploadBuffers.reserve((resDim == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? mipCount : (mipCount * arraySize));
@@ -439,7 +445,8 @@ namespace irr
 				cmdList->ResourceBarrier(1, &toShaderResource);
 			}
 
-			upload.endAndWait();
+			for (ComPtr<ID3D12Resource>& buffer : uploadBuffers)
+				upload.keep(std::move(buffer));
 			return ok;
 		}
 
@@ -653,7 +660,7 @@ namespace irr
 				return false;
 			}
 
-			// Every slice has the same footprints; batches of slices share one reused upload buffer.
+			// Every slice has the same footprints; each batch of slices has its own upload buffer.
 			const UINT mips = static_cast<UINT>(base.MipCount);
 			std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints(mips);
 			std::vector<UINT> numRows(mips);
@@ -676,21 +683,24 @@ namespace irr
 			uploadDesc.Format = DXGI_FORMAT_UNKNOWN;
 			uploadDesc.SampleDesc = { 1, 0 };
 			uploadDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-			ComPtr<ID3D12Resource> uploadBuffer;
-			if (FAILED(device->CreateCommittedResource(&uploadHeapProps, D3D12_HEAP_FLAG_NONE, &uploadDesc,
-				D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&uploadBuffer))))
-			{
-				os::Printer::log("DDSTextureLoader12: CreateCommittedResource (upload) a echoue", ELL_ERROR);
-				return false;
-			}
 
 			for (u32 first = 0; first < count; first += slicesPerBatch)
 			{
 				const u32 last = std::min<u32>(count, first + slicesPerBatch);
-				CD3D12Driver::UploadScope upload(driver, EDSS_TEXTURE_UPLOAD);
+				uploadDesc.Width = sliceBytes * (last - first);
+				ComPtr<ID3D12Resource> uploadBuffer;
+				if (FAILED(device->CreateCommittedResource(&uploadHeapProps, D3D12_HEAP_FLAG_NONE, &uploadDesc,
+					D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&uploadBuffer))))
+				{
+					os::Printer::log("DDSTextureLoader12: CreateCommittedResource (upload) a echoue", ELL_ERROR);
+					return false;
+				}
+				CD3D12Driver::PendingComputeScope upload(driver);
 				ID3D12GraphicsCommandList* cmdList = upload.commandList();
 				if (!cmdList)
 					return false;
+				upload.keep(uploadBuffer);
+				upload.keep(resource);
 
 				byte* mapped = nullptr;
 				D3D12_RANGE noRead = { 0, 0 };
@@ -741,7 +751,6 @@ namespace irr
 						resource.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 					cmdList->ResourceBarrier(1, &toShaderResource);
 				}
-				upload.endAndWait();
 			}
 
 			outResult.Resource = resource;

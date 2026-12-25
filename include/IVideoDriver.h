@@ -19,10 +19,13 @@
 #include "EDriverTypes.h"
 #include "EDriverFeatures.h"
 #include "SExposedVideoData.h"
+#include "SDisplayColorInfo.h"
+#include "SIrrCreationParameters.h"
 
 #include "IHardwareBuffer.h"
 #include "IComputebuffer.h"
 #include "ITilePool.h"
+#include "SDrawRange.h"
 
 namespace irr
 {
@@ -232,6 +235,15 @@ namespace irr
 			ERT_AUX_BUFFER4
 		};
 
+		//! For IVideoDriver::beginQueue()
+		enum E_GPU_QUEUE
+		{
+			//! Draws and everything else
+			EGQ_GRAPHICS = 0,
+			//! Compute work beside the graphics, with EVDF_ASYNC_COMPUTE
+			EGQ_COMPUTE
+		};
+
 		//! Enum for the types of fog distributions to choose from
 		enum E_FOG_TYPE
 		{
@@ -246,6 +258,23 @@ namespace irr
 			"FogLinear",
 			"FogExp2",
 			0
+		};
+
+		//! What a texture format can be used for, see IVideoDriver::queryTextureFormat().
+		enum E_FORMAT_USAGE
+		{
+			//! A shader can read it. Integer formats with Load(), or as Texture2D<uint4> and Texture2D<int4>.
+			EFU_SAMPLE = 1,
+			//! A sampler can filter it. Never true for integer formats.
+			EFU_FILTER = 2,
+			//! addRenderTargetTexture() can create it, for depth formats as a depth buffer.
+			EFU_RENDER_TARGET = 4,
+			//! Materials can blend into such a render target. On others they draw as if they were opaque.
+			EFU_BLEND = 8,
+			//! addUAVTexture() can create it, for a shader to write to.
+			/** The atomic functions, and reading it back as a RWTexture2D on every device, are for
+			ECF_R32_UINT and ECF_R32_SINT. */
+			EFU_UNORDERED_ACCESS = 16
 		};
 
 		struct SOverrideMaterial
@@ -294,16 +323,31 @@ namespace irr
 							case EMF_TEXTURE_WRAP:
 								material.TextureLayer[0].TextureWrapU = Material.TextureLayer[0].TextureWrapU;
 								material.TextureLayer[0].TextureWrapV = Material.TextureLayer[0].TextureWrapV;
+								material.TextureLayer[0].TextureWrapW = Material.TextureLayer[0].TextureWrapW;
 								break;
 							case EMF_ANTI_ALIASING: material.AntiAliasing = Material.AntiAliasing; break;
-							case EMF_COLOR_MASK: material.ColorMask = Material.ColorMask; break;
+							case EMF_COLOR_MASK:
+								material.ColorMask = Material.ColorMask;
+								material.TargetColorMask = Material.TargetColorMask; break;
 							case EMF_COLOR_MATERIAL: material.ColorMaterial = Material.ColorMaterial; break;
 							case EMF_USE_MIP_MAPS: material.UseMipMaps = Material.UseMipMaps; break;
-							case EMF_BLEND_OPERATION: material.BlendOperation = Material.BlendOperation; break;
-							case EMF_BLEND_FACTOR: material.BlendFactor = Material.BlendFactor; break;
+							case EMF_BLEND_OPERATION:
+								material.BlendOperation = Material.BlendOperation;
+								material.TargetBlendOperation = Material.TargetBlendOperation; break;
+							case EMF_BLEND_FACTOR:
+								material.BlendFactor = Material.BlendFactor;
+								for (u32 t = 0; t < MATERIAL_MAX_BLEND_TARGETS - 1; ++t)
+									material.TargetBlendFactor[t] = Material.TargetBlendFactor[t];
+								material.BlendConstant = Material.BlendConstant; break;
 							case EMF_POLYGON_OFFSET:
 								material.PolygonOffsetDirection = Material.PolygonOffsetDirection;
-								material.PolygonOffsetFactor = Material.PolygonOffsetFactor; break;
+								material.PolygonOffsetFactor = Material.PolygonOffsetFactor;
+								material.PolygonOffsetDepthBias = Material.PolygonOffsetDepthBias;
+								material.PolygonOffsetSlopeScale = Material.PolygonOffsetSlopeScale;
+								material.PolygonOffsetClamp = Material.PolygonOffsetClamp; break;
+							case EMF_CONSERVATIVE_RASTER: material.ConservativeRaster = Material.ConservativeRaster; break;
+							case EMF_STENCIL: material.Stencil = Material.Stencil; break;
+							case EMF_DEPTH_CLAMP: material.DepthClamp = Material.DepthClamp; break;
 							}
 						}
 					}
@@ -312,6 +356,9 @@ namespace irr
 
 		};
 
+		//! An entry of IVideoDriver::setRenderTarget(array)
+		/** Its blending is the same for everything drawn into the targets, and is only used after
+		IVideoDriver::setPerTargetBlend(). SMaterial::setTargetBlend() does it per material and wins over it. */
 		struct IRenderTarget
 		{
 			IRenderTarget(ITexture* texture,
@@ -344,9 +391,84 @@ namespace irr
 			ITexture* RenderTexture;
 			E_RENDER_TARGET TargetType : 8;
 			E_COLOR_PLANE ColorMask : 8;
-			E_BLEND_FACTOR BlendFuncSrc : 4;
-			E_BLEND_FACTOR BlendFuncDst : 4;
-			E_BLEND_OPERATION BlendOp : 4;
+			// A bit more than the values need: these fields are signed with some compilers.
+			E_BLEND_FACTOR BlendFuncSrc : 8;
+			E_BLEND_FACTOR BlendFuncDst : 8;
+			E_BLEND_OPERATION BlendOp : 8;
+		};
+
+		//! One texture of a render pass, see IVideoDriver::setRenderPass()
+		struct SRenderPassTarget
+		{
+			ITexture* Texture = 0;
+
+			//! The mip to draw to. All targets of a pass have the same size there.
+			u32 MipLevel = 0;
+
+			//! Slice of an array, face of a cube, depth slice of a volume
+			u32 FirstSlice = 0;
+
+			//! Slices bound at once: a geometry shader selects one with SV_RenderTargetArrayIndex, counted from FirstSlice.
+			/** More than 1 needs EVDF_LAYERED_RENDERING, and all targets of the pass have as many. 0: all from FirstSlice. */
+			u32 SliceCount = 1;
+
+			//! Fill the bound part with ClearColor, otherwise it keeps what it has. Color targets only.
+			bool Clear = false;
+
+			//! What a pixel shader would write, so whole numbers for an integer format
+			SColorf ClearColor;
+
+			//! E_COLOR_PLANE bits that draws may write, on top of SMaterial::ColorMask
+			u8 ColorMask = ECP_ALL;
+		};
+
+		//! The targets of a render pass, see IVideoDriver::setRenderPass()
+		struct SRenderPassDesc
+		{
+			//! Up to 8, SV_Target0 first. Empty: depth only, or without DepthStencil no target at all.
+			core::array<SRenderPassTarget> Color;
+
+			//! A texture with a depth format, or none: then the pass has no depth buffer.
+			SRenderPassTarget DepthStencil;
+
+			//! Clear the depth to 0, which is far away, and the stencil to 0. Otherwise they keep what they have.
+			bool ClearDepth = false;
+			bool ClearStencil = false;
+
+			//! Test against the depth only, which lets a material sample the same texture meanwhile. EVDF_READ_ONLY_DEPTH.
+			/** A draw with a material that writes depth is left out, with one line in the log. */
+			bool ReadOnlyDepth = false;
+
+			//! The same for the stencil plane. Without ReadOnlyDepth the texture can not be sampled.
+			bool ReadOnlyStencil = false;
+
+			//! Not implemented: any other value is refused.
+			u32 ViewMask = 0;
+			ITexture* ShadingRateImage = 0;
+
+			//! Pixels and samples of a pass without any target, whose pixel shaders write to UAVs. Ignored otherwise.
+			/** 1, 2, 4 or 8 samples. SV_Coverage tells which ones a pixel covers. */
+			core::dimension2d<u32> Size;
+			u32 SampleCount = 1;
+		};
+
+		//! The part of a texture that a view shows, see IVideoDriver::createTextureView()
+		struct STextureViewDesc
+		{
+			//! What a shader declares for it.
+			/** ETT_2D (one slice), ETT_2D_ARRAY, ETT_CUBE (6 slices) and ETT_CUBE_ARRAY (a multiple of 6), these two of a
+			cube texture only. ETT_3D for a volume, which has no other views. */
+			E_TEXTURE_TYPE Type = ETT_2D;
+
+			//! ECF_UNKNOWN: that of the texture. Otherwise the same format with or without sRGB, as ECF_A8R8G8B8 and ECF_A8R8G8B8_SRGB.
+			ECOLOR_FORMAT Format = ECF_UNKNOWN;
+
+			u32 FirstMip = 0;
+			u32 MipCount = 0;	//!< 0: all the rest
+
+			//! Slices of an array, faces of a cube. All depth slices for a volume.
+			u32 FirstSlice = 0;
+			u32 SliceCount = 0;	//!< 0: one for ETT_2D, 6 for ETT_CUBE, otherwise all the rest
 		};
 
 		//! Forward declaration of the deferred context interface
@@ -398,6 +520,13 @@ namespace irr
 			\param sourceRect Pointer to a rectangle defining the source
 			rectangle of the area to be presented. Set to null to present
 			everything. Note: not implemented in all devices.
+
+			Several threads may take turns in one scene, up to and including endScene(). The caller sees to it that
+			they never call the driver at the same time. What each of them draws, clears, dispatches and copies out
+			of a render target then runs in the order of the calls. Other threads may create textures and hardware
+			buffers and fill the new ones meanwhile. On D3D12 and Vulkan a change to an existing resource only keeps
+			its place behind earlier draws on the thread that last drew, set a target or dispatched, so a thread that
+			takes over does one of these first.
 			\return False if failed. */
 			virtual bool beginScene(bool backBuffer = true, bool zBuffer = true,
 				SColor color = SColor(255, 0, 0, 0),
@@ -439,6 +568,9 @@ namespace irr
 			Version (int) Version of the driver. Should be Major*100+Minor
 			ShaderLanguageVersion (int) Version of the high level shader language. Should be Major*100+Minor.
 			AntiAlias (int) Number of Samples the driver uses for each pixel. 0 and 1 means anti aliasing is off, typical values are 2,4,8,16,32
+			ShadingRates (int) Bit n is set when SMaterial::ShadingRate may be E_SHADING_RATE n. 0 or missing without EVDF_VARIABLE_RATE_SHADING.
+			ShadingRateTileSize (int) Width and height in pixels of what one texel of a shading rate image covers. 0 or missing when the device has no such images.
+			ShaderModel (int) Highest HLSL shader model user shaders are compiled for, 10*Major+Minor: 66 is 6.6. 60 and more goes with EVDF_SHADER_MODEL_6. Only Direct3D 11, Direct3D 12 and Vulkan.
 			*/
 			virtual const io::IAttributes& getDriverAttributes() const = 0;
 
@@ -535,7 +667,9 @@ namespace irr
 			getTexture() with this name will return this texture
 			\param format Desired color format of the texture. Please note
 			that the driver may choose to create the texture in another
-			color format.
+			color format. Formats that images cannot have work as well where
+			queryTextureFormat() says so, depth formats excepted; fill the
+			texture with ITexture::lock().
 			\return Pointer to the newly created texture. This pointer
 			should not be dropped. See IReferenceCounted::drop() for more
 			information. */
@@ -573,14 +707,18 @@ namespace irr
 			shares the zbuffer with the screen buffer.
 			\param name An optional name for the RTT.
 			\param format The color format of the render target. Floating point formats are supported.
+			An integer format has one sample and one mip level whatever is asked for, is never blended into,
+			and is cleared to the values of the clear color itself: red 0 to 255 into the first channel, then
+			green, blue and alpha, up to 127 where a channel is 8 bits with a sign.
 			\return Pointer to the created texture or 0 if the texture
 			could not be created. This pointer should not be dropped. See
 			IReferenceCounted::drop() for more information. */
 			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
 				const io::path& name = "rt", const ECOLOR_FORMAT format = ECF_UNKNOWN) = 0;
 
-			//! \param arraySlices Number of array slices; ETT_CUBE requires exactly 6.
-			//! \param type ETT_2D/ETT_2D_ARRAY/ETT_CUBE/ETT_CUBE_ARRAY; selects how the RTT is viewed.
+			//! \param arraySlices Number of array slices; ETT_CUBE requires exactly 6. The depth for ETT_3D.
+			//! \param type ETT_2D/ETT_2D_ARRAY/ETT_CUBE/ETT_CUBE_ARRAY/ETT_3D; selects how the RTT is viewed.
+			//! \param sampleCount Samples per texel, averaged when a shader reads the texture. An array has one.
 			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
 				const io::path& name, const ECOLOR_FORMAT format,
 				u32 sampleCount, u32 sampleQuality, u32 arraySlices, E_TEXTURE_TYPE type = ETT_2D) {
@@ -588,6 +726,8 @@ namespace irr
 			};
 
 			//! \param mipLevels Mip chain length, 0 for the full chain; ignored where a driver cannot generate mips for the target.
+			/** A depth format or ETT_3D gets a chain only when mipLevels is above 1, and no driver generates its
+			mips: fill them with setRenderPass(). */
 			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
 				const io::path& name, const ECOLOR_FORMAT format,
 				u32 sampleCount, u32 sampleQuality, u32 arraySlices, E_TEXTURE_TYPE type, u32 mipLevels) {
@@ -847,6 +987,10 @@ namespace irr
 				SColor color = video::SColor(0, 0, 0, 0)) = 0;
 
 			//! set StreamOutput buffer 
+			/** How many vertices drawMeshBuffer() takes from a captured buffer differs: what was captured on
+			D3D11 (not points, nor indexed or instanced) and Vulkan, else IVertexBuffer::getVertexCount(). Where
+			it matters, capture with setStreamOutputBuffers() and draw the count of getStreamOutputResult() with
+			drawMeshBufferRange(). */
 			virtual bool setStreamOutputBuffer(scene::IVertexBuffer* buffer) = 0;
 
 			//! Sets a new viewport.
@@ -1188,6 +1332,9 @@ namespace irr
 			* \param slot Register index (t# for EHBT_SHADER_RESOURCE, u# for EHBT_COMPUTE)
 			* \param buffer Buffer to bind, or 0 to clear the slot
 			* \param binding EHBT_SHADER_RESOURCE for a read-only SRV, EHBT_COMPUTE for a UAV
+			*
+			* On Vulkan the read-only slots also serve the graphics stages where bindGraphicsBuffer() bound
+			* nothing. Portable code calls that one for a draw.
 			*/
 			virtual void bindComputeBuffer(u32 slot, scene::IComputeBuffer* buffer,
 				E_HARDWARE_BUFFER_TYPE binding) {};
@@ -1221,7 +1368,8 @@ namespace irr
 			/** This is the counter maintained by Append()/Consume(), NOT
 			* IComputeBuffer::getStructureCount(), which is the CPU-side element count and knows
 			* nothing about what the GPU appended. Feeds dispatchComputeShaderIndirect() without a
-			* readback. appendBuffer must have been created with EHBF_COMPUTE_APPEND/CONSUME.
+			* readback. appendBuffer must have been created with EHBF_COMPUTE_APPEND/CONSUME, and
+			* dst must not be a structured buffer: D3D11 ignores the call then.
 			*/
 			virtual void copyStructureCount(scene::IComputeBuffer* dst, u32 dstByteOffset,
 				scene::IComputeBuffer* appendBuffer) {};
@@ -1477,7 +1625,7 @@ namespace irr
 				const core::dimension2d<u32>& size) = 0;
 
 			//! Creates a software image from a part of a texture.
-			/**
+			/** 0 for a block compressed texture: an image has no rows of blocks. ITexture::lock() reads those.
 			\param texture Texture to copy to the new image in part.
 			\param pos Position of rectangle to copy.
 			\param size Extents of rectangle to copy.
@@ -1744,7 +1892,9 @@ namespace irr
 			mask, which is what the D3D11 driver has always done in practice (the per-target values
 			were lost at the next material change). When on, slot 0 still follows the material and
 			slots 1..7 use their IRenderTarget entry, on every driver that reports EVDF_MRT_BLEND /
-			EVDF_MRT_COLOR_MASK. Takes effect at the next setRenderTarget(array). */
+			EVDF_MRT_COLOR_MASK. Takes effect at the next setRenderTarget(array).
+			SMaterial::setTargetBlend() needs no call to this and wins over the blend of the entry, and
+			SMaterial::setTargetColorMask() counts on top of its mask. */
 			virtual void setPerTargetBlend(bool enable) {}
 			virtual bool getPerTargetBlend() const { return false; }
 
@@ -1847,6 +1997,322 @@ namespace irr
 			//! Upload the texels of one mapped region: regionTileCount * tileSizeInBytes bytes,
 			//! tile after tile in the region's row-major order, each tile tightly packed.
 			virtual bool updateTiles(ITexture* texture, const STileRegion& region, const void* data) { return false; }
+
+			//! Upper limit on SMaterialLayer::AnisotropicFilter for every draw; 1 = trilinear instead.
+			/** Applies from the next draw, deferred contexts included. Never raises a layer's own level. */
+			virtual void setAnisotropyLimit(u8 limit) {}
+			virtual u8 getAnisotropyLimit() const { return 16; }
+
+			//! Changes the colour space of the swapchain, at first SIrrlichtCreationParameters::ColorSpace.
+			/** Rebuilds the back buffers like a resize does: at once between two scenes, in endScene()
+			when a scene is open. When it is refused the previous colour space stays in use.
+			\return false when refused. Inside a scene, true only means that the change is queued: ask
+			getSwapchainColorSpace() after endScene(). */
+			virtual bool setSwapchainColorSpace(E_SWAPCHAIN_COLOR_SPACE space) { return false; }
+
+			//! The colour space in use now. A resize can also end in the default, when HDR gets refused.
+			virtual E_SWAPCHAIN_COLOR_SPACE getSwapchainColorSpace() const { return ESCS_SRGB_NONLINEAR; }
+
+			//! What the monitor showing the window can display.
+			/** Cheap enough for every frame: the operating system is asked again only when the window is
+			on another monitor or the display setup changed, HDR being switched included, and once a
+			second for what it does not announce, such as the SDR white level.
+			\return false when unknown, out is then left at its defaults. */
+			virtual bool getDisplayColorInfo(SDisplayColorInfo& out) const { return false; }
+
+			//! Changes SIrrlichtCreationParameters::Vsync, from the next presented frame on.
+			/** \return false when the driver can not change it after creation. */
+			virtual bool setVsync(bool enabled) { return false; }
+			virtual bool getVsync() const { return false; }
+
+			//! A viewport and the range its depth is mapped to.
+			struct SViewport
+			{
+				core::rect<s32> Area;
+				f32 MinDepth = 0.f;
+				f32 MaxDepth = 1.f; //!< not below MinDepth
+			};
+
+			//! setViewPorts() with a depth range each. EVDF_SCISSOR, more than one also EVDF_MULTIPLE_VIEWPORTS.
+			/** Inside a scene. Lasts until the next viewport or render target change, which go back to 0 to 1.
+			\return false when nothing was changed. */
+			virtual bool setViewPortRanges(const core::array<SViewport>& viewports) { return false; }
+
+			//! Confine every draw to a rectangle in pixels of the render target. EVDF_SCISSOR.
+			/** A single rectangle is for all viewports, otherwise the n-th is for the n-th viewport and the
+			viewports without one are not confined. An empty array takes the scissor away. 2D draws are confined as
+			well, on top of their clip rectangle; clearing is not. Inside a scene. Lasts until the next viewport or
+			render target change.
+			\return false when nothing was changed. */
+			virtual bool setScissorRects(const core::array<core::rect<s32> >& rects) { return false; }
+
+			//! Whether textures of a format can be created, and used in all the ways asked for.
+			/** Direct3D 11, 12 and Vulkan; the other drivers answer false.
+			\param usage Any E_FORMAT_USAGE values together. addTexture(size, name, format), addRenderTargetTexture()
+			and addUAVTexture() return 0 for a format without the usage they need. */
+			virtual bool queryTextureFormat(ECOLOR_FORMAT format, u32 usage = EFU_SAMPLE) const { return false; }
+
+			//! Draw a part of a mesh buffer, so that several meshes can share one vertex and one index buffer. EVDF_DRAW_RANGE.
+			/** Otherwise as drawMeshBuffer(). See SDrawRange for what SV_VertexID and SV_InstanceID are then.
+			\return false when nothing was drawn. A range past the end of the index buffer, the vertices or the
+			instances is refused; what the indices themselves point at is not checked. */
+			virtual bool drawMeshBufferRange(const scene::IMeshBuffer* mb, const SDrawRange& range) { return false; }
+
+			//! Draw with arguments the GPU reads from a buffer. EVDF_MULTI_DRAW_INDIRECT, with SIndirectDraw::Count also EVDF_INDIRECT_COUNT.
+			/** Indexed when the mesh buffer has indices. Vertex buffers may be empty for a vertex shader that
+			makes its vertices from SV_VertexID. Every draw uses the current material and transformations; a
+			first instance other than 0 picks its record in the per-instance buffers, which is how a shader
+			learns which draw it belongs to. D3D11 loops over the draws, and has no Count: unused draws need an
+			instance count of 0 there.
+			\return false when nothing was drawn. */
+			virtual bool drawMeshBufferIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw) { return false; }
+
+			//! setStreamOutputBuffer() with up to 4 buffers. EVDF_STREAM_OUTPUT_BUFFERS.
+			/** The n-th takes what the material's output descriptor has for its buffer n, from the stream given
+			by IVertexDescriptor::setOutputStream(). Each buffer once. An empty array ends the capture.
+			\return false when a buffer was refused; none is bound then. */
+			virtual bool setStreamOutputBuffers(const core::array<scene::IVertexBuffer*>& buffers) { return false; }
+
+			//! Primitives counted between setStreamOutputBuffers() and the next call that ends or replaces the capture.
+			/** Those of the last capture that has been counted: the GPU is some frames behind. EVDF_STREAM_OUTPUT_BUFFERS.
+			\param stream 0 to 3
+			\param wait Wait for the last capture that has ended. Not in a deferred context, which has no results.
+			\return false while there is no result. */
+			virtual bool getStreamOutputResult(SStreamOutputResult& out, u32 stream = 0, bool wait = false) { return false; }
+
+			//! Buffer read by the vertex, hull, domain, geometry and pixel shader at t<slot>. EVDF_GRAPHICS_BUFFERS.
+			/** For StructuredBuffer, ByteAddressBuffer and, with IComputeBuffer::setElementFormat(),
+			Buffer<T>. Stays bound, for every material, until it is replaced or unbindGraphicsBuffers() is
+			called; the driver holds a reference until then. It is brought up to date by each draw that reads
+			it, so it may be written by a dispatch, changed or resized in between without binding it again.
+			A deferred context has slots of its own.
+
+			The slots t0 to t15 are shared with the textures of the material, and the shader decides which of
+			the two a slot reads: a buffer type takes the bound buffer, a texture type the material layer. A
+			slot without a buffer reads zero. It does so as well while the buffer is bound with
+			bindPixelShaderBuffer(). A material is refused at creation when one stage declares a buffer
+			and another a texture at the same t#, or one a Buffer<T> and another a StructuredBuffer.
+			\param slot Register number, below EMCS_MAX_COMPUTE_SRV_SLOTS.
+			\param buffer Buffer to bind, 0 to clear the slot.
+			\return false when nothing was changed. */
+			virtual bool bindGraphicsBuffer(u32 slot, scene::IComputeBuffer* buffer) { return false; }
+
+			//! Clears every slot of bindGraphicsBuffer().
+			virtual void unbindGraphicsBuffers() {}
+
+			//! Uploads texels into a box of one mip level and slice. EVDF_TEXTURE_REGIONS.
+			/** Takes its place among the draws around it and waits for nothing; `data` is copied before the call
+			returns. Any texture and render target will do, except depth and multisampled ones. The other mip
+			levels stay as they are, see ITexture::regenerateMipMapLevels(). In a deferred context the upload is
+			recorded.
+			\param data Texels as ITexture::lock() hands them out; rows of 4x4 blocks for a block-compressed format.
+			\param rowPitch Bytes from one row to the next, 0 when nothing is between them.
+			\param slicePitch Bytes from one depth slice of a volume to the next, 0 when nothing is between them.
+			\return false (logged) when nothing was changed, as for a box outside the texture. */
+			virtual bool updateTextureRegion(ITexture* texture, const STextureRegion& region, const void* data,
+				u32 rowPitch = 0, u32 slicePitch = 0) { return false; }
+
+			//! Copies a box of one texture into another, or to another place in the same one. EVDF_TEXTURE_REGIONS.
+			/** On the GPU, in order with the draws around it. The size is that of `srcRegion`, the one in
+			`dstRegion` is not used. Nothing is converted: both textures need the same format in memory, and
+			ECF_A8R8G8B8 is another one in a render target or UAV texture than in a loaded texture. No depth or
+			multisampled textures. The boxes may overlap in one texture.
+			\return false (logged) when nothing was changed. */
+			virtual bool copyTextureRegion(ITexture* dst, const STextureRegion& dstRegion,
+				ITexture* src, const STextureRegion& srcRegion) { return false; }
+
+			//! Queues a copy of a box into readback `slot` (below EMCS_MAX_READBACK_SLOTS) of the texture and
+			//! returns without waiting. EVDF_TEXTURE_REGIONS.
+			/** The texels are those after the draws issued so far. Fetch them with tryReadTexture(), usually a frame
+			or two later. A slot holds one copy: starting another drops the previous one. In a deferred context the
+			copy belongs to the recording and arrives once that has been executed.
+			\return false (logged) when nothing was queued. */
+			virtual bool beginTextureReadback(ITexture* texture, const STextureRegion& region, u32 slot) { return false; }
+
+			//! Copies a finished readback into `dst`, not from a deferred context.
+			/** The rows of the box follow each other without a gap, in the layout of updateTextureRegion().
+			\param bytes Size of `dst`, at least that of the box.
+			\param wait Wait for the GPU instead of returning false while the copy is in flight.
+			\return True when `dst` was filled. Otherwise it is untouched. */
+			virtual bool tryReadTexture(ITexture* texture, u32 slot, void* dst, u32 bytes, bool wait = false) { return false; }
+
+			//! Limits the frames that wait for the GPU and the display while the next one is made. EVDF_FRAME_LATENCY.
+			/** Fewer frames shorten the time from input to picture, more of them even out the frame rate. Vsync and
+			tearing work as before. On Vulkan it counts the frames the GPU has not finished, not those that wait for
+			the display, and there are never more than two.
+			On D3D this makes a new swapchain, between two scenes or in endScene(): nobody else may hold a reference to
+			the one of getExposedVideoData().
+			\param frames 1 to 16, or 0 to leave it to the driver as in the beginning.
+			\return false when refused. Inside a scene, true only means that the change is queued. */
+			virtual bool setMaxFrameLatency(u32 frames) { return false; }
+
+			//! Waits until the next frame may begin under the limit of setMaxFrameLatency().
+			/** Call it before reading the input of the frame. beginScene() does it when it was not called; further
+			calls for the same frame return at once, as they do without a limit. */
+			virtual void waitForNextFrame() {}
+
+			//! Tells the display how bright the content of a HDR swapchain gets. EVDF_HDR_METADATA.
+			/** For ESCS_HDR10_ST2084 and ESCS_SCRGB_LINEAR, from the next presented frame on. Kept over a resize and
+			set again when the swapchain returns to one of these colour spaces.
+			\return false when nothing was changed: the swapchain is not a HDR one or SHDRMetadata::isValid() fails. */
+			virtual bool setHDRMetadata(const SHDRMetadata& metadata) { return false; }
+
+			//! Memory of the graphics card, in bytes.
+			struct SVideoMemoryInfo
+			{
+				u64 Budget = 0;	//!< what the operating system lets this process use now; other programs change it
+				u64 Usage = 0;	//!< what this process uses now
+			};
+
+			//! Asks the operating system for the video memory in use. EVDF_VIDEO_MEMORY_INFO.
+			/** Above the budget textures get moved to system memory and rendering slows down. A texture counts until the
+			GPU is done with it, a few frames after it was removed. Cheap enough for every frame.
+			\return false when unknown, out is then left as it was. */
+			virtual bool getVideoMemoryInfo(SVideoMemoryInfo& out) const { return false; }
+
+			//! What another device needs to open a shared texture.
+			struct SSharedTexture
+			{
+				//! NT handles of the memory and of the fence behind the tickets. They belong to the texture that
+				//! made them and are closed with it. Another process needs its own, made by DuplicateHandle().
+				void* Memory = 0;
+				void* Fence = 0;
+				E_DRIVER_TYPE Driver = EDT_NULL;	//!< of the device that made the texture
+				core::dimension2d<u32> Size;
+				ECOLOR_FORMAT Format = ECF_UNKNOWN;
+			};
+
+			//! Adds a render target whose content can be passed to another device or process. EVDF_SHARED_TEXTURES.
+			/** Each device has a texture of its own to draw into and to sample as any other. sendSharedTexture() copies
+			it to the memory they share and receiveSharedTexture() copies that memory to the texture. The devices have
+			to be on the same graphics card. Direct3D 11 and 12 open each other's textures, Vulkan opens those of all
+			three, but its own can only be opened by Vulkan. ECF_A8R8G8B8, ECF_A16B16G16R16F and ECF_R32F work between
+			all of them; other formats may be refused by either side, depth, block-compressed and 16 bit ones always are.
+			One mip level, one sample. Not on deferred contexts.
+			\param out Filled on success. */
+			virtual ITexture* addSharedTexture(const core::dimension2d<u32>& size, const io::path& name,
+				ECOLOR_FORMAT format, SSharedTexture& out) { return 0; }
+
+			//! Adds a texture for the memory made by addSharedTexture() on another device. EVDF_SHARED_TEXTURES.
+			/** The memory stays valid when the first device removes its texture. The new texture is black until the
+			first receiveSharedTexture(). */
+			virtual ITexture* openSharedTexture(const SSharedTexture& shared, const io::path& name) { return 0; }
+
+			//! Copies a shared texture to the shared memory.
+			/** Outside of beginScene() and endScene(). The CPU does not wait, the GPU does.
+			\param after Ticket of the last send or receive on the other device: the copy waits until that one is
+			done, so nothing is overwritten that is still being read. 0 when there was none. A number that is not
+			such a ticket may stop the GPU for good.
+			\return Ticket for the other device, 0 on failure. It counts for this texture only and has nothing to do
+			with the tickets of insertFence() and endQueue(). To know when the copy is done, call insertFence()
+			behind it. */
+			virtual u64 sendSharedTexture(ITexture* texture, u64 after = 0) { return 0; }
+
+			//! Copies the shared memory to a shared texture.
+			/** As sendSharedTexture(), with the ticket returned by the send as `after`.
+			\return Ticket for the next send of the other device, 0 on failure. */
+			virtual u64 receiveSharedTexture(ITexture* texture, u64 after) { return 0; }
+
+			//! Where the samples of a multisampled target lie within each pixel. EVDF_SAMPLE_POSITIONS.
+			/** For targets with exactly `count` samples; the others keep the standard pattern. Takes effect with
+			the next beginScene() or call that sets a render target, not on the one that is set, and lasts over
+			the frames until the next call.
+
+			A depth buffer is only valid with the positions it was cleared with. So a change needs a target that
+			is set with clearZBuffer, or a render pass that clears depth and stencil. Without, the target goes on
+			with the positions of its depth buffer, and the driver says so once. That includes the depth buffer
+			which targets of one size share, and a depth texture; do not change the positions of one that a
+			deferred context is using.
+
+			A shader does not learn of the positions: GetSamplePosition() and EvaluateAttributeAtSample() are
+			undefined with them, and what a shader reads from a multisampled depth texture may be the depth at the
+			standard positions on Direct3D 12. A deferred context has positions of its own.
+			\param positions Offset of each sample from the center of the pixel, in pixels: x to the right, y down,
+			from -0.5 to 0.4375. Rounded to 1/16.
+			\param count Number of positions: 2, 4, 8 or 16. 0 returns to the standard pattern.
+			\return false when nothing was changed: a position out of range, or a sample count for which the device
+			has only the standard pattern. */
+			virtual bool setSamplePositions(const core::vector2df* positions, u32 count) { return false; }
+
+			//! A ticket for the end of everything issued so far on the graphics queue: draws, dispatches, copies. EVDF_FENCES.
+			/** Neither submits nor waits. Inside a scene the ticket may only be reached with the scene's end.
+			It is a number, with nothing to release. The tickets of one queue are reached in the order they were
+			given out, those of endQueue() in an order of their own.
+			This and the calls below belong to the thread whose turn it is in the scene, see beginScene(), and to
+			the driver itself: a deferred context refuses them, its commands count from executeDeferredContext() on.
+			\return 0 when refused. */
+			virtual u64 insertFence() { return 0; }
+
+			//! Whether the GPU is past a ticket of insertFence() or endQueue(). Never waits.
+			/** Submits what is still only recorded, so that polling comes to an end, inside a scene as well.
+			\return true for the ticket 0 and after the loss of the device; false for a ticket this driver
+			never gave out. */
+			virtual bool isTicketDone(u64 ticket) { return ticket == 0; }
+
+			//! Blocks until the GPU is past a ticket.
+			/** \return false when that can not happen, see isTicketDone(). */
+			virtual bool waitForTicket(u64 ticket) { return ticket == 0; }
+
+			//! Compute work goes to this queue from here to endQueue(). EVDF_FENCES.
+			/** That is dispatchComputeShaderBound() and its indirect form, copyStructureCount(),
+			resetStructureCount(), beginComputeReadback() and the update of a changed compute buffer, on this
+			thread. Everything else, draws included, stays on the graphics queue.
+
+			With EVDF_ASYNC_COMPUTE the work of EGQ_COMPUTE starts behind the graphics work issued before it and
+			runs beside what follows. The driver keeps the order where both use the same buffer or texture: the
+			graphics queue waits for the job when it needs its results or changes what the job reads, and then
+			all of it waits. So keep a result apart from the frames until isTicketDone() says yes, and read
+			buffers back inside the queue. A dispatch that binds a multisampled texture or, on Vulkan, a
+			render target runs on the graphics queue. GPU timers and statistics leave the queue's work out.
+
+			On D3D11 tryReadComputeBuffer() may still say no for a moment after the ticket behind the readback is done.
+
+			Without EVDF_ASYNC_COMPUTE the same calls work, on the graphics queue and in order.
+			\return false when a queue is open already, or refused as in insertFence(). */
+			virtual bool beginQueue(E_GPU_QUEUE queue) { return false; }
+
+			//! Submits what was issued since beginQueue().
+			/** \return a ticket for the end of it, 0 when no queue was open. */
+			virtual u64 endQueue() { return 0; }
+
+			//! Draw into the given mips and slices of textures from now on. EVDF_RENDER_PASS: D3D11, D3D12, Vulkan.
+			/** The pass lasts until the next setRenderPass() or setRenderTarget(); setRenderTarget(0) goes back to the
+			frame buffer. It starts with a viewport that covers the targets, without a scissor. Blending follows the
+			material for every target. Inside a scene.
+
+			A material may sample any mip and slice that is not drawn to. A texture that has some of those reads zero, all
+			of it: to draw to one mip and read another, sample a view of the latter, see createTextureView().
+
+			The textures come from addRenderTargetTexture(). A target whose samples are averaged (sampleCount above
+			1) has one mip and one slice.
+			\return false when the pass can not be bound, the reason is in the log. The targets are then the ones
+			from before. */
+			virtual bool setRenderPass(const SRenderPassDesc& desc) { return false; }
+
+			//! Another ITexture on the memory of a texture, that shows some of its mips and slices or reads it as sRGB.
+			/** For materials, bindComputeTexture() as input, setRenderPass() and lock(), where mips and slices count from
+			those of the view. Its size is that of its first mip. EVDF_TEXTURE_VIEWS: D3D11, D3D12, Vulkan.
+
+			The other calls want the texture itself: regenerateMipMapLevels(), copyTexture(), those for a STextureRegion,
+			writing from a compute shader.
+			\return The view, which keeps the texture alive. The caller drops it, it is in no list of the driver. 0 when
+			it can not be made, the reason is in the log. */
+			virtual ITexture* createTextureView(ITexture* texture, const STextureViewDesc& desc) { return 0; }
+
+			//! Adds a render target whose samples a shader reads one by one, declared as Texture2DMS and read with Load().
+			/** It is never averaged, which is what the overload with a sampleCount does. In a shader that declares another
+			kind of texture it reads zero, and so does any other texture where the shader declares Texture2DMS; the first
+			time is logged. lock() returns 0, and there are no views of it. EVDF_MULTISAMPLE_TEXTURES: D3D11, D3D12, Vulkan.
+			\param format A color or depth format.
+			\param multiSamples 2, 4, 8 and so on. Every device has 4 for the usual formats. 0 and 1 give an ordinary render target.
+			\param mipmap Whether an ordinary render target gets mips. One with samples has none.
+			\return Pointer to the texture, not to be dropped, or 0 when the device does not have this number of samples
+			for the format. */
+			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
+				const io::path& name, const ECOLOR_FORMAT format, u32 multiSamples, bool mipmap = false)
+			{
+				return multiSamples > 1 ? 0 : addRenderTargetTexture(size, name, format);
+			}
 		};
 
 	} // end namespace video

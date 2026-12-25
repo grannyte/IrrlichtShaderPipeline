@@ -3,6 +3,7 @@
 // For conditions of distribution and use, see copyright notice in irrlicht.h
 
 #include "CVertexDescriptor.h"
+#include "os.h"
 
 namespace irr
 {
@@ -16,14 +17,20 @@ namespace video
 		{
 		case EVAT_BYTE:
 		case EVAT_UBYTE:
+		case EVAT_BYTE_INT:
+		case EVAT_UBYTE_INT:
 			TypeSize = sizeof(u8);
 			break;
 		case EVAT_SHORT:
 		case EVAT_USHORT:
+		case EVAT_HALF:
+		case EVAT_SHORT_NORM:
+		case EVAT_USHORT_NORM:
 			TypeSize = sizeof(u16);
 			break;
 		case EVAT_INT:
 		case EVAT_UINT:
+		case EVAT_UINT_10_10_10_2:
 			TypeSize = sizeof(u32);
 			break;
 		case EVAT_FLOAT:
@@ -156,6 +163,14 @@ namespace video
 		if (elementCount > 4)
 			elementCount = 4;
 
+		if (type == EVAT_UINT_10_10_10_2)
+			elementCount = 1;
+		else if (type > EVAT_DOUBLE && elementCount == 3)
+		{
+			os::Printer::log("Vertex attributes of 8 and 16 bits have 1, 2 or 4 elements", name, ELL_ERROR);
+			return false;
+		}
+
 		for (u32 i = VertexSize.size(); i <= bufferID; ++i)
 			VertexSize.push_back(0);
 
@@ -214,6 +229,7 @@ namespace video
 			const u32 bufferID = Attribute[id]->getBufferID();
 
 			AttributePointer[(u32)Attribute[id]->getSemantic()] = -1;
+			delete Attribute[id];
 			Attribute.erase(id);
 
 			// Recalculate vertex size and attribute offsets.
@@ -222,10 +238,11 @@ namespace video
 
 			for (u32 i = 0; i < Attribute.size(); ++i)
 			{
+				AttributePointer[(u32)Attribute[i]->getSemantic()] = i;
 				if (Attribute[i]->getBufferID() == bufferID)
 				{
 					Attribute[i]->setOffset(VertexSize[bufferID]);
-					VertexSize[bufferID] += (Attribute[id]->getTypeSize() * Attribute[id]->getElementCount());
+					VertexSize[bufferID] += (Attribute[i]->getTypeSize() * Attribute[i]->getElementCount());
 				}
 			}
 
@@ -245,6 +262,22 @@ namespace video
 
 		for(u32 i = 0; i < EVAS_COUNT; ++i)
 			AttributePointer[i] = -1;
+	}
+
+	u32 CVertexDescriptor::getInstancesPerRecord(u32 bufferID) const
+	{
+		return getInstanceDataStepRate(bufferID) == EIDSR_PER_INSTANCE ? core::max_<u32>(1, InstanceDataStepRate[bufferID]) : 1;
+	}
+
+	void CVertexDescriptor::setOutputStream(u32 bufferID, u32 stream)
+	{
+		if (bufferID < 4 && stream < 4)
+			OutputStreams[bufferID] = (u8)stream;
+	}
+
+	u32 CVertexDescriptor::getOutputStream(u32 bufferID) const
+	{
+		return bufferID < 4 ? OutputStreams[bufferID] : 0;
 	}
 }
 }

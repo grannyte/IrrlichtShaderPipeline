@@ -36,8 +36,37 @@ namespace irr
 				core::rect<s32>* sourceRect = 0) _IRR_OVERRIDE_;
 			virtual bool endScene() _IRR_OVERRIDE_;
 
-			//! Nothing to resize; logged and ignored rather than touching the owner's swapchain.
+			//! Resizes the context's own target, from the next beginRecording() on; an open recording
+			//! finishes at the old size. getRenderTarget() returns another texture after that. Call it
+			//! from the thread the immediate driver runs on, as every creation of a texture.
 			virtual void OnResize(const core::dimension2d<u32>& size) _IRR_OVERRIDE_;
+
+			//! The swapchain is the owner's: its state can be read here but not changed.
+			virtual bool setSwapchainColorSpace(E_SWAPCHAIN_COLOR_SPACE) _IRR_OVERRIDE_ { return false; }
+			virtual E_SWAPCHAIN_COLOR_SPACE getSwapchainColorSpace() const _IRR_OVERRIDE_ { return ImmediateDriver->getSwapchainColorSpace(); }
+			virtual bool getDisplayColorInfo(SDisplayColorInfo& out) const _IRR_OVERRIDE_ { return ImmediateDriver->getDisplayColorInfo(out); }
+			virtual bool setVsync(bool) _IRR_OVERRIDE_ { return false; }
+			virtual bool getVsync() const _IRR_OVERRIDE_ { return ImmediateDriver->getVsync(); }
+			virtual bool setMaxFrameLatency(u32 frames) _IRR_OVERRIDE_ { return false; }
+			virtual void waitForNextFrame() _IRR_OVERRIDE_ {}
+			virtual bool setHDRMetadata(const SHDRMetadata& metadata) _IRR_OVERRIDE_ { return false; }
+			virtual bool getVideoMemoryInfo(SVideoMemoryInfo& out) const _IRR_OVERRIDE_ { return ImmediateDriver->getVideoMemoryInfo(out); }
+			// The copies are submitted on their own, between two scenes of the immediate driver.
+			virtual ITexture* addSharedTexture(const core::dimension2d<u32>& size, const io::path& name,
+				ECOLOR_FORMAT format, SSharedTexture& out) _IRR_OVERRIDE_ { return 0; }
+			virtual ITexture* openSharedTexture(const SSharedTexture& shared, const io::path& name) _IRR_OVERRIDE_ { return 0; }
+			virtual u64 sendSharedTexture(ITexture* texture, u64 after = 0) _IRR_OVERRIDE_ { return 0; }
+			virtual u64 receiveSharedTexture(ITexture* texture, u64 after) _IRR_OVERRIDE_ { return 0; }
+
+			//! Refused: readbacks are fetched on the immediate driver, the recording has to be executed first.
+			virtual bool tryReadTexture(ITexture* texture, u32 slot, void* dst, u32 bytes, bool wait = false) _IRR_OVERRIDE_;
+
+			//! Refused: the commands recorded here have no place on the GPU yet.
+			virtual u64 insertFence() _IRR_OVERRIDE_ { return CNullDriver::insertFence(); }
+			virtual bool isTicketDone(u64 ticket) _IRR_OVERRIDE_ { return CNullDriver::isTicketDone(ticket); }
+			virtual bool waitForTicket(u64 ticket) _IRR_OVERRIDE_ { return CNullDriver::waitForTicket(ticket); }
+			virtual bool beginQueue(E_GPU_QUEUE queue) _IRR_OVERRIDE_ { return CNullDriver::beginQueue(queue); }
+			virtual u64 endQueue() _IRR_OVERRIDE_ { return CNullDriver::endQueue(); }
 
 			//! A null texture (ERT_FRAME_BUFFER) means this context's own target, not the owner's
 			//! swapchain; any other texture binds as on the immediate driver.
@@ -57,6 +86,7 @@ namespace irr
 			//! Blocks until every submission made by execute() has completed.
 			virtual void waitForCompletion() _IRR_OVERRIDE_;
 			virtual IDeferredContext* getDeferredContextControl() _IRR_OVERRIDE_ { return this; }
+			virtual const io::IAttributes& getDriverAttributes() const _IRR_OVERRIDE_ { return ImmediateDriver->getDriverAttributes(); }
 			virtual core::dimension2d<u32> getRecordingSize() const _IRR_OVERRIDE_
 			{
 				return Target ? Target->getSize() : core::dimension2d<u32>(0, 0);
@@ -91,20 +121,43 @@ namespace irr
 			{
 				return ImmediateDriver->addRenderTargetTexture(size, name, format, sampleCount, sampleQuality, arraySlices, type);
 			}
-			//! Through IVideoDriver: CVulkanDriver does not override this overload, so its own scope hides it.
 			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
 				const io::path& name, const ECOLOR_FORMAT format,
 				u32 sampleCount, u32 sampleQuality, u32 arraySlices, E_TEXTURE_TYPE type, u32 mipLevels) _IRR_OVERRIDE_
 			{
-				return static_cast<IVideoDriver*>(ImmediateDriver)->addRenderTargetTexture(size, name, format, sampleCount, sampleQuality, arraySlices, type, mipLevels);
+				return ImmediateDriver->addRenderTargetTexture(size, name, format, sampleCount, sampleQuality, arraySlices, type, mipLevels);
+			}
+			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
+				const io::path& name, const ECOLOR_FORMAT format, u32 multiSamples, bool mipmap = false) override
+			{
+				return ImmediateDriver->addRenderTargetTexture(size, name, format, multiSamples, mipmap);
 			}
 			virtual ITexture* addUAVTexture(const core::dimension2d<u32>& size, const io::path& name,
 				const ECOLOR_FORMAT format = ECF_UNKNOWN) _IRR_OVERRIDE_
 			{
 				return ImmediateDriver->addUAVTexture(size, name, format);
 			}
+			virtual ITexture* addUAVTexture3D(const core::vector3d<u32>& size, const io::path& name = "uav3d",
+				const ECOLOR_FORMAT format = ECF_A8R8G8B8, u32 mipLevels = 1) _IRR_OVERRIDE_
+			{
+				return ImmediateDriver->addUAVTexture3D(size, name, format, mipLevels);
+			}
+			virtual ITilePool* createTilePool(u32 tileCount) _IRR_OVERRIDE_ { return ImmediateDriver->createTilePool(tileCount); }
+			virtual ITexture* addTiledTexture(const core::dimension2d<u32>& size, const io::path& name,
+				ECOLOR_FORMAT format, u32 mipLevels = 0, u32 arraySlices = 1, bool isRenderTarget = false) _IRR_OVERRIDE_
+			{
+				return ImmediateDriver->addTiledTexture(size, name, format, mipLevels, arraySlices, isRenderTarget);
+			}
 			virtual void removeTexture(ITexture* texture) _IRR_OVERRIDE_ { ImmediateDriver->removeTexture(texture); }
 			virtual void removeAllTextures() _IRR_OVERRIDE_ { ImmediateDriver->removeAllTextures(); }
+
+			//! At once, not at execute(): a recording cannot hold a queue operation.
+			virtual bool updateTileMappings(ITexture* texture, const STileRegion* regions, u32 regionCount,
+				ITilePool* pool, const u32* poolTileIndices) _IRR_OVERRIDE_
+			{
+				return ImmediateDriver->updateTileMappings(texture, regions, regionCount, pool, poolTileIndices);
+			}
+			virtual bool updateTiles(ITexture* texture, const STileRegion& region, const void* data) _IRR_OVERRIDE_ { return ImmediateDriver->updateTiles(texture, region, data); }
 
 			virtual IVertexDescriptor* getVertexDescriptor(u32 id) const _IRR_OVERRIDE_ { return ImmediateDriver->getVertexDescriptor(id); }
 			virtual IVertexDescriptor* getVertexDescriptor(const core::stringc& pName) const _IRR_OVERRIDE_ { return ImmediateDriver->getVertexDescriptor(pName); }
@@ -120,20 +173,28 @@ namespace irr
 
 			//! The render target texture every recording draws into. Named
 			//! "CVulkanDeferredContext_Target" in the immediate driver's cache, which owns it; after
-			//! execute() it is in the sampled layout, ready to be drawn by the immediate driver.
+			//! execute() it is in the sampled layout, ready to be drawn by the immediate driver. OnResize() replaces it, so ask again per use.
 			virtual ITexture* getRenderTarget() const _IRR_OVERRIDE_ { return Target; }
 
 		private:
 			CVulkanDriver* ImmediateDriver;
 			ITexture* Target = nullptr;
+			ITexture* NextTarget = nullptr; //!< From OnResize(), taken by the next beginRecording().
+			//! Replaced targets, removed from the owner's cache by the next execute().
+			std::vector<ITexture*> OldTargets;
+			bool WarnedReadInRecording = false;
 			bool Ready = false;
-			//! Whether execute() submitted the slot since its fence was last reset; a fence that was
-			//! never submitted stays in whatever state the last wait left it.
+			//! Whether execute() submitted the slot and nobody has waited for it since.
 			bool Submitted[FrameCount] = {};
 
+			//! Closes the open command buffer without submitting it.
+			void discardRecording();
+			//! Ends the pass and the stream output capture, if any, and hands the target over.
+			void finishPass();
 			//! Binds Target (cleared to opaque black) with a depth buffer from the pool on the
 			//! current frame's command buffer, so the first draw of a recording has somewhere to go.
 			bool prepareRecordingState();
+			bool bindOwnTarget(bool clearColor, bool clearDepth, SColor color);
 		};
 	}
 }

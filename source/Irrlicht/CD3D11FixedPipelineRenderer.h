@@ -490,6 +490,8 @@ namespace irr
 				case EBF_ONE_MINUS_SRC1_COLOR:	r = D3D11_BLEND_INV_SRC1_COLOR; break;
 				case EBF_SRC1_ALPHA:			r = D3D11_BLEND_SRC1_ALPHA; break;
 				case EBF_ONE_MINUS_SRC1_ALPHA:	r = D3D11_BLEND_INV_SRC1_ALPHA; break;
+				case EBF_CONSTANT:				r = D3D11_BLEND_BLEND_FACTOR; break;
+				case EBF_ONE_MINUS_CONSTANT:	r = D3D11_BLEND_INV_BLEND_FACTOR; break;
 				default:						r = D3D11_BLEND_ONE; break;
 				}
 				return r;

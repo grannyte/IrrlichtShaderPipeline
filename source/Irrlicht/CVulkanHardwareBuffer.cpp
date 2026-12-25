@@ -19,8 +19,10 @@ namespace irr
 
 			// Region starts stay aligned for vertex attributes and 32-bit index binds.
 			const VkDeviceSize RegionAlignment = 16;
-			// Smallest renaming arena, so a buffer updated many times a frame retires one per few updates.
+			// Smallest renaming arena, and what one may always double up to when a buffer is updated many
+			// times a frame.
 			const VkDeviceSize MinArenaSize = 16 * 1024;
+			const VkDeviceSize GrownArenaSize = 1024 * 1024;
 
 			//! Same rule as CD3D11HardwareBuffer: a scene::EBT_STREAM source is a stream-output
 			//! target, anything else is plain geometry.
@@ -94,11 +96,18 @@ namespace irr
 			createInternalBuffer(initialData);
 		}
 
-		// Unlike the D3D12 backend there is no fenced retirement queue here: the driver is
-		// expected to have waited for the device to go idle before dropping its buffers, so the
-		// handles can be destroyed straight away.
+		// Nothing below destroys a handle a command may still use: those go through
+		// IVulkanUploadContext::retire().
 		CVulkanHardwareBuffer::~CVulkanHardwareBuffer()
 		{
+			if (Link.leave())
+				CVulkanHardwareBuffer::releaseDeviceObjects();
+		}
+
+		void CVulkanHardwareBuffer::releaseDeviceObjects()
+		{
+			// No longer any driver's: a mesh drawn by a later one gets a new buffer.
+			DriverType = EDT_NULL;
 			releaseStagingBuffer();
 			releaseReadbackSlots();
 			releaseCounterBuffer();
@@ -110,8 +119,8 @@ namespace irr
 			if (CounterBuffer != VK_NULL_HANDLE || !create || Context.Device == VK_NULL_HANDLE)
 				return CounterBuffer;
 
-			// Host-visible: resetStructureCount() writes it from the CPU and the atomics a dispatch
-			// runs on it are few. 16 bytes rather than 4 keeps every minimum alignment happy. A
+			// Host-visible so it can start out zeroed without a copy; every later write is recorded
+			// (setCounterValue()). 16 bytes rather than 4 keeps every minimum alignment happy. A
 			// stream-output buffer uses the same word as its transform feedback counter (the byte
 			// count vkCmdEndTransformFeedbackEXT writes and vkCmdDrawIndirectByteCountEXT reads).
 			VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
@@ -128,24 +137,45 @@ namespace irr
 				releaseCounterBuffer();
 				return VK_NULL_HANDLE;
 			}
-			CounterMapped = static_cast<u32*>(mapped);
-			memset(CounterMapped, 0, 16);
+			memset(mapped, 0, 16);
+			vk::UnmapMemory(Context.Device, CounterMemory);
 			return CounterBuffer;
+		}
+
+		VkBufferView CVulkanHardwareBuffer::getTexelView(VkFormat declared, bool anyFormat, bool storage)
+		{
+			const VkFormat format = (anyFormat && ElementFormat != VK_FORMAT_UNDEFINED) ? ElementFormat : declared;
+			std::lock_guard<std::mutex> lock(TexelViewMutex);
+			for (size_t i = 0; i < TexelViews.size(); ++i)
+				if (TexelViews[i].Format == format && TexelViews[i].Storage == storage)
+					return TexelViews[i].View;
+			const VkBufferView view = createVulkanTexelView(Context, Buffer, ArenaCapacity, format, storage);
+			if (view != VK_NULL_HANDLE)
+			{
+				const STexelView entry = { format, storage, view };
+				TexelViews.push_back(entry);
+			}
+			return view;
 		}
 
 		bool CVulkanHardwareBuffer::setCounterValue(u32 value)
 		{
-			if (getCounterBuffer(true) == VK_NULL_HANDLE || !CounterMapped)
+			const VkBuffer counter = getCounterBuffer(true);
+			if (counter == VK_NULL_HANDLE || !vk::CmdFillBuffer)
 				return false;
-			*CounterMapped = value;
-			return true;
-		}
 
-		bool CVulkanHardwareBuffer::getCounterValue(u32& outValue) const
-		{
-			if (!CounterMapped)
+			VkCommandBuffer commandBuffer = Upload.beginCompute();
+			if (commandBuffer == VK_NULL_HANDLE)
 				return false;
-			outValue = *CounterMapped;
+			Upload.noteUse(commandBuffer, ComputeUse, true);
+			recordBarrier(commandBuffer, counter,
+				VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+				VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+			vk::CmdFillBuffer(commandBuffer, counter, 0, 4, value);
+			recordBarrier(commandBuffer, counter,
+				VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+				VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+			Upload.endOrdered(commandBuffer);
 			return true;
 		}
 
@@ -153,13 +183,7 @@ namespace irr
 		{
 			if (Context.Device == VK_NULL_HANDLE)
 				return;
-			if (CounterMapped)
-				vk::UnmapMemory(Context.Device, CounterMemory);
-			CounterMapped = nullptr;
-			if (CounterBuffer != VK_NULL_HANDLE)
-				vk::DestroyBuffer(Context.Device, CounterBuffer, 0);
-			if (CounterMemory != VK_NULL_HANDLE)
-				vk::FreeMemory(Context.Device, CounterMemory, 0);
+			Upload.retireBuffer(CounterBuffer, CounterMemory);
 			CounterBuffer = VK_NULL_HANDLE;
 			CounterMemory = VK_NULL_HANDLE;
 		}
@@ -171,10 +195,7 @@ namespace irr
 
 			for (u32 i = 0; i < ReadbackSlotCount; ++i)
 			{
-				if (Readback[i].Buffer != VK_NULL_HANDLE)
-					vk::DestroyBuffer(Context.Device, Readback[i].Buffer, 0);
-				if (Readback[i].Memory != VK_NULL_HANDLE)
-					vk::FreeMemory(Context.Device, Readback[i].Memory, 0);
+				Upload.retireBuffer(Readback[i].Buffer, Readback[i].Memory);
 				Readback[i] = SReadbackSlot();
 			}
 		}
@@ -188,8 +209,7 @@ namespace irr
 			// A buffer grown by update() outgrows its slot copy; rebuild that one to match.
 			if (readback.Buffer != VK_NULL_HANDLE && readback.Size < Size)
 			{
-				vk::DestroyBuffer(Context.Device, readback.Buffer, 0);
-				vk::FreeMemory(Context.Device, readback.Memory, 0);
+				Upload.retireBuffer(readback.Buffer, readback.Memory);
 				readback = SReadbackSlot();
 			}
 			if (readback.Buffer == VK_NULL_HANDLE)
@@ -200,30 +220,26 @@ namespace irr
 				readback.Size = Size;
 			}
 
-			VkCommandBuffer commandBuffer = Upload.beginUpload();
+			VkCommandBuffer commandBuffer = Upload.beginCompute();
 			if (commandBuffer == VK_NULL_HANDLE)
 				return false;
 
-			// The producer is a dispatch whose barrierAfterDispatch() already made its writes visible
-			// to TRANSFER; a host-written buffer needs nothing more than the copy itself.
-			VkBufferCopy region = {};
-			region.size = Size;
-			vk::CmdCopyBuffer(commandBuffer, Buffer, readback.Buffer, 1, &region);
-			recordCopyBarrier(commandBuffer, readback.Buffer, VK_ACCESS_HOST_READ_BIT,
-				VK_PIPELINE_STAGE_HOST_BIT);
-			Upload.endUploadAndWait(commandBuffer);
+			recordCopyToHost(commandBuffer, readback.Buffer);
+			Upload.endOrdered(commandBuffer, nullptr, &readback.Ticket);
 
 			readback.Ready = true;
 			return true;
 		}
 
-		bool CVulkanHardwareBuffer::tryAsyncReadback(u32 slot, void* dst, u32 bytes, bool /*wait*/)
+		bool CVulkanHardwareBuffer::tryAsyncReadback(u32 slot, void* dst, u32 bytes, bool wait)
 		{
 			if (slot >= ReadbackSlotCount || !dst || bytes == 0)
 				return false;
 
 			SReadbackSlot& readback = Readback[slot];
 			if (!readback.Ready || readback.Buffer == VK_NULL_HANDLE)
+				return false;
+			if (!Upload.isComplete(readback.Ticket, wait))
 				return false;
 
 			void* mapped = 0;
@@ -247,6 +263,9 @@ namespace irr
 				return false;
 			}
 
+			// The compute and indirect-argument users bind from offset 0, so they never rename.
+			Renames = Access == EHBA_DYNAMIC && (Type == EHBT_VERTEX || Type == EHBT_INDEX) &&
+				!(Flags & (EHBF_SHADER_ADDITIONAL_BIND | EHBF_DRAW_INDIRECT_ARGS));
 			DeviceLocal = wantsDeviceLocal();
 
 			VkBufferUsageFlags usage = bufferUsageFlags();
@@ -276,31 +295,59 @@ namespace irr
 				if (initialData)
 					memcpy(MappedData, initialData, Size);
 			}
-			else if (initialData && !uploadThroughStaging(initialData, Size))
+			else if (initialData && !uploadThroughStaging(initialData, Size, true))
 			{
 				destroyInternalBuffer();
 				return false;
 			}
 
-			// The compute and indirect-argument users bind from offset 0, so they never rename.
-			Renames = !DeviceLocal && Access == EHBA_DYNAMIC && (Type == EHBT_VERTEX || Type == EHBT_INDEX) &&
-				!(Flags & (EHBF_SHADER_ADDITIONAL_BIND | EHBF_DRAW_INDIRECT_ARGS));
 			ArenaCapacity = Size;
-			ArenaNext = (static_cast<VkDeviceSize>(Size) + RegionAlignment - 1) & ~(RegionAlignment - 1);
 			RegionOffset = 0;
+			if (Renames)
+				useRegion(0, Size);
 
 			RequiredUpdate = false;
 			return true;
 		}
 
+		void CVulkanHardwareBuffer::useRegion(VkDeviceSize begin, VkDeviceSize bytes)
+		{
+			RegionOffset = begin;
+			RegionHold = std::make_shared<char>();
+			Regions.push_back({ begin, begin + bytes, RegionHold });
+		}
+
 		bool CVulkanHardwareBuffer::renameOnUpdate(u32 size, const void* data)
 		{
 			const VkDeviceSize needed = (static_cast<VkDeviceSize>(size) + RegionAlignment - 1) & ~(RegionAlignment - 1);
-			if (Buffer == VK_NULL_HANDLE || ArenaNext + needed > ArenaCapacity)
+			while (!Regions.empty() && Regions.front().InUse.expired())
+				Regions.pop_front();
+
+			// Behind the content up to the end of the arena, then from its start up to the oldest region in use.
+			VkDeviceSize begin = 0, end = 0;
+			if (!Regions.empty())
 			{
-				VkDeviceSize capacity = needed * 4;
-				if (capacity < MinArenaSize)
-					capacity = MinArenaSize;
+				begin = (Regions.back().End + RegionAlignment - 1) & ~(RegionAlignment - 1);
+				end = Regions.front().Begin;
+				if (Regions.back().Begin >= end)
+				{
+					if (begin + needed <= ArenaCapacity)
+						end = ArenaCapacity;
+					else
+						begin = 0;
+				}
+			}
+
+			if (begin + needed <= end)
+			{
+				SVulkanRetired replaced;
+				replaced.Held = std::move(RegionHold);
+				Upload.retire(replaced);
+			}
+			else
+			{
+				const VkDeviceSize grown = core::min_(ArenaCapacity * 2, core::max_(needed * 16, GrownArenaSize));
+				const VkDeviceSize capacity = core::max_(needed * 4, grown, MinArenaSize);
 
 				VkBuffer buffer = VK_NULL_HANDLE;
 				VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -326,12 +373,12 @@ namespace irr
 				Memory = memory;
 				MappedData = mapped;
 				ArenaCapacity = capacity;
-				ArenaNext = 0;
+				Regions.clear();
+				begin = 0;
 			}
 
-			RegionOffset = ArenaNext;
+			useRegion(begin, needed);
 			memcpy(static_cast<u8*>(MappedData) + RegionOffset, data, size);
-			ArenaNext += needed;
 			if (size > Size)
 				Size = size;
 			return true;
@@ -348,61 +395,82 @@ namespace irr
 				MappedData = 0;
 			}
 
-			if (Buffer != VK_NULL_HANDLE)
+			// Growing or dropping a buffer mid-frame leaves recorded commands pointing at this one.
 			{
-				vk::DestroyBuffer(Context.Device, Buffer, 0);
-				Buffer = VK_NULL_HANDLE;
+				std::lock_guard<std::mutex> lock(TexelViewMutex);
+				for (size_t i = 0; i < TexelViews.size(); ++i)
+				{
+					SVulkanRetired retired;
+					retired.TexelView = TexelViews[i].View;
+					Upload.retire(retired);
+				}
+				TexelViews.clear();
 			}
-
-			if (Memory != VK_NULL_HANDLE)
-			{
-				vk::FreeMemory(Context.Device, Memory, 0);
-				Memory = VK_NULL_HANDLE;
-			}
+			Upload.retireBuffer(Buffer, Memory);
+			Buffer = VK_NULL_HANDLE;
+			Memory = VK_NULL_HANDLE;
+			Regions.clear();
 		}
 
-		bool CVulkanHardwareBuffer::uploadThroughStaging(const void* data, u32 size)
+		bool CVulkanHardwareBuffer::uploadThroughStaging(const void* data, u32 size, bool fresh, u32 offset)
 		{
 			if (Buffer == VK_NULL_HANDLE || !data || size == 0)
 				return false;
 
 			// Sized to the copy, not to the buffer: update() may push less than the allocation.
-			VkBuffer staging = VK_NULL_HANDLE;
-			VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
-			if (!createVulkanBuffer(Context, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-				HostMemoryFlags, staging, stagingMemory))
-				return false;
-
+			SVulkanStaging staging;
 			void* mapped = 0;
-			VkResult result = vk::MapMemory(Context.Device, stagingMemory, 0, VK_WHOLE_SIZE, 0, &mapped);
-			if (vulkanFailed("CVulkanHardwareBuffer: vkMapMemory (staging)", result))
+			if (!createVulkanStaging(Context, size, staging, mapped))
+				return false;
+			memcpy(mapped, data, size);
+			vk::UnmapMemory(Context.Device, staging.Memory);
+
+			// A buffer just created has no recorded user, so its content may jump ahead of the frame
+			// and spare it a rendering-instance split. An existing one is overwritten in order.
+			VkCommandBuffer commandBuffer = fresh ? Upload.beginUpload() :
+				Type == EHBT_COMPUTE ? Upload.beginCompute(&ComputeUse) : Upload.beginOrdered(&ComputeUse);
+			if (commandBuffer == VK_NULL_HANDLE)
 			{
-				vk::DestroyBuffer(Context.Device, staging, 0);
-				vk::FreeMemory(Context.Device, stagingMemory, 0);
+				Upload.retireBuffer(staging.Buffer, staging.Memory);
 				return false;
 			}
 
-			memcpy(mapped, data, size);
-			vk::UnmapMemory(Context.Device, stagingMemory);
+			recordCopyFromStaging(commandBuffer, staging.Buffer, size, offset);
+			if (fresh)
+				Upload.endUpload(commandBuffer, &staging);
+			else
+				Upload.endOrdered(commandBuffer, &staging);
+			return true;
+		}
 
-			bool ok = false;
-			VkCommandBuffer commandBuffer = Upload.beginUpload();
-			if (commandBuffer != VK_NULL_HANDLE)
-			{
-				VkBufferCopy region = {};
-				region.size = size;
-				vk::CmdCopyBuffer(commandBuffer, staging, Buffer, 1, &region);
-				recordCopyBarrier(commandBuffer, Buffer, VK_ACCESS_MEMORY_READ_BIT,
-					VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+		void CVulkanHardwareBuffer::recordCopyFromStaging(VkCommandBuffer commandBuffer, VkBuffer staging,
+			VkDeviceSize size, VkDeviceSize offset)
+		{
+			Upload.noteUse(commandBuffer, ComputeUse, true);
+			recordBarrier(commandBuffer, Buffer,
+				VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+				VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+			VkBufferCopy region = {};
+			region.dstOffset = offset;
+			region.size = size;
+			vk::CmdCopyBuffer(commandBuffer, staging, Buffer, 1, &region);
+			recordBarrier(commandBuffer, Buffer,
+				VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+				VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+		}
 
-				// Blocking, like the D3D12 upload scope: the staging buffer is dead on return.
-				Upload.endUploadAndWait(commandBuffer);
-				ok = true;
-			}
-
-			vk::DestroyBuffer(Context.Device, staging, 0);
-			vk::FreeMemory(Context.Device, stagingMemory, 0);
-			return ok;
+		void CVulkanHardwareBuffer::recordCopyToHost(VkCommandBuffer commandBuffer, VkBuffer destination)
+		{
+			Upload.noteUse(commandBuffer, ComputeUse, false);
+			recordBarrier(commandBuffer, Buffer,
+				VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+				VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+			VkBufferCopy region = {};
+			region.size = Size;
+			vk::CmdCopyBuffer(commandBuffer, Buffer, destination, 1, &region);
+			recordBarrier(commandBuffer, destination,
+				VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+				VK_ACCESS_HOST_READ_BIT, VK_PIPELINE_STAGE_HOST_BIT);
 		}
 
 		void CVulkanHardwareBuffer::releaseStagingBuffer()
@@ -429,13 +497,13 @@ namespace irr
 			}
 		}
 
-		void CVulkanHardwareBuffer::recordCopyBarrier(VkCommandBuffer commandBuffer, VkBuffer buffer,
+		void CVulkanHardwareBuffer::recordBarrier(VkCommandBuffer commandBuffer, VkBuffer buffer,
+			VkAccessFlags srcAccess, VkPipelineStageFlags srcStage,
 			VkAccessFlags dstAccess, VkPipelineStageFlags dstStage)
 		{
-			// Deliberately coarse: these copies are rare and always followed by a queue wait.
 			VkBufferMemoryBarrier barrier = {};
 			barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-			barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+			barrier.srcAccessMask = srcAccess;
 			barrier.dstAccessMask = dstAccess;
 			barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 			barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -443,8 +511,7 @@ namespace irr
 			barrier.offset = 0;
 			barrier.size = VK_WHOLE_SIZE;
 
-			vk::CmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, dstStage,
-				0, 0, 0, 1, &barrier, 0, 0);
+			vk::CmdPipelineBarrier(commandBuffer, srcStage, dstStage, 0, 0, 0, 1, &barrier, 0, 0);
 		}
 
 		VkBufferUsageFlags CVulkanHardwareBuffer::bufferUsageFlags() const
@@ -487,6 +554,10 @@ namespace irr
 			if (Flags & EHBF_DRAW_INDIRECT_ARGS)
 				usage |= VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
 
+			// What a shader reads as structures it may also declare as a typed Buffer<T>.
+			if (usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)
+				usage |= VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
+
 			// vkCreateBuffer rejects an empty usage mask, so a type with no bind point of its own
 			// still gets the transfer bits that make it useful as a copy source/target.
 			if (usage == 0)
@@ -502,7 +573,9 @@ namespace irr
 			if (Type == EHBT_COMPUTE || Type == EHBT_STREAM_OUTPUT)
 				return true;
 
-			return Access == EHBA_IMMUTABLE || Access == EHBA_DEFAULT;
+			// A dynamic buffer either renames, or is overwritten in place -- and a host write in place
+			// would show through to draws already recorded, so that one takes the copy path instead.
+			return Access != EHBA_SYSTEM_MEMORY && !Renames;
 		}
 
 		bool CVulkanHardwareBuffer::update(const scene::E_HARDWARE_MAPPING mapping, const u32 size, const void* data)
@@ -538,12 +611,26 @@ namespace irr
 					return false;
 				memcpy(MappedData, data, size);
 			}
-			else if (!uploadThroughStaging(data, size))
+			else if (!uploadThroughStaging(data, size, false))
 			{
 				return false;
 			}
 
 			RequiredUpdate = false;
+			return true;
+		}
+
+		bool CVulkanHardwareBuffer::updateRange(const scene::E_HARDWARE_MAPPING mapping, const u32 size, const void* data)
+		{
+			const u32 begin = RangeBegin;
+			const u32 end = core::min_(RangeEnd, size);
+			if (!DeviceLocal || Type != EHBT_COMPUTE || !RangedUpdate || !data || size != Size || begin >= end ||
+				!uploadThroughStaging(static_cast<const u8*>(data) + begin, end - begin, false, begin))
+				return update(mapping, size, data);
+
+			Mapping = mapping;
+			RequiredUpdate = false;
+			RangedUpdate = false;
 			return true;
 		}
 
@@ -565,20 +652,17 @@ namespace irr
 			if (readOnly)
 			{
 				// Pull the current content down first, and wait: the caller reads on return.
-				Upload.flushOpenFrame();
-				VkCommandBuffer commandBuffer = Upload.beginUpload();
+				if (Type == EHBT_COMPUTE || Type == EHBT_STREAM_OUTPUT)
+					Upload.followScene(); // the GPU wrote it
+				VkCommandBuffer commandBuffer = Upload.beginOrdered();
 				if (commandBuffer == VK_NULL_HANDLE)
 				{
 					releaseStagingBuffer();
 					return 0;
 				}
 
-				VkBufferCopy region = {};
-				region.size = Size;
-				vk::CmdCopyBuffer(commandBuffer, Buffer, StagingBuffer, 1, &region);
-				recordCopyBarrier(commandBuffer, StagingBuffer, VK_ACCESS_HOST_READ_BIT,
-					VK_PIPELINE_STAGE_HOST_BIT);
-				Upload.endUploadAndWait(commandBuffer);
+				recordCopyToHost(commandBuffer, StagingBuffer);
+				Upload.endOrderedAndWait(commandBuffer);
 			}
 
 			VkResult result = vk::MapMemory(Context.Device, StagingMemory, 0, VK_WHOLE_SIZE, 0, &MappedStagingData);
@@ -606,15 +690,19 @@ namespace irr
 			// A read lock had nothing to give back; a write lock still has to reach the GPU.
 			if (!StagingIsReadback)
 			{
-				VkCommandBuffer commandBuffer = Upload.beginUpload();
+				VkCommandBuffer commandBuffer = Upload.beginOrdered(&ComputeUse);
 				if (commandBuffer != VK_NULL_HANDLE)
 				{
-					VkBufferCopy region = {};
-					region.size = Size;
-					vk::CmdCopyBuffer(commandBuffer, StagingBuffer, Buffer, 1, &region);
-					recordCopyBarrier(commandBuffer, Buffer, VK_ACCESS_MEMORY_READ_BIT,
-						VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-					Upload.endUploadAndWait(commandBuffer);
+					recordCopyFromStaging(commandBuffer, StagingBuffer, Size);
+
+					// The copy may not have executed yet: the buffer goes with it.
+					SVulkanStaging staging;
+					staging.Buffer = StagingBuffer;
+					staging.Memory = StagingMemory;
+					staging.Size = Size;
+					StagingBuffer = VK_NULL_HANDLE;
+					StagingMemory = VK_NULL_HANDLE;
+					Upload.endOrdered(commandBuffer, &staging);
 				}
 			}
 

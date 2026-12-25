@@ -6,6 +6,7 @@
 #ifdef _IRR_COMPILE_WITH_DIRECT3D_11_
 
 #include "CD3D11Driver.h"
+#include "CDXGIFormats.h"
 #include "CD3D11Texture.h"
 #include "CD3D11CallBridge.h"
 #include "os.h"
@@ -26,9 +27,9 @@ namespace irr
 				const io::path& name, const ECOLOR_FORMAT format, u32 mipLevels)
 				: ITexture(name), Texture(0), TextureBuffer(0),
 				Device(0), Context(0), Driver(driver),
-				RTView(0), SRView(0), UAView(0),
+				SRView(0), UAView(0),
 				TextureDimension(D3D11_RESOURCE_DIMENSION_TEXTURE3D),
-				MipLevelLocked(0), NumberOfMipLevels(mipLevels ? mipLevels : 1), ArraySliceLocked(0), NumberOfArraySlices(1),
+				NumberOfMipLevels(mipLevels ? mipLevels : 1), NumberOfArraySlices(1),
 				SampleCount(1), SampleQuality(0),
 				LastMapDirection((D3D11_MAP)0), dsView(0),
 				HardwareMipMaps(false)
@@ -53,7 +54,7 @@ namespace irr
 				desc.Height = size.Y;
 				desc.Depth = size.Z;
 				desc.MipLevels = NumberOfMipLevels;
-				desc.Format = d3dformat;
+				desc.Format = getCastableFormat(d3dformat);
 				desc.Usage = D3D11_USAGE_DEFAULT;
 				desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
 				ID3D11Texture3D* tex3d = 0;
@@ -99,15 +100,85 @@ namespace irr
 				return mipSlice == 0 ? UAView : 0;
 			}
 
+		CD3D11Texture::CD3D11Texture(CD3D11Texture* texture, const STextureViewDesc& desc)
+			: ITexture(texture->getName().getPath()), Texture(texture->Texture), TextureBuffer(0),
+			Device(texture->Device), Context(texture->Context), Driver(texture->Driver),
+			Owner(const_cast<CD3D11Texture*>(texture->getOwner())),
+			FirstMip(texture->FirstMip + desc.FirstMip), FirstSlice(texture->FirstSlice + desc.FirstSlice),
+			SRView(0), UAView(0), TextureDimension(texture->TextureDimension),
+			NumberOfMipLevels(desc.MipCount), NumberOfArraySlices(desc.SliceCount),
+			SampleCount(1), SampleQuality(0),
+			LastMapDirection((D3D11_MAP)0), dsView(0),
+			HardwareMipMaps(false)
+		{
+			Owner->grab();
+			Texture->AddRef();
+			Device->AddRef();
+			Context->AddRef();
+
+			DriverType = EDT_DIRECT3D11;
+			TextureType = desc.Type;
+			if (TextureType == ETT_3D)
+				NumberOfArraySlices = core::max_(desc.SliceCount >> desc.FirstMip, 1u);
+			OriginalSize = Size = core::dimension2d<u32>(core::max_(texture->Size.Width >> desc.FirstMip, 1u),
+				core::max_(texture->Size.Height >> desc.FirstMip, 1u));
+			MipMaps = NumberOfMipLevels > 1;
+			ColorFormat = desc.Format;
+			HasAlpha = texture->HasAlpha;
+			IsRenderTarget = texture->IsRenderTarget;
+			IsDepthStencil = texture->IsDepthStencil;
+			Pitch = texture->Pitch >> desc.FirstMip;
+
+			D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc;
+			texture->SRView->GetDesc(&srvDesc);
+			if (ColorFormat != texture->ColorFormat)
+			{
+				const bool sampledOnly = srvDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || srvDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+				srvDesc.Format = Driver->getD3DFormatFromColorFormat(ColorFormat);
+				if (sampledOnly)
+					srvDesc.Format = getSampledDXGIFormat(srvDesc.Format);
+			}
+			if (TextureType == ETT_3D)
+			{
+				srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE3D;
+				srvDesc.Texture3D = { FirstMip, NumberOfMipLevels };
+			}
+			// A plain cube view starts at slice 0. Another cube takes the array kind, which a shader reads as TextureCube too.
+			else if (TextureType == ETT_CUBE && !FirstSlice)
+			{
+				srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
+				srvDesc.TextureCube = { FirstMip, NumberOfMipLevels };
+			}
+			else if (TextureType == ETT_CUBE || TextureType == ETT_CUBE_ARRAY)
+			{
+				srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBEARRAY;
+				srvDesc.TextureCubeArray = { FirstMip, NumberOfMipLevels, FirstSlice, NumberOfArraySlices / 6 };
+			}
+			// The same for one slice of an array and Texture2D.
+			else if (TextureType == ETT_2D && Owner->NumberOfArraySlices == 1)
+			{
+				srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+				srvDesc.Texture2D = { FirstMip, NumberOfMipLevels };
+			}
+			else
+			{
+				srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+				srvDesc.Texture2DArray = { FirstMip, NumberOfMipLevels, FirstSlice, NumberOfArraySlices };
+			}
+			const HRESULT hr = Device->CreateShaderResourceView(Texture, &srvDesc, &SRView);
+			if (FAILED(hr))
+				logFormatError(hr, "Could not create a texture view");
+		}
+
 			//! rendertarget constructor
 		CD3D11Texture::CD3D11Texture(CD3D11Driver* driver, const core::dimension2d<u32>& size,
 			const io::path& name, const ECOLOR_FORMAT format, u32 arraySlices,
-			u32 sampleCount, u32 sampleQuality, bool unorderedAccess, E_TEXTURE_TYPE type, u32 mipLevels)
+			u32 sampleCount, u32 sampleQuality, bool unorderedAccess, E_TEXTURE_TYPE type, u32 mipLevels, bool readSamples)
 			: ITexture(name), Texture(0), TextureBuffer(0),
 			Device(0), Context(0), Driver(driver),
-			RTView(0), SRView(0), UAView(0),
+			SRView(0), UAView(0),
 			TextureDimension(D3D11_RESOURCE_DIMENSION_TEXTURE2D),
-			MipLevelLocked(0), NumberOfMipLevels(0), ArraySliceLocked(0), NumberOfArraySlices(arraySlices),
+			NumberOfMipLevels(0), NumberOfArraySlices(arraySlices),
 			SampleCount(sampleCount), SampleQuality(sampleQuality),
 			LastMapDirection((D3D11_MAP)0), dsView(0),
 			HardwareMipMaps(false)
@@ -117,7 +188,12 @@ namespace irr
 			setDebugName("CD3D11Texture");
 #endif
 			TextureType = arraySlices > 1 ? ETT_2D_ARRAY : ETT_2D;
-			if (type == ETT_CUBE && arraySlices == 6)
+			if (type == ETT_3D)
+			{
+				TextureType = ETT_3D;
+				TextureDimension = D3D11_RESOURCE_DIMENSION_TEXTURE3D;
+			}
+			else if (type == ETT_CUBE && arraySlices == 6)
 				TextureType = ETT_CUBE;
 			else if (type == ETT_CUBE_ARRAY && arraySlices % 6 == 0 && arraySlices > 0)
 				TextureType = ETT_CUBE_ARRAY;
@@ -129,6 +205,7 @@ namespace irr
 			IsRenderTarget = true;
 			IsUnorderedAccess = unorderedAccess;
 			MipMaps = false;
+			ReadSamples = SampleCount > 1 && (readSamples || IImage::isDepthFormat(format));
 
 			Device = driver->getExposedVideoData().D3D11.D3DDev11;
 			if (Device)
@@ -142,15 +219,82 @@ namespace irr
 			createRenderTarget(format, mipLevels);
 		}
 
+		//! tiled constructor
+		CD3D11Texture::CD3D11Texture(CD3D11Driver* driver, const core::dimension2d<u32>& size, const io::path& name,
+			ECOLOR_FORMAT format, u32 mipLevels, u32 arraySlices, bool renderTarget, STiledTextureTag)
+			: ITexture(name), Texture(0), TextureBuffer(0),
+			Device(0), Context(0), Driver(driver),
+			SRView(0), UAView(0),
+			TextureDimension(D3D11_RESOURCE_DIMENSION_TEXTURE2D),
+			NumberOfMipLevels(mipLevels),
+			NumberOfArraySlices(arraySlices ? arraySlices : 1),
+			SampleCount(1), SampleQuality(0),
+			LastMapDirection((D3D11_MAP)0), dsView(0),
+			HardwareMipMaps(false)
+		{
+#ifdef _DEBUG
+			setDebugName("CD3D11Texture");
+#endif
+			TextureType = NumberOfArraySlices > 1 ? ETT_2D_ARRAY : ETT_2D;
+			DriverType = EDT_DIRECT3D11;
+			OriginalSize = Size = size;
+			IsRenderTarget = renderTarget;
+			IsUnorderedAccess = false;
+			ColorFormat = (format == ECF_UNKNOWN) ? ECF_A8R8G8B8 : format;
+
+			Device = driver->getExposedVideoData().D3D11.D3DDev11;
+			if (!Device)
+				return;
+			Device->AddRef();
+			Device->GetImmediateContext(&Context);
+
+			// The channel order createTexture() / createRenderTarget() would pick: a sampled-only
+			// texture stores B8G8R8A8 (what ECF_A8R8G8B8 is in memory), a render target R8G8B8A8.
+			DXGI_FORMAT d3dformat = Driver->getD3DFormatFromColorFormat(ColorFormat);
+			if (!renderTarget)
+				d3dformat = getSampledDXGIFormat(d3dformat);
+			setPitch(d3dformat);
+
+			D3D11_TEXTURE2D_DESC desc;
+			ZeroMemory(&desc, sizeof(desc));
+			desc.Width = size.Width;
+			desc.Height = size.Height;
+			desc.MipLevels = mipLevels; // 0: the full chain
+			desc.ArraySize = NumberOfArraySlices;
+			desc.Format = getCastableFormat(d3dformat);
+			desc.SampleDesc.Count = 1;
+			desc.Usage = D3D11_USAGE_DEFAULT;
+			desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | (renderTarget ? D3D11_BIND_RENDER_TARGET : 0);
+			desc.MiscFlags = D3D11_RESOURCE_MISC_TILED;
+
+			HRESULT hr = Device->CreateTexture2D(&desc, NULL, (ID3D11Texture2D**)&Texture);
+			if (FAILED(hr))
+			{
+				logFormatError(hr, "Could not create tiled texture");
+				return;
+			}
+			((ID3D11Texture2D*)Texture)->GetDesc(&desc);
+			NumberOfMipLevels = desc.MipLevels;
+			MipMaps = NumberOfMipLevels > 1;
+			if (!createViews())
+			{
+				// Without its views the texture is of no use: the driver looks at getTextureResource().
+				Texture->Release();
+				Texture = 0;
+				return;
+			}
+			Tiled = std::make_unique<STiledTextureRecord>();
+		}
+
 		//! constructor
 		CD3D11Texture::CD3D11Texture(IImage* image, CD3D11Driver* driver,
 			u32 flags, const io::path& name, u32 arraySlices, void* mipmapData)
 			: ITexture(name), Texture(0), TextureBuffer(0),
 			Device(0), Context(0), Driver(driver),
-			RTView(0), SRView(0), UAView(0),
+			SRView(0), UAView(0),
 			TextureDimension(D3D11_RESOURCE_DIMENSION_TEXTURE2D),
-			LastMapDirection((D3D11_MAP)0), dsView(0), MipLevelLocked(0), NumberOfMipLevels(0),
-			ArraySliceLocked(0), NumberOfArraySlices(arraySlices), SampleCount(1), SampleQuality(0),
+			LastMapDirection((D3D11_MAP)0), dsView(0), NumberOfMipLevels(0),
+			NumberOfArraySlices(arraySlices), SampleCount(1), SampleQuality(0),
 			HardwareMipMaps(false)
 		{
 #ifdef _DEBUG
@@ -213,10 +357,10 @@ namespace irr
 			u32 flags, const io::path& name, E_TEXTURE_TYPE Type, u32 arraySlices, void* mipmapData)
 			: ITexture(name), Texture(0), TextureBuffer(0),
 			Device(0), Context(0), Driver(driver),
-			RTView(0), SRView(0), UAView(0),
+			SRView(0), UAView(0),
 			TextureDimension(D3D11_RESOURCE_DIMENSION_TEXTURE2D),
-			LastMapDirection((D3D11_MAP)0), dsView(0), MipLevelLocked(0), NumberOfMipLevels(0),
-			ArraySliceLocked(0), NumberOfArraySlices(arraySlices), SampleCount(1), SampleQuality(0), HardwareMipMaps(false)
+			LastMapDirection((D3D11_MAP)0), dsView(0), NumberOfMipLevels(0),
+			NumberOfArraySlices(arraySlices), SampleCount(1), SampleQuality(0), HardwareMipMaps(false)
 		{
 			DriverType = EDT_DIRECT3D11;
 			OriginalSize = surfaces->operator[](0)->getOriginalSize();
@@ -270,6 +414,12 @@ namespace irr
 							os::Printer::log("CD3D11Texture[array]: slice has no texture", core::stringc(i), ELL_WARNING);
 							continue;
 						}
+						if (TextureType == ETT_3D || TextureType == ETT_3D_ARRAY)
+						{
+							// A volume has one subresource per level: the slices are depths of it.
+							Context->CopySubresourceRegion(Texture, 0, 0, 0, i, stex->Texture, 0, NULL);
+							continue;
+						}
 						const u32 mips = core::min_(NumberOfMipLevels, stex->NumberOfMipLevels);
 						for (u32 k = 0; k < mips; ++k)
 							Context->CopySubresourceRegion(Texture, D3D11CalcSubresource(k, i, NumberOfMipLevels), 0, 0, 0,
@@ -288,10 +438,10 @@ namespace irr
 		CD3D11Texture::CD3D11Texture(const core::array<IImage*>& images, CD3D11Driver* driver, const io::path& name)
 			: ITexture(name), Texture(0), TextureBuffer(0),
 			Device(0), Context(0), Driver(driver),
-			RTView(0), SRView(0), UAView(0),
+			SRView(0), UAView(0),
 			TextureDimension(D3D11_RESOURCE_DIMENSION_TEXTURE2D),
-			LastMapDirection((D3D11_MAP)0), dsView(0), MipLevelLocked(0), NumberOfMipLevels(0),
-			ArraySliceLocked(0), NumberOfArraySlices(images.size()), SampleCount(1), SampleQuality(0), HardwareMipMaps(false)
+			LastMapDirection((D3D11_MAP)0), dsView(0), NumberOfMipLevels(0),
+			NumberOfArraySlices(images.size()), SampleCount(1), SampleQuality(0), HardwareMipMaps(false)
 		{
 #ifdef _DEBUG
 			setDebugName("CD3D11Texture");
@@ -356,6 +506,14 @@ namespace irr
 			MipMaps = NumberOfMipLevels > 1;
 			HardwareMipMaps = false;
 
+			// The resource may be typeless, the view is not.
+			if (SRView)
+			{
+				D3D11_SHADER_RESOURCE_VIEW_DESC desc;
+				SRView->GetDesc(&desc);
+				format = desc.Format;
+			}
+
 			// The loader's format wins where DXGI cannot tell: DXT2/DXT4 (premultiplied alpha)
 			// share BC2/BC3 with DXT3/DXT5.
 			ColorFormat = Driver->getColorFormatFromD3DFormat(format);
@@ -373,18 +531,11 @@ namespace irr
 			// Bridges cache raw ITexture* per slot; a leftover entry is dereferenced on the next draw.
 			CD3D11CallBridge::invalidateTextureBindingEverywhere(this);
 
-			if (dsView)
-			{
-				dsView->Release();
-			}
+			if (Tiled)
+				Tiled->release();
 
-			if (RTView)
-				RTView->Release();
-
-			for (u32 i = 0; i < SliceRTViews.size(); ++i)
-				if (SliceRTViews[i])
-					SliceRTViews[i]->Release();
-			SliceRTViews.clear();
+			for (const STargetView& view : TargetViews)
+				view.View->Release();
 
 			if (SRView)
 				SRView->Release();
@@ -409,61 +560,101 @@ namespace irr
 			if (TextureBuffer)
 				TextureBuffer->Release();
 
+			for (SReadbackSlot& slot : Readbacks)
+				if (slot.Staging)
+					slot.Staging->Release();
+
 			if (Context)
 				Context->Release();
 
 			if (Device)
 				Device->Release();
+
+			if (Owner)
+				Owner->drop();
 		}
 
-		//! return render target view
-		ID3D11RenderTargetView* CD3D11Texture::getRenderTargetView() const
+		ID3D11View* CD3D11Texture::getTargetView(u32 mip, u32 firstSlice, u32 sliceCount, u32 readOnly)
 		{
-			return RTView;
-		}
-
-		// Rendering into a slice, rather than copying into it, makes the source format irrelevant.
-		ID3D11RenderTargetView* CD3D11Texture::getRenderTargetView(u32 arraySlice)
-		{
-			if (arraySlice >= NumberOfArraySlices || !Texture || !Device)
+			if (!Texture || !Device)
 				return 0;
+			std::lock_guard<std::mutex> lock(TargetViewMutex); // deferred contexts ask as well
+			for (const STargetView& view : TargetViews)
+				if (view.Mip == mip && view.FirstSlice == firstSlice && view.SliceCount == sliceCount && view.ReadOnly == readOnly)
+					return view.View;
 
-			if (SliceRTViews.size() < NumberOfArraySlices)
+			const STargetView part = { mip, firstSlice, sliceCount, readOnly, 0 };
+			mip += FirstMip;
+			firstSlice += FirstSlice;
+			// The array views keep an array dimension for a single slice too: the resource is an array.
+			const bool array = getOwner()->TextureType != ETT_2D && TextureType != ETT_3D;
+			ID3D11View* view = 0;
+			HRESULT hr;
+			if (IsDepthStencil)
 			{
-				const u32 had = SliceRTViews.size();
-				SliceRTViews.set_used(NumberOfArraySlices);
-				for (u32 i = had; i < NumberOfArraySlices; ++i)
-					SliceRTViews[i] = 0;
+				D3D11_DEPTH_STENCIL_VIEW_DESC desc = {};
+				desc.Flags = readOnly;
+				desc.Format = ColorFormat == ECF_DF32S8 ? DXGI_FORMAT_D32_FLOAT_S8X24_UINT : ColorFormat == ECF_D32 ? DXGI_FORMAT_D32_FLOAT :
+					ColorFormat == ECF_D24S8 ? DXGI_FORMAT_D24_UNORM_S8_UINT : DXGI_FORMAT_D16_UNORM;
+				if (array)
+				{
+					desc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DARRAY;
+					desc.Texture2DArray = { mip, firstSlice, sliceCount };
+				}
+				else if (SampleCount > 1)
+					desc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DMS;
+				else
+				{
+					desc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+					desc.Texture2D.MipSlice = mip;
+				}
+				ID3D11DepthStencilView* depth = 0;
+				hr = Device->CreateDepthStencilView(Texture, &desc, &depth);
+				view = depth;
 			}
-
-			if (!SliceRTViews[arraySlice])
+			else
 			{
-				D3D11_TEXTURE2D_DESC desc;
-				((ID3D11Texture2D*)Texture)->GetDesc(&desc);
-
-				D3D11_RENDER_TARGET_VIEW_DESC rtvDesc;
-				ZeroMemory(&rtvDesc, sizeof(rtvDesc));
-				rtvDesc.Format = desc.Format;
-				rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
-				rtvDesc.Texture2DArray.MipSlice = 0;
-				rtvDesc.Texture2DArray.FirstArraySlice = arraySlice;
-				rtvDesc.Texture2DArray.ArraySize = 1;
-
-				if (FAILED(Device->CreateRenderTargetView(Texture, &rtvDesc, &SliceRTViews[arraySlice])))
-					return 0;
+				D3D11_RENDER_TARGET_VIEW_DESC desc = {};
+				desc.Format = Driver->getD3DFormatFromColorFormat(ColorFormat);
+				if (TextureType == ETT_3D)
+				{
+					desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE3D;
+					desc.Texture3D = { mip, firstSlice, sliceCount };
+				}
+				else if (array)
+				{
+					desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
+					desc.Texture2DArray = { mip, firstSlice, sliceCount };
+				}
+				else if (SampleCount > 1)
+					desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DMS;
+				else
+				{
+					desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+					desc.Texture2D.MipSlice = mip;
+				}
+				ID3D11RenderTargetView* color = 0;
+				hr = Device->CreateRenderTargetView(Texture, &desc, &color);
+				view = color;
 			}
-
-			return SliceRTViews[arraySlice];
+			if (FAILED(hr))
+			{
+				logFormatError(hr, "Could not create render target view");
+				return 0;
+			}
+			TargetViews.push_back(part);
+			TargetViews.back().View = view;
+			return view;
 		}
 
 		//! return shader resource view
-		ID3D11ShaderResourceView* CD3D11Texture::getShaderResourceView() const
+		ID3D11ShaderResourceView* CD3D11Texture::getShaderResourceView(ID3D11DeviceContext* context) const
 		{
 			// A multisampled target is read through its resolved twin, refreshed on every bind:
 			// there is no "changed since the last resolve" tracking, as on the D3D12 side.
 			if (ResolvedSRView && ResolvedTexture)
 			{
-				Context->ResolveSubresource(ResolvedTexture, 0, Texture, 0, ResolveFormat);
+				context->ResolveSubresource(ResolvedTexture, 0, Texture, 0, ResolveFormat);
 				return ResolvedSRView;
 			}
 
@@ -478,115 +669,86 @@ namespace irr
 		}
 
 		//! lock function
-		void* CD3D11Texture::lock(E_TEXTURE_LOCK_MODE mode, u32 mipmapLevel)
+		void* CD3D11Texture::lock(E_TEXTURE_LOCK_MODE mode, u32 mipmapLevel, u32 layer, E_TEXTURE_LOCK_FLAGS lockFlags)
 		{
-			bool ronly;
-			if (mode == ETLM_READ_ONLY)
-				ronly = true;
-			else
-				ronly = false;
-			return lock(ronly, mipmapLevel, 0);
-		}
-
-		void* CD3D11Texture::lock(bool readOnly, u32 mipmapLevel, u32 arraySlice)
-		{
-			if (!Texture || !createTextureBuffer())
+			if (Owner)
+			{
+				const bool volume = TextureType == ETT_3D;
+				if (!volume)
+				{
+					layer += mipmapLevel / NumberOfMipLevels;
+					mipmapLevel %= NumberOfMipLevels;
+				}
+				if (mipmapLevel >= NumberOfMipLevels || (!volume && layer >= NumberOfArraySlices))
+					return 0;
+				void* const data = Owner->lock(mode, FirstMip + mipmapLevel, FirstSlice + layer);
+				Pitch = Owner->Pitch;
+				return data;
+			}
+			if (ReadSamples)
+			{
+				os::Printer::log("CD3D11Texture::lock: a multisampled texture cannot be read", getName().getPath(), ELL_WARNING);
+				return 0;
+			}
+			if (!Texture)
 				return 0;
 
-			HRESULT hr = S_OK;
-
-			// Record mip level locked to use in unlock
-			MipLevelLocked = mipmapLevel;
-			ArraySliceLocked = arraySlice;
-
-			// set map direction
-			if (readOnly)
-				LastMapDirection = D3D11_MAP_READ;
-			else
-				LastMapDirection = (D3D11_MAP)(D3D11_MAP_READ | D3D11_MAP_WRITE);
-
-			// if read, and this is a render target texture (i.ex.: GPU will write data to texture)
-			// shall sync data from main texture to texture buffer
-			if ((IsRenderTarget == true) && (LastMapDirection & D3D11_MAP_READ))
+			// A level past the last one goes on in the next slice, as on the other drivers.
+			const STextureShape shape = getShape();
+			const u32 levels = shape.MipLevels;
+			if (!shape.IsVolume)
 			{
-				Context->CopyResource(TextureBuffer, Texture);
+				layer += mipmapLevel / levels;
+				mipmapLevel %= levels;
 			}
+			if (mipmapLevel >= levels || layer >= (shape.IsVolume ? core::max_(shape.Depth >> mipmapLevel, 1u) : shape.Slices))
+			{
+				os::Printer::log("CD3D11Texture::lock: no such level or slice", getName().getPath(), ELL_WARNING);
+				return 0;
+			}
+			if (!createTextureBuffer())
+				return 0;
+
+			LevelsLocked = levels;
+			SubresourceLocked = D3D11CalcSubresource(mipmapLevel, shape.IsVolume ? 0 : layer, levels);
+			LastMapDirection = mode == ETLM_READ_ONLY ? D3D11_MAP_READ : D3D11_MAP_READ_WRITE;
+			Context->CopySubresourceRegion(TextureBuffer, SubresourceLocked, 0, 0, 0, Texture, SubresourceLocked, NULL);
+
 			const u64 mapStart = profile::on() ? profile::nowNs() : 0;
-			if (TextureType == ETT_3D)
-			{
-				D3D11_MAPPED_SUBRESOURCE mappedData;
-				ZeroMemory(&mappedData, sizeof(D3D11_MAPPED_SUBRESOURCE));
-
-				hr = Context->Map(TextureBuffer,
-					D3D11CalcSubresource(0,		// mip level to lock
-						0,		// array slice (only 1 slice for now)
-						NumberOfMipLevels),
-					LastMapDirection, 							// direction to map
-					0,
-					&mappedData);								// mapped result
-				if (mapStart)
-					profile::syncWait(EDSS_TEXTURE_READBACK, profile::nowNs() - mapStart);
-
-				Pitch = mappedData.RowPitch;
-				return ((char*)mappedData.pData) + mappedData.DepthPitch * arraySlice;
-			}
-			// Map texture buffer
-			D3D11_MAPPED_SUBRESOURCE mappedData;
-			MapArraySlice(hr, mipmapLevel, arraySlice, mappedData, LastMapDirection, TextureBuffer);							// mapped result
+			D3D11_MAPPED_SUBRESOURCE mappedData = {};
+			const HRESULT hr = Context->Map(TextureBuffer, SubresourceLocked, LastMapDirection, 0, &mappedData);
 			if (mapStart)
 				profile::syncWait(EDSS_TEXTURE_READBACK, profile::nowNs() - mapStart);
 
 			if (FAILED(hr))
 			{
-				// print every single variable to find out what is wrong
-
 				logFormatError(hr, "Could not map texture buffer");
-
 				if (hr == DXGI_ERROR_DEVICE_REMOVED)
-				{
-
-					HRESULT hremove = S_OK;
-					hremove = Device->GetDeviceRemovedReason();
-					logFormatError(hremove, "Device removed reason");
-				}
+					logFormatError(Device->GetDeviceRemovedReason(), "Device removed reason");
+				TextureBuffer->Release();
+				TextureBuffer = NULL;
 				return NULL;
 			}
 
 			Pitch = mappedData.RowPitch;
 			DPitch = mappedData.DepthPitch;
-			return mappedData.pData;
-		}
-
-		void CD3D11Texture::MapArraySlice(HRESULT& hr, const irr::u32& mipmapLevel, const irr::u32& arraySlice, D3D11_MAPPED_SUBRESOURCE& mappedData, D3D11_MAP MapDirection, ID3D11Resource* LocalTextureBuffer)
-		{
-				hr = Context->Map(LocalTextureBuffer,
-				D3D11CalcSubresource(mipmapLevel,		// mip level to lock
-					arraySlice,		// array slice (only 1 slice for now)
-					NumberOfMipLevels), 	// number of mip levels
-				MapDirection, 							// direction to map
-				0,
-				&mappedData);
+			return static_cast<u8*>(mappedData.pData) + (shape.IsVolume ? static_cast<size_t>(mappedData.DepthPitch) * layer : 0);
 		}
 
 		//! unlock function
 		void CD3D11Texture::unlock()
 		{
-			if (!Texture)
+			if (Owner)
+				Owner->unlock();
+			if (!Texture || !TextureBuffer)
 				return;
 
-			// unlock texture buffer
-			if (TextureType == ETT_3D)
+			Context->Unmap(TextureBuffer, SubresourceLocked);
+			if (LastMapDirection == D3D11_MAP_READ_WRITE)
 			{
-				Context->Unmap(TextureBuffer, 0);
-			}
-			else if (TextureBuffer != NULL)
-			{
-				Context->Unmap(TextureBuffer, D3D11CalcSubresource(MipLevelLocked, ArraySliceLocked, NumberOfMipLevels));
-			}
-			// copy texture buffer to main texture ONLY if buffer was write
-			if (LastMapDirection & D3D11_MAP_WRITE)
-			{
-				Context->CopyResource(Texture, TextureBuffer);
+				Context->CopySubresourceRegion(Texture, SubresourceLocked, 0, 0, 0, TextureBuffer, SubresourceLocked, NULL);
+				if (SubresourceLocked % LevelsLocked == 0)
+					LevelZeroWritten = true;
 			}
 			TextureBuffer->Release();
 			TextureBuffer = NULL;
@@ -601,16 +763,86 @@ namespace irr
 		//! modifying the texture
 		void CD3D11Texture::regenerateMipMapLevels(void* mipmapData)
 		{
+			if (Owner)
+			{
+				os::Printer::log("CD3D11Texture::regenerateMipMapLevels: not for a view, only for the texture it shows", ELL_ERROR);
+				return;
+			}
 			// Runs straight after the upload, so it follows the same rule: the creating driver's
 			// context, not the immediate one. GenerateMips is legal on a deferred context, and
 			// using the immediate one here would race it from the recording thread.
 			ID3D11DeviceContext* mipContext = Driver ? Driver->getContext() : Context;
 			if (SRView && HardwareMipMaps && mipContext)
 				mipContext->GenerateMips(SRView);
+			else if (LevelZeroWritten && NumberOfMipLevels > 1)
+				rebuildMipLevels();
+			LevelZeroWritten = false;
+		}
+
+		void CD3D11Texture::rebuildMipLevels()
+		{
+			if (!Texture || !Context || !Device || TextureType == ETT_3D || TextureType == ETT_3D_ARRAY)
+				return;
+
+			D3D11_TEXTURE2D_DESC desc;
+			static_cast<ID3D11Texture2D*>(Texture)->GetDesc(&desc);
+			if (desc.MiscFlags & D3D11_RESOURCE_MISC_TILED)
+				return; // its mips are the caller's, any of their tiles may be unmapped
+			if (SRView) // the resource may be typeless
+			{
+				D3D11_SHADER_RESOURCE_VIEW_DESC view;
+				SRView->GetDesc(&view);
+				desc.Format = view.Format;
+			}
+			if (!Driver->querySupportForColorFormat(desc.Format, D3D11_FORMAT_SUPPORT_MIP_AUTOGEN))
+			{
+				os::Printer::log("CD3D11Texture::regenerateMipMapLevels: not possible for this format, the smaller levels keep "
+					"their content", getName().getPath(), ELL_WARNING);
+				return;
+			}
+
+			desc.Usage = D3D11_USAGE_DEFAULT;
+			desc.CPUAccessFlags = 0;
+			desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+			desc.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+			ID3D11Texture2D* chain = 0;
+			ID3D11ShaderResourceView* chainView = 0;
+			HRESULT hr = Device->CreateTexture2D(&desc, NULL, &chain);
+			if (SUCCEEDED(hr))
+				hr = Device->CreateShaderResourceView(chain, NULL, &chainView);
+			if (SUCCEEDED(hr))
+			{
+				// The immediate context, as unlock(): the levels follow the texels it uploaded.
+				for (u32 slice = 0; slice < desc.ArraySize; ++slice)
+				{
+					const UINT level0 = D3D11CalcSubresource(0, slice, desc.MipLevels);
+					Context->CopySubresourceRegion(chain, level0, 0, 0, 0, Texture, level0, NULL);
+				}
+				Context->GenerateMips(chainView);
+				for (u32 slice = 0; slice < desc.ArraySize; ++slice)
+					for (u32 level = 1; level < desc.MipLevels; ++level)
+					{
+						const UINT subresource = D3D11CalcSubresource(level, slice, desc.MipLevels);
+						Context->CopySubresourceRegion(Texture, subresource, 0, 0, 0, chain, subresource, NULL);
+					}
+			}
+			else
+				logFormatError(hr, "Could not create the temporary texture for mip generation");
+
+			if (chainView)
+				chainView->Release();
+			if (chain)
+				chain->Release();
 		}
 
 		void CD3D11Texture::regenerateMipMapLevels(u32 firstSlice, u32 sliceCount)
 		{
+			if (!HardwareMipMaps)
+			{
+				regenerateMipMapLevels();
+				return;
+			}
+
 			// Same context as the whole-texture overload above.
 			ID3D11DeviceContext* mipContext = Driver ? Driver->getContext() : Context;
 			if (!SRView || !HardwareMipMaps || !mipContext || !Device || TextureType == ETT_3D || TextureType == ETT_3D_ARRAY)
@@ -700,14 +932,10 @@ namespace irr
 			if (IsUnorderedAccess)
 				bindflags |= D3D11_BIND_UNORDERED_ACCESS;
 
+			if (IImage::hasAlphaFormat(ColorFormat))
+				HasAlpha = true;
 			switch (ColorFormat)
 			{
-			case ECF_A8R8G8B8:
-			case ECF_A1R5G5B5:
-			case ECF_A16B16G16R16F:
-			case ECF_A32B32G32R32F:
-				HasAlpha = true;
-				break;
 			case ECF_D16:
 			case ECF_D32:
 			case ECF_D24S8:
@@ -723,7 +951,7 @@ namespace irr
 			ZeroMemory(&desc, sizeof(D3D11_TEXTURE2D_DESC));
 			desc.ArraySize = NumberOfArraySlices;
 			desc.CPUAccessFlags = 0;
-			desc.Format = d3dformat;
+			desc.Format = getCastableFormat(d3dformat);
 			desc.Usage = D3D11_USAGE_DEFAULT;
 			desc.SampleDesc.Count = SampleCount;
 			desc.SampleDesc.Quality = SampleQuality;
@@ -733,15 +961,20 @@ namespace irr
 			desc.MipLevels = 1;
 			MipMaps = false;
 
-			// Mips only where GenerateMips can fill them: a single-sample colour target of an autogen format.
+			u32 longest = core::max_(Size.Width, Size.Height, TextureType == ETT_3D ? NumberOfArraySlices : 1u);
+			u32 fullChain = 1;
+			for (; longest > 1; longest >>= 1)
+				++fullChain;
+
+			// The mips of a depth buffer or a volume are drawn by the caller, who asks for them by number. A colour
+			// target has them where GenerateMips can fill them: with one sample and an autogen format.
 			UINT formatSupport = 0;
-			if (mipLevels != 1 && SampleCount == 1 && (bindflags & D3D11_BIND_RENDER_TARGET)
+			if (TextureType == ETT_3D || (bindflags & D3D11_BIND_DEPTH_STENCIL))
+				desc.MipLevels = (mipLevels > 1 && SampleCount == 1) ? core::min_(mipLevels, fullChain) : 1;
+			else if (mipLevels != 1 && SampleCount == 1 && (bindflags & D3D11_BIND_RENDER_TARGET)
 				&& SUCCEEDED(Device->CheckFormatSupport(d3dformat, &formatSupport))
 				&& (formatSupport & D3D11_FORMAT_SUPPORT_MIP_AUTOGEN))
 			{
-				u32 fullChain = 1;
-				for (u32 w = Size.Width, h = Size.Height; w > 1 || h > 1; w >>= 1, h >>= 1)
-					++fullChain;
 				desc.MiscFlags |= D3D11_RESOURCE_MISC_GENERATE_MIPS;
 				desc.MipLevels = mipLevels < fullChain ? mipLevels : 0; // 0 = full chain
 				HardwareMipMaps = true;
@@ -755,6 +988,22 @@ namespace irr
 			// Texture size
 			desc.Width = Size.Width;
 			desc.Height = Size.Height;
+
+			if (TextureType == ETT_3D)
+			{
+				D3D11_TEXTURE3D_DESC volume = { Size.Width, Size.Height, NumberOfArraySlices, desc.MipLevels,
+					desc.Format, D3D11_USAGE_DEFAULT, bindflags, 0, 0 };
+				hr = Device->CreateTexture3D(&volume, NULL, (ID3D11Texture3D**)&Texture);
+				if (FAILED(hr))
+				{
+					logFormatError(hr, "Could not create render target volume");
+					return;
+				}
+				NumberOfMipLevels = desc.MipLevels;
+				MipMaps = NumberOfMipLevels > 1;
+				createViews();
+				return;
+			}
 
 			// create texture
 			hr = Device->CreateTexture2D(&desc, NULL, (ID3D11Texture2D**)&Texture);
@@ -797,9 +1046,31 @@ namespace irr
 			return levels;
 		}
 
-		//! 2x2 box average of a 4 byte per pixel level, the filter GenerateMips applies.
-		static void downsampleBox4(const u8* src, u32 srcW, u32 srcH, u8* dst, u32 dstW, u32 dstH)
+		//! The sRGB curve, for the average of downsampleBox4().
+		struct SRGBTables
 		{
+			f32 Linear[256]; // of a byte
+			u8 Encoded[4097]; // of a linear value in steps of 1/4096
+
+			SRGBTables()
+			{
+				for (u32 i = 0; i < 256; ++i)
+				{
+					const f32 v = i / 255.f;
+					Linear[i] = v <= 0.04045f ? v / 12.92f : powf((v + 0.055f) / 1.055f, 2.4f);
+				}
+				for (u32 i = 0; i <= 4096; ++i)
+				{
+					const f32 v = i / 4096.f;
+					Encoded[i] = (u8)(255.f * (v <= 0.0031308f ? v * 12.92f : 1.055f * powf(v, 1 / 2.4f) - 0.055f) + 0.5f);
+				}
+			}
+		};
+
+		//! 2x2 box average of a 4 byte per pixel level, the filter GenerateMips applies: in linear for sRGB colors.
+		static void downsampleBox4(const u8* src, u32 srcW, u32 srcH, u8* dst, u32 dstW, u32 dstH, bool srgb)
+		{
+			static const SRGBTables tables;
 			for (u32 y = 0; y < dstH; ++y)
 			{
 				const u32 y0 = (2 * y < srcH) ? 2 * y : srcH - 1;
@@ -814,7 +1085,9 @@ namespace irr
 					const u8* d = src + (y1 * srcW + x1) * 4;
 					u8* o = dst + (y * dstW + x) * 4;
 					for (u32 k = 0; k < 4; ++k)
-						o[k] = (u8)((a[k] + b[k] + c[k] + d[k] + 2) >> 2);
+						o[k] = (srgb && k < 3) ?
+							tables.Encoded[(u32)((tables.Linear[a[k]] + tables.Linear[b[k]] + tables.Linear[c[k]] + tables.Linear[d[k]]) * 1024.f + 0.5f)] :
+							(u8)((a[k] + b[k] + c[k] + d[k] + 2) >> 2);
 				}
 			}
 		}
@@ -858,10 +1131,9 @@ namespace irr
 				}
 			}
 
-			if (((!isRenderTarget()) || (!isDeptStencil())) && (format == DXGI_FORMAT_R8G8B8A8_UNORM))
-			{
-				format = DXGI_FORMAT_B8G8R8A8_UNORM;
-			}
+			format = getSampledDXGIFormat(format);
+			if (IImage::isIntegerFormat(Driver->getColorFormatFromD3DFormat(format)))
+				MipMaps = false; // integers can't be averaged
 			// Check hardware support for automatic mipmap support
 			if (MipMaps && Driver->queryFeature(EVDF_MIP_MAP_AUTO_UPDATE))
 			{
@@ -878,7 +1150,7 @@ namespace irr
 				ZeroMemory(&desc, sizeof(D3D11_TEXTURE2D_DESC));
 				desc.ArraySize = NumberOfArraySlices;
 				desc.CPUAccessFlags = 0;
-				desc.Format = format;
+				desc.Format = getCastableFormat(format);
 				desc.Usage = D3D11_USAGE_DEFAULT;
 				desc.SampleDesc.Count = SampleCount;
 				desc.SampleDesc.Quality = SampleQuality;
@@ -930,7 +1202,7 @@ namespace irr
 				// Building the chain on the CPU keeps that true for auto-mipped textures too: GenerateMips
 				// needs MipLevels 0, which forbids initial data and puts every loader back on the context.
 				bool buildMipChain = false;
-				if (image && desc.MipLevels == 0 && desc.ArraySize == 1 && dstFormat == ECF_A8R8G8B8
+				if (image && desc.MipLevels == 0 && desc.ArraySize == 1 && (dstFormat == ECF_A8R8G8B8 || dstFormat == ECF_A8R8G8B8_SRGB)
 					&& !image->isCompressedFormat(image->getColorFormat()))
 				{
 					desc.MipLevels = fullMipCount(desc.Width, desc.Height);
@@ -961,7 +1233,7 @@ namespace irr
 
 						for (u32 m = 1; m < desc.MipLevels; ++m)
 							downsampleBox4(initialPixels.pointer() + offsets[m - 1], mipExtent(desc.Width, m - 1), mipExtent(desc.Height, m - 1),
-								initialPixels.pointer() + offsets[m], mipExtent(desc.Width, m), mipExtent(desc.Height, m));
+								initialPixels.pointer() + offsets[m], mipExtent(desc.Width, m), mipExtent(desc.Height, m), IImage::isSRGBFormat(dstFormat));
 
 						initialData.reallocate(desc.MipLevels);
 						initialData.set_used(desc.MipLevels);
@@ -997,7 +1269,7 @@ namespace irr
 				ZeroMemory(&desc, sizeof(D3D11_TEXTURE3D_DESC));
 				desc.Depth = NumberOfArraySlices;
 				desc.CPUAccessFlags = 0;
-				desc.Format = format;
+				desc.Format = getCastableFormat(format);
 				desc.Usage = D3D11_USAGE_DEFAULT;
 				desc.Width = optSize.Width;
 				desc.Height = optSize.Height;
@@ -1117,7 +1389,7 @@ namespace irr
 		//! copies the texture to the texture layer
 		bool CD3D11Texture::copyTexture(ITexture* image, int layer)
 		{
-			void* ptr = lock(0, 0, layer);
+			void* ptr = lock(ETLM_READ_WRITE, 0, layer);
 			const u32 bpp = irr::video::IImage::getBitsPerPixelFromFormat(ColorFormat) / 8;
 			if (ptr)
 			{
@@ -1165,6 +1437,48 @@ namespace irr
 			}
 		}
 
+		STextureShape CD3D11Texture::getShape() const
+		{
+			STextureShape shape;
+			DXGI_FORMAT format;
+			if (TextureType == ETT_3D || TextureType == ETT_3D_ARRAY)
+			{
+				D3D11_TEXTURE3D_DESC desc;
+				static_cast<ID3D11Texture3D*>(Texture)->GetDesc(&desc);
+				shape.Width = desc.Width;
+				shape.Height = desc.Height;
+				shape.Depth = desc.Depth;
+				shape.MipLevels = desc.MipLevels;
+				shape.IsVolume = true;
+				format = desc.Format;
+			}
+			else
+			{
+				D3D11_TEXTURE2D_DESC desc;
+				static_cast<ID3D11Texture2D*>(Texture)->GetDesc(&desc);
+				shape.Width = desc.Width;
+				shape.Height = desc.Height;
+				shape.MipLevels = desc.MipLevels;
+				shape.Slices = desc.ArraySize;
+				shape.Samples = desc.SampleDesc.Count;
+				shape.IsDepth = (desc.BindFlags & D3D11_BIND_DEPTH_STENCIL) != 0;
+				format = desc.Format;
+			}
+			if (SRView) // the resource may be typeless
+			{
+				D3D11_SHADER_RESOURCE_VIEW_DESC view;
+				SRView->GetDesc(&view);
+				format = view.Format;
+			}
+			shape.NativeFormat = format;
+			shape.BlockBytes = getBlockBytes(format);
+			if (shape.BlockBytes)
+				shape.BlockSize = 4;
+			else
+				shape.BlockBytes = Driver->getBitsPerPixel(format) / 8;
+			return shape;
+		}
+
 		void CD3D11Texture::setPitch(DXGI_FORMAT d3dformat)
 		{
 			// getBitsPerPixel returns BITS; a pitch is bytes per row. Block-compressed
@@ -1202,9 +1516,6 @@ namespace irr
 					return false;
 				}
 				d3dAllocTrace("staging", getName().getPath().c_str(), desc);
-
-				// sync main texture contents with texture buffer
-				Context->CopyResource(TextureBuffer, Texture);
 			}
 			else if (TextureBuffer == NULL && (TextureType == ETT_3D || TextureType == ETT_3D_ARRAY))
 			{
@@ -1224,9 +1535,6 @@ namespace irr
 					return false;
 				}
 				d3dAllocTrace("staging3d", getName().getPath().c_str(), desc);
-
-				// sync main texture contents with texture buffer
-				Context->CopyResource(TextureBuffer, Texture);
 			}
 
 			return true;
@@ -1243,124 +1551,19 @@ namespace irr
 			if (ColorFormat == ECF_DF32S8 || ColorFormat == ECF_D16 || ColorFormat == ECF_D32 || ColorFormat == ECF_D24S8)
 			{
 				IsDepthStencil = true;
-
-				DXGI_FORMAT dformat = format;
-
-				switch (ColorFormat)
-				{
-				case ECF_DF32S8:
-					dformat = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
-					break;
-				case ECF_D32:
-					dformat = DXGI_FORMAT_D32_FLOAT;
-					break;
-				case ECF_D24S8:
-					dformat = DXGI_FORMAT_D24_UNORM_S8_UINT;
-					break;
-				case ECF_D16:
-					dformat = DXGI_FORMAT_D16_UNORM;
-					break;
-				default:
-					break;
-				}
-
-				D3D11_DEPTH_STENCIL_VIEW_DESC dsDesc;
-				::ZeroMemory(&dsDesc, sizeof(dsDesc));
-				dsDesc.Format = dformat;
-				dsDesc.Flags = 0;
-				dsDesc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
-				dsDesc.Texture2D.MipSlice = 0;
-				if (TextureType == ETT_2D_ARRAY)
-				{
-					dsDesc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DARRAY;
-					dsDesc.Texture2DArray.ArraySize = this->NumberOfArraySlices;
-				}
-				// A multisampled depth buffer (the pooled partner of a multisampled render target)
-				// needs the MS view dimension, or the view is refused and the null view crashes
-				// the next ClearDepthStencilView().
-				if (SampleCount > 1)
-				{
-					if (TextureType == ETT_2D_ARRAY)
-					{
-						dsDesc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DMSARRAY;
-						dsDesc.Texture2DMSArray.FirstArraySlice = 0;
-						dsDesc.Texture2DMSArray.ArraySize = this->NumberOfArraySlices;
-					}
-					else
-						dsDesc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DMS;
-				}
-				hr = Device->CreateDepthStencilView(Texture, &dsDesc, &dsView);
-
-				if (FAILED(hr))
-				{
-					logFormatError(hr, "Could not create depth stencil view");
-
-					return NULL;
-				}
-				switch (ColorFormat)
-				{
-				case ECF_DF32S8:
-					format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
-					break;
-				case ECF_D32:
-					format = DXGI_FORMAT_R32_FLOAT;
-					break;
-				case ECF_D24S8:
-					format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
-					break;
-				case ECF_D16:
-					format = DXGI_FORMAT_R16_FLOAT;
-					break;
-				default:
-					break;
-				}
+				dsView = static_cast<ID3D11DepthStencilView*>(getTargetView(0, 0, NumberOfArraySlices));
+				if (!dsView)
+					return false;
+				format = getDepthViewDXGIFormat(ColorFormat);
 				IsRenderTarget = false;
 			}
 			else if (IsRenderTarget)
 			{
-				if (RTView)
-					RTView->Release();
-
-				D3D11_RENDER_TARGET_VIEW_DESC rtvDesc;
-				::ZeroMemory(&rtvDesc, sizeof(rtvDesc));
-				rtvDesc.Format = format;
-
-				// check if texture is array and/or multisampled
-				if (SampleCount > 1 && NumberOfArraySlices > 1)		// multisampled array
-				{
-					rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY;
-					rtvDesc.Texture2DMSArray.ArraySize = NumberOfArraySlices;
-					rtvDesc.Texture2DMSArray.FirstArraySlice = 0;
-				}
-				else if (SampleCount > 1)	// only multisampled
-				{
-					rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DMS;
-				}
-				else if (NumberOfArraySlices > 1)	// only array
-				{
-					rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
-					rtvDesc.Texture2DArray.ArraySize = NumberOfArraySlices;
-					rtvDesc.Texture2DArray.FirstArraySlice = 0;
-					rtvDesc.Texture2DArray.MipSlice = 0;
-				}
-				else	// simple texture
-				{
-					rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-					rtvDesc.Texture2D.MipSlice = 0;
-				}
-
-				hr = Device->CreateRenderTargetView(Texture, &rtvDesc, &RTView);
-				if (FAILED(hr))
-				{
-					logFormatError(hr, "Could not create render target view");
-
+				if (!getTargetView(0, 0, NumberOfArraySlices))
 					return false;
-				}
 			}
-			else if (format == DXGI_FORMAT_R8G8B8A8_UNORM)
-			{
-				format = DXGI_FORMAT_B8G8R8A8_UNORM;
-			}
+			else
+				format = getSampledDXGIFormat(format);
 
 			// A multisampled colour target cannot be sampled as a Texture2D: it gets a single-sample
 			// twin that getShaderResourceView() resolves into on every shader bind, the explicit
@@ -1375,7 +1578,7 @@ namespace irr
 				ResolvedTexture->Release();
 				ResolvedTexture = 0;
 			}
-			if (IsRenderTarget && SampleCount > 1 && NumberOfArraySlices == 1 && TextureType == ETT_2D)
+			if (IsRenderTarget && SampleCount > 1 && !ReadSamples)
 			{
 				D3D11_TEXTURE2D_DESC msDesc;
 				((ID3D11Texture2D*)Texture)->GetDesc(&msDesc);
@@ -1385,7 +1588,7 @@ namespace irr
 				resolvedDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
 				resolvedDesc.MiscFlags = 0;
 				resolvedDesc.MipLevels = 1;
-				ResolveFormat = msDesc.Format;
+				ResolveFormat = format;
 
 				hr = Device->CreateTexture2D(&resolvedDesc, NULL, &ResolvedTexture);
 				if (SUCCEEDED(hr))
@@ -1419,13 +1622,7 @@ namespace irr
 			srvDesc.Format = format;
 			if (TextureType == ETT_2D || TextureType == ETT_2D_ARRAY || TextureType == ETT_CUBE || TextureType == ETT_CUBE_ARRAY)
 			{
-				// check if texture is array and/or multisampled
-				if (SampleCount > 1 && NumberOfArraySlices > 1)		// multisampled array
-				{
-					srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMSARRAY;
-					srvDesc.Texture2DMSArray.ArraySize = NumberOfArraySlices;
-				}
-				else if (SampleCount > 1)	// only multisampled
+				if (SampleCount > 1)	// an array has one sample
 				{
 					srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
 				}

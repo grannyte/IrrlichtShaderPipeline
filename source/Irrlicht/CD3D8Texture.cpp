@@ -214,8 +214,11 @@ bool CD3D8Texture::copyTexture(video::IImage* image)
 
 
 //! lock function
-void* CD3D8Texture::lock(E_TEXTURE_LOCK_MODE mode, u32 mipmapLevel)
+void* CD3D8Texture::lock(E_TEXTURE_LOCK_MODE mode, u32 mipmapLevel, u32 layer,
+	E_TEXTURE_LOCK_FLAGS lockFlags)
 {
+	if (layer)
+		return 0;
 	if (!Texture)
 		return 0;
 

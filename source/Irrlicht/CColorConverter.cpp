@@ -611,6 +611,12 @@ void CColorConverter::convert_R5G6B5toA1R5G5B5(const void* sP, s32 sN, void* dP)
 void CColorConverter::convert_viaFormat(const void* sP, ECOLOR_FORMAT sF, s32 sN,
 				void* dP, ECOLOR_FORMAT dF)
 {
+	// The encoded values are copied as they are.
+	if (sF == ECF_A8R8G8B8_SRGB)
+		sF = ECF_A8R8G8B8;
+	if (dF == ECF_A8R8G8B8_SRGB)
+		dF = ECF_A8R8G8B8;
+
 	switch (sF)
 	{
 		case ECF_A1R5G5B5:

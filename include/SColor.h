@@ -141,6 +141,62 @@ namespace video
 		//! BC5, two signed normalized channels.
 		ECF_BC5_S,
 
+		/** Integer formats, read by a shader as uint or int values through Texture2D<uint4> and the like.
+		Direct3D 11, 12 and Vulkan. Nothing filters, blends, averages samples or builds mip maps of them.
+		Channels are in memory in the order of their names. For textures, not for images: a driver
+		creates them with addTexture(size, name, format), addRenderTargetTexture() or addUAVTexture(). */
+
+		//! 8 bits per channel, unsigned.
+		ECF_R8_UINT,
+		ECF_R8G8_UINT,
+		ECF_R8G8B8A8_UINT,
+
+		//! 16 bits per channel, unsigned.
+		ECF_R16_UINT,
+		ECF_R16G16_UINT,
+		ECF_R16G16B16A16_UINT,
+
+		//! 32 bits per channel, unsigned. The atomic functions of a shader work on ECF_R32_UINT and ECF_R32_SINT.
+		ECF_R32_UINT,
+		ECF_R32G32_UINT,
+		ECF_R32G32B32A32_UINT,
+
+		//! The same, signed.
+		ECF_R8_SINT,
+		ECF_R8G8_SINT,
+		ECF_R8G8B8A8_SINT,
+		ECF_R16_SINT,
+		ECF_R16G16_SINT,
+		ECF_R16G16B16A16_SINT,
+		ECF_R32_SINT,
+		ECF_R32G32_SINT,
+		ECF_R32G32B32A32_SINT,
+
+		/** Packed and 16 bit formats, for textures and not for images like the integer ones. */
+
+		//! 32 bit format, 10 bits for red (the lowest), green and blue, 2 for alpha, normalized.
+		ECF_R10G10B10A2,
+
+		//! 32 bit format, small unsigned floats of 11 bits for red (the lowest) and green and 10 for blue.
+		/** No sign, no alpha. */
+		ECF_R11G11B10F,
+
+		//! 32 bit format, 9 bits for red (the lowest), green and blue, which share a 5 bit exponent.
+		/** For sampling: few devices can render to it, see IVideoDriver::queryTextureFormat(). */
+		ECF_R9G9B9E5,
+
+		//! 64 bit format using 16 bits for the red, green, blue and alpha channels, unsigned normalized.
+		ECF_R16G16B16A16,
+
+		//! 64 bit format using 16 bits for the red, green, blue and alpha channels, signed normalized.
+		ECF_R16G16B16A16S,
+
+		//! ECF_A8R8G8B8 with sRGB encoded colors and a linear alpha.
+		/** A shader reads linear values from it, filtered after the decoding, and what it writes to such a
+		render target is encoded, blending included. Direct3D 11, 12 and Vulkan. Images can have this
+		format too. Copying between it and the other formats leaves the encoded values as they are. */
+		ECF_A8R8G8B8_SRGB,
+
 		//! Unknown color format:
 		ECF_UNKNOWN,
 

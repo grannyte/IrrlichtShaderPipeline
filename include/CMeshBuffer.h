@@ -270,7 +270,7 @@ namespace scene
 		}
 
 		//! Recalculate the bounding box.
-		/** should be called if the mesh changed. */
+		/** should be called if the mesh changed. It stays as it is where the positions aren't EVAT_FLOAT. */
 		virtual void recalculateBoundingBox()
 		{
 			/*if(!BoundingBoxNeedsRecalculated)
@@ -279,6 +279,9 @@ namespace scene
 			BoundingBoxNeedsRecalculated = false;
 
 			const video::IVertexAttribute* attribute = (VertexDescriptor && VertexBufferCompatible) ? VertexDescriptor->getAttributeBySemantic(video::EVAS_POSITION) : 0;
+
+			if (attribute && attribute->getType() != video::EVAT_FLOAT)
+				return;
 
 			if (!attribute || attribute->getBufferID() >= VertexBuffer.size() || VertexBuffer[attribute->getBufferID()]->getVertexCount() == 0)
 				BoundingBox.reset(0,0,0);
@@ -334,7 +337,7 @@ namespace scene
 				{
 					VertexBuffer[vertexBufferID]->addVertex(offset);
 
-					if (attribute)
+					if (attribute && attribute->getType() == video::EVAT_FLOAT)
 					{
 						u8* positionBuffer = offset + attributeOffset;
 

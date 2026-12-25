@@ -26,7 +26,8 @@ namespace irr
 				OpEntryPoint = 15, OpExecutionMode = 16, OpCapability = 17,
 				OpTypeBool = 20, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23, OpTypeMatrix = 24,
 				OpTypeArray = 28, OpTypeStruct = 30, OpTypePointer = 32,
-				OpConstant = 43, OpVariable = 59,
+				OpConstant = 43, OpFunction = 54, OpVariable = 59, OpStore = 62, OpAccessChain = 65, OpInBoundsAccessChain = 66,
+				OpEmitVertex = 218, OpEndPrimitive = 219, OpEmitStreamVertex = 220, OpEndStreamPrimitive = 221,
 				OpDecorate = 71, OpMemberDecorate = 72, OpDecorationGroup = 73, OpGroupDecorate = 74,
 				OpGroupMemberDecorate = 75, OpNoLine = 317, OpModuleProcessed = 330,
 				OpExecutionModeId = 331, OpDecorateId = 332,
@@ -34,10 +35,10 @@ namespace irr
 			};
 			enum
 			{
-				DecorationBuiltIn = 11, DecorationLocation = 30, DecorationOffset = 35,
+				DecorationBuiltIn = 11, DecorationStream = 29, DecorationLocation = 30, DecorationOffset = 35,
 				DecorationXfbBuffer = 36, DecorationXfbStride = 37, DecorationUserSemantic = 5635
 			};
-			enum { BuiltInPosition = 0, StorageClassOutput = 3, CapabilityTransformFeedback = 53, ExecutionModeXfb = 11 };
+			enum { BuiltInPosition = 0, StorageClassOutput = 3, CapabilityTransformFeedback = 53, CapabilityGeometryStreams = 54, ExecutionModeXfb = 11 };
 
 			bool isAnnotation(u32 op)
 			{
@@ -447,9 +448,19 @@ namespace irr
 
 			// ---- pass 2: rebuild with the decorations ----
 			std::vector<u32> decorations;
+			std::map<u32, u32> streams; // output variable -> stream
+			bool severalStreams = false;
 			for (size_t m = 0; m < matches.size(); ++m)
 			{
 				const SMatch& match = matches[m];
+				streams[match.Output->Variable] = layout->getOutputStream(match.Buffer);
+				severalStreams |= streams[match.Output->Variable] != 0;
+			}
+			for (size_t m = 0; m < matches.size(); ++m)
+			{
+				const SMatch& match = matches[m];
+				if (severalStreams)
+					emit(decorations, OpDecorate, { match.Output->Variable, DecorationStream, streams[match.Output->Variable] });
 				const u32 variableBytes = typeBytes(types, constants, match.Output->TypeId);
 				if (variableBytes && variableBytes != match.Bytes)
 				{
@@ -488,6 +499,29 @@ namespace irr
 				}
 			}
 
+			// The operand of the stream instructions: a constant of each stream, added to the module where
+			// it has none.
+			u32 streamConstants[4] = {};
+			std::vector<u32> newConstants;
+			u32 bound = spirv[3];
+			if (severalStreams)
+			{
+				u32 uintType = 0;
+				for (std::map<u32, SType>::const_iterator t = types.begin(); t != types.end() && !uintType; ++t)
+					if (t->second.Op == OpTypeInt && t->second.Width == 32)
+						uintType = t->first;
+				if (!uintType)
+				{
+					uintType = bound++;
+					emit(newConstants, OpTypeInt, { uintType, 32, 0 });
+				}
+				for (u32 stream = 0; stream < 4; ++stream)
+				{
+					streamConstants[stream] = bound++;
+					emit(newConstants, OpConstant, { uintType, streamConstants[stream], stream });
+				}
+			}
+
 			std::vector<u32> out;
 			out.reserve(spirv.size() + decorations.size() + 8);
 			out.insert(out.end(), spirv.begin(), spirv.begin() + 5);
@@ -495,6 +529,9 @@ namespace irr
 			bool sawCapability = false, insertedCapability = false;
 			bool sawEntryPoint = false, insertedMode = false;
 			bool insertedDecorations = false;
+			out[3] = bound;
+			std::map<u32, u32> chains; // access chain -> the variable it starts at
+			u32 stream = 0;
 			for (size_t pos = 5; pos < spirv.size();)
 			{
 				const u32 word = spirv[pos];
@@ -508,6 +545,8 @@ namespace irr
 				{
 					std::vector<u32> operands(1, (u32)CapabilityTransformFeedback);
 					emit(out, OpCapability, operands);
+					if (severalStreams)
+						emit(out, OpCapability, { CapabilityGeometryStreams });
 					insertedCapability = true;
 				}
 
@@ -525,6 +564,33 @@ namespace irr
 				{
 					out.insert(out.end(), decorations.begin(), decorations.end());
 					insertedDecorations = true;
+				}
+
+				if (op == OpFunction && !newConstants.empty())
+				{
+					out.insert(out.end(), newConstants.begin(), newConstants.end());
+					newConstants.clear();
+				}
+
+				// DXC leaves the stream of an Append() out, but writes the outputs of that stream right
+				// before the vertex: the last one stored says which it is.
+				if (severalStreams)
+				{
+					if ((op == OpAccessChain || op == OpInBoundsAccessChain) && len >= 4)
+						chains[spirv[pos + 2]] = spirv[pos + 3];
+					else if (op == OpStore && len >= 3)
+					{
+						const std::map<u32, u32>::const_iterator chain = chains.find(spirv[pos + 1]);
+						const std::map<u32, u32>::const_iterator written = streams.find(chain != chains.end() ? chain->second : spirv[pos + 1]);
+						if (written != streams.end())
+							stream = written->second;
+					}
+					else if (op == OpEmitVertex || op == OpEndPrimitive)
+					{
+						emit(out, op == OpEmitVertex ? OpEmitStreamVertex : OpEndStreamPrimitive, { streamConstants[stream] });
+						pos = end;
+						continue;
+					}
 				}
 
 				// DXC's reflection extensions go: the semantics were read above, and a driver need

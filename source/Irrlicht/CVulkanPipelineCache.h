@@ -17,6 +17,7 @@
 #include <vector>
 #include <unordered_map>
 #include <algorithm>
+#include <mutex>
 
 namespace irr
 {
@@ -72,7 +73,8 @@ namespace irr
 			VkBlendFactor CustomDstColorFactor = VK_BLEND_FACTOR_ZERO;
 			VkBlendFactor CustomSrcAlphaFactor = VK_BLEND_FACTOR_ONE;
 			VkBlendFactor CustomDstAlphaFactor = VK_BLEND_FACTOR_ZERO;
-			VkBlendOp CustomBlendOp = VK_BLEND_OP_ADD; //!< Applied to the colour and the alpha slot alike.
+			VkBlendOp CustomBlendOp = VK_BLEND_OP_ADD;
+			VkBlendOp CustomAlphaBlendOp = VK_BLEND_OP_ADD;
 			bool DepthTestEnable = true;
 			bool DepthWriteEnable = true;
 			//! Defaults to GREATER to match SMaterial's ECFN_GREATER and this fork's inverted depth
@@ -100,7 +102,7 @@ namespace irr
 			VkColorComponentFlags ColorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
 				VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
 
-			// Stencil shadow volumes. The defaults leave normal material pipelines unaffected.
+			// Stencil shadow volumes and SMaterial::Stencil. The reference is set per draw.
 			bool StencilTestEnable = false;
 			u32 StencilReadMask = 0xFF;
 			u32 StencilWriteMask = 0xFF;
@@ -108,10 +110,32 @@ namespace irr
 			VkStencilOp StencilDepthFailOp = VK_STENCIL_OP_KEEP;
 			VkStencilOp StencilPassOp = VK_STENCIL_OP_KEEP;
 			VkCompareOp StencilCompareOp = VK_COMPARE_OP_ALWAYS;
+			VkStencilOp StencilBackFailOp = VK_STENCIL_OP_KEEP;
+			VkStencilOp StencilBackDepthFailOp = VK_STENCIL_OP_KEEP;
+			VkStencilOp StencilBackPassOp = VK_STENCIL_OP_KEEP;
+			VkCompareOp StencilBackCompareOp = VK_COMPARE_OP_ALWAYS;
 
-			//! SMaterial::PolygonOffsetFactor/PolygonOffsetDirection. Both zero disables depth bias.
+			bool writesStencil() const
+			{
+				return StencilTestEnable && StencilWriteMask && (StencilFailOp != VK_STENCIL_OP_KEEP ||
+					StencilDepthFailOp != VK_STENCIL_OP_KEEP || StencilPassOp != VK_STENCIL_OP_KEEP ||
+					StencilBackFailOp != VK_STENCIL_OP_KEEP || StencilBackDepthFailOp != VK_STENCIL_OP_KEEP ||
+					StencilBackPassOp != VK_STENCIL_OP_KEEP);
+			}
+			bool writesDepth() const { return DepthTestEnable && DepthWriteEnable; }
+
+			//! CNullDriver::getPolygonOffset(). Constant and slope zero disables depth bias.
 			f32 DepthBiasConstant = 0.0f;
 			f32 DepthBiasSlope = 0.0f;
+			f32 DepthBiasClamp = 0.0f;
+			//! SMaterial::DepthClamp (depthClamp feature).
+			bool DepthClamp = false;
+			//! SMaterial::DepthBoundsMin/Max ask for the test. The limits are set per draw.
+			bool DepthBounds = false;
+			//! SMaterial::ShadingRate is not ESR_1X1. The rate is set per draw.
+			bool ShadingRate = false;
+			//! Not the standard sample positions. Which ones is set per draw.
+			bool SampleLocations = false;
 
 			//! SMaterial::AntiAliasing & EAAM_ALPHA_TO_COVERAGE: the fragment's alpha becomes its
 			//! sample coverage mask. Meaningful on a multisampled target, harmless on a single-sample one.
@@ -131,8 +155,8 @@ namespace irr
 			//! setViewPorts(): the count is pipeline state even with dynamic viewports.
 			u32 ViewportCount = 1;
 
-			//! Per-attachment blend overrides for an MRT draw, from the IRenderTarget entries of
-			//! setRenderTarget(array). Bit i of TargetOverrideMask set means attachment i takes the
+			//! Per-attachment blend of an MRT draw, from SMaterial::setTargetBlend() or else the IRenderTarget
+			//! entries of setRenderTarget(array). Bit i of TargetOverrideMask set means attachment i takes the
 			//! fields below instead of the material blend; the driver never sets bit 0 (the first
 			//! target follows the material, as on D3D11). Needs the independentBlend feature.
 			u8 TargetOverrideMask = 0;
@@ -141,11 +165,33 @@ namespace irr
 				VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE };
 			VkBlendFactor TargetDstFactor[8] = { VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ZERO,
 				VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ZERO };
+			VkBlendFactor TargetSrcAlphaFactor[8] = {};
+			VkBlendFactor TargetDstAlphaFactor[8] = {};
+			VkBlendOp TargetBlendOp[8] = {};
+			VkBlendOp TargetAlphaBlendOp[8] = {};
 			VkColorComponentFlags TargetWriteMask[8] = {};
+
+			//! Whether vkCmdSetBlendConstants() has to precede a draw.
+			bool usesBlendConstants() const
+			{
+				auto constant = [](VkBlendFactor factor)
+				{
+					return factor >= VK_BLEND_FACTOR_CONSTANT_COLOR && factor <= VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+				};
+				for (u32 i = 1; TargetOverrideMask && i < 8; ++i)
+					if ((TargetOverrideMask & (1u << i)) && (constant(TargetSrcFactor[i]) || constant(TargetDstFactor[i]) ||
+						constant(TargetSrcAlphaFactor[i]) || constant(TargetDstAlphaFactor[i])))
+						return true;
+				return BlendMode == EBlendMode::Custom && (constant(CustomSrcColorFactor) || constant(CustomDstColorFactor) ||
+					constant(CustomSrcAlphaFactor) || constant(CustomDstAlphaFactor));
+			}
+
+			//! Of the render pass and SMaterial::TargetColorMask, CNullDriver::combineColorMasks().
+			u32 PassColorMask = 0xffffffffu;
 
 			bool operator==(const SVulkanPipelineKey& other) const
 			{
-				if (TargetOverrideMask != other.TargetOverrideMask)
+				if (TargetOverrideMask != other.TargetOverrideMask || PassColorMask != other.PassColorMask)
 					return false;
 				for (u32 i = 0; i < 8; ++i)
 				{
@@ -154,6 +200,10 @@ namespace irr
 					if (TargetBlendEnable[i] != other.TargetBlendEnable[i] ||
 						TargetSrcFactor[i] != other.TargetSrcFactor[i] ||
 						TargetDstFactor[i] != other.TargetDstFactor[i] ||
+						TargetSrcAlphaFactor[i] != other.TargetSrcAlphaFactor[i] ||
+						TargetDstAlphaFactor[i] != other.TargetDstAlphaFactor[i] ||
+						TargetBlendOp[i] != other.TargetBlendOp[i] ||
+						TargetAlphaBlendOp[i] != other.TargetAlphaBlendOp[i] ||
 						TargetWriteMask[i] != other.TargetWriteMask[i])
 						return false;
 				}
@@ -172,6 +222,7 @@ namespace irr
 					CustomSrcAlphaFactor == other.CustomSrcAlphaFactor &&
 					CustomDstAlphaFactor == other.CustomDstAlphaFactor &&
 					CustomBlendOp == other.CustomBlendOp &&
+					CustomAlphaBlendOp == other.CustomAlphaBlendOp &&
 					DepthTestEnable == other.DepthTestEnable &&
 					DepthWriteEnable == other.DepthWriteEnable &&
 					DepthCompareOp == other.DepthCompareOp &&
@@ -192,12 +243,19 @@ namespace irr
 					StencilDepthFailOp == other.StencilDepthFailOp &&
 					StencilPassOp == other.StencilPassOp &&
 					StencilCompareOp == other.StencilCompareOp &&
+					StencilBackFailOp == other.StencilBackFailOp &&
+					StencilBackDepthFailOp == other.StencilBackDepthFailOp &&
+					StencilBackPassOp == other.StencilBackPassOp &&
+					StencilBackCompareOp == other.StencilBackCompareOp &&
+					DepthClamp == other.DepthClamp && DepthBounds == other.DepthBounds &&
+					ShadingRate == other.ShadingRate &&
+					SampleLocations == other.SampleLocations &&
+					DepthBiasClamp == other.DepthBiasClamp &&
 					DepthBiasConstant == other.DepthBiasConstant &&
 					DepthBiasSlope == other.DepthBiasSlope;
 			}
 
-			//! Combines all fields into the cache key. Colliding keys would incorrectly share a
-			//! pipeline; there is no collision handling, see CVulkanPipelineCache::getOrCreate().
+			//! Combines all fields; equal keys have equal hashes, the cache compares the keys themselves.
 			size_t computeHash() const
 			{
 				size_t h = VSHash;
@@ -213,6 +271,7 @@ namespace irr
 				combine(static_cast<size_t>(CustomSrcAlphaFactor));
 				combine(static_cast<size_t>(CustomDstAlphaFactor));
 				combine(static_cast<size_t>(CustomBlendOp));
+				combine(static_cast<size_t>(CustomAlphaBlendOp));
 				combine(static_cast<size_t>(DepthTestEnable));
 				combine(static_cast<size_t>(DepthWriteEnable));
 				combine(static_cast<size_t>(DepthCompareOp));
@@ -235,9 +294,18 @@ namespace irr
 				combine(static_cast<size_t>(StencilDepthFailOp));
 				combine(static_cast<size_t>(StencilPassOp));
 				combine(static_cast<size_t>(StencilCompareOp));
+				combine(static_cast<size_t>(StencilBackFailOp));
+				combine(static_cast<size_t>(StencilBackDepthFailOp));
+				combine(static_cast<size_t>(StencilBackPassOp));
+				combine(static_cast<size_t>(StencilBackCompareOp));
+				combine(static_cast<size_t>(DepthClamp));
+				combine(static_cast<size_t>(DepthBounds));
+				combine(static_cast<size_t>(ShadingRate));
+				combine(static_cast<size_t>(SampleLocations));
 				// static_cast<size_t> on a negative f32 is UB - go through a same-width signed int.
 				combine(static_cast<size_t>(*reinterpret_cast<const s32*>(&DepthBiasConstant)));
 				combine(static_cast<size_t>(*reinterpret_cast<const s32*>(&DepthBiasSlope)));
+				combine(static_cast<size_t>(*reinterpret_cast<const s32*>(&DepthBiasClamp)));
 				combine(static_cast<size_t>(AlphaToCoverage));
 				combine(static_cast<size_t>(RasterizerDiscard));
 				combine(static_cast<size_t>(LogicOpEnable));
@@ -245,6 +313,7 @@ namespace irr
 				combine(static_cast<size_t>(ConservativeRaster));
 				combine(static_cast<size_t>(SampleMask));
 				combine(static_cast<size_t>(ViewportCount));
+				combine(static_cast<size_t>(PassColorMask));
 				combine(static_cast<size_t>(TargetOverrideMask));
 				for (u32 i = 0; i < 8; ++i)
 				{
@@ -253,6 +322,10 @@ namespace irr
 					combine(static_cast<size_t>(TargetBlendEnable[i]));
 					combine(static_cast<size_t>(TargetSrcFactor[i]));
 					combine(static_cast<size_t>(TargetDstFactor[i]));
+					combine(static_cast<size_t>(TargetSrcAlphaFactor[i]));
+					combine(static_cast<size_t>(TargetDstAlphaFactor[i]));
+					combine(static_cast<size_t>(TargetBlendOp[i]));
+					combine(static_cast<size_t>(TargetAlphaBlendOp[i]));
 					combine(static_cast<size_t>(TargetWriteMask[i]));
 				}
 				return h;
@@ -272,7 +345,8 @@ namespace irr
 
 		//! Descriptor set layouts and pipeline layouts, deduplicated so materials declaring the same
 		//! bindings share one object - the counterpart of CD3D12Driver::getOrCreateRootSignature().
-		//! Owns every handle it returns; callers only ever hold copies.
+		//! Owns every handle it returns; callers only ever hold copies. Materials are registered from
+		//! several threads, hence the lock.
 		class CVulkanPipelineLayoutCache
 		{
 		public:
@@ -293,14 +367,24 @@ namespace irr
 
 			~CVulkanPipelineLayoutCache() { clear(); }
 
-			size_t descriptorSetLayoutCount() const { return DescriptorSetLayouts.size(); }
-			size_t pipelineLayoutCount() const { return PipelineLayouts.size(); }
-
 		private:
 			//! Captured on first creation so clear() takes no argument, like CD3D12PSOCache::clear().
 			VkDevice Device = VK_NULL_HANDLE;
-			std::unordered_map<size_t, VkDescriptorSetLayout> DescriptorSetLayouts;
-			std::unordered_map<size_t, VkPipelineLayout> PipelineLayouts;
+			struct SSetLayout
+			{
+				std::vector<VkDescriptorSetLayoutBinding> Bindings;
+				VkDescriptorSetLayout Layout;
+			};
+			struct SPipelineLayout
+			{
+				std::vector<VkDescriptorSetLayout> SetLayouts;
+				VkPushConstantRange PushConstants; //!< All zero without one.
+				VkPipelineLayout Layout;
+			};
+			std::mutex Mutex;
+			//! By hash; more than one entry only when two contents collide.
+			std::unordered_map<size_t, std::vector<SSetLayout>> DescriptorSetLayouts;
+			std::unordered_map<size_t, std::vector<SPipelineLayout>> PipelineLayouts;
 		};
 
 		//! The entry point of each stage a pipeline is built from. HLSL authored for D3D names them
@@ -333,22 +417,26 @@ namespace irr
 				VkShaderModule tessEvalShader = VK_NULL_HANDLE,
 				const SVulkanStageEntryPoints* entryPoints = nullptr);
 
-			//! Destroys every cached pipeline and the driver-side VkPipelineCache; device must be idle.
+			//! Destroys every cached pipeline; device must be idle.
 			void clear();
 
 			~CVulkanPipelineCache() { clear(); }
 
-			size_t size() const { return Cache.size(); }
-
 		private:
-			//! Creates PipelineCache on first use. Failure is not fatal, hence the void return.
-			void ensurePipelineCache(const SVulkanContext& context);
+			//! The key identifies handles and state exactly, and the vertex input only by a hash:
+			//! its content is kept beside it.
+			struct SEntry
+			{
+				SVulkanPipelineKey Key;
+				std::vector<VkVertexInputBindingDescription> Bindings;
+				std::vector<VkVertexInputAttributeDescription> Attributes;
+				std::vector<VkVertexInputBindingDivisorDescriptionEXT> Divisors;
+				VkPipeline Pipeline;
+			};
 
 			VkDevice Device = VK_NULL_HANDLE;
-			//! Lets the driver reuse compilation work across the pipelines below. Not serialized to
-			//! disk - it only pays off within a single run.
-			VkPipelineCache PipelineCache = VK_NULL_HANDLE;
-			std::unordered_map<size_t, VkPipeline> Cache;
+			//! By SVulkanPipelineKey::computeHash(); more than one entry only when two keys collide.
+			std::unordered_map<size_t, std::vector<SEntry>> Cache;
 		};
 
 	} // end namespace video

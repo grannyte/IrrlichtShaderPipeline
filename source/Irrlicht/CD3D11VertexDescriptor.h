@@ -33,6 +33,13 @@ namespace irr
 
 			virtual void removeAllAttribute();
 
+			virtual void setInstanceDataStepRate(E_INSTANCE_DATA_STEP_RATE rate, u32 bufferID, u32 IRate) _IRR_OVERRIDE_;
+
+			virtual void setOutputStream(u32 bufferID, u32 stream) _IRR_OVERRIDE_;
+
+			//! Tells apart the input layouts made before and after a change of the step rates.
+			size_t getStepRateHash() const { return StepRateHash; }
+
 			virtual core::array<D3D11_INPUT_ELEMENT_DESC>& getInputLayoutDescription();
 			virtual core::array<D3D11_SO_DECLARATION_ENTRY>& getOutputLayoutDescription();
 
@@ -46,8 +53,6 @@ namespace irr
 			const c8* getSemanticName(E_VERTEX_ATTRIBUTE_SEMANTIC semantic) const;
 			const c8* getSemanticNameOut(E_VERTEX_ATTRIBUTE_SEMANTIC semantic) const;
 
-			DXGI_FORMAT getFormat(E_VERTEX_ATTRIBUTE_TYPE type, u32 count) const;
-
 			ID3D11Device* Device;
 
 			core::array<D3D11_INPUT_ELEMENT_DESC> InputLayoutDesc;
@@ -55,6 +60,8 @@ namespace irr
 			core::array<D3D11_SO_DECLARATION_ENTRY> OutputLayoutDesc;
 
 			u32 SemanticIndex[EVAS_COUNT];
+
+			size_t StepRateHash = 0;
 		};
 	}
 }

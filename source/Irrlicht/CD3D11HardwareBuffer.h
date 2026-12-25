@@ -59,6 +59,9 @@ public:
 	//! return shader resource view
 	ID3D11ShaderResourceView* getShaderResourceView() const;
 
+	//! Whether the views are those of a Buffer<T>/RWBuffer<T>, see IComputeBuffer::setElementFormat().
+	bool isTyped() const { return ElementSize != 0; }
+
 	//! return DX 11 buffer
 	ID3D11Buffer* getBuffer() const;
 
@@ -72,6 +75,9 @@ public:
 
 private:
 	bool createInternalBuffer(const void* initialData);
+
+	//! A compute buffer is writable by the GPU, which D3D11 has for default usage only.
+	scene::E_HARDWARE_MAPPING usableMapping(scene::E_HARDWARE_MAPPING mapping) const;
 
 	//! Stride a staging copy of this buffer must be created with; 0 unless the source is structured.
 	u32 stagingStride() const;
@@ -89,6 +95,8 @@ private:
 	bool StagingLocked = false;
 	D3D11_MAP LastMapDirection;
 	irr::scene::IBuffer* LinkedBuffer;
+	DXGI_FORMAT ElementFormat = DXGI_FORMAT_UNKNOWN;
+	u32 ElementSize = 0;
 };
 
 }

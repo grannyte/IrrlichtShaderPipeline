@@ -15,16 +15,21 @@
 #endif
 
 #include "CNullDriver.h"
+#include "CTextureRegionHelpers.h"
+#include "CDXGIFrameLatency.h"
 #include "SIrrCreationParameters.h"
+#include "CDisplayHDRInfo.h"
 #include "IMaterialRendererServices.h"
 #include "ID3D11MaterialRendererServices.h"
 #include "CD3D11CallBridge.h"
 #include "IDeferredContext.h"
+#include "CTiledResourceHelpers.h"
 #include "CD3D11VertexDescriptor.h"
 
 #include"CMeshBuffer.h"
 
 #include <queue>
+#include <deque>
 #include <map>
 #include <d3d11_3.h>	// ID3D11Device1..3 / ID3D11DeviceContext1..3: logic ops, tiled resources, conservative raster
 #include <sal.h>
@@ -32,6 +37,7 @@
 #include <unordered_map>
 #include <array>
 #include <memory>
+#include <atomic>
 
 namespace irr
 {
@@ -220,6 +226,16 @@ namespace irr
 
 			virtual bool tryReadComputeBuffer(scene::IComputeBuffer* buffer, u32 slot, void* dst, u32 bytes, bool wait) override;
 
+			virtual bool drawMeshBufferRange(const scene::IMeshBuffer* mb, const SDrawRange& range) override;
+
+			virtual bool drawMeshBufferIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw) override;
+
+			virtual bool beginQueue(E_GPU_QUEUE) override { return openQueue(true); }
+			virtual u64 endQueue() override { return openQueue(false) ? insertFence() : 0; }
+			virtual u64 insertFence() override;
+			virtual bool isTicketDone(u64 ticket) override { return reachTicket(ticket, false); }
+			virtual bool waitForTicket(u64 ticket) override { return reachTicket(ticket, true); }
+
 			virtual void drawMeshBufferInstancedIndirect(const scene::IMeshBuffer* mb,
 				scene::IComputeBuffer* instanceBuffer, u32 instanceStride,
 				scene::IComputeBuffer* argBuffer, u32 byteOffset) override;
@@ -299,6 +315,9 @@ namespace irr
 			virtual bool setRenderTargetSlice(video::ITexture* texture, u32 arraySlice,
 				bool clearTarget = true, SColor color = video::SColor(0, 0, 0, 0)) _IRR_OVERRIDE_;
 
+			virtual bool setRenderPass(const SRenderPassDesc& desc) _IRR_OVERRIDE_;
+			virtual ITexture* createTextureView(ITexture* texture, const STextureViewDesc& desc) _IRR_OVERRIDE_;
+
 			//! Sets multiple render targets
 			virtual bool setRenderTarget(const core::array<video::IRenderTarget>& targets,
 				const core::array<bool>& clearBackBuffer, bool clearZBuffer, SColor color, video::ITexture* depthStencil) _IRR_OVERRIDE_;
@@ -308,6 +327,42 @@ namespace irr
 
 			//! Up to 16 viewports (D3D11.x feature set); the shader picks one with SV_ViewportArrayIndex.
 			virtual void setViewPorts(const core::array<core::rect<s32> >& areas) _IRR_OVERRIDE_;
+			virtual bool setViewPortRanges(const core::array<SViewport>& viewports) _IRR_OVERRIDE_;
+			virtual bool setScissorRects(const core::array<core::rect<s32> >& rects) _IRR_OVERRIDE_;
+			virtual bool queryTextureFormat(ECOLOR_FORMAT format, u32 usage = EFU_SAMPLE) const _IRR_OVERRIDE_;
+
+			//! GPU timers by id and per-frame pipeline statistics, in the ring of the named timers.
+			virtual void beginTimer(u32 id) _IRR_OVERRIDE_;
+			virtual void endTimer(u32 id) _IRR_OVERRIDE_;
+			virtual bool getTimerResult(u32 id, u64& nanoseconds) const _IRR_OVERRIDE_;
+			virtual bool getPipelineStatistics(SPipelineStatistics& out) const _IRR_OVERRIDE_;
+
+			//! Predication on the occlusion predicate run beside the node's occlusion query.
+			virtual void beginPredicatedDraws(std::shared_ptr<scene::ISceneNode> node) _IRR_OVERRIDE_;
+			virtual void endPredicatedDraws() _IRR_OVERRIDE_;
+
+			//! Pixel-stage UAVs (OMSetRenderTargetsAndUnorderedAccessViews).
+			virtual bool bindPixelShaderBuffer(u32 slot, scene::IComputeBuffer* buffer) _IRR_OVERRIDE_;
+			virtual bool bindPixelShaderTexture(u32 slot, ITexture* texture) _IRR_OVERRIDE_;
+			virtual void unbindPixelShaderResources() _IRR_OVERRIDE_;
+
+			//! Tiled resources (D3D11.2): a tile pool buffer and D3D11_RESOURCE_MISC_TILED textures. The
+			//! mappings go through the immediate context. updateTiles() refuses packed mips.
+			virtual ITilePool* createTilePool(u32 tileCount) _IRR_OVERRIDE_;
+			virtual ITexture* addTiledTexture(const core::dimension2d<u32>& size, const io::path& name,
+				ECOLOR_FORMAT format, u32 mipLevels = 0, u32 arraySlices = 1, bool isRenderTarget = false) _IRR_OVERRIDE_;
+			virtual bool getTileShape(const ITexture* texture, STileShape& out) const _IRR_OVERRIDE_;
+			virtual bool updateTileMappings(ITexture* texture, const STileRegion* regions, u32 regionCount,
+				ITilePool* pool, const u32* poolTileIndices) _IRR_OVERRIDE_;
+			virtual bool updateTiles(ITexture* texture, const STileRegion& region, const void* data) _IRR_OVERRIDE_;
+
+			// Regions of textures
+			virtual bool updateTextureRegion(ITexture* texture, const STextureRegion& region, const void* data,
+				u32 rowPitch = 0, u32 slicePitch = 0) _IRR_OVERRIDE_;
+			virtual bool copyTextureRegion(ITexture* dst, const STextureRegion& dstRegion,
+				ITexture* src, const STextureRegion& srcRegion) _IRR_OVERRIDE_;
+			virtual bool beginTextureReadback(ITexture* texture, const STextureRegion& region, u32 slot) _IRR_OVERRIDE_;
+			virtual bool tryReadTexture(ITexture* texture, u32 slot, void* dst, u32 bytes, bool wait = false) _IRR_OVERRIDE_;
 
 			//! gets the area of the current viewport
 			virtual const core::rect<s32>& getViewPort() const;
@@ -407,6 +462,23 @@ namespace irr
 			//! Only used by the internal engine. Used to notify the driver that
 			//! the window was resized.
 			virtual void OnResize(const core::dimension2d<u32>& size);
+
+			virtual bool setSwapchainColorSpace(E_SWAPCHAIN_COLOR_SPACE space) _IRR_OVERRIDE_;
+			virtual E_SWAPCHAIN_COLOR_SPACE getSwapchainColorSpace() const _IRR_OVERRIDE_ { return SwapchainColorSpace; }
+			virtual bool setVsync(bool enabled) _IRR_OVERRIDE_ { Params.Vsync = enabled; return true; }
+			virtual bool getVsync() const _IRR_OVERRIDE_ { return Params.Vsync; }
+			virtual bool setMaxFrameLatency(u32 frames) _IRR_OVERRIDE_;
+			virtual void waitForNextFrame() _IRR_OVERRIDE_ { FrameLatency.wait(); }
+			virtual bool setHDRMetadata(const SHDRMetadata& metadata) _IRR_OVERRIDE_;
+			virtual bool getVideoMemoryInfo(SVideoMemoryInfo& out) const _IRR_OVERRIDE_;
+			virtual ITexture* addSharedTexture(const core::dimension2d<u32>& size, const io::path& name,
+				ECOLOR_FORMAT format, SSharedTexture& out) _IRR_OVERRIDE_;
+			virtual ITexture* openSharedTexture(const SSharedTexture& shared, const io::path& name) _IRR_OVERRIDE_;
+			virtual u64 sendSharedTexture(ITexture* texture, u64 after = 0) _IRR_OVERRIDE_ { return copySharedTexture(texture, after, true); }
+			virtual u64 receiveSharedTexture(ITexture* texture, u64 after) _IRR_OVERRIDE_ { return copySharedTexture(texture, after, false); }
+			//! Between the texture and the memory other devices see; the ticket, 0 on failure.
+			u64 copySharedTexture(ITexture* texture, u64 after, bool send);
+			virtual bool getDisplayColorInfo(SDisplayColorInfo& out) const _IRR_OVERRIDE_;
 
 			//! Can be called by an IMaterialRenderer to make its work easier.
 			virtual void setBasicRenderStates(const SMaterial& material, const SMaterial& lastMaterial,
@@ -517,6 +589,10 @@ namespace irr
 			//! Set hardware buffer for stream output stage
 			virtual bool setStreamOutputBuffer(scene::IVertexBuffer* buffer) _IRR_OVERRIDE_;
 
+			virtual bool setStreamOutputBuffers(const core::array<scene::IVertexBuffer*>& buffers) override;
+
+			virtual bool getStreamOutputResult(SStreamOutputResult& out, u32 stream = 0, bool wait = false) override;
+
 			//! Returns a pointer to the IVideoDriver interface. (Implementation for
 			//! IMaterialRendererServices)
 			virtual IVideoDriver* getVideoDriver();
@@ -526,9 +602,11 @@ namespace irr
 				const io::path& name, const ECOLOR_FORMAT format);
 
 			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
-				const io::path& name, const ECOLOR_FORMAT format = ECF_UNKNOWN,
-				u32 sampleCount = 1, u32 sampleQuality = 0, u32 arraySlices = 1,
+				const io::path& name, const ECOLOR_FORMAT format,
+				u32 sampleCount, u32 sampleQuality, u32 arraySlices,
 				E_TEXTURE_TYPE type = ETT_2D) _IRR_OVERRIDE_;
+			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
+				const io::path& name, const ECOLOR_FORMAT format, u32 multiSamples, bool mipmap = false) _IRR_OVERRIDE_;
 
 			//! mipLevels != 1 (0 = full chain) gives a single-sample colour target an autogen mip chain where the format allows it.
 			virtual ITexture* addRenderTargetTexture(const core::dimension2d<u32>& size,
@@ -630,9 +708,6 @@ namespace irr
 				ERM_NONE = 0,	// no render state has been set yet.
 				ERM_2D,		// 2d drawing rendermode
 				ERM_3D,			// 3d rendering mode
-				ERM_STENCIL_FILL, // stencil fill mode
-				ERM_SHADOW_VOLUME_ZFAIL, // stencil volume draw mode
-				ERM_SHADOW_VOLUME_ZPASS, // stencil volume draw mode
 				ERM_COMPUTE // compute shader mode
 			};
 			E_RENDER_MODE CurrentRenderMode;
@@ -640,6 +715,8 @@ namespace irr
 			SMaterial Material, LastMaterial;
 			bool ResetRenderStates; // bool to make all renderstates be reseted if set.
 			bool Transformation3DChanged;
+			//! Target size the 2D projection was made for.
+			core::dimension2d<u32> Projection2DSize;
 
 			ITexture* CurrentTexture[MATERIAL_MAX_TEXTURES];
 			ITexture* NullTexture;						// 1x1 texture replacement for NULL textures in materials
@@ -656,13 +733,36 @@ namespace irr
 			IDXGIAdapter* Adapter;
 			IDXGIOutput* Output;
 			IDXGIFactory6* DXGIFactory;
-			//! Creation flags; ResizeBuffers() must repeat them.
-			UINT SwapChainFlags = 0;
+			CDXGIFrameLatency FrameLatency;
+			//! Of the last setHDRMetadata(), for swapchains made after it.
+			std::unique_ptr<SHDRMetadata> HDRMetadata;
 			bool TearingSupported = false;
-			//! beginScene()..endScene(); a resize arriving inside waits for endScene().
+			//! The colour space obtained; the buffers use present.BufferDesc.Format.
+			E_SWAPCHAIN_COLOR_SPACE SwapchainColorSpace = ESCS_SRGB_NONLINEAR;
+			mutable CDisplayHDRInfo DisplayHDRInfo;
+			//! Resizes the swapchain and updates SwapchainColorSpace, while no reference to a buffer is held.
+			void resizeBackBuffers(const core::dimension2d<u32>& size, E_SWAPCHAIN_COLOR_SPACE space);
+			//! As `present` describes it.
+			bool createSwapChain();
+			//! Creates DefaultBackBuffer on the swapchain's buffer 0.
+			bool createBackBufferView(D3D11_TEXTURE2D_DESC* outDesc = NULL);
+			//! A texture of this driver, or null (logged).
+			static CD3D11Texture* checkRegionTexture(ITexture* texture, const c8* caller);
+			//! A texture of the size of `region`, without mip levels, to read back from or to copy through.
+			//! Null on failure (logged).
+			ID3D11Resource* createRegionTexture(const STextureShape& shape, const STextureRegion& region,
+				bool staging);
+			//! Set in a deferred context: whether what is being recorded has been executed.
+			SRecordingToken Recording;
+			//! beginScene()..endScene(); a resize or colour space change arriving inside waits for endScene().
 			bool SceneOpen = false;
 			bool ResizePending = false;
 			core::dimension2d<u32> PendingResize;
+			bool ColorSpacePending = false;
+			s32 PendingFrameLatency = -1;
+			//! A frame was presented since the buffers were last created or resized.
+			bool HasPresentedFrame = false;
+			E_SWAPCHAIN_COLOR_SPACE PendingColorSpace = ESCS_SRGB_NONLINEAR;
 
 			// D3D 11 Device objects
 			D3D_DRIVER_TYPE DriverType;
@@ -684,6 +784,7 @@ namespace irr
 			D3D11_FEATURE_DATA_D3D11_OPTIONS FeatureOptions = {};
 			D3D11_FEATURE_DATA_D3D11_OPTIONS1 FeatureOptions1 = {};
 			D3D11_FEATURE_DATA_D3D11_OPTIONS2 FeatureOptions2 = {};
+			D3D11_FEATURE_DATA_D3D11_OPTIONS3 FeatureOptions3 = {};
 			//! One-time warnings for a material asking for what the device lacks.
 			bool WarnedNoLogicOp = false;
 			bool WarnedLogicOpFormat = false;
@@ -694,14 +795,71 @@ namespace irr
 			//! on a format without it is undefined, so setBasicRenderStates() drops it (warned once).
 			std::map<DXGI_FORMAT, bool> LogicOpFormatSupport;
 			bool formatSupportsLogicOp(DXGI_FORMAT format);
-			//! The format of the render target view currently bound (the back buffer's when none).
-			DXGI_FORMAT currentRenderTargetFormat() const;
+			//! False as well when they need a blend state each, which excludes a logic op.
+			bool targetsSupportLogicOp();
 
 			// Back and depth buffers
 			ID3D11RenderTargetView* DefaultBackBuffer;
+			//! SIrrlichtCreationParameters::AntiAlias: a flip-model swapchain has no multisampled buffers, so
+			//! DefaultBackBuffer views this texture and endScene() resolves it into the swapchain. Null without.
+			ID3D11Texture2D* MultisampledBackBuffer = NULL;
+			UINT BackBufferSamples = 1;
 			CD3D11Texture* DefaultDepthBuffer;
 			ID3D11RenderTargetView* CurrentBackBuffer;
-			CD3D11Texture* CurrentDepthBuffer;
+			ID3D11DepthStencilView* CurrentDepthView = 0;
+			//! packColorMasks() of the bound targets.
+			u32 PassColorMask = 0xffffffff;
+			//! With the mask of the material, for the blend state.
+			u32 TargetColorMask = 0xffffffff;
+			//! Sample count of a pass without a target, 0 for one sample or a pass with targets.
+			UINT PassForcedSamples = 0;
+
+			//! What bindPass() binds: every setRenderTarget() form and setRenderPass() fills one.
+			struct SD3D11Attachment
+			{
+				ITexture* Texture = 0;	//!< 0 for the back buffer
+				ID3D11View* View = 0;
+				bool Clear = false;
+				FLOAT ClearColor[4] = {};
+				void clear(const SColorf& color)
+				{
+					Clear = true;
+					ClearColor[0] = color.r;
+					ClearColor[1] = color.g;
+					ClearColor[2] = color.b;
+					ClearColor[3] = color.a;
+				}
+			};
+			struct SD3D11Pass
+			{
+				SD3D11Attachment Color[8];
+				u32 ColorCount = 0;
+				SD3D11Attachment Depth;		//!< No View: no depth buffer.
+				UINT ClearDepth = 0;		//!< D3D11_CLEAR_* flags
+				core::dimension2d<u32> Size;	//!< 0 for the back buffer
+				u32 ColorMask = 0xffffffff;
+				UINT ForcedSamples = 0;		//!< see PassForcedSamples
+				bool ReadOnlyDepth = false;
+				bool ReadOnlyStencil = false;
+			};
+			void bindPass(const SD3D11Pass& pass);
+			//! False, logged, when the texture has no such view.
+			static bool attachPart(SD3D11Attachment& attachment, ITexture* texture, u32 mip, u32 firstSlice, u32 sliceCount, u32 readOnly = 0);
+			void attachDepth(SD3D11Pass& pass, ITexture* target, u32 slices, ITexture* depthStencil);
+			virtual STextureInfo getTextureInfo(const ITexture* texture) const _IRR_OVERRIDE_;
+			//! Before each draw: the depth, blend and rasterizer descriptions, with what the pass adds.
+			//! False when the draw writes a depth or stencil that the pass has read only.
+			bool bindRenderStates();
+
+			//! Textures of the current render targets and depth buffer, grabbed.
+			core::array<ITexture*> OutputTextures;
+			//! To call after each OMSetRenderTargets(): makes the bridge bind these and the previous outputs
+			//! again, and binds the pixel-stage UAVs that call dropped.
+			void noteOutputTextures(const SD3D11Pass& pass);
+			//! One bit per bound render target of an integer format.
+			u32 IntegerOutputMask = 0;
+			//! BlendDesc to the context, with blending off on those.
+			void sendBlendState();
 
 			// Buffers for dynamic data
 			ID3D11Buffer* DynVertexBuffer;
@@ -721,14 +879,44 @@ namespace irr
 
 			SD3D11_RASTERIZER_DESC RasterizerDesc;
 
+			//! The state behind the setViewPort() family. Takes the scissor away.
+			void applyViewPorts(const SViewport* viewports, u32 count);
+			//! BlendOperation with BlendFactor and the blending per target, over what the renderer of the material type has set.
+			void applyBlendState(const SMaterial& material);
+			static bool blendsWithSecondSource(const D3D11_RENDER_TARGET_BLEND_DESC& target);
+			void warnSecondSource();
+			//! Triangles with the current transformations; the current material is as before afterwards.
+			void drawWithMaterial(const SMaterial& material, const core::array<S3DVertex>& vertices, const core::array<u32>& indices);
+
 			core::dimension2d<u32> CurrentRendertargetSize;
 
 			// Just one clip plane for now
 			core::array<core::plane3df> ClipPlanes;
 			bool ClipPlaneEnabled[3];
 
-			ID3D11Buffer* SSBObuffers[4] = { nullptr ,nullptr,nullptr,nullptr };
-			UINT SSBOoffset[4] = { 0,0,0,0 };
+			//! The counts of one setStreamOutputBuffers(), a query for each stream.
+			struct SStreamCapture
+			{
+				ID3D11Query* Queries[4] = {};
+				void release()
+				{
+					for (ID3D11Query*& query : Queries)
+					{
+						if (query)
+							query->Release();
+						query = NULL;
+					}
+				}
+			};
+			std::deque<SStreamCapture> StreamCaptures; // the last one is open while CountingStreamOutput
+			bool CountingStreamOutput = false;
+			bool HasStreamCounts = false;
+			SStreamOutputResult StreamCounts[4];
+
+			//! Ends the last capture. A count of 0 leaves nothing bound.
+			bool bindStreamOutput(scene::IVertexBuffer* const* buffers, u32 count);
+			//! Takes the counts of the captures that the GPU is done with.
+			void readStreamCaptures(bool wait);
 
 			core::rect<s32>* SceneSourceRect;
 
@@ -766,6 +954,12 @@ namespace irr
 
 			void createCompletionQuery();
 
+			//! An event query per ticket the GPU has not been seen to reach yet, oldest first.
+			std::deque<ID3D11Query*> TicketQueries;
+			std::vector<ID3D11Query*> FreeTicketQueries;
+			u64 LastTicket = 0;
+			bool reachTicket(u64 ticket, bool wait);
+
 			//! Per-timer, per-ring-slot D3D11 query pair. Stored via SGpuTimer::PID (one per name).
 			struct SGpuTimerD3D11
 			{
@@ -790,6 +984,35 @@ namespace irr
 			void drainGpuTimerSlot(u32 slot, bool block);
 			//! Drops slot's in-flight samples (disjoint + every timer's pair) instead of waiting on them.
 			void invalidateGpuTimerSlot(u32 slot);
+
+			//! The timers of beginTimer(id), stamped and read with the named ones.
+			std::vector<SGpuTimerD3D11> IdTimers;
+			u64 IdTimerResults[EMCS_MAX_TIMER_QUERIES] = {};
+			bool IdTimerValid[EMCS_MAX_TIMER_QUERIES] = {};
+			bool WarnedTimerReuse = false;
+			//! Every timer of the ring: the named ones, then those of beginTimer(id).
+			u32 getGpuTimerCount() const { return GpuTimers.size() + (u32)IdTimers.size(); }
+			SGpuTimerD3D11* getGpuTimerData(u32 index);
+			void storeGpuTimerResult(u32 index, f64 seconds);
+			void stampGpuTimerStart(SGpuTimerD3D11& timer);
+			void stampGpuTimerEnd(SGpuTimerD3D11& timer);
+			static void releaseGpuTimerQueries(SGpuTimerD3D11& timer);
+
+			//! Pipeline statistics of the frame in each ring slot; armed by the first getPipelineStatistics().
+			ID3D11Query* StatsQueries[SGpuTimerD3D11::RingSize] = {};
+			bool StatsInFlight[SGpuTimerD3D11::RingSize] = {};
+			mutable bool StatsArmed = false;
+			bool StatsOpen = false;
+			bool StatsValid = false;
+			SPipelineStatistics LastStats;
+			void endStatistics();
+
+			//! One D3D11_QUERY_OCCLUSION_PREDICATE per occlusion query, run around the same draw:
+			//! SetPredication() does not take the counting query.
+			std::unordered_map<scene::ISceneNode*, ID3D11Predicate*> Predicates;
+			//! The predicate of the open beginPredicatedDraws(); set around each draw only, because
+			//! D3D11 also skips the copies, clears and dispatches issued under a predicate.
+			ID3D11Predicate* CurrentPredicate = nullptr;
 
 			//! Immediate context's annotation interface, queried on the first beginScene().
 			ID3DUserDefinedAnnotation* Annotation = nullptr;
@@ -818,6 +1041,11 @@ namespace irr
 			// (Context/BridgeCalls swapped) or not.
 			virtual CD3D11CallBridge* getBridgeCalls() override { return BridgeCalls; }
 			virtual ID3D11DeviceContext* getContext() override { return Context; }
+			//! Whether UpdateSubresource() adds the position of its box to the address of the data. The runtime does
+			//! that in deferred contexts where the driver has no command lists of its own. The documentation says to
+			//! take it off first.
+			bool addsBoxToSource() const;
+			virtual const SMaterial& getDrawnMaterial() const override { return Material; }
 
 		protected:
 			// Every draw-time material renderer lookup goes through this
@@ -829,6 +1057,13 @@ namespace irr
 			// compilation and the refcounting/double-drop hazard of
 			// copying MaterialRenderers between two owning instances.
 			virtual IMaterialRenderer* getRendererFor(u32 materialType) { return MaterialRenderers[materialType].Renderer; }
+
+			//! The context that last set a material on those shared renderers. Their callbacks remember
+			//! what they were told, so another context tells them again even if its own material did not
+			//! change.
+			virtual std::atomic<const CD3D11Driver*>& materialOwner() { return MaterialOwner; }
+			bool takeMaterialRenderers() { return materialOwner().exchange(this) != this; }
+			std::atomic<const CD3D11Driver*> MaterialOwner{ nullptr };
 
 		public:
 
@@ -894,7 +1129,17 @@ namespace irr
 
 			void createMaterialRenderers();
 
-			void renderArray(u32 vertexCount, u32 indexCount, scene::E_PRIMITIVE_TYPE pType, u32 numInstances = 0);
+			//! The buffers of a mesh buffer, its input layout and the material. instances replaces the per-instance buffers.
+			bool bindMeshBuffer(const scene::IMeshBuffer* mb, CD3D11HardwareBuffer* instances = NULL, u32 instanceStride = 0);
+			void unbindVertexBuffers(u32 count);
+
+			//! Depth, blend and rasterizer state and the topology, right before a draw. False when it cannot be drawn.
+			bool bindDrawStates(scene::E_PRIMITIVE_TYPE pType);
+
+			//! The arguments are checked already.
+			bool drawIndirect(const scene::IMeshBuffer* mb, const SIndirectDraw& draw);
+
+			void renderArray(u32 vertexCount, u32 indexCount, scene::E_PRIMITIVE_TYPE pType, u32 numInstances = 0, bool streamOutput = false);
 
 			D3D11_TEXTURE_ADDRESS_MODE getTextureWrapMode(const u8 clamp);
 
@@ -905,16 +1150,47 @@ namespace irr
 
 			//! Uploads/refreshes buffer's hardware buffer, then returns it. 0 on failure.
 			CD3D11HardwareBuffer* prepareComputeBuffer(scene::IComputeBuffer* buffer);
+			//! What a draw reads at t<slot> where its shader declares a buffer, null for zeros.
+			ID3D11ShaderResourceView* getGraphicsBufferView(u32 slot, bool typed);
+			friend class CD3D11CallBridge;
 
 			// Multi-slot compute bindings, valid until unbindComputeResources().
-			ID3D11ShaderResourceView* ComputeSRV[EMCS_MAX_COMPUTE_SRV_SLOTS] = {};
-			ID3D11UnorderedAccessView* ComputeUAV[EMCS_MAX_COMPUTE_UAV_SLOTS] = {};
-			scene::IComputeBuffer* ComputeUAVSource[EMCS_MAX_COMPUTE_UAV_SLOTS] = {};
+			SResourceSlot ComputeSRV[EMCS_MAX_COMPUTE_SRV_SLOTS];
+			SResourceSlot ComputeUAV[EMCS_MAX_COMPUTE_UAV_SLOTS];
+			//! Puts them on the context for a dispatch.
+			void applyComputeBindings();
 			// -1 keeps an append buffer's current counter; resetStructureCount() overrides it,
 			// since D3D11 only applies initial counts at CSSetUnorderedAccessViews time.
 			u32 ComputeUAVInitialCounts[EMCS_MAX_COMPUTE_UAV_SLOTS] = {};
 			u32 ComputeSRVCount = 0;
 			u32 ComputeUAVCount = 0;
+			u32 ComputeUAVBoundCount = 0;	//!< slots the last dispatch left filled on the context
+
+			//! Pixel-stage UAVs, valid until unbindPixelShaderResources(). They share the slots of the
+			//! render targets: a slot below the bound target count is refused.
+			struct SPixelUAV
+			{
+				scene::IComputeBuffer* Buffer = nullptr;	//!< grabbed
+				ITexture* Texture = nullptr;				//!< grabbed
+				u32 InitialCount = (u32)-1;					//!< as ComputeUAVInitialCounts
+			};
+			static const u32 MaxPixelUAVSlots = 8;
+			SPixelUAV PixelUAV[MaxPixelUAVSlots];
+			u32 PixelUAVBoundStart = 0;	//!< the range the context holds
+			u32 PixelUAVBoundCount = 0;
+			u32 CurrentRenderTargetCount = 1;
+			bool WarnedPixelUAVSlot = false;
+			bool setPixelUAV(u32 slot, scene::IComputeBuffer* buffer, ITexture* texture, const c8* caller);
+			void applyPixelShaderUAVs();
+			//! A dispatch may have taken over a resource that is also bound to the pixel stage.
+			void restorePixelShaderUAVs() { if (PixelUAVBoundCount) applyPixelShaderUAVs(); }
+
+			//! The immediate context's ID3D11DeviceContext2 (a deferred one refuses tile mappings),
+			//! AddRef'd; null without D3D11.2.
+			ID3D11DeviceContext2* getTiledContext() const;
+			//! The record of a tiled texture of this driver, or null (logged).
+			STiledTextureRecord* getTiledRecord(const ITexture* texture, const c8* caller) const;
+			bool queryTileShape(CD3D11Texture* texture) const;
 
 			//! sets the needed renderstates
 			void setRenderStates2DMode(bool alpha, bool texture, bool alphaChannel);
@@ -994,12 +1270,6 @@ namespace irr
 			//! returns the current size of the screen or rendertarget
 			virtual const core::dimension2d<u32>& getCurrentRenderTargetSize() const;
 
-			//! sets the needed renderstates
-			void setRenderStatesStencilFillMode(bool alpha);
-
-			//! sets the needed renderstates
-			void setRenderStatesStencilShadowMode(bool zfail, u32 debugDataVisible);
-
 			//! reallocate dynamic buffers
 			virtual bool reallocateDynamicBuffers(u32 vertexBufferSize, u32 indexBufferSize);
 
@@ -1008,8 +1278,8 @@ namespace irr
 				const void* indices, u32 indexCount,
 				E_VERTEX_TYPE vType, E_INDEX_TYPE iType);
 
-			//! handle screen resize
-			void reset();
+			//! Rebuilds the back buffers at ScreenSize, in the given colour space if possible.
+			void reset(E_SWAPCHAIN_COLOR_SPACE space, bool newSwapChain = false);
 
 			/** @brief Resizes the swap chain and its default targets to size.
 			 *  @param size New client size. */

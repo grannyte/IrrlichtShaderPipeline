@@ -97,10 +97,12 @@ namespace video
 		//! Supports multiple render targets at once
 		EVDF_MULTIPLE_RENDER_TARGETS,
 
-		//! Supports separate blend settings for multiple render targets
+		//! Supports separate blend settings for multiple render targets: SMaterial::setTargetBlend()
+		//! on D3D11, D3D12 and Vulkan, IRenderTarget
 		EVDF_MRT_BLEND,
 
-		//! Supports separate color masks for multiple render targets
+		//! Supports separate color masks for multiple render targets: SMaterial::setTargetColorMask()
+		//! on D3D11, D3D12 and Vulkan, IRenderTarget
 		EVDF_MRT_COLOR_MASK,
 
 		//! Supports separate blend functions for multiple render targets
@@ -217,6 +219,92 @@ namespace video
 
 		//! addGpuTimer()/beginGpuTimer()/endGpuTimer()/getGpuTimerResult() on IVideoDriver.
 		EVDF_GPU_TIMER,
+
+		//! SMaterial::Stencil. Whether the frame buffer has a stencil plane is EVDF_STENCIL_BUFFER.
+		EVDF_STENCIL_STATE,
+
+		//! SMaterial::DepthClamp.
+		EVDF_DEPTH_CLAMP,
+
+		//! setScissorRects() and setViewPortRanges().
+		EVDF_SCISSOR,
+
+		//! IVideoDriver::drawMeshBufferRange().
+		EVDF_DRAW_RANGE,
+
+		//! More than one instance per record of a per-instance buffer, see IVertexDescriptor::setInstanceDataStepRate().
+		EVDF_INSTANCE_STEP_RATE,
+
+		//! Hull and domain shaders, with patches of 1 to 32 control points (EPT_PATCHES_1 and on).
+		EVDF_TESSELLATION,
+
+		//! Up to 4 buffers and 4 streams with setStreamOutputBuffers(), and getStreamOutputResult().
+		EVDF_STREAM_OUTPUT_BUFFERS,
+
+		//! drawMeshBufferIndirect() with any number of draws.
+		EVDF_MULTI_DRAW_INDIRECT,
+
+		//! SIndirectDraw::Count, a number of draws the GPU wrote.
+		EVDF_INDIRECT_COUNT,
+
+		//! bindGraphicsBuffer(): vertex, hull, domain, geometry and pixel shaders read buffers at t#.
+		EVDF_GRAPHICS_BUFFERS,
+
+		//! IComputeBuffer::setElementFormat(), for Buffer<T> and RWBuffer<T>.
+		EVDF_TYPED_BUFFERS,
+
+		//! updateTextureRegion(), copyTextureRegion(), beginTextureReadback() and tryReadTexture().
+		EVDF_TEXTURE_REGIONS,
+
+		//! setMaxFrameLatency() and waitForNextFrame().
+		EVDF_FRAME_LATENCY,
+
+		//! setHDRMetadata(), on a HDR swapchain.
+		EVDF_HDR_METADATA,
+
+		//! getVideoMemoryInfo().
+		EVDF_VIDEO_MEMORY_INFO,
+
+		//! addSharedTexture(), openSharedTexture(), sendSharedTexture() and receiveSharedTexture().
+		EVDF_SHARED_TEXTURES,
+
+		//! SMaterial::DepthBoundsMin and DepthBoundsMax.
+		EVDF_DEPTH_BOUNDS,
+
+		//! SMaterial::ShadingRate. The allowed rates are getDriverAttributes() "ShadingRates".
+		EVDF_VARIABLE_RATE_SHADING,
+
+		//! IVideoDriver::setSamplePositions(), for at least one sample count.
+		EVDF_SAMPLE_POSITIONS,
+
+		//! float16_t, int16_t and uint16_t in user shaders, in buffers and constants as well. Needs
+		//! EVDF_SHADER_MODEL_6.
+		EVDF_SHADER_16BIT_TYPES,
+
+		//! insertFence(), isTicketDone() and waitForTicket().
+		EVDF_FENCES,
+
+		//! What beginQueue(EGQ_COMPUTE) encloses runs beside the graphics work, on a queue of its own.
+		EVDF_ASYNC_COMPUTE,
+
+		//! setRenderPass().
+		EVDF_RENDER_PASS,
+
+		//! SRenderPassTarget::SliceCount: a geometry shader writes SV_RenderTargetArrayIndex.
+		EVDF_LAYERED_RENDERING,
+
+		//! A vertex or domain shader may write SV_RenderTargetArrayIndex as well.
+		EVDF_LAYER_FROM_VERTEX_SHADER,
+
+		//! SRenderPassDesc::ReadOnlyDepth.
+		EVDF_READ_ONLY_DEPTH,
+
+		//! createTextureView().
+		EVDF_TEXTURE_VIEWS,
+
+		//! Render targets whose samples a shader reads one by one, IVideoDriver::addRenderTargetTexture() with multiSamples.
+		/** EVDF_TEXTURE_MULTISAMPLING is about targets that are averaged when a shader reads them. */
+		EVDF_MULTISAMPLE_TEXTURES,
 
 		//! Only used for counting the elements of this enum
 		EVDF_COUNT

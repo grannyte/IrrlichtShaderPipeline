@@ -732,6 +732,35 @@ static void FillInitData(
 
 
 //--------------------------------------------------------------------------------------
+DXGI_FORMAT getCastableFormat(DXGI_FORMAT format)
+{
+    switch (format)
+    {
+        case DXGI_FORMAT_BC1_UNORM:
+        case DXGI_FORMAT_BC1_UNORM_SRGB:
+            return DXGI_FORMAT_BC1_TYPELESS;
+        case DXGI_FORMAT_BC2_UNORM:
+        case DXGI_FORMAT_BC2_UNORM_SRGB:
+            return DXGI_FORMAT_BC2_TYPELESS;
+        case DXGI_FORMAT_BC3_UNORM:
+        case DXGI_FORMAT_BC3_UNORM_SRGB:
+            return DXGI_FORMAT_BC3_TYPELESS;
+        case DXGI_FORMAT_BC7_UNORM:
+        case DXGI_FORMAT_BC7_UNORM_SRGB:
+            return DXGI_FORMAT_BC7_TYPELESS;
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+            return DXGI_FORMAT_R8G8B8A8_TYPELESS;
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+            return DXGI_FORMAT_B8G8R8A8_TYPELESS;
+        default:
+            return format;
+    }
+}
+
+
+//--------------------------------------------------------------------------------------
 static HRESULT CreateD3DResources(
     _In_ ID3D11Device* d3dDevice,
     _In_ uint32 resDim,
@@ -762,7 +791,7 @@ static HRESULT CreateD3DResources(
                 desc.Width = static_cast<UINT>(width);
                 desc.MipLevels = static_cast<UINT>(mipCount);
                 desc.ArraySize = static_cast<UINT>(arraySize);
-                desc.Format = format;
+                desc.Format = getCastableFormat(format);
                 desc.Usage = D3D11_USAGE_DEFAULT;
                 desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
                 desc.CPUAccessFlags = 0;
@@ -819,7 +848,7 @@ static HRESULT CreateD3DResources(
                 desc.Height = static_cast<UINT>(height);
                 desc.MipLevels = static_cast<UINT>(mipCount);
                 desc.ArraySize = static_cast<UINT>(arraySize);
-                desc.Format = format;
+                desc.Format = getCastableFormat(format);
                 desc.SampleDesc.Count = 1;
                 desc.SampleDesc.Quality = 0;
                 desc.Usage = D3D11_USAGE_DEFAULT;
@@ -895,7 +924,7 @@ static HRESULT CreateD3DResources(
                 desc.Height = static_cast<UINT>(height);
                 desc.Depth = static_cast<UINT>(depth);
                 desc.MipLevels = static_cast<UINT>(mipCount);
-                desc.Format = format;
+                desc.Format = getCastableFormat(format);
                 desc.Usage = D3D11_USAGE_DEFAULT;
                 desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
                 desc.CPUAccessFlags = 0;

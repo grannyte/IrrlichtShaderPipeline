@@ -173,6 +173,8 @@
 #include "SAnimatedMesh.h"
 #include "SceneParameters.h"
 #include "SColor.h"
+#include "SDisplayColorInfo.h"
+#include "SDrawRange.h"
 #include "SExposedVideoData.h"
 #include "SIrrCreationParameters.h"
 #include "SKeyMap.h"

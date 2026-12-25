@@ -1134,6 +1134,12 @@ namespace irr
 			if (CreationParams.WindowMode != EWM_WINDOWED)
 			{
 				placeWindowForMode(core::dimension2d<u32>(0, 0));
+				if (CreationParams.Fullscreen && !ChangedToFullScreen)
+				{
+					os::Printer::log("Display mode change refused, starting borderless at desktop resolution.", ELL_WARNING);
+					CreationParams.WindowMode = EWM_BORDERLESS_FULLSCREEN;
+					CreationParams.Fullscreen = false;
+				}
 				// The driver's first swap chain is sized from this.
 				RECT client;
 				if (GetClientRect(HWnd, &client) && client.right > 1 && client.bottom > 1)
@@ -1571,6 +1577,7 @@ namespace irr
 		dm.dmSize = sizeof(dm);
 
 		EnumDisplaySettings(deviceName, ENUM_CURRENT_SETTINGS, &dm);
+		const DEVMODE before = dm;
 		dm.dmPelsWidth = CreationParams.WindowSize.Width;
 		dm.dmPelsHeight = CreationParams.WindowSize.Height;
 		dm.dmBitsPerPel = CreationParams.Bits;
@@ -1581,6 +1588,21 @@ namespace irr
 		{ // try again without forcing display frequency
 			dm.dmFields = DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT;
 			res = ChangeDisplaySettingsEx(deviceName, &dm, NULL, CDS_FULLSCREEN, NULL);
+		}
+
+		// Virtual and remote displays may report success and stay in the mode they were in.
+		if (res == DISP_CHANGE_SUCCESSFUL &&
+			(before.dmPelsWidth != dm.dmPelsWidth || before.dmPelsHeight != dm.dmPelsHeight))
+		{
+			DEVMODE now;
+			memset(&now, 0, sizeof(now));
+			now.dmSize = sizeof(now);
+			if (EnumDisplaySettings(deviceName, ENUM_CURRENT_SETTINGS, &now) &&
+				now.dmPelsWidth == before.dmPelsWidth && now.dmPelsHeight == before.dmPelsHeight)
+			{
+				ChangeDisplaySettingsEx(deviceName, NULL, NULL, 0, NULL);
+				res = DISP_CHANGE_FAILED;
+			}
 		}
 
 		bool ret = false;

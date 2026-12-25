@@ -314,6 +314,20 @@ namespace irr
 				return std::string();
 			};
 
+			// SV_Position has four components. A narrower POSITION is ordinary data on its way to a
+			// geometry or hull stage, or into a stream-output buffer, and keeps its name.
+			auto narrow = [&t](size_t first, size_t last) -> bool
+			{
+				for (size_t k = first; k < last; ++k)
+				{
+					const std::string type = t.str(k);
+					if (type == "float" || type == "float1" || type == "float2" || type == "float3" ||
+						type == "half" || type == "half1" || type == "half2" || type == "half3")
+						return true;
+				}
+				return false;
+			};
+
 			auto editSemantic = [&](size_t k, bool output, bool hasPosition)
 			{
 				const std::string mapped = mapSemantic(t.str(k), output, hasPosition);
@@ -336,7 +350,7 @@ namespace irr
 					if (!t.is(k - 1, "void"))
 						OutputStructs.insert(t.str(k - 1));
 					if (t.is(close + 1, ":") && t.identifier(close + 2))
-						editSemantic(close + 2, true, false);
+						editSemantic(close + 2, true, narrow(k - 1, k));
 
 					// Parameters, split on commas outside any bracket or template argument list.
 					size_t first = k + 2;
@@ -374,7 +388,7 @@ namespace irr
 						{
 							if (t.is(p, ":") && t.identifier(p + 1) && !t.is(p + 1, "register"))
 							{
-								editSemantic(p + 1, output, false);
+								editSemantic(p + 1, output, narrow(first, p));
 								break;
 							}
 						}
@@ -406,7 +420,10 @@ namespace irr
 					{
 						if (t.depth(m) != t.depth(k + 2) + 1 || !t.is(m, ":") || !t.identifier(m + 1))
 							continue;
-						const std::string mapped = mapSemantic(t.str(m + 1), output, hasPosition);
+						size_t member = m;
+						while (member > k + 3 && !t.is(member - 1, ";"))
+							--member;
+						const std::string mapped = mapSemantic(t.str(m + 1), output, hasPosition || narrow(member, m));
 						if (!mapped.empty())
 							edits.push_back(SEdit{ t.begin(m + 1), t.end(m + 1), mapped });
 					}

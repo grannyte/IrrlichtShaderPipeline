@@ -565,8 +565,11 @@ void COpenGLTexture::uploadTexture(bool newTexture, void* mipmapData, u32 level)
 
 
 //! lock function
-void* COpenGLTexture::lock(E_TEXTURE_LOCK_MODE mode, u32 mipmapLevel)
+void* COpenGLTexture::lock(E_TEXTURE_LOCK_MODE mode, u32 mipmapLevel, u32 layer,
+	E_TEXTURE_LOCK_FLAGS lockFlags)
 {
+	if (layer)
+		return 0;
 	if (IsCompressed) // TO-DO
 		return 0;
 
@@ -631,15 +634,16 @@ void* COpenGLTexture::lock(E_TEXTURE_LOCK_MODE mode, u32 mipmapLevel)
 			// textures, for unknown reasons.
 
 			// allows to read pixels in top-to-bottom order
+			const bool flip = !mipmapLevel && (!IsRenderTarget || (lockFlags & ETLF_FLIP_Y_UP_RTT));
 #ifdef GL_MESA_pack_invert
-			if (!mipmapLevel && Driver->queryOpenGLFeature(COpenGLExtensionHandler::IRR_MESA_pack_invert))
+			if (flip && Driver->queryOpenGLFeature(COpenGLExtensionHandler::IRR_MESA_pack_invert))
 				glPixelStorei(GL_PACK_INVERT_MESA, GL_TRUE);
 #endif
 
 			// download GPU data as ARGB8 to pixels;
 			glGetTexImage(GL_TEXTURE_2D, mipmapLevel, GL_BGRA_EXT, GL_UNSIGNED_BYTE, pixels);
 
-			if (!mipmapLevel)
+			if (flip)
 			{
 #ifdef GL_MESA_pack_invert
 				if (Driver->queryOpenGLFeature(COpenGLExtensionHandler::IRR_MESA_pack_invert))
