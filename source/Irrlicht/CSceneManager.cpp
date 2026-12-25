@@ -1314,7 +1314,7 @@ namespace irr
 		}
 
 		//! registers a node for rendering it at a specific time.
-		u32 irr::scene::CSceneManager::registerNodeForRendering(std::shared_ptr<ISceneNode>& node, E_SCENE_NODE_RENDER_PASS pass)
+		u32 irr::scene::CSceneManager::registerNodeForRendering(const std::shared_ptr<ISceneNode>& node, E_SCENE_NODE_RENDER_PASS pass)
 		{
 			IRR_PROFILE(CProfileScope p1(EPID_SM_REGISTER);)
 				u32 taken = 0;
