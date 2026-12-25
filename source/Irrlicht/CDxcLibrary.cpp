@@ -98,6 +98,80 @@ namespace irr
 			return result;
 		}
 
+		namespace
+		{
+			core::stringc getFileName(const core::stringc& path)
+			{
+				const s32 slash = path.findLast('/');
+				return slash >= 0 ? path.subString(slash + 1, (s32)path.size() - slash - 1) : path;
+			}
+
+			bool readFile(io::IFileSystem* fileSystem, const core::stringc& path, std::vector<c8>& out)
+			{
+				out.clear();
+				if (fileSystem)
+				{
+					if (!fileSystem->existFile(io::path(path.c_str())))
+						return false;
+					io::IReadFile* file = fileSystem->createAndOpenFile(io::path(path.c_str()));
+					if (!file)
+						return false;
+					const long size = file->getSize();
+					if (size > 0)
+					{
+						out.resize((size_t)size);
+						if (file->read(out.data(), (u32)size) != (s32)size)
+							out.clear();
+					}
+					file->drop();
+					return size >= 0;
+				}
+
+				FILE* file = fopen(path.c_str(), "rb");
+				if (!file)
+					return false;
+				fseek(file, 0, SEEK_END);
+				const long size = ftell(file);
+				fseek(file, 0, SEEK_SET);
+				if (size > 0)
+				{
+					out.resize((size_t)size);
+					if (fread(out.data(), 1, (size_t)size, file) != (size_t)size)
+						out.clear();
+				}
+				fclose(file);
+				return true;
+			}
+		}
+
+		CShaderIncludes::Reader getDxcIncludeReader(io::IFileSystem* fileSystem, const c8* baseDirectory)
+		{
+			core::stringc directory = baseDirectory ? baseDirectory : "";
+			if (directory.size() && directory.lastChar() != '/' && directory.lastChar() != '\\')
+				directory += '/';
+			return [fileSystem, directory](const std::string& wanted, std::vector<c8>& out)
+			{
+				const core::stringc name = wanted.c_str(), baseName = getFileName(name);
+				if (baseName == BindlessIncludeName)
+				{
+					out.assign(BindlessInclude, BindlessInclude + sizeof(BindlessInclude) - 1);
+					return true;
+				}
+
+				// CD3D11's include handler looks in media/shaders/ only, so the full name is tried there too.
+				core::stringc candidates[5];
+				candidates[0] = directory.size() ? directory + baseName : core::stringc("media/shaders/") + name;
+				candidates[1] = name;
+				candidates[2] = core::stringc("media/shaders/") + name;
+				candidates[3] = core::stringc("media/shaders/") + baseName;
+				candidates[4] = directory + name;
+				for (const core::stringc& candidate : candidates)
+					if (candidate.size() && readFile(fileSystem, candidate, out))
+						return true;
+				return false;
+			};
+		}
+
 		HRESULT STDMETHODCALLTYPE CIrrDxcIncludeHandler::LoadSource(LPCWSTR pFilename, IDxcBlob** ppIncludeSource)
 		{
 			if (!ppIncludeSource)
@@ -110,85 +184,22 @@ namespace irr
 			name.replace('\\', '/');
 			while (name.size() > 2 && name[0] == '.' && name[1] == '/')
 				name = name.subString(2, (s32)name.size() - 2);
-			core::stringc baseName = name;
-			const s32 slash = name.findLast('/');
-			if (slash >= 0)
-				baseName = name.subString(slash + 1, (s32)name.size() - slash - 1);
-
-			if (baseName == BindlessIncludeName)
-			{
-				IDxcBlobEncoding* blob = 0;
-				if (FAILED(Utils->CreateBlob(BindlessInclude, sizeof(BindlessInclude) - 1, DXC_CP_UTF8, &blob)) || !blob)
-					return E_OUTOFMEMORY;
-				*ppIncludeSource = blob;
-				return S_OK;
-			}
-
-			// CD3D11's include handler looks in media/shaders/ only, so the full name is tried there too.
-			core::stringc candidates[5];
-			candidates[0] = BaseDirectory.size() ? BaseDirectory + baseName : core::stringc("media/shaders/") + name;
-			candidates[1] = name;
-			candidates[2] = core::stringc("media/shaders/") + name;
-			candidates[3] = core::stringc("media/shaders/") + baseName;
-			candidates[4] = BaseDirectory + name;
 
 			std::vector<c8> bytes;
-			for (u32 i = 0; i < 5; ++i)
+			if (!Includes.open(name.c_str(), bytes))
 			{
-				if (candidates[i].size() == 0 || !readFile(candidates[i], bytes))
-					continue;
-
-				std::string text(bytes.begin(), bytes.end());
-				if (Rewriter)
-					Rewriter(text);
-				IDxcBlobEncoding* blob = 0;
-				if (FAILED(Utils->CreateBlob(text.data(), (UINT32)text.size(), DXC_CP_UTF8, &blob)) || !blob)
-					return E_OUTOFMEMORY;
-				*ppIncludeSource = blob;
-				return S_OK;
+				os::Printer::log("HLSL compiler: could not open included shader file", name.c_str(), ELL_ERROR);
+				return E_FAIL;
 			}
-
-			os::Printer::log("HLSL compiler: could not open included shader file", name.c_str(), ELL_ERROR);
-			return E_FAIL;
+			std::string text(bytes.begin(), bytes.end());
+			if (Rewriter && getFileName(name) != BindlessIncludeName)
+				Rewriter(text);
+			IDxcBlobEncoding* blob = 0;
+			if (FAILED(Utils->CreateBlob(text.data(), (UINT32)text.size(), DXC_CP_UTF8, &blob)) || !blob)
+				return E_OUTOFMEMORY;
+			*ppIncludeSource = blob;
+			return S_OK;
 		}
-
-		bool CIrrDxcIncludeHandler::readFile(const core::stringc& path, std::vector<c8>& out)
-		{
-			out.clear();
-			if (FileSystem)
-			{
-				if (!FileSystem->existFile(io::path(path.c_str())))
-					return false;
-				io::IReadFile* file = FileSystem->createAndOpenFile(io::path(path.c_str()));
-				if (!file)
-					return false;
-				const long size = file->getSize();
-				if (size > 0)
-				{
-					out.resize((size_t)size);
-					if (file->read(out.data(), (u32)size) != (s32)size)
-						out.clear();
-				}
-				file->drop();
-				return size >= 0;
-			}
-
-			FILE* file = fopen(path.c_str(), "rb");
-			if (!file)
-				return false;
-			fseek(file, 0, SEEK_END);
-			const long size = ftell(file);
-			fseek(file, 0, SEEK_SET);
-			if (size > 0)
-			{
-				out.resize((size_t)size);
-				if (fread(out.data(), 1, (size_t)size, file) != (size_t)size)
-					out.clear();
-			}
-			fclose(file);
-			return true;
-		}
-
 	} // end namespace video
 } // end namespace irr
 

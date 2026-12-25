@@ -79,7 +79,7 @@ namespace irr
 			ComPtr<ID3DBlob> code;
 			for (; support.Model; --support.Model)
 			{
-				if (!compile(support, "[numthreads(1, 1, 1)] void main() {}", "main", EST_COMPUTE_SHADER, 0, 0, code, outReason))
+				if (!compile(support, "[numthreads(1, 1, 1)] void main() {}", "main", EST_COMPUTE_SHADER, 0, 0, 0, code, outReason))
 					continue;
 				if (isSigned(code.Get()))
 					break;
@@ -95,7 +95,7 @@ namespace irr
 		}
 
 		bool CD3D12DxilCompiler::compile(const SD3D12DxilSupport& support, const c8* source, const c8* entryPoint,
-			E_SHADER_TYPE stage, UINT fxcFlags, io::IFileSystem* fileSystem, ComPtr<ID3DBlob>& outCode,
+			E_SHADER_TYPE stage, UINT fxcFlags, CShaderCache* cache, io::IFileSystem* fileSystem, ComPtr<ID3DBlob>& outCode,
 			core::stringc& outError, bool bindless)
 		{
 			outCode.Reset();
@@ -122,13 +122,7 @@ namespace irr
 			const DxcCreateInstanceProc create = loadDxcLibrary(outError);
 			if (!create)
 				return false;
-			ComPtr<IDxcCompiler3> compiler;
-			ComPtr<IDxcUtils> utils;
-			if (FAILED(create(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler))) || FAILED(create(CLSID_DxcUtils, IID_PPV_ARGS(&utils))))
-			{
-				outError = "DxcCreateInstance() failed";
-				return false;
-			}
+
 
 			const std::wstring profile = prefix + std::to_wstring(support.Model - 1);
 			const std::wstring entry = widen(entryPoint);
@@ -170,40 +164,78 @@ namespace irr
 			if (support.Native16Bit && (strstr(source, "float16_t") || strstr(source, "int16_t")))
 				arguments.push_back(L"-enable-16bit-types");
 
-			CIrrDxcIncludeHandler includeHandler(utils.Get(), fileSystem, 0);
-			DxcBuffer text = {};
-			text.Ptr = source;
-			text.Size = strlen(source);
-			text.Encoding = DXC_CP_UTF8;
-			ComPtr<IDxcResult> result;
-			if (FAILED(compiler->Compile(&text, arguments.data(), static_cast<UINT32>(arguments.size()), &includeHandler,
-				IID_PPV_ARGS(&result))) || !result)
+			CShaderIncludes includes(getDxcIncludeReader(fileSystem, 0));
+			const CShaderCache::Compiler run = [&](std::vector<u8>& code, bool& store)
 			{
-				outError = "IDxcCompiler3::Compile() failed before it could report diagnostics";
+				ComPtr<IDxcCompiler3> compiler;
+				ComPtr<IDxcUtils> utils;
+				if (FAILED(create(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler))) || FAILED(create(CLSID_DxcUtils, IID_PPV_ARGS(&utils))))
+				{
+					outError = "DxcCreateInstance() failed";
+					return false;
+				}
+				CIrrDxcIncludeHandler includeHandler(utils.Get(), includes);
+				DxcBuffer text = {};
+				text.Ptr = source;
+				text.Size = strlen(source);
+				text.Encoding = DXC_CP_UTF8;
+				ComPtr<IDxcResult> result;
+				if (FAILED(compiler->Compile(&text, arguments.data(), static_cast<UINT32>(arguments.size()), &includeHandler,
+					IID_PPV_ARGS(&result))) || !result)
+				{
+					outError = "IDxcCompiler3::Compile() failed before it could report diagnostics";
+					return false;
+				}
+				HRESULT status = E_FAIL;
+				result->GetStatus(&status);
+				ComPtr<IDxcBlob> object;
+				if (FAILED(status) || FAILED(result->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(&object), 0)) || !object ||
+					!object->GetBufferSize())
+				{
+					ComPtr<IDxcBlobUtf8> errors;
+					if (SUCCEEDED(result->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(&errors), 0)) && errors && errors->GetStringLength())
+						outError = errors->GetStringPointer();
+					else
+						outError = "DXC rejected the shader but produced no error text";
+					return false;
+				}
+				// IDxcBlob and ID3DBlob are one interface under two names.
+				if (FAILED(object.As(&outCode)))
+				{
+					outError = "the compiled shader is no ID3DBlob";
+					return false;
+				}
+				const u8* const bytes = static_cast<const u8*>(object->GetBufferPointer());
+				code.assign(bytes, bytes + object->GetBufferSize());
+				store = isSigned(outCode.Get());
+				return true;
+			};
+
+			std::vector<u8> code;
+			bool store = true;
+			if (!cache)
+				return run(code, store);
+			CShaderCacheKey key("DXIL");
+			key.addLibrary(L"dxcompiler.dll");
+			// Signs the code. Newer versions of the compiler do that themselves.
+			key.addLibrary(L"dxil.dll", false);
+			key.addText(source);
+			for (const wchar_t* argument : arguments)
+				key.addText(argument);
+			if (!cache->get(key, includes, entryPoint, run, code))
 				return false;
-			}
-			HRESULT status = E_FAIL;
-			result->GetStatus(&status);
-			ComPtr<IDxcBlob> object;
-			if (FAILED(status) || FAILED(result->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(&object), 0)) || !object ||
-				!object->GetBufferSize())
+			if (!outCode)
 			{
-				ComPtr<IDxcBlobUtf8> errors;
-				if (SUCCEEDED(result->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(&errors), 0)) && errors && errors->GetStringLength())
-					outError = errors->GetStringPointer();
-				else
-					outError = "DXC rejected the shader but produced no error text";
-				return false;
-			}
-			// IDxcBlob and ID3DBlob are one interface under two names.
-			if (FAILED(object.As(&outCode)))
-			{
-				outError = "the compiled shader is no ID3DBlob";
-				return false;
+				if (FAILED(D3DCreateBlob(code.size(), &outCode)))
+				{
+					outError = "no memory for the shader";
+					return false;
+				}
+				memcpy(outCode->GetBufferPointer(), code.data(), code.size());
 			}
 			return true;
 #else
-			(void)support; (void)source; (void)entryPoint; (void)stage; (void)fxcFlags; (void)fileSystem; (void)bindless;
+			(void)support; (void)source; (void)entryPoint; (void)stage; (void)fxcFlags; (void)cache; (void)fileSystem; (void)bindless;
 			outError = "built without _IRR_COMPILE_WITH_D3D12_DXC_";
 			return false;
 #endif

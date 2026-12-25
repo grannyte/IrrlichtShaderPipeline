@@ -202,6 +202,7 @@ static bool close(long a, long b) { return a >= b - 1 && a <= b + 1; }
 #include "draw2d.inl"
 #include "layout.inl"
 #include "cache.inl"
+#include "shadercache.inl"
 #include "adapter.inl"
 #include "sm6.inl"
 #include "windowmode.inl"
@@ -374,6 +375,7 @@ int main(int argc, char** argv)
 	if (argc > 2) // the checks that create devices of their own, as a process beside the others
 	{
 		cacheChecks(params.DriverType);
+		shaderCacheChecks(params.DriverType);
 		adapterChecks(params.DriverType);
 		multisampledTargetChecks(params.DriverType);
 		shaderModel6Checks(params.DriverType);

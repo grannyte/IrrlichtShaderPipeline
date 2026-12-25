@@ -25,6 +25,7 @@
 #include "CMeshManipulator.h"
 #include "coreutil.h"
 #include "CDriverProfile.h"
+#include "CFxcCompiler.h"
 #include "CDXGIFormats.h"
 #include "CDXGISwapchainColorSpace.h"
 #include "CDXGIVideoMemory.h"
@@ -253,6 +254,7 @@ namespace irr
 			DXGI_ADAPTER_DESC1 adapterDesc = {};
 			Adapter->GetDesc1(&adapterDesc);
 			PipelineLibrary.init(Device.Get(), adapterDesc, Params.PipelineCacheDirectory);
+			ShaderCache.init(Params.PipelineCacheDirectory, Params.VerifyShaderCache);
 
 			if (!createDescriptorHeaps())
 				return false;
@@ -1483,8 +1485,8 @@ namespace irr
 			compileFlags |= D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_AVOID_FLOW_CONTROL | D3DCOMPILE_ALL_RESOURCES_BOUND;
 #endif
 			ComPtr<ID3DBlob> compileErrors;
-			hr = D3DCompile(D3D12MipGenShaderHLSL, strlen(D3D12MipGenShaderHLSL), "D3D12MipGenShaderHLSL",
-				nullptr, nullptr, "VSMipGen", "vs_5_1", compileFlags, 0, &MipGenVS, &compileErrors);
+			hr = compileWithFxc(ShaderCache, nullptr, D3D12MipGenShaderHLSL, "D3D12MipGenShaderHLSL",
+				nullptr, "VSMipGen", "vs_5_1", compileFlags, &MipGenVS, &compileErrors);
 			if (FAILED(hr))
 			{
 				if (compileErrors)
@@ -1494,8 +1496,8 @@ namespace irr
 			}
 
 			compileErrors.Reset();
-			hr = D3DCompile(D3D12MipGenShaderHLSL, strlen(D3D12MipGenShaderHLSL), "D3D12MipGenShaderHLSL",
-				nullptr, nullptr, "PSMipGen", "ps_5_1", compileFlags, 0, &MipGenPS, &compileErrors);
+			hr = compileWithFxc(ShaderCache, nullptr, D3D12MipGenShaderHLSL, "D3D12MipGenShaderHLSL",
+				nullptr, "PSMipGen", "ps_5_1", compileFlags, &MipGenPS, &compileErrors);
 			if (FAILED(hr))
 			{
 				if (compileErrors)
@@ -4339,8 +4341,8 @@ namespace irr
 		{
 			if (!ViewMask)
 				return;
-			inputs.VS = CD3D12MaterialRenderer::getBuiltInDxil(inputs.VS, ResourceOwner->Dxil);
-			inputs.PS = CD3D12MaterialRenderer::getBuiltInDxil(inputs.PS, ResourceOwner->Dxil);
+			inputs.VS = CD3D12MaterialRenderer::getBuiltInDxil(ResourceOwner->ShaderCache, inputs.VS, ResourceOwner->Dxil);
+			inputs.PS = CD3D12MaterialRenderer::getBuiltInDxil(ResourceOwner->ShaderCache, inputs.PS, ResourceOwner->Dxil);
 		}
 
 		void CD3D12Driver::setTransform(E_TRANSFORMATION_STATE state, const core::matrix4& mat)
@@ -10142,7 +10144,7 @@ namespace irr
 					break;
 				}
 
-				if (!renderer->compileBuiltIn(D3D12DefaultShaderHLSL, vsEntryPoint, psEntryPoint, vsEntryPoint2T, psEntryPointUV2))
+				if (!renderer->compileBuiltIn(ShaderCache, D3D12DefaultShaderHLSL, vsEntryPoint, psEntryPoint, vsEntryPoint2T, psEntryPointUV2))
 				{
 					renderer->drop();
 					os::Printer::log("CD3D12Driver: compilation d'un material renderer integre a echoue "
@@ -10254,7 +10256,7 @@ namespace irr
 				geometryShaderProgram, geometryShaderEntryPointName, gsCompileTarget,
 				hullShaderProgram, hullShaderEntryPointName, hsCompileTarget,
 				domainShaderProgram, domainShaderEntryPointName, dsCompileTarget,
-				FileSystem, Dxil, queryFeature(EVDF_BINDLESS)))
+				ResourceOwner->ShaderCache, FileSystem, Dxil, queryFeature(EVDF_BINDLESS)))
 			{
 				renderer->drop();
 				return -1;
@@ -10277,7 +10279,7 @@ namespace irr
 			CD3D12MaterialRenderer* renderer = new CD3D12MaterialRenderer();
 			if (!desc.Mesh.isUsed() || !desc.Pixel.isUsed())
 				refuse("addMeshShaderMaterial", "the mesh and the pixel shader have to be there");
-			else if (renderer->compileMeshFromHLSL(desc, FileSystem, Dxil, queryFeature(EVDF_BINDLESS)))
+			else if (renderer->compileMeshFromHLSL(desc, ResourceOwner->ShaderCache, FileSystem, Dxil, queryFeature(EVDF_BINDLESS)))
 				return registerCompiledMaterial(renderer, desc.Callback, desc.BaseMaterial, desc.UserData);
 			renderer->drop();
 			return -1;
@@ -10289,7 +10291,7 @@ namespace irr
 				return -1;
 			CD3D12MaterialRenderer* const renderer = new CD3D12MaterialRenderer();
 			s32 materialType = -1;
-			if (renderer->compileRayTracing(desc, FileSystem, Dxil, queryFeature(EVDF_BINDLESS)) && createRayPipeline(*renderer))
+			if (renderer->compileRayTracing(desc, ResourceOwner->ShaderCache, FileSystem, Dxil, queryFeature(EVDF_BINDLESS)) && createRayPipeline(*renderer))
 			{
 				if (desc.Callback)
 					desc.Callback->grab();
@@ -10509,7 +10511,7 @@ namespace irr
 			// compile+reflechit (CD3D12MaterialRenderer::compileComputeFromHLSL()), le driver
 			// orchestre juste callback/enregistrement.
 			CD3D12MaterialRenderer* renderer = new CD3D12MaterialRenderer();
-			if (!renderer->compileComputeFromHLSL(computeShaderProgram, computeShaderEntryPointName, csCompileTarget, FileSystem, Dxil, queryFeature(EVDF_BINDLESS)))
+			if (!renderer->compileComputeFromHLSL(computeShaderProgram, computeShaderEntryPointName, csCompileTarget, ResourceOwner->ShaderCache, FileSystem, Dxil, queryFeature(EVDF_BINDLESS)))
 			{
 				renderer->drop();
 				return -1;

@@ -163,6 +163,7 @@ namespace irr
 			}
 			virtual IAccelerationStructure* createSceneAccelerationStructure(u32 maxInstances) _IRR_OVERRIDE_ { return ImmediateDriver->createSceneAccelerationStructure(maxInstances); }
 			virtual const CNullDriverCommon* getRayOwner() const _IRR_OVERRIDE_ { return ImmediateDriver; }
+			virtual SShaderCompileStatistics getShaderCompileStatistics() const _IRR_OVERRIDE_ { return ImmediateDriver->getShaderCompileStatistics(); }
 			virtual void removeTexture(ITexture* texture) _IRR_OVERRIDE_ { ImmediateDriver->removeTexture(texture); }
 			virtual void removeAllTextures() _IRR_OVERRIDE_ { ImmediateDriver->removeAllTextures(); }
 

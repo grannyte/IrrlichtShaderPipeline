@@ -36,6 +36,8 @@ namespace irr
 
 	namespace video
 	{
+		class CShaderCache;
+
 		//! First word of every SPIR-V module, in host byte order.
 		static const u32 SpirvMagicWord = 0x07230203u;
 
@@ -94,12 +96,13 @@ namespace irr
 			\param reflectSemantics HLSL only: keep the semantic names of the stage variables in the
 			module (DXC's -fspv-reflect), which the stream-output patch matches a vertexTypeOut
 			against. The extensions this adds are stripped again by that patch.
-			\param hlslOptions Graphics-stage DXC switches; 0 means none of them. */
+			\param hlslOptions Graphics-stage DXC switches; 0 means none of them.
+			\param cache Where compiled HLSL is kept, 0 to compile in any case. */
 			static bool compileToSpirv(const c8* source, u32 sourceLength, const c8* entryPoint,
 				E_SHADER_TYPE stage, E_GPU_SHADING_LANGUAGE lang,
 				std::vector<u32>& outSpirv, core::stringc& outError,
 				io::IFileSystem* includeFileSystem = 0, const c8* includeDirectory = 0,
-				bool reflectSemantics = false, const SVulkanHlslStageOptions* hlslOptions = 0);
+				bool reflectSemantics = false, const SVulkanHlslStageOptions* hlslOptions = 0, CShaderCache* cache = 0);
 
 			//! Compiles a trivial HLSL pixel shader once, so a missing or SPIR-V-less dxcompiler.dll shows
 			//! at start-up rather than on the first material.

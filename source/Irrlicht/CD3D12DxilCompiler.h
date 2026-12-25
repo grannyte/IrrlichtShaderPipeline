@@ -26,6 +26,8 @@ namespace irr
 
 	namespace video
 	{
+		class CShaderCache;
+
 		//! What the device takes, see CD3D12DxilCompiler::probe().
 		struct SD3D12DxilSupport
 		{
@@ -46,10 +48,11 @@ namespace irr
 			/** \param fxcFlags The D3DCOMPILE_ flags FXC would get: optimisation, debug
 			information, flow control and IEEE strictness are passed on.
 			\param entryPoint Not for EST_RAY_TRACING_SHADER, whose functions tell their stage.
+			\param cache 0 to compile in any case.
 			\param bindless Defines IRR_BINDLESS for IrrBindless.hlsl.
 			\param outError Diagnostics of the compiler when it returns false. */
 			static bool compile(const SD3D12DxilSupport& support, const c8* source, const c8* entryPoint,
-				E_SHADER_TYPE stage, UINT fxcFlags, io::IFileSystem* fileSystem,
+				E_SHADER_TYPE stage, UINT fxcFlags, CShaderCache* cache, io::IFileSystem* fileSystem,
 				Microsoft::WRL::ComPtr<ID3DBlob>& outCode, core::stringc& outError, bool bindless = false);
 
 			//! D3DReflect() for either kind of bytecode: d3dcompiler_47.dll does not read DXIL.

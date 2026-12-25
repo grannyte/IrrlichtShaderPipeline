@@ -7,7 +7,7 @@ interface, this one the order of commands, resource lifetimes, limits and memory
 
 ```
 driverChecks.exe vulkan|d3d11|d3d12           ordering, shapes, samplers, limits, layout, 2D, deferred contexts
-driverChecks.exe <driver> devices             pipeline cache, adapters, multisampled back buffer, shader model 6
+driverChecks.exe <driver> devices             pipeline and shader cache, adapters, multisampled back buffer, shader model 6
 driverChecks.exe <driver> materials           what one material leaves behind for the next
 driverChecks.exe <driver> capabilities        every EVDF_* flag beside what the driver does
 driverChecks.exe <driver> state               stencil, blend equations, depth bias and clamp, scissors, depth ranges
@@ -34,7 +34,7 @@ All but the last may run side by side, and so may the three drivers.
 
 - `layout.inl`: C++ structs in constant and structured buffers, packed as Direct3D packs them
 - `deferred.inl`, `draw2d.inl`, `limits.inl`, `samplers.inl`, `shapes.inl`: what their names say
-- `cache.inl`, `adapter.inl`: checks that create devices of their own
+- `cache.inl`, `shadercache.inl`, `adapter.inl`: checks that create devices of their own
 - `sm6.inl`: the same, for `PreferShaderModel6`: wave intrinsics, 16 and 64 bit types, newer shader models
 - `features.inl`: pixel-stage UAVs, predication, timers, statistics and tiled resources, most of them across a
   submission in the middle of a scene

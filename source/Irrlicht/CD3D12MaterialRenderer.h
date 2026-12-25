@@ -240,12 +240,12 @@ namespace irr
 			//! Renderer for a built-in material: compiles the embedded default HLSL at Shader Model
 			//! 5.0 with no reflection (built-ins have no user cbuffer). The 2TCoords entry points,
 			//! if both given, additionally compile VS2TCoords/PS2TCoords.
-			bool compileBuiltIn(const c8* hlslSource, const c8* vertexShaderEntryPoint, const c8* pixelShaderEntryPoint,
+			bool compileBuiltIn(CShaderCache& cache, const c8* hlslSource, const c8* vertexShaderEntryPoint, const c8* pixelShaderEntryPoint,
 				const c8* vertexShaderEntryPoint2TCoords = nullptr, const c8* pixelShaderEntryPointUV2 = nullptr);
 
 			//! A built-in shader for a pipeline with view instancing, which takes no DXBC: compiled on first use.
 			//! Any other shader comes back as it is.
-			static ID3DBlob* getBuiltInDxil(ID3DBlob* code, const SD3D12DxilSupport& dxil);
+			static ID3DBlob* getBuiltInDxil(CShaderCache& cache, ID3DBlob* code, const SD3D12DxilSupport& dxil);
 
 			//! Interface parity with CD3D11MaterialRenderer: returns VS, or GS if there is no VS.
 			//! D3D12 does not need it internally -- the PSO embeds the input layout.
@@ -261,28 +261,23 @@ namespace irr
 			bool compileFromHLSL(
 				const c8* vertexShaderProgram, const c8* vertexShaderEntryPointName, E_VERTEX_SHADER_TYPE vsCompileTarget,
 				const c8* pixelShaderProgram, const c8* pixelShaderEntryPointName, E_PIXEL_SHADER_TYPE psCompileTarget,
-				const c8* geometryShaderProgram = nullptr, const c8* geometryShaderEntryPointName = nullptr,
-				E_GEOMETRY_SHADER_TYPE gsCompileTarget = EGST_COUNT,
-				const c8* hullShaderProgram = nullptr, const c8* hullShaderEntryPointName = nullptr,
-				E_HULL_SHADER_TYPE hsCompileTarget = EHST_COUNT,
-				const c8* domainShaderProgram = nullptr, const c8* domainShaderEntryPointName = nullptr,
-				E_DOMAIN_SHADER_TYPE dsCompileTarget = EDST_COUNT,
-				io::IFileSystem* fileSystem = nullptr, const SD3D12DxilSupport& dxil = SD3D12DxilSupport(),
-				bool bindless = false);
+				const c8* geometryShaderProgram, const c8* geometryShaderEntryPointName, E_GEOMETRY_SHADER_TYPE gsCompileTarget,
+				const c8* hullShaderProgram, const c8* hullShaderEntryPointName, E_HULL_SHADER_TYPE hsCompileTarget,
+				const c8* domainShaderProgram, const c8* domainShaderEntryPointName, E_DOMAIN_SHADER_TYPE dsCompileTarget,
+				CShaderCache& cache, io::IFileSystem* fileSystem, const SD3D12DxilSupport& dxil, bool bindless);
 
 			//! Compute renderer (addComputeShader()): compiles and reflects csProgram alone. Kept
 			//! separate from compileFromHLSL(), which requires a VS+PS a compute material lacks.
 			bool compileComputeFromHLSL(const c8* computeShaderProgram,
 				const c8* computeShaderEntryPointName, E_COMPUTE_SHADER_TYPE csCompileTarget,
-				io::IFileSystem* fileSystem = nullptr, const SD3D12DxilSupport& dxil = SD3D12DxilSupport(),
-				bool bindless = false);
+				CShaderCache& cache, io::IFileSystem* fileSystem, const SD3D12DxilSupport& dxil, bool bindless);
 
 			//! Renderer of addMeshShaderMaterial(). FXC has no such stages, so `dxil` has to have 6.5.
-			bool compileMeshFromHLSL(const SMeshShaderDesc& desc, io::IFileSystem* fileSystem, const SD3D12DxilSupport& dxil,
+			bool compileMeshFromHLSL(const SMeshShaderDesc& desc, CShaderCache& cache, io::IFileSystem* fileSystem, const SD3D12DxilSupport& dxil,
 				bool bindless);
 
 			//! Renderer of addRayTracingMaterial(), whose description is checked already. Needs DXC as well.
-			bool compileRayTracing(const SRayTracingDesc& desc, io::IFileSystem* fileSystem, const SD3D12DxilSupport& dxil,
+			bool compileRayTracing(const SRayTracingDesc& desc, CShaderCache& cache, io::IFileSystem* fileSystem, const SD3D12DxilSupport& dxil,
 				bool bindless);
 
 			//! Mirrors CD3D11MaterialRenderer::getConstantBufferID().
@@ -290,7 +285,7 @@ namespace irr
 
 		private:
 			//! Compiles the stages, at most 5, reflects them and keeps their code.
-			bool compileAndReflect(SD3D12StageSource* stages, u32 count, io::IFileSystem* fileSystem,
+			bool compileAndReflect(SD3D12StageSource* stages, u32 count, CShaderCache& cache, io::IFileSystem* fileSystem,
 				const SD3D12DxilSupport& dxil, bool bindless);
 
 			//! Reflects a compiled blob into outBuffers/outVariables. A cbuffer whose register

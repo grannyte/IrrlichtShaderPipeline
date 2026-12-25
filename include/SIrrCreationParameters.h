@@ -78,6 +78,7 @@ namespace irr
 			ColorSpace(ESCS_SRGB_NONLINEAR),
 			PreferShaderModel6(false),
 			WindowMode(EWM_WINDOWED),
+			VerifyShaderCache(false),
 			SDK_version_do_not_use(IRRLICHT_SDK_VERSION)
 		{
 		}
@@ -116,6 +117,7 @@ namespace irr
 			PreferShaderModel6 = other.PreferShaderModel6;
 			WindowMode = other.WindowMode;
 			PipelineCacheDirectory = other.PipelineCacheDirectory;
+			VerifyShaderCache = other.VerifyShaderCache;
 			return *this;
 		}
 
@@ -359,13 +361,23 @@ namespace irr
 		/** Fullscreen == true is read as EWM_FULLSCREEN. Default: EWM_WINDOWED. */
 		E_WINDOW_MODE WindowMode;
 
-		//! Directory the driver keeps its compiled pipelines in between two runs (D3D12, Vulkan).
-		/** Created if missing; one file per API and adapter, read at creation and written when the
+		//! Directory the driver keeps compiled shaders and pipelines in between two runs (D3D11, D3D12, Vulkan).
+		/** UTF-8, created if missing. All devices and drivers may use the same one. Safe to delete at any time.
+
+		Shaders: what the HLSL compiler made of a source is in "shaders", one file per source, and is read
+		instead of compiling it again as long as the source, its includes, the settings and the compiler are the
+		same. See VerifyShaderCache and IVideoDriver::getShaderCompileStatistics().
+
+		Pipelines (D3D12, Vulkan): one file per API and adapter, read at creation and written when the
 		device closes. D3D12 also creates the pipelines a shader was used for in the previous run
 		on background threads, as soon as the shader is added; a debug build then leaves the debug
-		information of the shaders out of them. Safe to delete at any time.
+		information of the shaders out of them.
 		Default: empty, nothing is read or written. */
 		io::path PipelineCacheDirectory;
+
+		//! Compiles every shader even if PipelineCacheDirectory has it, and logs an error where the two differ.
+		/** Default: false. */
+		bool VerifyShaderCache;
 
 		//! Don't use or change this parameter.
 		/** Always set it to IRRLICHT_SDK_VERSION, which is done by default.

@@ -322,8 +322,8 @@ namespace irr
 
 			void addMacros(core::array<D3D_SHADER_MACRO>& macroArray);
 
-			bool compileShader(LPCVOID pSrcData, SIZE_T SrcDataSize, LPCSTR pSourceName, const D3D_SHADER_MACRO* pDefines, ID3DInclude* pInclude,
-				LPCSTR pEntrypoint, LPCSTR pTarget, UINT Flags1, UINT Flags2, ID3DBlob** ppCode);
+			bool compileShader(const c8* source, const D3D_SHADER_MACRO* pDefines, LPCSTR pEntrypoint, LPCSTR pTarget,
+				UINT flags, ID3DBlob** ppCode);
 
 			E_GPU_SHADING_LANGUAGE Lang;
 
@@ -345,7 +345,7 @@ namespace irr
 
 			ID3D10Blob* buffer;
 
-			ID3DInclude* includer;
+			io::IFileSystem* FileSystem;	//!< of the includes, may be 0
 
 			SShader* shaders[EST_COUNT];
 

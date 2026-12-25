@@ -292,6 +292,8 @@ namespace irr
 		u32 findMemoryTypeIndex(const VkPhysicalDeviceMemoryProperties& memProps,
 			u32 typeBits, VkMemoryPropertyFlags required);
 
+		class CShaderCache;
+
 		//! What HLSL user shaders are compiled for, see SIrrlichtCreationParameters::PreferShaderModel6.
 		//! The default is what every Vulkan device takes.
 		struct SVulkanHlslTarget
@@ -389,6 +391,7 @@ namespace irr
 			bool HasFormatlessStorage = false;	//!< storage images read and written without a format in the shader
 			bool HasScalarBlockLayout = false;	//!< scalarBlockLayout: buffers may be packed as D3D packs them
 			SVulkanHlslTarget HlslTarget;
+			CShaderCache* ShaderCache = nullptr;	//!< of the immediate driver
 			bool HasMirrorClamp = false;		//!< VK_KHR_sampler_mirror_clamp_to_edge: ETC_MIRROR_CLAMP*
 			//! VK_EXT_custom_border_color: samplers that may still use a SMaterialLayer::BorderColor of
 			//! their own, 0 without it.

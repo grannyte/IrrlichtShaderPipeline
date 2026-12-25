@@ -24,6 +24,7 @@
 #include "CNullDriverCommon.h"
 #include "CCommandBufferDriver.h"
 #include "CTransientTargetHelpers.h"
+#include "CShaderCache.h"
 #include <atomic>
 #include <shared_mutex>
 #include <concrt.h>
@@ -111,6 +112,10 @@ namespace irr
 			//! Merges what a stage declares at t<slot> into `kinds`, one entry per slot for all graphics stages.
 			/** \return false, logged, when another stage declares something else there. */
 			static bool mergeResourceKind(u8* kinds, u32 slot, E_SHADER_RESOURCE_KIND kind);
+
+			//! For the drivers that compile HLSL, which open it at creation. A deferred context has no use for its own.
+			CShaderCache ShaderCache;
+			virtual SShaderCompileStatistics getShaderCompileStatistics() const _IRR_OVERRIDE_ { return ShaderCache.getStatistics(); }
 
 			//! See IVideoDriver: the flag is stored here, the drivers read PerTargetBlend in their
 			//! setRenderTarget(array).

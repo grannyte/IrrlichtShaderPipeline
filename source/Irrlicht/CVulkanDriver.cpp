@@ -478,6 +478,8 @@ namespace irr
 			createComputeQueue();
 			createCopyQueue();
 			loadPipelineCache();
+			ShaderCache.init(Params.PipelineCacheDirectory, Params.VerifyShaderCache);
+			Context.ShaderCache = &ShaderCache;
 
 			VkCommandPoolCreateInfo poolInfo = {};
 			poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;

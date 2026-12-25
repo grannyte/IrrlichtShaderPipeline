@@ -1016,7 +1016,7 @@ namespace irr
 
 			if (!CVulkanShaderCompiler::compileToSpirv(source.Source, source.SourceLength, entryPoint,
 				info.ShaderType, lang, spirv, compileError, FileSystem, directory.size() ? directory.c_str() : 0,
-				streamOutput, &options))
+				streamOutput, &options, context.ShaderCache))
 			{
 				core::stringc message = "compilation failed (";
 				message += CVulkanShaderCompiler::getLanguageName(lang);

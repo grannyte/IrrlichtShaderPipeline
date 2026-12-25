@@ -367,10 +367,14 @@ namespace irr
 			}
 #endif
 
+			//! To be raised when CVulkanHlslLegacyRewriter, hintSelections() or the retries of compileHlslWithDxc() change:
+			//! saved shaders went through them.
+			const u32 SpirvRevision = 1;
+
 			bool compileHlslWithDxc(const c8* source, u32 length, const c8* entryPoint,
 				E_SHADER_TYPE stage, std::vector<u32>& outSpirv, core::stringc& outError,
 				io::IFileSystem* includeFileSystem, const c8* includeDirectory, bool reflectSemantics,
-				const SVulkanHlslStageOptions* options = 0)
+				const SVulkanHlslStageOptions* options = 0, CShaderCache* cache = 0)
 			{
 				const wchar_t* const profilePrefix = dxcTargetProfile(stage);
 				if (!profilePrefix)
@@ -386,18 +390,6 @@ namespace irr
 				if (!DxcCreateInstanceFn)
 					return false;
 
-				IDxcCompiler3* compiler = 0;
-				if (FAILED(DxcCreateInstanceFn(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler))) || !compiler)
-				{
-					outError = "DxcCreateInstance(CLSID_DxcCompiler) failed.";
-					return false;
-				}
-
-				// Without a utils object DXC refuses every #include.
-				IDxcUtils* utils = 0;
-				if (FAILED(DxcCreateInstanceFn(CLSID_DxcUtils, IID_PPV_ARGS(&utils))))
-					utils = 0;
-
 				const bool rays = stage == EST_RAY_TRACING_SHADER;
 				const bool graphics = stage != EST_COMPUTE_SHADER && !rays;
 				const bool legacy = graphics && stage != EST_MESH_SHADER && stage != EST_AMPLIFICATION_SHADER;
@@ -405,8 +397,7 @@ namespace irr
 				CVulkanHlslLegacyRewriter rewriter(stage, entryPoint);
 				if (legacy)
 					rewriter.rewriteMain(text, options ? options->SourceName : 0);
-				CIrrDxcIncludeHandler includeHandler(utils, includeFileSystem, includeDirectory,
-					legacy ? [&rewriter](std::string& text) { rewriter.rewriteInclude(text); } : std::function<void(std::string&)>());
+				CShaderIncludes includes(getDxcIncludeReader(includeFileSystem, includeDirectory));
 
 				const std::wstring entry = widen(entryPoint);
 				const std::wstring maxTextures = L"MAX_TEXTURES=" + std::to_wstring(_IRR_MATERIAL_MAX_TEXTURES_);
@@ -475,48 +466,96 @@ namespace irr
 				if (formatless)
 					arguments.push_back(L"-fspv-use-unknown-image-format");
 
-				bool compiled = runDxc(compiler, text, arguments, utils ? &includeHandler : 0, outSpirv, outError);
+				const CShaderCache::Compiler run = [&](std::vector<u8>& code, bool&)
+				{
+					IDxcCompiler3* compiler = 0;
+					if (FAILED(DxcCreateInstanceFn(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler))) || !compiler)
+					{
+						outError = "DxcCreateInstance(CLSID_DxcCompiler) failed.";
+						return false;
+					}
+
+					// Without a utils object DXC refuses every #include.
+					IDxcUtils* utils = 0;
+					if (FAILED(DxcCreateInstanceFn(CLSID_DxcUtils, IID_PPV_ARGS(&utils))))
+						utils = 0;
+					CIrrDxcIncludeHandler includeHandler(utils, includes,
+						legacy ? [&rewriter](std::string& text) { rewriter.rewriteInclude(text); } : std::function<void(std::string&)>());
+
+					bool compiled = runDxc(compiler, text, arguments, utils ? &includeHandler : 0, outSpirv, outError);
 #ifdef _DEBUG
-				// A D3D9 sampler met only in an include: -Od cannot legalize its emulating struct.
-				if (!compiled && rewriter.usesLegacySamplers() && arguments[optimization] != std::wstring(L"-O1"))
-				{
-					arguments[optimization] = L"-O1";
-					compiled = runDxc(compiler, text, arguments, utils ? &includeHandler : 0, outSpirv, outError);
-				}
+					// A D3D9 sampler met only in an include: -Od cannot legalize its emulating struct.
+					if (!compiled && rewriter.usesLegacySamplers() && arguments[optimization] != std::wstring(L"-O1"))
+					{
+						arguments[optimization] = L"-O1";
+						compiled = runDxc(compiler, text, arguments, utils ? &includeHandler : 0, outSpirv, outError);
+					}
 #endif
-				// An atomic on a storage image is the one access that needs a format; DXC's validator says so.
-				// The view of a Buffer<T> is chosen by the declared format, which the flag drops as well.
-				if (formatless && (compiled ? hasFormatlessTexelBuffer(outSpirv) :
-					outError.find("OpImageTexelPointer") >= 0))
-				{
-					arguments.pop_back();
-					compiled = runDxc(compiler, text, arguments, utils ? &includeHandler : 0, outSpirv, outError);
-				}
-				if (utils)
-					utils->Release();
-				compiler->Release();
-				if (compiled && !target.StageIO16 && declaresCapability(outSpirv, 4436)) // StorageInputOutput16
-				{
-					outError = "this device passes no 16 bit values between two stages, use 32 bit ones there";
-					return false;
-				}
-				// What shader model 6.5 adds and the device was not asked for.
-				if (compiled && target.Model >= 5 && declaresCapability(outSpirv, 5297))
-				{
-					outError = "WaveMultiPrefix*() is not supported";
-					return false;
-				}
-				if (compiled && !target.RayQuery && declaresCapability(outSpirv, 4472))
-				{
-					outError = "ray queries need EVDF_RAY_QUERY";
-					return false;
-				}
+					// An atomic on a storage image is the one access that needs a format; DXC's validator says so.
+					// The view of a Buffer<T> is chosen by the declared format, which the flag drops as well.
+					if (formatless && (compiled ? hasFormatlessTexelBuffer(outSpirv) :
+						outError.find("OpImageTexelPointer") >= 0))
+					{
+						arguments.pop_back();
+						compiled = runDxc(compiler, text, arguments, utils ? &includeHandler : 0, outSpirv, outError);
+					}
+					if (utils)
+						utils->Release();
+					compiler->Release();
+					if (compiled && !target.StageIO16 && declaresCapability(outSpirv, 4436)) // StorageInputOutput16
+					{
+						outError = "this device passes no 16 bit values between two stages, use 32 bit ones there";
+						return false;
+					}
+					// What shader model 6.5 adds and the device was not asked for.
+					if (compiled && target.Model >= 5 && declaresCapability(outSpirv, 5297))
+					{
+						outError = "WaveMultiPrefix*() is not supported";
+						return false;
+					}
+					if (compiled && !target.RayQuery && declaresCapability(outSpirv, 4472))
+					{
+						outError = "ray queries need EVDF_RAY_QUERY";
+						return false;
+					}
 #ifndef _DEBUG
-				// A branch around TraceRay() can not be flattened.
-				if (compiled && (!rays || preferFlowControl))
-					hintSelections(outSpirv, preferFlowControl);
+					// A branch around TraceRay() can not be flattened.
+					if (compiled && (!rays || preferFlowControl))
+						hintSelections(outSpirv, preferFlowControl);
 #endif
-				return compiled;
+					if (compiled)
+					{
+						const u8* const bytes = reinterpret_cast<const u8*>(outSpirv.data());
+						code.assign(bytes, bytes + outSpirv.size() * sizeof(u32));
+					}
+					return compiled;
+				};
+
+				std::vector<u8> code;
+				bool store = true;
+				if (!cache)
+					return run(code, store);
+				CShaderCacheKey key("SPIR-V");
+				key.addNumber(SpirvRevision);
+				key.addLibrary(L"dxcompiler.dll");
+				key.addBytes(source, length);
+				key.addText(text.c_str());
+				key.addText(entryPoint);
+				key.addNumber(stage);
+				key.addText(options ? options->SourceName : 0);
+				for (const wchar_t* argument : arguments)
+					key.addText(argument);
+				// What no argument tells: they refuse or alter the result.
+				key.addNumber(target.StageIO16);
+				key.addNumber(target.RayQuery);
+#ifndef _DEBUG
+				key.addNumber(preferFlowControl);
+#endif
+				if (!cache->get(key, includes, entryPoint, run, code))
+					return false;
+				outSpirv.resize(code.size() / sizeof(u32));
+				memcpy(outSpirv.data(), code.data(), outSpirv.size() * sizeof(u32));
+				return true;
 			}
 #endif // _IRR_COMPILE_WITH_VULKAN_DXC_
 		}
@@ -525,8 +564,9 @@ namespace irr
 			const c8* entryPoint, E_SHADER_TYPE stage, E_GPU_SHADING_LANGUAGE lang,
 			std::vector<u32>& outSpirv, core::stringc& outError,
 			io::IFileSystem* includeFileSystem, const c8* includeDirectory, bool reflectSemantics,
-			const SVulkanHlslStageOptions* hlslOptions)
+			const SVulkanHlslStageOptions* hlslOptions, CShaderCache* cache)
 		{
+			(void)cache;
 			(void)includeFileSystem;
 			(void)includeDirectory;
 			(void)reflectSemantics;
@@ -561,7 +601,7 @@ namespace irr
 				// Only DXC is built in, so EGSL_DEFAULT falls back to meaning HLSL -- the same
 				// sources the Direct3D backends take, which is the useful reading of "default" here.
 				if (compileHlslWithDxc(source, length, effectiveEntryPoint(entryPoint), stage,
-						outSpirv, outError, includeFileSystem, includeDirectory, reflectSemantics, hlslOptions))
+						outSpirv, outError, includeFileSystem, includeDirectory, reflectSemantics, hlslOptions, cache))
 					return true;
 #else
 				outError = "The Vulkan driver was built without a shader source compiler. Define "

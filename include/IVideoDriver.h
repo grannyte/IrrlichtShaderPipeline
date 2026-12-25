@@ -57,6 +57,14 @@ namespace irr
 		class IMaterialRenderer;
 		class IGPUProgrammingServices;
 
+		//! See IVideoDriver::getShaderCompileStatistics(). Every entry point of a source counts for itself.
+		struct SShaderCompileStatistics
+		{
+			u32 Compiled = 0;	//!< went through the compiler, whether it took them or not
+			u32 Loaded = 0;		//!< read from SIrrlichtCreationParameters::PipelineCacheDirectory
+			u32 Mismatched = 0;	//!< of those compiled, how many differ from what was saved (VerifyShaderCache)
+		};
+
 		//! enumeration for geometry transformation states
 		enum E_TRANSFORMATION_STATE
 		{
@@ -2498,6 +2506,10 @@ namespace irr
 			\param size DispatchRaysDimensions(): the ray generation shader runs X * Y * Z times, at most 2^30.
 			\return false when nothing was traced. */
 			virtual bool dispatchRays(const core::vector3d<u32>& size) { return false; }
+
+			//! What became of the HLSL sources given to the driver so far, those of its built-in materials included.
+			/** All 0 on a driver other than D3D11, D3D12 and Vulkan. Counts without SIrrlichtCreationParameters::PipelineCacheDirectory as well. */
+			virtual SShaderCompileStatistics getShaderCompileStatistics() const { return SShaderCompileStatistics(); }
 		};
 
 	} // end namespace video

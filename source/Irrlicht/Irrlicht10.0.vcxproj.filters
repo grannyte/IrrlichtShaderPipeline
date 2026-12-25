@@ -1424,6 +1424,12 @@
     <ClInclude Include="CD3D12PipelineLibrary.h">
       <Filter>Irrlicht\video\Direct3D12</Filter>
     </ClInclude>
+    <ClInclude Include="CShaderCache.h">
+      <Filter>Irrlicht\video</Filter>
+    </ClInclude>
+    <ClInclude Include="CFxcCompiler.h">
+      <Filter>Irrlicht\video</Filter>
+    </ClInclude>
     <ClInclude Include="CPipelineCacheFile.h">
       <Filter>Irrlicht\video</Filter>
     </ClInclude>
@@ -2565,6 +2571,12 @@
     </ClCompile>
     <ClCompile Include="CD3D12Bindless.cpp">
       <Filter>Irrlicht\video\Direct3D12</Filter>
+    </ClCompile>
+    <ClCompile Include="CShaderCache.cpp">
+      <Filter>Irrlicht\video</Filter>
+    </ClCompile>
+    <ClCompile Include="CFxcCompiler.cpp">
+      <Filter>Irrlicht\video</Filter>
     </ClCompile>
     <ClCompile Include="CD3D12PipelineLibrary.cpp">
       <Filter>Irrlicht\video\Direct3D12</Filter>

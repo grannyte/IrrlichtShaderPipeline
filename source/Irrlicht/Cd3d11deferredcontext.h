@@ -132,6 +132,7 @@ namespace irr
 			{
 				return ImmediateDriver->getGPUProgrammingServices();
 			}
+			virtual SShaderCompileStatistics getShaderCompileStatistics() const override { return ImmediateDriver->getShaderCompileStatistics(); }
 
 		protected:
 			// Redirect to the immediate driver's authoritative table

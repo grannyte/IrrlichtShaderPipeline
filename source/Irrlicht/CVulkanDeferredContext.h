@@ -185,6 +185,7 @@ namespace irr
 
 		protected:
 			virtual const CNullDriverCommon* getRayOwner() const _IRR_OVERRIDE_ { return ImmediateDriver; }
+			virtual SShaderCompileStatistics getShaderCompileStatistics() const _IRR_OVERRIDE_ { return ImmediateDriver->getShaderCompileStatistics(); }
 
 		private:
 			CVulkanDriver* ImmediateDriver;

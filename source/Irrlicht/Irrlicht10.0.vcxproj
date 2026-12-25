@@ -1573,6 +1573,8 @@
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
     </ClInclude>
     <ClInclude Include="CPipelineCacheFile.h" />
+    <ClInclude Include="CShaderCache.h" />
+    <ClInclude Include="CFxcCompiler.h" />
     <ClInclude Include="C2DPrimitiveList.h" />
     <ClInclude Include="CD3D12PSOCache.h">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
@@ -2290,6 +2292,8 @@
     <ClCompile Include="aesGladman\pwd2key.cpp" />
     <ClCompile Include="aesGladman\sha1.cpp" />
     <ClCompile Include="aesGladman\sha2.cpp" />
+    <ClCompile Include="CShaderCache.cpp" />
+    <ClCompile Include="CFxcCompiler.cpp" />
     <ClCompile Include="bzip2\blocksort.c" />
     <ClCompile Include="bzip2\bzcompress.c" />
     <ClCompile Include="bzip2\bzlib.c" />

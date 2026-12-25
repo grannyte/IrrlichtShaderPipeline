@@ -14,7 +14,7 @@
 #include "irrMap.h"
 #include "CD3D11Driver.h"
 #include "CD3D11CallBridge.h"
-#include "BindlessShaderInclude.h"
+#include "CFxcCompiler.h"
 
 #include <d3dcompiler.h>
 
@@ -23,65 +23,6 @@
 concurrency::critical_section mylock;
 //this is a nasty hack not thread safe
 const irr::core::stringc value = irr::core::stringc(irr::video::MATERIAL_MAX_TEXTURES);
-
-class CShaderInclude : public ID3DInclude
-{
-public:
-	CShaderInclude(irr::io::IFileSystem* fileSystem)
-	{
-		FileSystem = fileSystem;
-	}
-
-	STDMETHOD(Close(LPCVOID pData))
-	{
-		irr::c8* data = (irr::c8*)pData;
-
-		if (data != irr::video::BindlessInclude)
-			delete[] data;
-
-		return S_OK;
-	}
-
-	STDMETHOD(Open(D3D_INCLUDE_TYPE IncludeType, LPCSTR pFileName, LPCVOID pParentData, LPCVOID* ppData, UINT* pBytes))
-	{
-		if (!strcmp(pFileName, irr::video::BindlessIncludeName))
-		{
-			// Says that there is no such thing on this driver.
-			*ppData = irr::video::BindlessInclude;
-			*pBytes = sizeof(irr::video::BindlessInclude) - 1;
-			return S_OK;
-		}
-
-		irr::core::stringc lfilename = "media//shaders//";
-		lfilename.append(pFileName);
-		irr::io::IReadFile* file = FileSystem->createAndOpenFile(lfilename);
-
-		if (!file)
-		{
-			irr::os::Printer::log("Could not open included shader program file",
-				lfilename, irr::ELL_ERROR);
-			return S_FALSE;
-		}
-
-		irr::u32 mBytes = file->getSize();
-		(*pBytes) = mBytes;
-
-		irr::c8* retInclude = new irr::c8[mBytes + 1];
-		ZeroMemory(retInclude, mBytes + 1);
-		ZeroMemory(retInclude, mBytes + 1);
-		file->read(retInclude, mBytes);
-		retInclude[mBytes] = '\0';
-
-		(*ppData) = retInclude;
-
-		file->drop();
-
-		return S_OK;
-	}
-
-private:
-	irr::io::IFileSystem* FileSystem;
-};
 
 namespace irr
 {
@@ -96,7 +37,7 @@ namespace irr
 			IShaderConstantSetCallBack* callback, IMaterialRenderer* baseRenderer, s32 userData, io::IFileSystem* fileSystem, E_GPU_SHADING_LANGUAGE ShadingLang)
 			: Driver(driver), Device(device), Context(NULL), BridgeCalls(bridgeCalls),
 			BaseRenderer(baseRenderer), CallBack(callback), UserData(userData),
-			includer(NULL), buffer(NULL), StreamOutputFormat(vertexTypeOut), Lang(ShadingLang)
+			FileSystem(fileSystem), buffer(NULL), StreamOutputFormat(vertexTypeOut), Lang(ShadingLang)
 		{
 #ifdef _DEBUG
 			setDebugName("CD3D11MaterialRenderer");
@@ -118,9 +59,6 @@ namespace irr
 
 			if (CallBack)
 				CallBack->grab();
-
-			if (fileSystem)
-				includer = new CShaderInclude(fileSystem);
 
 			if (!init(vertexShaderProgram, vertexShaderEntryPointName, vsCompileTarget,
 				pixelShaderProgram, pixelShaderEntryPointName, psCompileTarget,
@@ -139,7 +77,7 @@ namespace irr
 			IShaderConstantSetCallBack* callback, IMaterialRenderer* baseRenderer, s32 userData, io::IFileSystem* fileSystem, E_GPU_SHADING_LANGUAGE ShadingLang)
 			: Driver(driver), Device(device), Context(NULL), BridgeCalls(bridgeCalls),
 			BaseRenderer(baseRenderer), CallBack(callback), UserData(userData),
-			includer(NULL), buffer(NULL), StreamOutputFormat(vertexTypeOut), Lang(ShadingLang)
+			FileSystem(fileSystem), buffer(NULL), StreamOutputFormat(vertexTypeOut), Lang(ShadingLang)
 		{
 #ifdef _DEBUG
 			setDebugName("CD3D11MaterialRenderer");
@@ -161,9 +99,6 @@ namespace irr
 
 			if (CallBack)
 				CallBack->grab();
-
-			if (fileSystem)
-				includer = new CShaderInclude(fileSystem);
 
 			if (!init(NULL, NULL, (E_VERTEX_SHADER_TYPE)0,
 				NULL, NULL, (E_PIXEL_SHADER_TYPE)0,
@@ -187,7 +122,7 @@ namespace irr
 			IShaderConstantSetCallBack* callback, IMaterialRenderer* baseRenderer, s32 userData, io::IFileSystem* fileSystem, E_GPU_SHADING_LANGUAGE ShadingLang)
 			: Driver(driver), Device(device), Context(NULL), BridgeCalls(bridgeCalls),
 			BaseRenderer(baseRenderer), CallBack(callback), UserData(userData),
-			includer(NULL), buffer(NULL), StreamOutputFormat(vertexTypeOut), Lang(ShadingLang)
+			FileSystem(fileSystem), buffer(NULL), StreamOutputFormat(vertexTypeOut), Lang(ShadingLang)
 		{
 #ifdef _DEBUG
 			setDebugName("CD3D11MaterialRenderer");
@@ -210,9 +145,6 @@ namespace irr
 			if (CallBack)
 				CallBack->grab();
 
-			if (fileSystem)
-				includer = new CShaderInclude(fileSystem);
-
 			if (!init(vertexShaderProgram, vertexShaderEntryPointName, vsCompileTarget,
 				pixelShaderProgram, pixelShaderEntryPointName, psCompileTarget,
 				geometryShaderProgram, geometryShaderEntryPointName, gsCompileTarget,
@@ -226,7 +158,7 @@ namespace irr
 
 		CD3D11MaterialRenderer::CD3D11MaterialRenderer(ID3D11Device* device, video::IVideoDriver* driver, CD3D11CallBridge* bridgeCalls, IShaderConstantSetCallBack* callback, IMaterialRenderer* baseRenderer, io::IFileSystem* fileSystem, s32 userData)
 			: Driver(driver), Device(device), Context(NULL), BridgeCalls(bridgeCalls), BaseRenderer(baseRenderer), CallBack(callback), UserData(userData),
-			includer(NULL), buffer(NULL), StreamOutputFormat(NULL), Lang(EGSL_DEFAULT)
+			FileSystem(fileSystem), buffer(NULL), StreamOutputFormat(NULL), Lang(EGSL_DEFAULT)
 		{
 #ifdef _DEBUG
 			setDebugName("CD3D11MaterialRenderer");
@@ -246,9 +178,6 @@ namespace irr
 
 			for (u32 i = 0; i < EST_COUNT; ++i)
 				shaders[i] = NULL;
-
-			if (fileSystem)
-				includer = new CShaderInclude(fileSystem);
 		}
 
 		CD3D11MaterialRenderer::~CD3D11MaterialRenderer()
@@ -264,9 +193,6 @@ namespace irr
 
 			if (CallBack)
 				CallBack->drop();
-
-			if (includer)
-				delete includer;
 
 			for (u32 i = 0; i < EST_COUNT; ++i)
 				if (shaders[i])
@@ -307,7 +233,7 @@ namespace irr
 			addMacros(macroArray);
 			if (Lang != EGSL_PCMP)
 			{
-				if (!compileShader(code, strlen(code), "", &macroArray[0], includer, entryPointName, targetName, flags, 0, &shaderBuffer))
+				if (!compileShader(code, &macroArray[0], entryPointName, targetName, flags, &shaderBuffer))
 					return false;
 
 				if (!shaderBuffer)
@@ -888,12 +814,13 @@ namespace irr
 			return true;
 		}
 
-		bool CD3D11MaterialRenderer::compileShader(LPCVOID pSrcData, SIZE_T SrcDataSize, LPCSTR pSourceName, const D3D_SHADER_MACRO* pDefines, ID3DInclude* pInclude,
-			LPCSTR pEntrypoint, LPCSTR pTarget, UINT Flags1, UINT Flags2, ID3DBlob** ppCode)
+		bool CD3D11MaterialRenderer::compileShader(const c8* source, const D3D_SHADER_MACRO* pDefines,
+			LPCSTR pEntrypoint, LPCSTR pTarget, UINT flags, ID3DBlob** ppCode)
 		{
 			ID3DBlob* ppErrorMsgs = 0;
 
-			HRESULT hr = D3DCompile(pSrcData, SrcDataSize, pSourceName, pDefines, pInclude, pEntrypoint, pTarget, Flags1, Flags2, ppCode, &ppErrorMsgs);
+			HRESULT hr = compileWithFxc(static_cast<CD3D11Driver*>(Driver)->ShaderCache, FileSystem, source, "", pDefines, pEntrypoint, pTarget,
+				flags, ppCode, &ppErrorMsgs);
 
 			if (FAILED(hr))
 			{

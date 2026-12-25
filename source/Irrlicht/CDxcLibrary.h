@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 #include "irrString.h"
+#include "CShaderCache.h"
 
 namespace irr
 {
@@ -34,20 +35,21 @@ namespace irr
 		//! DXC takes wide strings only.
 		std::wstring widen(const c8* text);
 
-		//! Resolves an HLSL `#include "x"` the way CD3D12ShaderInclude does, through the engine's
-		//! file system (so an archive-mounted shader tree works too): the including file's own
-		//! directory first, then the name as written, then media/shaders/. Without a file system
-		//! the same candidates go through fopen().
+		//! Reads the file an HLSL `#include "x"` names, for CShaderIncludes.
+		/** Through the engine's file system (so an archive-mounted shader tree works too): the including
+		file's own directory first, then the name as written, then media/shaders/. Without a file system
+		the same candidates go through fopen(). IrrBindless.hlsl is built in.
+		\param baseDirectory Directory of the source, 0 for one in memory. */
+		CShaderIncludes::Reader getDxcIncludeReader(io::IFileSystem* fileSystem, const c8* baseDirectory);
+
+		//! Gives DXC the files of a CShaderIncludes.
 		class CIrrDxcIncludeHandler : public IDxcIncludeHandler
 		{
 		public:
-			CIrrDxcIncludeHandler(IDxcUtils* utils, io::IFileSystem* fileSystem, const c8* baseDirectory,
+			CIrrDxcIncludeHandler(IDxcUtils* utils, CShaderIncludes& includes,
 				const std::function<void(std::string&)>& rewriter = std::function<void(std::string&)>())
-				: Utils(utils), FileSystem(fileSystem), BaseDirectory(baseDirectory ? baseDirectory : ""),
-				Rewriter(rewriter), RefCount(1)
+				: Utils(utils), Includes(includes), Rewriter(rewriter), RefCount(1)
 			{
-				if (BaseDirectory.size() && BaseDirectory.lastChar() != '/' && BaseDirectory.lastChar() != '\\')
-					BaseDirectory += '/';
 			}
 
 			HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override
@@ -75,11 +77,8 @@ namespace irr
 			HRESULT STDMETHODCALLTYPE LoadSource(LPCWSTR pFilename, IDxcBlob** ppIncludeSource) override;
 
 		private:
-			bool readFile(const core::stringc& path, std::vector<c8>& out);
-
 			IDxcUtils* Utils;
-			io::IFileSystem* FileSystem;
-			core::stringc BaseDirectory;
+			CShaderIncludes& Includes;
 			std::function<void(std::string&)> Rewriter; //!< applied to every included text, if any
 			LONG RefCount;
 		};

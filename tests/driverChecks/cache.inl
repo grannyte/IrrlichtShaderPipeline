@@ -118,7 +118,8 @@ static void cacheRun(video::E_DRIVER_TYPE type, const std::string& directory, u3
 	device->drop();
 	std::error_code error;
 	for (const auto& file : std::filesystem::directory_iterator(directory, error))
-		std::filesystem::copy_file(file.path(), std::filesystem::path(directory + "-run" + std::to_string(run)), std::filesystem::copy_options::overwrite_existing, error);
+		if (file.is_regular_file()) // the folder is that of the shaders
+			std::filesystem::copy_file(file.path(), std::filesystem::path(directory + "-run" + std::to_string(run)), std::filesystem::copy_options::overwrite_existing, error);
 	if (type == video::EDT_DIRECT3D12)
 	{
 		const long compiled = log.number("pipelines", "compiled"), loaded = log.number("pipelines", "loaded"),
@@ -149,6 +150,8 @@ static void cacheChecks(video::E_DRIVER_TYPE type)
 	u32 files = 0;
 	for (const fs::directory_entry& file : fs::directory_iterator(directory, error))
 	{
+		if (!file.is_regular_file())
+			continue;
 		++files;
 		printf("INFO: %s, %lu bytes\n", file.path().filename().string().c_str(), (unsigned long)file.file_size());
 		std::fstream stream(file.path(), std::ios::binary | std::ios::in | std::ios::out);

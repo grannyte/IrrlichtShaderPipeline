@@ -16,62 +16,12 @@
 #include "IReadFile.h"
 #include "CNullDriver.h"
 #include "BindlessShaderInclude.h"
+#include "CFxcCompiler.h"
 
 namespace irr
 {
 	namespace video
 	{
-		// Mirrors CD3D11MaterialRenderer.cpp's CShaderInclude (same class, duplicated rather than
-		// shared: CD3D11MaterialRenderer.cpp doesn't export it outside its own file). Resolves an
-		// HLSL "#include \"X\"" to "media/shaders/X" via Irrlicht's IFileSystem -- without this,
-		// D3DCompile(..., pInclude=nullptr, ...) simply fails whenever a shader includes a shared
-		// .hlsl/.hlsli file instead of inlining everything into one string.
-		class CD3D12ShaderInclude : public ID3DInclude
-		{
-		public:
-			CD3D12ShaderInclude(io::IFileSystem* fileSystem) : FileSystem(fileSystem) {}
-
-			STDMETHOD(Close(LPCVOID pData))
-			{
-				if (pData != BindlessInclude)
-					delete[] static_cast<const c8*>(pData);
-				return S_OK;
-			}
-
-			STDMETHOD(Open(D3D_INCLUDE_TYPE IncludeType, LPCSTR pFileName, LPCVOID pParentData, LPCVOID* ppData, UINT* pBytes))
-			{
-				if (!strcmp(pFileName, BindlessIncludeName))
-				{
-					*ppData = BindlessInclude;
-					*pBytes = sizeof(BindlessInclude) - 1;
-					return S_OK;
-				}
-				if (!FileSystem)
-					return E_FAIL;
-
-				core::stringc path = "media//shaders//";
-				path.append(pFileName);
-				io::IReadFile* file = FileSystem->createAndOpenFile(path);
-				if (!file)
-				{
-					os::Printer::log("CD3D12ShaderInclude: could not open included file", path.c_str(), ELL_ERROR);
-					return S_FALSE;
-				}
-
-				u32 size = file->getSize();
-				*pBytes = size;
-				c8* data = new c8[size + 1];
-				file->read(data, size);
-				data[size] = '\0';
-				*ppData = data;
-				file->drop();
-				return S_OK;
-			}
-
-		private:
-			io::IFileSystem* FileSystem;
-		};
-
 		//! FXC optimisation flags, selected exactly as CD3D11MaterialRenderer::init() does
 		//! Release: O3 + AVOID_FLOW_CONTROL, or PREFER_FLOW_CONTROL when a pixel/compute source carries the marker; Debug: unoptimised
 		//! Both: IEEE strictness when a pixel/compute source carries IEEE_STRICT
@@ -118,7 +68,7 @@ namespace irr
 
 			//! Every stage of a material by the same compiler: a pipeline does not take DXIL and DXBC together.
 			//! With `bindless` they may include IrrBindless.hlsl.
-			bool compileStages(SD3D12StageSource* stages, u32 count, io::IFileSystem* fileSystem,
+			bool compileStages(SD3D12StageSource* stages, u32 count, CShaderCache& cache, io::IFileSystem* fileSystem,
 				const SD3D12DxilSupport& dxil, bool bindless, ComPtr<ID3DBlob>* outCode)
 			{
 				const bool dxcOnly = !stages[0].Profile;
@@ -139,7 +89,7 @@ namespace irr
 				{
 					core::stringc error;
 					done = CD3D12DxilCompiler::compile(dxil, stages[i].Source, stages[i].EntryPoint, stages[i].Stage,
-						stages[i].Flags, fileSystem, outCode[i], error, stages[i].Bindless);
+						stages[i].Flags, &cache, fileSystem, outCode[i], error, stages[i].Bindless);
 					if (!done)
 					{
 						core::stringc message = "CD3D12MaterialRenderer: ";
@@ -151,15 +101,12 @@ namespace irr
 				if (done || dxcOnly)
 					return done;
 
-				// Without a file system a shader has IrrBindless.hlsl only.
-				CD3D12ShaderInclude includeHandler(fileSystem);
 				static const D3D_SHADER_MACRO bindlessMacros[] = { { "IRR_BINDLESS", "1" }, { nullptr, nullptr } };
 				for (u32 i = 0; i < count; ++i)
 				{
 					ComPtr<ID3DBlob> errors;
-					if (FAILED(D3DCompile(stages[i].Source, strlen(stages[i].Source), stages[i].Label,
-						stages[i].Bindless ? bindlessMacros : nullptr, &includeHandler, stages[i].EntryPoint, stages[i].Profile, stages[i].Flags, 0,
-						outCode[i].ReleaseAndGetAddressOf(), &errors)))
+					if (FAILED(compileWithFxc(cache, fileSystem, stages[i].Source, stages[i].Label, stages[i].Bindless ? bindlessMacros : nullptr,
+						stages[i].EntryPoint, stages[i].Profile, stages[i].Flags, outCode[i].ReleaseAndGetAddressOf(), &errors)))
 					{
 						core::stringc message = "CD3D12MaterialRenderer: ";
 						message += stages[i].Label;
@@ -185,7 +132,7 @@ namespace irr
 
 			//! One stage of the built-in shaders. Materials share most entry points and FXC takes its
 			//! time, so each is compiled once per process.
-			bool compileBuiltInStage(const c8* source, const c8* entryPoint, const c8* profile, UINT flags,
+			bool compileBuiltInStage(CShaderCache& cache, const c8* source, const c8* entryPoint, const c8* profile, UINT flags,
 				ComPtr<ID3DBlob>& outCode)
 			{
 				const std::string key = std::string(entryPoint) + ' ' + profile + ' ' + std::to_string(flags) + ' ' +
@@ -200,8 +147,7 @@ namespace irr
 				if (!code)
 				{
 					ComPtr<ID3DBlob> errors;
-					if (FAILED(D3DCompile(source, strlen(source), "D3D12DefaultShaderHLSL", nullptr, nullptr, entryPoint,
-						profile, flags, 0, &code, &errors)))
+					if (FAILED(compileWithFxc(cache, nullptr, source, "D3D12DefaultShaderHLSL", nullptr, entryPoint, profile, flags, &code, &errors)))
 					{
 						core::stringc message = "CD3D12MaterialRenderer: built-in shader ";
 						message += entryPoint;
@@ -251,18 +197,18 @@ namespace irr
 		// USER shaders, on the other hand, still compile at whatever target the caller requested
 		// (compileFromHLSL(), typically 5_0): they use no register space, only the default space0,
 		// which 5_0 can express just fine.
-		bool CD3D12MaterialRenderer::compileBuiltIn(const c8* hlslSource, const c8* vertexShaderEntryPoint,
+		bool CD3D12MaterialRenderer::compileBuiltIn(CShaderCache& cache, const c8* hlslSource, const c8* vertexShaderEntryPoint,
 			const c8* pixelShaderEntryPoint, const c8* vertexShaderEntryPoint2TCoords, const c8* pixelShaderEntryPointUV2)
 		{
 			const UINT compileFlags = getOptimizationFlags(hlslSource, pixelShaderEntryPoint, nullptr, true);
-			if (!compileBuiltInStage(hlslSource, vertexShaderEntryPoint, "vs_5_1", compileFlags, VS) ||
-				!compileBuiltInStage(hlslSource, pixelShaderEntryPoint, "ps_5_1", compileFlags, PS))
+			if (!compileBuiltInStage(cache, hlslSource, vertexShaderEntryPoint, "vs_5_1", compileFlags, VS) ||
+				!compileBuiltInStage(cache, hlslSource, pixelShaderEntryPoint, "ps_5_1", compileFlags, PS))
 				return false;
 
 			// EVT_2TCOORDS variant, optional (see the file header comment).
 			if (vertexShaderEntryPoint2TCoords && pixelShaderEntryPointUV2 &&
-				(!compileBuiltInStage(hlslSource, vertexShaderEntryPoint2TCoords, "vs_5_1", compileFlags, VS2TCoords) ||
-				!compileBuiltInStage(hlslSource, pixelShaderEntryPointUV2, "ps_5_1", compileFlags, PS2TCoords)))
+				(!compileBuiltInStage(cache, hlslSource, vertexShaderEntryPoint2TCoords, "vs_5_1", compileFlags, VS2TCoords) ||
+				!compileBuiltInStage(cache, hlslSource, pixelShaderEntryPointUV2, "ps_5_1", compileFlags, PS2TCoords)))
 				return false;
 
 #ifdef _DEBUG
@@ -275,7 +221,7 @@ namespace irr
 			return true;
 		}
 
-		ID3DBlob* CD3D12MaterialRenderer::getBuiltInDxil(ID3DBlob* code, const SD3D12DxilSupport& dxil)
+		ID3DBlob* CD3D12MaterialRenderer::getBuiltInDxil(CShaderCache& cache, ID3DBlob* code, const SD3D12DxilSupport& dxil)
 		{
 			std::lock_guard<std::mutex> lock(BuiltInMutex);
 			for (auto& entry : BuiltInStages)
@@ -284,7 +230,7 @@ namespace irr
 				if (!code || stage.Code.Get() != code)
 					continue;
 				core::stringc error;
-				if (!stage.Dxil && !CD3D12DxilCompiler::compile(dxil, stage.Source, stage.EntryPoint, stage.Stage, stage.Flags, nullptr, stage.Dxil, error))
+				if (!stage.Dxil && !CD3D12DxilCompiler::compile(dxil, stage.Source, stage.EntryPoint, stage.Stage, stage.Flags, &cache, nullptr, stage.Dxil, error))
 				{
 					os::Printer::log("CD3D12MaterialRenderer: built-in shader as shader model 6", error.c_str(), ELL_ERROR);
 					stage.Dxil = code; // said once
@@ -500,7 +446,7 @@ namespace irr
 			const c8* geometryShaderProgram, const c8* geometryShaderEntryPointName, E_GEOMETRY_SHADER_TYPE gsCompileTarget,
 			const c8* hullShaderProgram, const c8* hullShaderEntryPointName, E_HULL_SHADER_TYPE hsCompileTarget,
 			const c8* domainShaderProgram, const c8* domainShaderEntryPointName, E_DOMAIN_SHADER_TYPE dsCompileTarget,
-			io::IFileSystem* fileSystem, const SD3D12DxilSupport& dxil, bool bindless)
+			CShaderCache& cache, io::IFileSystem* fileSystem, const SD3D12DxilSupport& dxil, bool bindless)
 		{
 			if (!vertexShaderProgram || !vertexShaderProgram[0])
 			{
@@ -573,7 +519,7 @@ namespace irr
 			}
 
 			// Without a pixel shader of its own the material is drawn with the built-in one, which is FXC's.
-			if (!compileAndReflect(stages, count, fileSystem, hasPixel ? dxil : SD3D12DxilSupport(), bindless))
+			if (!compileAndReflect(stages, count, cache, fileSystem, hasPixel ? dxil : SD3D12DxilSupport(), bindless))
 				return false;
 
 #ifdef _DEBUG
@@ -609,10 +555,10 @@ namespace irr
 		}
 
 		bool CD3D12MaterialRenderer::compileAndReflect(SD3D12StageSource* stages, u32 count,
-			io::IFileSystem* fileSystem, const SD3D12DxilSupport& dxil, bool bindless)
+			CShaderCache& cache, io::IFileSystem* fileSystem, const SD3D12DxilSupport& dxil, bool bindless)
 		{
 			ComPtr<ID3DBlob> code[5];
-			if (!compileStages(stages, count, fileSystem, dxil, bindless, code))
+			if (!compileStages(stages, count, cache, fileSystem, dxil, bindless, code))
 				return false;
 			TextureDimensions = {};
 			for (u32 i = 0; i < count; ++i)
@@ -630,7 +576,7 @@ namespace irr
 			return true;
 		}
 
-		bool CD3D12MaterialRenderer::compileMeshFromHLSL(const SMeshShaderDesc& desc, io::IFileSystem* fileSystem,
+		bool CD3D12MaterialRenderer::compileMeshFromHLSL(const SMeshShaderDesc& desc, CShaderCache& cache, io::IFileSystem* fileSystem,
 			const SD3D12DxilSupport& dxil, bool bindless)
 		{
 			const UINT flags = getOptimizationFlags(desc.Pixel.Source, desc.Pixel.EntryPoint, nullptr, false);
@@ -642,12 +588,12 @@ namespace irr
 				{ EST_AMPLIFICATION_SHADER, "amplification shader", desc.Amplification.Source,
 					entryOrMain(desc.Amplification.EntryPoint), nullptr, flags, &HS, &HSBuffers, &HSVariables } };
 			Mesh = true;
-			return compileAndReflect(stages, desc.Amplification.isUsed() ? 3 : 2, fileSystem, dxil, bindless);
+			return compileAndReflect(stages, desc.Amplification.isUsed() ? 3 : 2, cache, fileSystem, dxil, bindless);
 		}
 
 		bool CD3D12MaterialRenderer::compileComputeFromHLSL(const c8* computeShaderProgram,
 			const c8* computeShaderEntryPointName, E_COMPUTE_SHADER_TYPE csCompileTarget,
-			io::IFileSystem* fileSystem, const SD3D12DxilSupport& dxil, bool bindless)
+			CShaderCache& cache, io::IFileSystem* fileSystem, const SD3D12DxilSupport& dxil, bool bindless)
 		{
 			if (!computeShaderProgram || !computeShaderProgram[0])
 			{
@@ -665,7 +611,7 @@ namespace irr
 			ComPtr<ID3DBlob> cs;
 			SD3D12StageSource stage = { EST_COMPUTE_SHADER, "user compute shader", computeShaderProgram,
 				entryOrMain(computeShaderEntryPointName), COMPUTE_SHADER_TYPE_NAMES[csCompileTarget], compileFlags, nullptr, nullptr, nullptr };
-			if (!compileStages(&stage, 1, fileSystem, dxil, bindless, &cs))
+			if (!compileStages(&stage, 1, cache, fileSystem, dxil, bindless, &cs))
 				return false;
 
 			TextureDimensions = {};
@@ -738,7 +684,7 @@ namespace irr
 			}
 		}
 
-		bool CD3D12MaterialRenderer::compileRayTracing(const SRayTracingDesc& desc, io::IFileSystem* fileSystem,
+		bool CD3D12MaterialRenderer::compileRayTracing(const SRayTracingDesc& desc, CShaderCache& cache, io::IFileSystem* fileSystem,
 			const SD3D12DxilSupport& dxil, bool bindless)
 		{
 			Rays.reset(new SD3D12RayPipeline());
@@ -750,7 +696,7 @@ namespace irr
 					// A branch around TraceRay() can not be flattened.
 					getOptimizationFlags(nullptr, nullptr, source, false) & ~(UINT)D3DCOMPILE_AVOID_FLOW_CONTROL, nullptr, nullptr, nullptr });
 			Rays->Libraries.resize(stages.size());
-			if (!compileStages(stages.data(), (u32)stages.size(), fileSystem, dxil, bindless, Rays->Libraries.data()))
+			if (!compileStages(stages.data(), (u32)stages.size(), cache, fileSystem, dxil, bindless, Rays->Libraries.data()))
 				return false;
 
 			for (u32 library = 0; library < stages.size(); ++library)

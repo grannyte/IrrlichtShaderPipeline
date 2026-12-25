@@ -17,6 +17,12 @@
 #include <filesystem>
 #include <cstdio>
 #include <cstring>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#define _getpid getpid
+#endif
 
 namespace irr
 {
@@ -60,8 +66,23 @@ namespace video
 			const c8* const suffix = "";
 #endif
 			snprintf(name, sizeof(name), "%s-%04x-%04x%s.psocache", api, vendor, device, suffix);
-			File = std::filesystem::path(directory.c_str()) / name;
+			File = getPath(directory) / name;
 		}
+
+		//! For a file with a name of its own.
+		void init(const std::filesystem::path& file, u32 format)
+		{
+			Format = format;
+			File = file;
+		}
+
+		//! PipelineCacheDirectory is UTF-8 whatever the code page of the process.
+		static std::filesystem::path getPath(const io::path& directory)
+		{
+			return std::filesystem::path(std::u8string(directory.c_str(), directory.c_str() + directory.size()));
+		}
+
+		static const c8* getTemporaryExtension() { return ".tmp"; }
 
 		bool isEnabled() const { return !File.empty(); }
 
@@ -99,8 +120,8 @@ namespace video
 			std::error_code error;
 			std::filesystem::create_directories(File.parent_path(), error);
 			std::filesystem::path temporary = File;
-			// Two drivers may close at once.
-			temporary += "." + std::to_string((u64)(size_t)this) + ".tmp";
+			// Two drivers may close at once, in one process or in two.
+			temporary += "." + std::to_string(_getpid()) + "." + std::to_string((u64)(size_t)this) + getTemporaryExtension();
 			SHeader header;
 			header.Magic = Magic;
 			header.Format = Format;

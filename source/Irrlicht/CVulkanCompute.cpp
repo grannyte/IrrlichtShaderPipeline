@@ -376,7 +376,7 @@ namespace irr
 			options.Target = context.HlslTarget;
 
 			if (!CVulkanShaderCompiler::compileToSpirv(source, sourceLength, name,
-				stage, lang, spirv, compileError, includeFileSystem, includeDirectory, false, &options))
+				stage, lang, spirv, compileError, includeFileSystem, includeDirectory, false, &options, context.ShaderCache))
 			{
 				core::stringc message = stage == EST_RAY_TRACING_SHADER ? "ray tracing shader compilation failed (" :
 					"compute shader compilation failed (";
