@@ -14,7 +14,9 @@
 
 #include "irrTypes.h"
 #include "CVulkanHelpers.h"
+#include "CPipelineCacheFile.h"
 #include <vector>
+#include <string>
 #include <unordered_map>
 #include <algorithm>
 #include <mutex>
@@ -263,6 +265,13 @@ namespace irr
 					DepthBiasSlope == other.DepthBiasSlope;
 			}
 
+			//! Of what is known when a shader is registered.
+			u64 getShadersHash() const
+			{
+				const u64 parts[] = { VSHash, PSHash, GSHash, HSHash, DSHash, PipelineLayoutHash };
+				return hashPipelineBytes(parts, sizeof(parts));
+			}
+
 			//! Combines all fields; equal keys have equal hashes, the cache compares the keys themselves.
 			size_t computeHash() const
 			{
@@ -396,6 +405,8 @@ namespace irr
 			//! By hash; more than one entry only when two contents collide.
 			std::unordered_map<size_t, std::vector<SSetLayout>> DescriptorSetLayouts;
 			std::unordered_map<size_t, std::vector<SPipelineLayout>> PipelineLayouts;
+			//! What the set layouts are, by content.
+			std::unordered_map<VkDescriptorSetLayout, size_t> SetLayoutHashes;
 		};
 
 		//! The entry point of each stage a pipeline is built from. HLSL authored for D3D names them
@@ -409,14 +420,69 @@ namespace irr
 			const c8* Fragment = "main";
 		};
 
-		//! Pipeline cache. One per driver, not per frame - pipelines are immutable and expensive to
-		//! create. Every pipeline it builds targets dynamic rendering (VK_KHR_dynamic_rendering, core
-		//! in 1.3), so there is no VkRenderPass anywhere in the key.
+		//! The shaders of a graphics pipeline and the layout they are used with.
+		struct SVulkanPipelineShaders
+		{
+			struct SStage
+			{
+				VkShaderModule Module = VK_NULL_HANDLE;
+				std::string EntryPoint;
+
+				SStage() = default;
+				SStage(VkShaderModule module, const c8* entryPoint)
+					: Module(module), EntryPoint(entryPoint && entryPoint[0] ? entryPoint : "main") {}
+			};
+			SStage Vertex, Fragment, Geometry, TessControl, TessEval;
+			VkPipelineLayout Layout = VK_NULL_HANDLE;
+		};
+
+		//! Whether a pipeline came out of SVulkanContext::PipelineCache: to be chained to its create info.
+		class SVulkanCreationFeedback
+		{
+		public:
+			explicit SVulkanCreationFeedback(const SVulkanContext& context) : Enabled(context.HasCreationFeedback) {}
+
+			//! In front of `next`, when the device can tell.
+			const void* chain(const void* next, u32 stageCount)
+			{
+				if (!Enabled)
+					return next;
+				Stages.resize(stageCount);
+				Info.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO_EXT;
+				Info.pNext = next;
+				Info.pPipelineCreationFeedback = &Whole;
+				Info.pipelineStageCreationFeedbackCount = stageCount;
+				Info.pPipelineStageCreationFeedbacks = Stages.data();
+				return &Info;
+			}
+
+			bool isKnown() const { return (Whole.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT) != 0; }
+			bool isHit() const
+			{
+				return isKnown() && (Whole.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT_EXT);
+			}
+
+		private:
+			bool Enabled;
+			VkPipelineCreationFeedbackEXT Whole = {};
+			std::vector<VkPipelineCreationFeedbackEXT> Stages;
+			VkPipelineCreationFeedbackCreateInfoEXT Info = {};
+		};
+
+		//! Creates one. VK_NULL_HANDLE on failure, already logged.
+		/** Every pipeline targets dynamic rendering (VK_KHR_dynamic_rendering, core in 1.3), so there is no
+		VkRenderPass anywhere in the key. The hashes of `key` are not read. */
+		VkPipeline createVulkanGraphicsPipeline(const SVulkanContext& context, const SVulkanPipelineKey& key,
+			const SVulkanPipelineShaders& shaders, const VkPipelineVertexInputStateCreateInfo& vertexInput,
+			SVulkanCreationFeedback& feedback);
+
+		//! The pipelines one context draws with, looked up on every draw without a lock. Whatever is
+		//! missing comes from the CVulkanPipelineStore all contexts share, which owns every pipeline.
 		class CVulkanPipelineCache
 		{
 		public:
-			//! Returns the existing pipeline for this key, or creates one (blocking - can take several
-			//! milliseconds). VK_NULL_HANDLE on failure (already logged). Geometry and tessellation
+			//! Returns the existing pipeline for this key, or gets one from the store (blocking when it has
+			//! to be compiled). VK_NULL_HANDLE on failure (already logged). Geometry and tessellation
 			//! modules are optional; key.PatchControlPoints is read only when the tessellation pair is set.
 			//! A null `entryPoints` means "main" everywhere.
 			VkPipeline getOrCreate(const SVulkanContext& context, const SVulkanPipelineKey& key,
@@ -428,10 +494,7 @@ namespace irr
 				VkShaderModule tessEvalShader = VK_NULL_HANDLE,
 				const SVulkanStageEntryPoints* entryPoints = nullptr);
 
-			//! Destroys every cached pipeline; device must be idle.
-			void clear();
-
-			~CVulkanPipelineCache() { clear(); }
+			void clear() { Cache.clear(); }
 
 		private:
 			//! The key identifies handles and state exactly, and the vertex input only by a hash:
@@ -445,7 +508,6 @@ namespace irr
 				VkPipeline Pipeline;
 			};
 
-			VkDevice Device = VK_NULL_HANDLE;
 			//! By SVulkanPipelineKey::computeHash(); more than one entry only when two keys collide.
 			std::unordered_map<size_t, std::vector<SEntry>> Cache;
 		};

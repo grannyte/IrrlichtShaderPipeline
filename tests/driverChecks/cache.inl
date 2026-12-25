@@ -3,6 +3,7 @@
 #include <fstream>
 #include <mutex>
 #include <string>
+#include "CPipelineCacheFile.h"
 struct SCacheLog : public IEventReceiver
 {
 	std::mutex Lock;
@@ -42,8 +43,20 @@ struct SCacheLog : public IEventReceiver
 	}
 };
 
-static void cacheRun(video::E_DRIVER_TYPE type, const std::string& directory, u32 run)
+//! What was in the folder when a device of cacheRun() started.
+enum E_CACHE_RUN { ECR_FIRST, ECR_SECOND, ECR_DAMAGED, ECR_REFUSED };
+
+//! Until the background threads have nothing left to do.
+static bool waitForPipelines(video::IVideoDriver* d)
 {
+	for (u32 i = 0; i < 2000 && d->getPipelineCacheStatistics().Pending; ++i)
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	return !d->getPipelineCacheStatistics().Pending;
+}
+
+static void cacheRun(video::E_DRIVER_TYPE type, const std::string& directory, E_CACHE_RUN run)
+{
+	const bool pipelines = type != video::EDT_DIRECT3D11;
 	SCacheLog log;
 	SIrrlichtCreationParameters params;
 	params.DriverType = type;
@@ -63,8 +76,12 @@ static void cacheRun(video::E_DRIVER_TYPE type, const std::string& directory, u3
 		(const c8*)0, "main", video::EGST_GS_4_0, scene::EPT_TRIANGLES, scene::EPT_TRIANGLE_STRIP, 0, 0, video::EMT_SOLID, 0, 0, video::EGSL_DEFAULT);
 	const s32 addMat = gpu->addComputeShader(kAdd, "main", video::ECST_CS_5_0, cb);
 	cb->drop();
-	if (run == 1)
-		std::this_thread::sleep_for(std::chrono::milliseconds(400)); // time for the background
+	check(waitForPipelines(d), "the background comes to an end");
+	const video::SPipelineCacheStatistics before = d->getPipelineCacheStatistics();
+	if (run == ECR_SECOND || run == ECR_REFUSED)
+		check(before.Prepared >= 3u * pipelines && before.Prepared == before.Compiled + before.Loaded, "what the first run drew with is ready before the first draw", before.Prepared, 3);
+	else
+		check(before.Prepared == 1u * pipelines, "a compute shader has its pipeline right away", before.Prepared, 1);
 	scene::ComputeBuffer<u32>* buffer = new scene::ComputeBuffer<u32>();
 	buffer->setBufferFlags(video::EHBF_COMPUTE_STRUCTURED);
 	buffer->setHardwareMappingHint(scene::EHM_DYNAMIC);
@@ -115,27 +132,63 @@ static void cacheRun(video::E_DRIVER_TYPE type, const std::string& directory, u3
 	quad->drop();
 	loose->drop();
 	buffer->drop();
-	device->drop();
 	std::error_code error;
+	const auto countFiles = [&]
+	{
+		u32 files = 0;
+		for (const auto& file : std::filesystem::directory_iterator(directory, error))
+			files += file.is_regular_file() && file.file_size() > 0;
+		return files;
+	};
+	if (run == ECR_FIRST)
+	{
+		check(countFiles() == 0, "nothing is written while drawing", countFiles(), 0);
+		d->savePipelineCache();
+		check(waitForPipelines(d) && countFiles() == (u32)pipelines, "savePipelineCache writes the file", countFiles(), pipelines);
+	}
+	const video::SPipelineCacheStatistics after = d->getPipelineCacheStatistics();
+	printf("INFO: run %u: %u compiled, %u loaded, %u of them in the background\n", run, after.Compiled, after.Loaded, after.Prepared);
+	if (!pipelines)
+		check(!after.Compiled && !after.Loaded && !after.Prepared, "there are no pipelines on D3D11");
+	else if (run == ECR_SECOND)
+		check(after.Compiled == 0 && after.Loaded >= 3 && after.Loaded == before.Loaded, "second run compiles none, and draws with those", after.Compiled, 0);
+	else
+		check(after.Compiled >= 3 && after.Loaded == 0, run == ECR_DAMAGED ? "damaged file is ignored" : run == ECR_REFUSED ? "pipelines of another driver are compiled again" :
+			"first run compiles", after.Compiled, 3);
+	if (run == ECR_REFUSED)
+		check(after.Compiled == before.Compiled, "and are known before the first draw", after.Compiled, before.Compiled);
+	device->drop();
 	for (const auto& file : std::filesystem::directory_iterator(directory, error))
 		if (file.is_regular_file()) // the folder is that of the shaders
 			std::filesystem::copy_file(file.path(), std::filesystem::path(directory + "-run" + std::to_string(run)), std::filesystem::copy_options::overwrite_existing, error);
+	if (run == ECR_REFUSED)
+		check(log.times("are compiled again") == 1, "which is said", log.times("are compiled again"), 1);
+}
+
+//! Leaves a file that is whole, but with pipelines the driver has to refuse.
+static bool spoilNative(video::E_DRIVER_TYPE type, const std::filesystem::path& path)
+{
+	u32 header[2] = {}; // magic and format
+	std::ifstream(path, std::ios::binary).read(reinterpret_cast<char*>(header), sizeof(header));
+	video::CPipelineCacheFile file;
+	file.init(path, header[1]);
+	std::vector<u8> content;
+	if (!file.read(content))
+		return false;
 	if (type == video::EDT_DIRECT3D12)
+		std::fill(content.begin() + content.size() / 2, content.end(), (u8)0); // the recipes are far smaller than the library
+	else
 	{
-		const long compiled = log.number("pipelines", "compiled"), loaded = log.number("pipelines", "loaded"),
-			prepared = log.number("pipelines", "of them");
-		printf("INFO: run %u: %ld compiled, %ld loaded, %ld in the background\n", run, compiled, loaded, prepared);
-		if (run == 1)
-			check(compiled == 0 && loaded >= 3 && prepared >= 3, "second run loads its pipelines in the background", loaded, 3);
-		else
-			check(compiled >= 3 && loaded == 0, run ? "damaged file is ignored" : "first run compiles", compiled, 3);
+		// VkPipelineCacheHeaderVersionOne: its size, version 1, vendor, device, and the UUID to change.
+		size_t at = 0;
+		u32 start[2] = {};
+		for (; at + 32 <= content.size() && (start[0] != 32 || start[1] != 1); ++at)
+			memcpy(start, &content[at], sizeof(start));
+		if (at + 32 > content.size())
+			return false;
+		content[at - 1 + 16] ^= 0xff;
 	}
-	else if (type == video::EDT_VULKAN)
-	{
-		const long bytes = log.number("bytes loaded: ");
-		check(run == 1 ? bytes > 0 : bytes == 0, run == 1 ? "second run loads the pipeline cache" :
-			run ? "damaged file is ignored" : "first run has nothing to load", bytes, run == 1);
-	}
+	return file.write(content.data(), content.size());
 }
 
 static void cacheChecks(video::E_DRIVER_TYPE type)
@@ -145,22 +198,29 @@ static void cacheChecks(video::E_DRIVER_TYPE type)
 	std::error_code error;
 	fs::remove_all(directory, error);
 	const auto t0 = std::chrono::steady_clock::now();
-	cacheRun(type, directory.string(), 0);
-	cacheRun(type, directory.string(), 1);
-	u32 files = 0;
+	cacheRun(type, directory.string(), ECR_FIRST);
+	cacheRun(type, directory.string(), ECR_SECOND);
+	std::vector<fs::path> files;
 	for (const fs::directory_entry& file : fs::directory_iterator(directory, error))
+		if (file.is_regular_file())
+		{
+			files.push_back(file.path());
+			printf("INFO: %s, %lu bytes\n", file.path().filename().string().c_str(), (unsigned long)file.file_size());
+		}
+	const u32 expected = type != video::EDT_DIRECT3D11;
+	check(files.size() == expected, "one cache file, no temporary left", (long)files.size(), expected);
+	if (files.size() == 1)
 	{
-		if (!file.is_regular_file())
-			continue;
-		++files;
-		printf("INFO: %s, %lu bytes\n", file.path().filename().string().c_str(), (unsigned long)file.file_size());
-		std::fstream stream(file.path(), std::ios::binary | std::ios::in | std::ios::out);
-		stream.seekp((std::streamoff)file.file_size() / 2);
-		stream.put('\x5a');
-		stream.put('\xa5');
+		check(spoilNative(type, files[0]), "a file with pipelines of another driver");
+		cacheRun(type, directory.string(), ECR_REFUSED);
+		cacheRun(type, directory.string(), ECR_SECOND);
+		{
+			std::fstream stream(files[0], std::ios::binary | std::ios::in | std::ios::out);
+			stream.seekp((std::streamoff)fs::file_size(files[0]) / 2);
+			stream.put('\x5a');
+			stream.put('\xa5');
+		}
+		cacheRun(type, directory.string(), ECR_DAMAGED);
 	}
-	check(files == (type == video::EDT_DIRECT3D11 ? 0 : 1), "one cache file, no temporary left", files, 1);
-	if (type != video::EDT_DIRECT3D11)
-		cacheRun(type, directory.string(), 2);
 	printf("INFO: pipeline cache runs %.0f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 }

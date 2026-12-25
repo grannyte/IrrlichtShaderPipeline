@@ -1574,6 +1574,8 @@
     </ClInclude>
     <ClInclude Include="CPipelineCacheFile.h" />
     <ClInclude Include="CShaderCache.h" />
+    <ClInclude Include="CPipelineStore.h" />
+    <ClInclude Include="CVulkanPipelineStore.h" />
     <ClInclude Include="CFxcCompiler.h" />
     <ClInclude Include="C2DPrimitiveList.h" />
     <ClInclude Include="CD3D12PSOCache.h">
@@ -2293,6 +2295,8 @@
     <ClCompile Include="aesGladman\sha1.cpp" />
     <ClCompile Include="aesGladman\sha2.cpp" />
     <ClCompile Include="CShaderCache.cpp" />
+    <ClCompile Include="CPipelineStore.cpp" />
+    <ClCompile Include="CVulkanPipelineStore.cpp" />
     <ClCompile Include="CFxcCompiler.cpp" />
     <ClCompile Include="bzip2\blocksort.c" />
     <ClCompile Include="bzip2\bzcompress.c" />

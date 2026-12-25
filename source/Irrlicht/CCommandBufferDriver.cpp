@@ -536,6 +536,16 @@ SShaderCompileStatistics CCommandBufferDriver::getShaderCompileStatistics() cons
 	return Driver->getShaderCompileStatistics();
 }
 
+SPipelineCacheStatistics CCommandBufferDriver::getPipelineCacheStatistics() const
+{
+	return Driver->getPipelineCacheStatistics();
+}
+
+void CCommandBufferDriver::savePipelineCache()
+{
+	Driver->savePipelineCache();
+}
+
 bool CCommandBufferDriver::bindPixelShaderBuffer(u32 slot, scene::IComputeBuffer* buffer)
 {
 	if (!Driver->queryFeature(EVDF_PIXEL_SHADER_UAV))

@@ -27,7 +27,7 @@
 #include "CVulkanHelpers.h"
 #include "CTextureRegionHelpers.h"
 #include "CVulkanPipelineCache.h"
-#include "CPipelineCacheFile.h"
+#include "CVulkanPipelineStore.h"
 #include "CVulkanMaterialRenderer.h"
 #include "CVulkanUserMaterial.h"
 #include "CVulkanVertexDescriptor.h"
@@ -488,6 +488,8 @@ namespace irr
 			virtual void waitForNextFrame() _IRR_OVERRIDE_;
 			virtual bool setHDRMetadata(const SHDRMetadata& metadata) _IRR_OVERRIDE_;
 			virtual bool getVideoMemoryInfo(SVideoMemoryInfo& out) const _IRR_OVERRIDE_;
+			virtual SPipelineCacheStatistics getPipelineCacheStatistics() const _IRR_OVERRIDE_ { return ResourceOwner->PipelineStore.getStatistics(); }
+			virtual void savePipelineCache() _IRR_OVERRIDE_ { ResourceOwner->PipelineStore.save(); }
 #ifdef VK_USE_PLATFORM_WIN32_KHR
 			virtual ITexture* addSharedTexture(const core::dimension2d<u32>& size, const io::path& name,
 				ECOLOR_FORMAT format, SSharedTexture& out) _IRR_OVERRIDE_;
@@ -1300,12 +1302,12 @@ namespace irr
 			//! pools so an upload can happen outside beginScene()/endScene().
 			VkCommandPool UploadPool = VK_NULL_HANDLE;
 
-			//! Fills Context.PipelineCache, from PipelineCacheFile when there is one.
-			void loadPipelineCache();
-			//! Writes the file if this run compiled something, and destroys Context.PipelineCache.
-			void savePipelineCache();
-			CPipelineCacheFile PipelineCacheFile;
-			u64 LoadedPipelineCacheHash = 0;
+			//! Unused on a deferred context: Context.PipelineStore is that of the owner.
+			CVulkanPipelineStore PipelineStore;
+			//! Creates the pipelines earlier runs drew this material with, ahead of the first draw.
+			void preparePipelines(s32 materialType);
+			//! Creates that of a compute material in the background when pipelines are saved.
+			void prepareCompute(CVulkanComputeMaterial* material);
 			//! Closes the labels a recording leaves open: they must not reach into the next one.
 			void endDebugEvents();
 			u32 OpenDebugEvents = 0;

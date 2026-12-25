@@ -311,6 +311,8 @@ namespace irr
 			virtual void waitForNextFrame() _IRR_OVERRIDE_ { FrameLatency.wait(); }
 			virtual bool setHDRMetadata(const SHDRMetadata& metadata) _IRR_OVERRIDE_;
 			virtual bool getVideoMemoryInfo(SVideoMemoryInfo& out) const _IRR_OVERRIDE_;
+			virtual SPipelineCacheStatistics getPipelineCacheStatistics() const _IRR_OVERRIDE_ { return ResourceOwner->PipelineLibrary.getStatistics(); }
+			virtual void savePipelineCache() _IRR_OVERRIDE_ { ResourceOwner->PipelineLibrary.save(); }
 			virtual ITexture* addSharedTexture(const core::dimension2d<u32>& size, const io::path& name,
 				ECOLOR_FORMAT format, SSharedTexture& out) _IRR_OVERRIDE_;
 			virtual ITexture* openSharedTexture(const SSharedTexture& shared, const io::path& name) _IRR_OVERRIDE_;

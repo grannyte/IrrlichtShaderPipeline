@@ -3,6 +3,7 @@
 // For conditions of distribution and use, see copyright notice in irrlicht.h
 
 #include "CVulkanMaterialRenderer.h"
+#include "CVulkanPipelineStore.h"
 #ifdef _IRR_COMPILE_WITH_VULKAN_
 #include "CVulkanDefaultShaders.h"
 #include "os.h"
@@ -159,6 +160,7 @@ namespace irr
 				return VK_NULL_HANDLE;
 
 			Device = context.Device;
+			context.PipelineStore->identify(module, info.pCode, info.codeSize);
 			Modules[name] = module;
 			return module;
 		}

@@ -1664,21 +1664,23 @@ namespace irr
 				return ResourceOwner->getOrCreateComputePSO(computeShader, bindless);
 			if (!computeShader || !ComputeRootSignature)
 				return nullptr;
-			std::lock_guard<std::mutex> lock(ComputePSOMutex);
+			const size_t hash = std::hash<void*>()(computeShader);
+			{
+				std::lock_guard<std::mutex> lock(ComputePSOMutex);
+				auto it = ComputePSOCache.find(hash);
+				if (it != ComputePSOCache.end())
+					return it->second.Get();
+			}
 
-			size_t hash = std::hash<void*>()(computeShader);
-			auto it = ComputePSOCache.find(hash);
-			if (it != ComputePSOCache.end())
-				return it->second.Get();
-
+			// Not under the lock: another context may want one that is there already.
 			ComPtr<ID3D12PipelineState> pso = PipelineLibrary.getCompute(
 				(bindless ? ComputeBindlessRootSignature : ComputeRootSignature).Get(), computeShader);
 			if (!pso)
 				return nullptr;
 
-			ID3D12PipelineState* raw = pso.Get();
-			ComputePSOCache[hash] = std::move(pso);
-			return raw;
+			std::lock_guard<std::mutex> lock(ComputePSOMutex);
+			ComputePSOCache[hash] = pso;
+			return pso.Get();
 		}
 
 		// S3DVertex (Pos 12b + Normal 12b + Color 4b packed ARGB + TCoords 8b = 36b stride).
@@ -9972,20 +9974,23 @@ namespace irr
 			// Un renderer "etranger" (pas construit par ce driver) laisse un trou nul : il reste
 			// consultable via getMaterialRenderer(), mais getPSOForMaterial() ne peut rien en tirer.
 			// Same lock as MaterialRenderers: user shaders register from several threads at once.
-			std::lock_guard<std::shared_mutex> lck(shaderArrayLock);
-			NativeRenderers.resize(MaterialRenderers.size(), nullptr);
 			CD3D12MaterialRenderer* const native = dynamic_cast<CD3D12MaterialRenderer*>(renderer);
-			NativeRenderers[index] = native;
-			// Its pipelines of the previous run, ahead of the first draw.
+			{
+				std::lock_guard<std::shared_mutex> lck(shaderArrayLock);
+				if (NativeRenderers.size() < MaterialRenderers.size())
+					NativeRenderers.resize(MaterialRenderers.size(), nullptr);
+				NativeRenderers[index] = native;
+			}
+			// Its pipelines of the earlier runs, ahead of the first draw.
 			if (native && native->CS)
 				PipelineLibrary.prepareCompute((native->UsesBindless ? ComputeBindlessRootSignature : ComputeRootSignature).Get(), native->CS.Get());
 			else if (native && !native->Rays)
 			{
 				ID3DBlob* const hs = native->DS || native->Mesh ? native->HS.Get() : nullptr;
-				PipelineLibrary.prepare(native->RootSignature.Get(), native->VS.Get(), native->PS.Get(),
+				PipelineLibrary.prepareGraphics(native->RootSignature.Get(), native->VS.Get(), native->PS.Get(),
 					native->GS.Get(), hs, hs ? native->DS.Get() : nullptr);
 				if (native->VS2TCoords && native->PS2TCoords)
-					PipelineLibrary.prepare(native->RootSignature.Get(), native->VS2TCoords.Get(), native->PS2TCoords.Get());
+					PipelineLibrary.prepareGraphics(native->RootSignature.Get(), native->VS2TCoords.Get(), native->PS2TCoords.Get());
 			}
 			return index;
 		}

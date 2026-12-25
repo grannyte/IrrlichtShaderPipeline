@@ -81,6 +81,9 @@ namespace irr
 				return *this;
 			}
 
+			//! Copies what `info` points to.
+			void assign(const VkPipelineVertexInputStateCreateInfo& info);
+
 			//! Points CreateInfo at the current vector contents; the builders below already call it.
 			void finalize();
 

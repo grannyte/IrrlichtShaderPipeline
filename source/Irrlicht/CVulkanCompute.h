@@ -37,6 +37,7 @@
 #ifdef _IRR_COMPILE_WITH_VULKAN_
 
 #include <atomic>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -308,6 +309,7 @@ namespace irr
 			VkDescriptorSetLayout SetLayouts[VulkanComputeMaxSets] = {};
 			VkPipelineLayout PipelineLayout = VK_NULL_HANDLE;
 			VkPipeline Pipeline = VK_NULL_HANDLE;
+			bool CreatingPipeline = false; //!< on some thread, under CVulkanCompute::PipelineMutex
 
 			IShaderConstantSetCallBack* CallBack = nullptr; //!< grab()'d by the driver, drop()'d here.
 			s32 UserData = 0;
@@ -404,7 +406,8 @@ namespace irr
 
 			//! The material's set layouts, pipeline layout and pipeline, created on the first ask
 			//! (blocking). False (logged) when the device refuses one.
-			bool ensurePipeline(CVulkanComputeMaterial* material);
+			/** \param background Not for a dispatch, for the statistics. */
+			bool ensurePipeline(CVulkanComputeMaterial* material, bool background = false);
 			//! The identifiers of a ray tracing material, whose pipeline is there.
 			bool getRayTables(const CVulkanComputeMaterial& material, SRayTables& tables) const;
 
@@ -498,7 +501,8 @@ namespace irr
 			const SVulkanContext& Context;
 
 			bool Ready = false;
-			std::mutex PipelineMutex; //!< ensurePipeline(): two drivers may dispatch a new kernel at once.
+			std::mutex PipelineMutex; //!< ensurePipeline(): several threads may want a new kernel at once.
+			std::condition_variable PipelineCreated;
 
 			static const VkDeviceSize NullBufferSize = 1024 * 1024;
 			VkBuffer NullReadBuffer = VK_NULL_HANDLE;

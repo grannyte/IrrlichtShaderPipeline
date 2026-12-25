@@ -3,6 +3,7 @@
 // For conditions of distribution and use, see copyright notice in irrlicht.h
 
 #include "CVulkanCompute.h"
+#include "CVulkanPipelineStore.h"
 #ifdef _IRR_COMPILE_WITH_VULKAN_
 #include "CVulkanShaderCompiler.h"
 #include "CVulkanHardwareBuffer.h"
@@ -1179,11 +1180,13 @@ namespace irr
 			}
 		}
 
-		bool CVulkanCompute::ensurePipeline(CVulkanComputeMaterial* material)
+		bool CVulkanCompute::ensurePipeline(CVulkanComputeMaterial* material, bool background)
 		{
 			if (!material || !material->isCompiled())
 				return false;
-			std::lock_guard<std::mutex> lock(PipelineMutex);
+			std::unique_lock<std::mutex> lock(PipelineMutex);
+			while (material->CreatingPipeline)
+				PipelineCreated.wait(lock);
 			if (material->Pipeline != VK_NULL_HANDLE)
 				return true;
 			if (!Context.Device)
@@ -1305,9 +1308,12 @@ namespace irr
 				info.maxPipelineRayRecursionDepth = shaders.MaxRecursion;
 				info.layout = material->PipelineLayout;
 				info.basePipelineIndex = -1;
+				SVulkanCreationFeedback feedback(Context);
+				info.pNext = feedback.chain(nullptr, 0); // AMD's driver crashes on those of the stages
 				if (vulkanFailed("CVulkanCompute: vkCreateRayTracingPipelinesKHR",
 					vk::CreateRayTracingPipelinesKHR(Context.Device, VK_NULL_HANDLE, Context.PipelineCache, 1, &info, nullptr, &pipeline)))
 					return false;
+				Context.PipelineStore->countOther(feedback, background);
 				material->Pipeline = pipeline;
 				return true;
 			}
@@ -1321,12 +1327,21 @@ namespace irr
 			info.layout = material->PipelineLayout;
 			info.basePipelineIndex = -1;
 
-			if (vulkanFailed("CVulkanCompute: vkCreateComputePipelines",
-				vk::CreateComputePipelines(Context.Device, Context.PipelineCache, 1, &info, nullptr, &pipeline)))
-				return false;
+			SVulkanCreationFeedback feedback(Context);
+			info.pNext = feedback.chain(nullptr, 1);
 
-			material->Pipeline = pipeline;
-			return true;
+			// Not under the lock: other kernels need not wait for this one.
+			material->CreatingPipeline = true;
+			lock.unlock();
+			const bool failed = vulkanFailed("CVulkanCompute: vkCreateComputePipelines",
+				vk::CreateComputePipelines(Context.Device, Context.PipelineCache, 1, &info, nullptr, &pipeline));
+			lock.lock();
+			material->CreatingPipeline = false;
+			material->Pipeline = failed ? VK_NULL_HANDLE : pipeline;
+			PipelineCreated.notify_all();
+			if (!failed)
+				Context.PipelineStore->countOther(feedback, background);
+			return !failed;
 		}
 
 		bool CVulkanCompute::getRayTables(const CVulkanComputeMaterial& material, SRayTables& tables) const

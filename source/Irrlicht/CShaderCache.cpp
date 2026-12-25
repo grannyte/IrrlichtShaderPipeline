@@ -288,7 +288,10 @@ namespace video
 		if (known)
 		{
 			if (variants[found].Code == outCode || (same && same(variants[found].Code, outCode)))
+			{
+				outCode.swap(variants[found].Code); // the very bytes the saved pipelines were made of
 				return true;
+			}
 			++Mismatched;
 			os::Printer::log("Shader cache: the compiler gives other code than the saved one", label, ELL_ERROR);
 			variants.erase(variants.begin() + found);

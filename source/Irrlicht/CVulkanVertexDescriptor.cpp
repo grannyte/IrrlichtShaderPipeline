@@ -245,6 +245,17 @@ namespace irr
 				CreateInfo.pNext = &DivisorInfo;
 		}
 
+		void SVulkanVertexInputState::assign(const VkPipelineVertexInputStateCreateInfo& info)
+		{
+			Bindings.assign(info.pVertexBindingDescriptions, info.pVertexBindingDescriptions + info.vertexBindingDescriptionCount);
+			Attributes.assign(info.pVertexAttributeDescriptions, info.pVertexAttributeDescriptions + info.vertexAttributeDescriptionCount);
+			Divisors.clear();
+			// The only structure finalize() chains.
+			if (const auto* divisors = static_cast<const VkPipelineVertexInputDivisorStateCreateInfoEXT*>(info.pNext))
+				Divisors.assign(divisors->pVertexBindingDivisors, divisors->pVertexBindingDivisors + divisors->vertexBindingDivisorCount);
+			finalize();
+		}
+
 		size_t SVulkanVertexInputState::hash() const
 		{
 			return hashVertexInputState(CreateInfo);

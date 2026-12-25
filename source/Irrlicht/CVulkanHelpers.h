@@ -293,6 +293,7 @@ namespace irr
 			u32 typeBits, VkMemoryPropertyFlags required);
 
 		class CShaderCache;
+		class CVulkanPipelineStore;
 
 		//! What HLSL user shaders are compiled for, see SIrrlichtCreationParameters::PreferShaderModel6.
 		//! The default is what every Vulkan device takes.
@@ -334,7 +335,7 @@ namespace irr
 				createInfo.pQueueFamilyIndices = QueueFamilies;
 			}
 			//! What the implementation compiled so far, shared by every pipeline of the device and kept
-			//! between two runs, see CVulkanDriver::loadPipelineCache(). Null is a valid value.
+			//! between two runs, see CVulkanPipelineStore. Null is a valid value.
 			VkPipelineCache PipelineCache = VK_NULL_HANDLE;
 			//! VkQueueFamilyProperties::timestampValidBits for GraphicsQueueFamily; 0 means the
 			//! queue cannot timestamp at all, gating EVDF_GPU_TIMER.
@@ -384,6 +385,7 @@ namespace irr
 			bool HasSamplerFilterMinmax = false;	//!< VK_EXT_sampler_filter_minmax, see CVulkanTexture::supportsMinMaxFilter()
 			bool HasConditionalRendering = false;	//!< VK_EXT_conditional_rendering: predication
 			bool HasMemoryBudget = false;		//!< VK_EXT_memory_budget: getVideoMemoryInfo()
+			bool HasCreationFeedback = false;	//!< VK_EXT_pipeline_creation_feedback, see SVulkanCreationFeedback
 			bool HasHdrMetadata = false;		//!< VK_EXT_hdr_metadata: setHDRMetadata()
 			bool HasSharedTextures = false;		//!< memory and timeline semaphores as NT handles: addSharedTexture()
 			bool HasPipelineStatistics = false;	//!< pipelineStatisticsQuery feature
@@ -392,6 +394,7 @@ namespace irr
 			bool HasScalarBlockLayout = false;	//!< scalarBlockLayout: buffers may be packed as D3D packs them
 			SVulkanHlslTarget HlslTarget;
 			CShaderCache* ShaderCache = nullptr;	//!< of the immediate driver
+			CVulkanPipelineStore* PipelineStore = nullptr;	//!< of the immediate driver
 			bool HasMirrorClamp = false;		//!< VK_KHR_sampler_mirror_clamp_to_edge: ETC_MIRROR_CLAMP*
 			//! VK_EXT_custom_border_color: samplers that may still use a SMaterialLayer::BorderColor of
 			//! their own, 0 without it.

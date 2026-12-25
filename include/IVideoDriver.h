@@ -65,6 +65,15 @@ namespace irr
 			u32 Mismatched = 0;	//!< of those compiled, how many differ from what was saved (VerifyShaderCache)
 		};
 
+		//! See IVideoDriver::getPipelineCacheStatistics().
+		struct SPipelineCacheStatistics
+		{
+			u32 Compiled = 0;
+			u32 Loaded = 0;		//!< from SIrrlichtCreationParameters::PipelineCacheDirectory
+			u32 Prepared = 0;	//!< of the two above, those created in the background
+			u32 Pending = 0;	//!< jobs of the background threads: pipelines to come, or the file being written
+		};
+
 		//! enumeration for geometry transformation states
 		enum E_TRANSFORMATION_STATE
 		{
@@ -2510,6 +2519,16 @@ namespace irr
 			//! What became of the HLSL sources given to the driver so far, those of its built-in materials included.
 			/** All 0 on a driver other than D3D11, D3D12 and Vulkan. Counts without SIrrlichtCreationParameters::PipelineCacheDirectory as well. */
 			virtual SShaderCompileStatistics getShaderCompileStatistics() const { return SShaderCompileStatistics(); }
+
+			//! The pipelines created so far. All 0 on a driver other than D3D12 and Vulkan: the others have none.
+			/** With SIrrlichtCreationParameters::PipelineCacheDirectory, registering a shader starts the creation of its
+			pipelines in the background: those earlier runs drew with, and that of a compute shader. A draw that comes first
+			waits for its own. Loading is over when Pending is 0 after the last shader was registered. */
+			virtual SPipelineCacheStatistics getPipelineCacheStatistics() const { return SPipelineCacheStatistics(); }
+
+			//! Writes the pipelines to SIrrlichtCreationParameters::PipelineCacheDirectory in the background, if there are new ones.
+			/** The driver does so when it is destroyed. This is for a program that may not get that far. */
+			virtual void savePipelineCache() {}
 		};
 
 	} // end namespace video

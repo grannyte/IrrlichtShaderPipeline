@@ -195,6 +195,17 @@ static void setTexture(video::ITexture* t, u32 grey)
 
 static bool close(long a, long b) { return a >= b - 1 && a <= b + 1; }
 
+//! IRR_TEST_CACHE=<folder> gives every device a pipeline cache; the second time all is loaded or prepared.
+static IrrlichtDevice* createCheckDevice(const SIrrlichtCreationParameters& params)
+{
+	SIrrlichtCreationParameters all = params;
+	if (const char* folder = getenv("IRR_TEST_CACHE"))
+		if (!all.PipelineCacheDirectory.size())
+			all.PipelineCacheDirectory = folder;
+	return createDeviceEx(all);
+}
+#define createDeviceEx createCheckDevice
+
 #include "deferred.inl"
 #include "shapes.inl"
 #include "samplers.inl"

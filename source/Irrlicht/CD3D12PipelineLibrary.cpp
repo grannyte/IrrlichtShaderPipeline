@@ -6,7 +6,6 @@
 #ifdef _IRR_COMPILE_WITH_DIRECT3D_12_
 #include "os.h"
 #include "CD3D12Helpers.h"
-#include <d3dcompiler.h>
 
 namespace irr
 {
@@ -14,12 +13,9 @@ namespace irr
 	{
 		namespace
 		{
-			//! To be raised whenever SPSOKey or fillD3D12PipelineDesc() change meaning: a saved key
-			//! would otherwise name another pipeline.
-			const u32 PipelineFormat = (8u << 16) | (u32)sizeof(SPSOKey);
-
-			//! A pipeline no run asked for in this many is forgotten.
-			const u32 MaxAge = 20;
+			//! To be raised whenever SPSOKey, SD3D12PipelineLayout or fillD3D12PipelineDesc() change meaning: a
+			//! saved key would otherwise name another pipeline.
+			const u32 PipelineFormat = (9u << 16) | (u32)sizeof(SPSOKey);
 
 			//! Private data of a root signature: the hash of its serialized form.
 			const GUID RootSignatureHashGuid =
@@ -30,6 +26,58 @@ namespace irr
 				return blob ? hashPipelineBytes(blob->GetBufferPointer(), blob->GetBufferSize()) : 0;
 			}
 
+			//! Copies descriptions along with the names they point to.
+			template <class T, class N>
+			void copyNamed(const T* from, UINT count, std::vector<N>& to)
+			{
+				for (UINT i = 0; i < count; ++i)
+				{
+					N named = { from[i].SemanticName ? from[i].SemanticName : "", from[i] };
+					named.Desc.SemanticName = nullptr;
+					to.push_back(named);
+				}
+			}
+
+			//! The descriptions again; they point into `from`. A stream output gap has no name.
+			template <class T, class N>
+			std::vector<T> getDescs(const std::vector<N>& from)
+			{
+				std::vector<T> to;
+				for (const N& named : from)
+				{
+					to.push_back(named.Desc);
+					to.back().SemanticName = named.SemanticName.empty() ? nullptr : named.SemanticName.c_str();
+				}
+				return to;
+			}
+
+			template <class N>
+			void writeNamed(CPipelineWriter& out, const std::vector<N>& all)
+			{
+				out.put((u32)all.size());
+				for (const N& named : all)
+				{
+					out.putText(named.SemanticName);
+					out.put(named.Desc);
+				}
+			}
+
+			template <class N>
+			bool readNamed(CPipelineReader& in, std::vector<N>& all)
+			{
+				u32 count = 0;
+				if (!in.take(count))
+					return false;
+				for (; count; --count)
+				{
+					N named;
+					if (!in.takeText(named.SemanticName) || !in.take(named.Desc))
+						return false;
+					named.Desc.SemanticName = nullptr;
+					all.push_back(named);
+				}
+				return true;
+			}
 			u64 hashStreamOutput(const SD3D12PipelineInputs& inputs)
 			{
 				if (!inputs.SOEntryCount)
@@ -174,31 +222,21 @@ namespace irr
 				});
 			}
 
-			template <class T>
-			void put(std::vector<u8>& out, const T& value)
-			{
-				const u8* bytes = reinterpret_cast<const u8*>(&value);
-				out.insert(out.end(), bytes, bytes + sizeof(T));
-			}
 
-			template <class T>
-			bool take(const std::vector<u8>& in, size_t& offset, T& value)
-			{
-				if (in.size() - offset < sizeof(T))
-					return false;
-				memcpy(&value, in.data() + offset, sizeof(T));
-				offset += sizeof(T);
-				return true;
-			}
 		}
 
-		ComPtr<ID3DBlob> CD3D12PipelineLibrary::getSavedForm(ID3DBlob* shader) const
+		void SD3D12PipelineLayout::write(CPipelineWriter& out) const
 		{
-			ComPtr<ID3DBlob> stripped;
-			if (File.isEnabled() && shader && SUCCEEDED(D3DStripShader(shader->GetBufferPointer(), shader->GetBufferSize(),
-				D3DCOMPILER_STRIP_DEBUG_INFO, &stripped)) && stripped)
-				return stripped;
-			return shader;
+			writeNamed(out, Inputs);
+			writeNamed(out, Outputs);
+			out.putAll(OutputStrides);
+			out.put(DisableRasterization);
+		}
+
+		bool SD3D12PipelineLayout::read(CPipelineReader& in)
+		{
+			return readNamed(in, Inputs) && readNamed(in, Outputs) && in.takeAll(OutputStrides) &&
+				in.take(DisableRasterization);
 		}
 
 		void CD3D12PipelineLibrary::identify(ID3D12RootSignature* rootSignature, ID3DBlob* serialized)
@@ -216,13 +254,32 @@ namespace irr
 				size == sizeof(outHash);
 		}
 
+		void CD3D12PipelineLibrary::setShaders(SPSOKey& key, const SShaders& shaders, u64 rootSignatureHash)
+		{
+			key.VSHash = (size_t)hashBlob(shaders.VS.Get());
+			key.PSHash = (size_t)hashBlob(shaders.PS.Get());
+			key.GSHash = (size_t)hashBlob(shaders.GS.Get());
+			key.HSHash = (size_t)hashBlob(shaders.HS.Get());
+			key.DSHash = (size_t)hashBlob(shaders.DS.Get());
+			key.RootSignatureHash = (size_t)rootSignatureHash;
+		}
+
+		ComPtr<ID3D12PipelineLibrary> CD3D12PipelineLibrary::createLibrary(const std::vector<u8>& content, HRESULT& result) const
+		{
+			ComPtr<ID3D12PipelineLibrary> library;
+			ComPtr<ID3D12Device1> device1;
+			result = Device->QueryInterface(IID_PPV_ARGS(&device1));
+			if (SUCCEEDED(result))
+				result = device1->CreatePipelineLibrary(content.empty() ? nullptr : content.data(), content.size(), IID_PPV_ARGS(&library));
+			return FAILED(result) ? ComPtr<ID3D12PipelineLibrary>() : library;
+		}
+
 		void CD3D12PipelineLibrary::init(ID3D12Device2* device, const DXGI_ADAPTER_DESC1& adapter,
 			const io::path& directory)
 		{
 			Device = device;
-			Stop = false;
-			File.init(directory, "d3d12", adapter.VendorId, adapter.DeviceId, PipelineFormat);
-			if (!File.isEnabled())
+			LibraryBlob = open(directory, "d3d12", adapter.VendorId, adapter.DeviceId, PipelineFormat);
+			if (!isSaving())
 				return;
 
 			D3D12_FEATURE_DATA_SHADER_CACHE support = {};
@@ -231,216 +288,126 @@ namespace irr
 			{
 				os::Printer::log("CD3D12PipelineLibrary: not supported by this adapter, pipelines are not saved",
 					ELL_WARNING);
-				File.init(io::path(), "", 0, 0, 0);
+				disableSaving();
 				return;
 			}
 
-			std::vector<u8> content;
-			if (File.read(content))
-				load(content);
-
-			ComPtr<ID3D12Device1> device1;
-			if (FAILED(Device->QueryInterface(IID_PPV_ARGS(&device1))))
+			HRESULT result = S_OK;
+			if (!LibraryBlob.empty())
+				Library = createLibrary(LibraryBlob, result);
+			if (Library)
 				return;
 			// An updated driver or another adapter refuses the blob: the recipes stay good, everything is
 			// compiled again and saved in a new library.
-			const HRESULT hr = LibraryBlob.empty() ? E_FAIL :
-				device1->CreatePipelineLibrary(LibraryBlob.data(), LibraryBlob.size(), IID_PPV_ARGS(&Library));
-			if (FAILED(hr))
+			if (FAILED(result))
 			{
-				if (!LibraryBlob.empty())
-				{
-					c8 text[32];
-					snprintf(text, sizeof(text), "0x%08lx", (unsigned long)hr);
-					os::Printer::log("CD3D12PipelineLibrary: the saved pipelines are compiled again, the library is refused",
-						text, ELL_INFORMATION);
-				}
-				for (auto& entry : Entries)
-					entry.second.Stored = false;
-				LibraryBlob.clear();
-				Library.Reset();
-				if (FAILED(device1->CreatePipelineLibrary(nullptr, 0, IID_PPV_ARGS(&Library))))
-					Library.Reset();
+				c8 text[32];
+				snprintf(text, sizeof(text), "0x%08lx", (unsigned long)result);
+				os::Printer::log("CD3D12PipelineLibrary: the saved pipelines are compiled again, the library is refused",
+					text, ELL_INFORMATION);
 			}
+			forgetSaved();
+			LibraryBlob.clear();
+			Library = createLibrary(LibraryBlob, result);
 		}
 
-		void CD3D12PipelineLibrary::load(const std::vector<u8>& content)
+		bool CD3D12PipelineLibrary::writeNative(CPipelineWriter& out, bool last, bool expired)
 		{
-			size_t offset = 0;
-			u64 librarySize = 0;
-			u32 count = 0;
-			if (!take(content, offset, librarySize) || librarySize > content.size() - offset)
-				return;
-			LibraryBlob.assign(content.begin() + offset, content.begin() + offset + (size_t)librarySize);
-			offset += (size_t)librarySize;
-			if (!take(content, offset, count))
-				return;
-			for (u32 i = 0; i < count; ++i)
-			{
-				SPSOKey key;
-				SEntry entry;
-				u8 stored = 0, elements = 0;
-				if (!take(content, offset, key) || !take(content, offset, entry.Age) ||
-					!take(content, offset, stored) || !take(content, offset, elements))
-					return;
-				entry.Stored = stored != 0;
-				for (u8 e = 0; e < elements; ++e)
-				{
-					SInputElement element;
-					u8 length = 0;
-					if (!take(content, offset, length) || content.size() - offset < length)
-						return;
-					element.SemanticName.assign(reinterpret_cast<const char*>(content.data()) + offset, length);
-					offset += length;
-					if (!take(content, offset, element.Desc))
-						return;
-					element.Desc.SemanticName = nullptr;
-					entry.Layout.push_back(element);
-				}
-				Entries.emplace(key, std::move(entry));
-			}
-			KnownFromFile = Entries.size();
-		}
-
-		void CD3D12PipelineLibrary::save()
-		{
-			ComPtr<ID3D12Device1> device1;
-			if (!File.isEnabled() || !Library || FAILED(Device->QueryInterface(IID_PPV_ARGS(&device1))))
-				return;
-
-			for (auto& entry : Entries)
-			{
-				SEntry& e = entry.second;
-				const u32 age = e.Used ? 0 : e.Age + 1;
-				Changed = Changed || age != e.Age;
-				e.Age = age;
-				if (e.Age > MaxAge)
-					Rebuild = true;
-			}
-			if (!Changed && !Rebuild)
-				return;
-
+			std::lock_guard<std::shared_mutex> lock(LibraryMutex);
 			// Nothing can be taken out of a library: a new one gets what this run has at hand, and
 			// what it has not is compiled again when it is next needed.
-			if (Rebuild)
+			HRESULT result = S_OK;
+			if (last && expired)
 			{
-				ComPtr<ID3D12PipelineLibrary> fresh;
-				if (FAILED(device1->CreatePipelineLibrary(nullptr, 0, IID_PPV_ARGS(&fresh))))
-					return;
-				for (auto& entry : Entries)
+				const ComPtr<ID3D12PipelineLibrary> fresh = createLibrary(std::vector<u8>(), result);
+				if (fresh)
 				{
-					SEntry& e = entry.second;
-					e.Stored = e.PSO && e.Age <= MaxAge &&
-						SUCCEEDED(fresh->StorePipeline(getPipelineName(entry.first).c_str(), e.PSO.Get()));
+					forgetSaved();
+					forEach([&](const SPSOKey& key, const ComPtr<ID3D12PipelineState>& pso, bool& saved, bool kept)
+					{
+						saved = kept && SUCCEEDED(fresh->StorePipeline(getPipelineName(key).c_str(), pso.Get()));
+					});
+					Library = fresh;
 				}
-				Library = fresh;
 			}
-
+			if (!Library)
+				return true; // the recipes alone
 			const SIZE_T size = Library->GetSerializedSize();
-			std::vector<u8> out;
-			put(out, (u64)size);
-			const size_t start = out.size();
-			out.resize(start + size);
-			if (FAILED(Library->Serialize(out.data() + start, size)))
-			{
-				os::Printer::log("CD3D12PipelineLibrary: the pipelines could not be serialized", ELL_WARNING);
-				return;
-			}
-			const size_t countAt = out.size();
-			u32 count = 0;
-			put(out, count);
-			for (auto& entry : Entries)
-			{
-				const SEntry& e = entry.second;
-				if (!e.Stored || e.Age > MaxAge || e.Layout.size() > 255)
-					continue;
-				put(out, entry.first);
-				put(out, e.Age);
-				put(out, (u8)e.Stored);
-				put(out, (u8)e.Layout.size());
-				for (const SInputElement& element : e.Layout)
-				{
-					const u8 length = (u8)(element.SemanticName.size() < 255 ? element.SemanticName.size() : 255);
-					put(out, length);
-					out.insert(out.end(), element.SemanticName.begin(), element.SemanticName.begin() + length);
-					D3D12_INPUT_ELEMENT_DESC desc = element.Desc;
-					desc.SemanticName = nullptr;
-					put(out, desc);
-				}
-				++count;
-			}
-			memcpy(out.data() + countAt, &count, sizeof(count));
-			if (!File.write(out.data(), out.size()))
-				os::Printer::log("CD3D12PipelineLibrary: the pipeline cache file could not be written", ELL_WARNING);
+			out.Content.resize(size);
+			result = Library->Serialize(out.Content.data(), size);
+			if (FAILED(result))
+				logD3D12Failure("CD3D12PipelineLibrary: Serialize", result, Device.Get());
+			return SUCCEEDED(result);
 		}
 
 		void CD3D12PipelineLibrary::shutdown()
 		{
-			{
-				std::lock_guard<std::mutex> lock(Mutex);
-				Stop = true;
-				Jobs.clear();
-			}
-			JobAdded.notify_all();
-			for (std::thread& worker : Workers)
-				worker.join();
-			Workers.clear();
-			if (!Device)
-				return;
-			if (File.isEnabled())
-			{
-				c8 text[96];
-				snprintf(text, sizeof(text), "%u compiled, %u loaded, %u of them in the background",
-					Statistics.Compiled, Statistics.Loaded, Statistics.Prepared);
-				os::Printer::log("CD3D12PipelineLibrary: pipelines", text, ELL_INFORMATION);
-			}
-			save();
-			Entries.clear();
-			KnownFromFile = 0;
+			close("CD3D12PipelineLibrary: pipelines");
+			clear();
 			Library.Reset(); // before the memory it reads
 			LibraryBlob.clear();
 			Device.Reset();
 		}
 
-		CD3D12PipelineLibrary::SStatistics CD3D12PipelineLibrary::getStatistics() const
+		CD3D12PipelineLibrary::Creator CD3D12PipelineLibrary::getCreator(const SShaders& shaders)
 		{
-			std::lock_guard<std::mutex> lock(Mutex);
-			return Statistics;
+			return [this, shaders](const SPSOKey& key, const SD3D12PipelineLayout& layout, SPipelineOrigin& origin)
+			{
+				return create(key, layout, shaders, origin);
+			};
 		}
 
-		ComPtr<ID3D12PipelineState> CD3D12PipelineLibrary::create(const SPSOKey& key,
-			const SD3D12PipelineInputs& inputs, bool& stored)
+		ComPtr<ID3D12PipelineState> CD3D12PipelineLibrary::create(const SPSOKey& key, const SD3D12PipelineLayout& layout,
+			const SShaders& shaders, SPipelineOrigin& origin)
 		{
 			ComPtr<ID3D12PipelineState> pso;
 			const std::wstring name = getPipelineName(key);
 			const bool compute = isCompute(key);
 			D3D12_COMPUTE_PIPELINE_STATE_DESC computeDesc = {};
 			D3D12_GRAPHICS_PIPELINE_STATE_DESC graphicsDesc = {};
+			const std::vector<D3D12_INPUT_ELEMENT_DESC> inputElements = getDescs<D3D12_INPUT_ELEMENT_DESC>(layout.Inputs);
+			const std::vector<D3D12_SO_DECLARATION_ENTRY> outputs = getDescs<D3D12_SO_DECLARATION_ENTRY>(layout.Outputs);
 			if (compute)
 			{
-				computeDesc.pRootSignature = inputs.RootSignature;
-				computeDesc.CS = { inputs.VS->GetBufferPointer(), inputs.VS->GetBufferSize() };
+				computeDesc.pRootSignature = shaders.RootSignature.Get();
+				computeDesc.CS = { shaders.VS->GetBufferPointer(), shaders.VS->GetBufferSize() };
 			}
 			else
-				fillD3D12PipelineDesc(graphicsDesc, key, inputs);
-
-			if (stored && Library)
 			{
+				SD3D12PipelineInputs inputs;
+				inputs.RootSignature = shaders.RootSignature.Get();
+				inputs.VS = shaders.VS.Get();
+				inputs.PS = shaders.PS.Get();
+				inputs.GS = shaders.GS.Get();
+				inputs.HS = shaders.HS.Get();
+				inputs.DS = shaders.DS.Get();
+				inputs.InputElements = inputElements.data();
+				inputs.InputElementCount = (UINT)inputElements.size();
+				inputs.SOEntries = outputs.data();
+				inputs.SOEntryCount = (UINT)outputs.size();
+				inputs.SOStrides = layout.OutputStrides.data();
+				inputs.SOStrideCount = (UINT)layout.OutputStrides.size();
+				inputs.DisableRasterization = layout.DisableRasterization;
+				fillD3D12PipelineDesc(graphicsDesc, key, inputs);
+			}
+
+			const bool mismatch = origin.Saved && Library;
+			if (mismatch)
+			{
+				std::shared_lock<std::shared_mutex> lock(LibraryMutex);
 				const HRESULT hr = compute ?
 					Library->LoadComputePipeline(name.c_str(), &computeDesc, IID_PPV_ARGS(&pso)) :
 					loadGraphics(Library.Get(), name.c_str(), graphicsDesc, key, pso);
 				if (SUCCEEDED(hr))
 				{
-					std::lock_guard<std::mutex> lock(Mutex);
-					++Statistics.Loaded;
+					origin.Loaded = true;
 					return pso;
 				}
 				logD3D12Failure("CD3D12PipelineLibrary: a saved pipeline does not match, compiling it", hr, Device.Get());
 				pso.Reset();
 			}
 
-			const HRESULT hr = compute ?
-				Device->CreateComputePipelineState(&computeDesc, IID_PPV_ARGS(&pso)) :
+			const HRESULT hr = compute ? Device->CreateComputePipelineState(&computeDesc, IID_PPV_ARGS(&pso)) :
 				createGraphics(Device.Get(), graphicsDesc, key, pso);
 			if (FAILED(hr))
 			{
@@ -448,46 +415,13 @@ namespace irr
 					"CD3D12PipelineLibrary: CreateGraphicsPipelineState", hr, Device.Get());
 				return ComPtr<ID3D12PipelineState>();
 			}
-
-			const bool mismatch = stored;
-			if (Library && !stored)
-				stored = SUCCEEDED(Library->StorePipeline(name.c_str(), pso.Get()));
-			std::lock_guard<std::mutex> lock(Mutex);
-			++Statistics.Compiled;
-			Changed = true;
-			Rebuild = Rebuild || (Library && mismatch);
-			return pso;
-		}
-
-		ComPtr<ID3D12PipelineState> CD3D12PipelineLibrary::obtain(const SPSOKey& key,
-			const SD3D12PipelineInputs& inputs)
-		{
-			std::unique_lock<std::mutex> lock(Mutex);
-			SEntry& entry = Entries[key];
-			entry.Used = true;
-			while (entry.State == EState::Creating)
-				EntryReady.wait(lock);
-			if (entry.State == EState::Ready)
-				return entry.PSO;
-
-			// Idle, or queued: the thread that comes to that job finds it taken.
-			entry.State = EState::Creating;
-			if (entry.Layout.empty())
-				for (UINT i = 0; i < inputs.InputElementCount; ++i)
-				{
-					SInputElement element = { inputs.InputElements[i].SemanticName, inputs.InputElements[i] };
-					element.Desc.SemanticName = nullptr;
-					entry.Layout.push_back(element);
-				}
-			bool stored = entry.Stored;
-			lock.unlock();
-			ComPtr<ID3D12PipelineState> pso = create(key, inputs, stored);
-			lock.lock();
-			entry.Stored = stored;
-			entry.PSO = pso;
-			entry.State = pso ? EState::Ready : EState::Idle;
-			lock.unlock();
-			EntryReady.notify_all();
+			if (mismatch)
+				setMismatch();
+			else if (Library)
+			{
+				std::shared_lock<std::shared_mutex> lock(LibraryMutex);
+				origin.Saved = SUCCEEDED(Library->StorePipeline(name.c_str(), pso.Get()));
+			}
 			return pso;
 		}
 
@@ -505,23 +439,16 @@ namespace irr
 					logD3D12Failure("CD3D12PipelineLibrary: CreateGraphicsPipelineState", hr, Device.Get());
 				return pso;
 			}
-			const ComPtr<ID3DBlob> vs = getSavedForm(inputs.VS), ps = getSavedForm(inputs.PS),
-				gs = getSavedForm(inputs.GS), hs = getSavedForm(inputs.HS), ds = getSavedForm(inputs.DS);
-			SD3D12PipelineInputs saved = inputs;
-			saved.VS = vs.Get();
-			saved.PS = ps.Get();
-			saved.GS = gs.Get();
-			saved.HS = hs.Get();
-			saved.DS = ds.Get();
+			const SShaders shaders = { inputs.RootSignature, inputs.VS, inputs.PS, inputs.GS, inputs.HS, inputs.DS };
 			SPSOKey content = key;
-			content.VSHash = (size_t)hashBlob(saved.VS);
-			content.PSHash = (size_t)hashBlob(saved.PS);
-			content.GSHash = (size_t)hashBlob(saved.GS);
-			content.HSHash = (size_t)hashBlob(saved.HS);
-			content.DSHash = (size_t)hashBlob(saved.DS);
+			setShaders(content, shaders, rootSignature);
 			content.StreamOutputHash = (size_t)hashStreamOutput(inputs);
-			content.RootSignatureHash = (size_t)rootSignature;
-			return obtain(content, saved);
+			SD3D12PipelineLayout layout;
+			copyNamed(inputs.InputElements, inputs.InputElementCount, layout.Inputs);
+			copyNamed(inputs.SOEntries, inputs.SOEntryCount, layout.Outputs);
+			layout.OutputStrides.assign(inputs.SOStrides, inputs.SOStrides + inputs.SOStrideCount);
+			layout.DisableRasterization = inputs.DisableRasterization;
+			return obtain(content, layout, getCreator(shaders));
 		}
 
 		ComPtr<ID3D12PipelineState> CD3D12PipelineLibrary::getCompute(ID3D12RootSignature* rootSignature,
@@ -530,106 +457,35 @@ namespace irr
 			u64 rootSignatureHash = 0;
 			if (!computeShader || !isKnown(rootSignature, rootSignatureHash))
 				return ComPtr<ID3D12PipelineState>();
+			const SShaders shaders = { rootSignature, computeShader };
 			SPSOKey key;
 			key.TopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED;
-			const ComPtr<ID3DBlob> saved = getSavedForm(computeShader);
-			key.VSHash = (size_t)hashBlob(saved.Get());
-			key.RootSignatureHash = (size_t)rootSignatureHash;
-			SD3D12PipelineInputs inputs;
-			inputs.RootSignature = rootSignature;
-			inputs.VS = saved.Get();
-			return obtain(key, inputs);
+			setShaders(key, shaders, rootSignatureHash);
+			return obtain(key, SD3D12PipelineLayout(), getCreator(shaders));
 		}
 
-		void CD3D12PipelineLibrary::prepare(ID3D12RootSignature* rootSignature, ID3DBlob* vertexShader,
+		void CD3D12PipelineLibrary::prepareCompute(ID3D12RootSignature* rootSignature, ID3DBlob* computeShader)
+		{
+			u64 rootSignatureHash = 0;
+			if (!isSaving() || !computeShader || !isKnown(rootSignature, rootSignatureHash))
+				return;
+			const SShaders shaders = { rootSignature, computeShader };
+			SPSOKey key;
+			key.TopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED;
+			setShaders(key, shaders, rootSignatureHash);
+			prepare(key, SD3D12PipelineLayout(), getCreator(shaders));
+		}
+
+		void CD3D12PipelineLibrary::prepareGraphics(ID3D12RootSignature* rootSignature, ID3DBlob* vertexShader,
 			ID3DBlob* pixelShader, ID3DBlob* geometryShader, ID3DBlob* hullShader, ID3DBlob* domainShader)
 		{
 			u64 rootSignatureHash = 0;
-			if (!KnownFromFile || !vertexShader || !isKnown(rootSignature, rootSignatureHash))
+			if (!isSaving() || !vertexShader || !isKnown(rootSignature, rootSignatureHash))
 				return;
-			SJob job;
-			job.RootSignature = rootSignature;
-			job.VS = getSavedForm(vertexShader);
-			job.PS = getSavedForm(pixelShader);
-			job.GS = getSavedForm(geometryShader);
-			job.HS = getSavedForm(hullShader);
-			job.DS = getSavedForm(domainShader);
-			const size_t vs = (size_t)hashBlob(job.VS.Get()), ps = (size_t)hashBlob(job.PS.Get()),
-				gs = (size_t)hashBlob(job.GS.Get()), hs = (size_t)hashBlob(job.HS.Get()),
-				ds = (size_t)hashBlob(job.DS.Get());
-
-			std::lock_guard<std::mutex> lock(Mutex);
-			if (Stop)
-				return;
-			size_t added = 0;
-			for (auto& it : Entries)
-			{
-				const SPSOKey& key = it.first;
-				SEntry& entry = it.second;
-				// The previous run only; stream output is left to the draw, its declaration is not saved.
-				if (entry.State != EState::Idle || entry.Age || key.VSHash != vs || key.PSHash != ps ||
-					key.GSHash != gs || key.HSHash != hs || key.DSHash != ds || key.StreamOutputHash ||
-					key.RootSignatureHash != (size_t)rootSignatureHash)
-					continue;
-				entry.State = EState::Queued;
-				job.Key = key;
-				Jobs.push_back(job);
-				++added;
-			}
-			if (!added)
-				return;
-			// A quarter of the machine: whoever registers shaders is usually compiling others.
-			const size_t quarter = std::thread::hardware_concurrency() / 4;
-			const size_t threads = quarter < 1 ? 1 : quarter > 4 ? 4 : quarter;
-			while (Workers.size() < threads && Workers.size() < Jobs.size())
-				Workers.emplace_back(&CD3D12PipelineLibrary::work, this);
-			JobAdded.notify_all();
-		}
-
-		void CD3D12PipelineLibrary::work()
-		{
-			::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-			std::unique_lock<std::mutex> lock(Mutex);
-			for (;;)
-			{
-				while (!Stop && Jobs.empty())
-					JobAdded.wait(lock);
-				if (Stop)
-					return;
-				const SJob job = Jobs.front();
-				Jobs.pop_front();
-				SEntry& entry = Entries[job.Key];
-				if (entry.State != EState::Queued)
-					continue; // a draw was faster
-				entry.State = EState::Creating;
-				bool stored = entry.Stored;
-
-				// The entry is this thread's until it leaves the Creating state.
-				std::vector<D3D12_INPUT_ELEMENT_DESC> layout;
-				for (const SInputElement& element : entry.Layout)
-				{
-					layout.push_back(element.Desc);
-					layout.back().SemanticName = element.SemanticName.c_str();
-				}
-				SD3D12PipelineInputs inputs;
-				inputs.RootSignature = job.RootSignature.Get();
-				inputs.VS = job.VS.Get();
-				inputs.PS = job.PS.Get();
-				inputs.GS = job.GS.Get();
-				inputs.HS = job.HS.Get();
-				inputs.DS = job.DS.Get();
-				inputs.InputElements = layout.data();
-				inputs.InputElementCount = (UINT)layout.size();
-				lock.unlock();
-				ComPtr<ID3D12PipelineState> pso = create(job.Key, inputs, stored);
-				lock.lock();
-				entry.Stored = stored;
-				entry.PSO = pso;
-				entry.State = pso ? EState::Ready : EState::Idle;
-				if (pso)
-					++Statistics.Prepared;
-				EntryReady.notify_all();
-			}
+			const SShaders shaders = { rootSignature, vertexShader, pixelShader, geometryShader, hullShader, domainShader };
+			SPSOKey key;
+			setShaders(key, shaders, rootSignatureHash);
+			prepare(key.getShadersHash(), getCreator(shaders));
 		}
 
 	} // end namespace video

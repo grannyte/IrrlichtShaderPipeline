@@ -17,6 +17,7 @@
 #include <vector>
 #include <unordered_map>
 #include <algorithm>
+#include "CPipelineCacheFile.h"
 
 namespace irr
 {
@@ -107,6 +108,12 @@ namespace irr
 			bool Mesh = false;
 			//! CNullDriver::getViewCount() of the ViewMask of the pass, 0 without one. View n draws to slice n.
 			UINT8 ViewCount = 0;
+			//! Of what is known when a shader is registered.
+			u64 getShadersHash() const
+			{
+				const u64 parts[] = { VSHash, PSHash, GSHash, HSHash, DSHash, RootSignatureHash };
+				return hashPipelineBytes(parts, sizeof(parts));
+			}
 			//! Whether D3D12_GRAPHICS_PIPELINE_STATE_DESC lacks something of this pipeline.
 			bool needsStream() const { return DepthBounds || Mesh || ViewCount; }
 

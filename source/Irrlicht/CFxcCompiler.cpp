@@ -115,16 +115,15 @@ namespace irr
 					return false;
 				const u8* const bytes = static_cast<const u8*>((*outCode)->GetBufferPointer());
 				out.assign(bytes, bytes + (*outCode)->GetBufferSize());
+				(*outCode)->Release();
+				*outCode = 0;
 				return true;
 			}, code, flags & D3DCOMPILE_DEBUG ? CShaderCache::Comparer(isSameWithoutDebugInfo) : CShaderCache::Comparer());
 			if (!compiled)
 				return FAILED(result) ? result : E_FAIL;
-			if (!*outCode)
-			{
-				result = D3DCreateBlob(code.size(), outCode);
-				if (SUCCEEDED(result))
-					memcpy((*outCode)->GetBufferPointer(), code.data(), code.size());
-			}
+			result = D3DCreateBlob(code.size(), outCode);
+			if (SUCCEEDED(result))
+				memcpy((*outCode)->GetBufferPointer(), code.data(), code.size());
 			return result;
 		}
 

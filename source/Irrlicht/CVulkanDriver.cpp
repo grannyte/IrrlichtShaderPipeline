@@ -367,6 +367,7 @@ namespace irr
 				return;
 			}
 
+			PipelineStore.stopJobs(); // they use the materials
 			clearRayQuery();
 			// The texture cache belongs to CNullDriver, whose destructor runs after this body -- by
 			// which point vkDestroyDevice below has already been called and every CVulkanTexture
@@ -412,7 +413,7 @@ namespace irr
 			getLiveObjects()->releaseAll();
 
 			PipelineCache.clear();
-			savePipelineCache();
+			PipelineStore.shutdown();
 			LayoutCache.clear();
 			ShaderModules.clear();
 			Samplers.clear(Context);
@@ -477,7 +478,8 @@ namespace irr
 			vk::GetDeviceQueue(Context.Device, Context.GraphicsQueueFamily, 0, &Context.GraphicsQueue);
 			createComputeQueue();
 			createCopyQueue();
-			loadPipelineCache();
+			PipelineStore.init(Context, Params.PipelineCacheDirectory);
+			Context.PipelineStore = &PipelineStore;
 			ShaderCache.init(Params.PipelineCacheDirectory, Params.VerifyShaderCache);
 			Context.ShaderCache = &ShaderCache;
 
@@ -591,56 +593,35 @@ namespace irr
 			return true;
 		}
 
-		void CVulkanDriver::loadPipelineCache()
+		void CVulkanDriver::preparePipelines(s32 materialType)
 		{
-			const VkPhysicalDeviceProperties& properties = Context.DeviceProperties;
-			// Another target environment gives other SPIR-V, and none of the pipelines saved would serve.
-			PipelineCacheFile.init(Params.PipelineCacheDirectory, "vulkan", properties.vendorID,
-				properties.deviceID, Context.HlslTarget.Environment);
-			std::vector<u8> data;
-			if (PipelineCacheFile.read(data))
+			SMaterial material;
+			material.MaterialType = (E_MATERIAL_TYPE)materialType;
+			IVertexDescriptor* const descriptors[] = { getVertexDescriptor(EVT_STANDARD), getVertexDescriptor(EVT_2TCOORDS) };
+			VkShaderModule last = VK_NULL_HANDLE;
+			for (IVertexDescriptor* const descriptor : descriptors)
 			{
-				// An implementation ignores what another one wrote, or is supposed to.
-				VkPipelineCacheHeaderVersionOne header = {};
-				if (data.size() >= sizeof(header))
-					memcpy(&header, data.data(), sizeof(header));
-				if (header.headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE ||
-					header.vendorID != properties.vendorID || header.deviceID != properties.deviceID ||
-					memcmp(header.pipelineCacheUUID, properties.pipelineCacheUUID, VK_UUID_SIZE))
-					data.clear();
+				SVulkanDrawProgram program;
+				resolveDrawProgram(material, descriptor, program);
+				if (program.Fragment == last)
+					continue; // the same whatever the vertices
+				last = program.Fragment;
+				const SVulkanStageEntryPoints& names = program.EntryPoints;
+				SVulkanPipelineShaders shaders;
+				shaders.Vertex = SVulkanPipelineShaders::SStage(program.Vertex, names.Vertex);
+				shaders.Fragment = SVulkanPipelineShaders::SStage(program.Fragment, names.Fragment);
+				shaders.Geometry = SVulkanPipelineShaders::SStage(program.Geometry, names.Geometry);
+				shaders.TessControl = SVulkanPipelineShaders::SStage(program.TessControl, names.TessControl);
+				shaders.TessEval = SVulkanPipelineShaders::SStage(program.TessEval, names.TessEval);
+				shaders.Layout = program.Layout;
+				PipelineStore.prepareGraphics(shaders);
 			}
-			LoadedPipelineCacheHash = data.empty() ? 0 : hashPipelineBytes(data.data(), data.size());
-
-			VkPipelineCacheCreateInfo info = {};
-			info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
-			info.initialDataSize = data.size();
-			info.pInitialData = data.empty() ? nullptr : data.data();
-			// Not fatal: pipelines are created without it as well.
-			if (vulkanFailed("CVulkanDriver: vkCreatePipelineCache",
-				vk::CreatePipelineCache(Context.Device, &info, nullptr, &Context.PipelineCache)))
-				Context.PipelineCache = VK_NULL_HANDLE;
-			if (PipelineCacheFile.isEnabled())
-				os::Printer::log("CVulkanDriver: pipeline cache, bytes loaded",
-					core::stringc((u32)data.size()).c_str(), ELL_INFORMATION);
 		}
 
-		void CVulkanDriver::savePipelineCache()
+		void CVulkanDriver::prepareCompute(CVulkanComputeMaterial* material)
 		{
-			if (Context.PipelineCache == VK_NULL_HANDLE)
-				return;
-			size_t size = 0;
-			std::vector<u8> data;
-			if (PipelineCacheFile.isEnabled() &&
-				vk::GetPipelineCacheData(Context.Device, Context.PipelineCache, &size, nullptr) == VK_SUCCESS && size)
-			{
-				data.resize(size);
-				if (vk::GetPipelineCacheData(Context.Device, Context.PipelineCache, &size, data.data()) == VK_SUCCESS &&
-					hashPipelineBytes(data.data(), size) != LoadedPipelineCacheHash &&
-					!PipelineCacheFile.write(data.data(), size))
-					os::Printer::log("CVulkanDriver: the pipeline cache file could not be written", ELL_WARNING);
-			}
-			vk::DestroyPipelineCache(Context.Device, Context.PipelineCache, nullptr);
-			Context.PipelineCache = VK_NULL_HANDLE;
+			if (PipelineStore.isSaving())
+				PipelineStore.run([this, material] { Compute->ensurePipeline(material, true); });
 		}
 
 		void CVulkanDriver::beginDebugEvent(const core::stringc& name)
@@ -821,6 +802,7 @@ namespace irr
 						renderers[r]->drop();
 					return false;
 				}
+				preparePipelines(index);
 			}
 			return true;
 		}
@@ -1282,6 +1264,11 @@ namespace irr
 			{
 				extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 				Context.HasMemoryBudget = true;
+			}
+			if (hasExtension(available, VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME))
+			{
+				extensions.push_back(VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME);
+				Context.HasCreationFeedback = true;
 			}
 
 			if (hasExtension(available, VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME))
@@ -6703,8 +6690,11 @@ namespace irr
 			if (materialType < 0)
 				return -1;
 
-			std::lock_guard<std::shared_mutex> lock(shaderArrayLock);
-			UserLayouts[materialType] = layout;
+			{
+				std::lock_guard<std::shared_mutex> lock(shaderArrayLock);
+				UserLayouts[materialType] = layout;
+			}
+			preparePipelines(materialType);
 			return materialType;
 		}
 
@@ -8510,6 +8500,8 @@ namespace irr
 			material->UserData = userData;
 
 			const s32 materialType = addMaterialRenderer(material, nullptr);
+			if (materialType >= 0)
+				prepareCompute(material);
 			material->drop(); // addMaterialRenderer() grabbed it
 			return materialType;
 		}
@@ -8585,6 +8577,8 @@ namespace irr
 			material->UserData = userData;
 
 			const s32 materialType = addMaterialRenderer(material, nullptr);
+			if (materialType >= 0)
+				prepareCompute(material);
 			material->drop();
 			return materialType;
 		}

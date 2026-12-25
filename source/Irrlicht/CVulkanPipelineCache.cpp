@@ -3,6 +3,7 @@
 // For conditions of distribution and use, see copyright notice in irrlicht.h
 
 #include "CVulkanPipelineCache.h"
+#include "CVulkanPipelineStore.h"
 #ifdef _IRR_COMPILE_WITH_VULKAN_
 #include "os.h"
 
@@ -142,6 +143,7 @@ namespace irr
 			Device = context.Device;
 			const SSetLayout entry = { std::vector<VkDescriptorSetLayoutBinding>(bindings, bindings + bindingCount), layout };
 			bucket.push_back(entry);
+			SetLayoutHashes[layout] = hash;
 			return layout;
 		}
 
@@ -180,6 +182,17 @@ namespace irr
 			const SPipelineLayout entry = { std::vector<VkDescriptorSetLayout>(setLayouts, setLayouts + setLayoutCount),
 				pushConstants, layout };
 			bucket.push_back(entry);
+
+			// The same by content, for the file.
+			u64 content = hashPipelineBytes(&pushConstants, sizeof(pushConstants));
+			for (u32 i = 0; i < setLayoutCount; ++i)
+			{
+				const auto known = SetLayoutHashes.find(setLayouts[i]);
+				// The others are those of CVulkanDriver::createBindlessLayouts(), always the same in the same place.
+				const u64 part[2] = { i, known == SetLayoutHashes.end() ? ~0ull : (u64)known->second };
+				content = hashPipelineBytes(part, sizeof(part), content);
+			}
+			context.PipelineStore->identify(layout, content);
 			return layout;
 		}
 
@@ -196,6 +209,7 @@ namespace irr
 			}
 			PipelineLayouts.clear();
 			DescriptorSetLayouts.clear();
+			SetLayoutHashes.clear();
 			Device = VK_NULL_HANDLE;
 		}
 
@@ -205,9 +219,6 @@ namespace irr
 			VkShaderModule geometryShader, VkShaderModule tessControlShader, VkShaderModule tessEvalShader,
 			const SVulkanStageEntryPoints* entryPoints)
 		{
-			const SVulkanStageEntryPoints defaultEntryPoints;
-			if (!entryPoints)
-				entryPoints = &defaultEntryPoints;
 			const VkPipelineVertexInputDivisorStateCreateInfoEXT divisors = getDivisors(vertexInput);
 			const size_t hash = key.computeHash();
 			auto it = Cache.find(hash);
@@ -234,28 +245,55 @@ namespace irr
 				return VK_NULL_HANDLE;
 			}
 
+			const SVulkanStageEntryPoints names = entryPoints ? *entryPoints : SVulkanStageEntryPoints();
+			SVulkanPipelineShaders shaders;
+			shaders.Vertex = SVulkanPipelineShaders::SStage(vertexShader, names.Vertex);
+			shaders.Fragment = SVulkanPipelineShaders::SStage(fragmentShader, names.Fragment);
+			shaders.Geometry = SVulkanPipelineShaders::SStage(geometryShader, names.Geometry);
+			shaders.TessControl = SVulkanPipelineShaders::SStage(tessControlShader, names.TessControl);
+			shaders.TessEval = SVulkanPipelineShaders::SStage(tessEvalShader, names.TessEval);
+			shaders.Layout = pipelineLayout;
+			const VkPipeline pipeline = context.PipelineStore->getGraphics(key, shaders, vertexInput);
+			if (pipeline == VK_NULL_HANDLE)
+				return VK_NULL_HANDLE;
+
+			SEntry entry;
+			entry.Key = key;
+			entry.Bindings.assign(vertexInput.pVertexBindingDescriptions,
+				vertexInput.pVertexBindingDescriptions + vertexInput.vertexBindingDescriptionCount);
+			entry.Attributes.assign(vertexInput.pVertexAttributeDescriptions,
+				vertexInput.pVertexAttributeDescriptions + vertexInput.vertexAttributeDescriptionCount);
+			entry.Divisors.assign(divisors.pVertexBindingDivisors, divisors.pVertexBindingDivisors + divisors.vertexBindingDivisorCount);
+			entry.Pipeline = pipeline;
+			Cache[hash].push_back(std::move(entry));
+			return pipeline;
+		}
+
+		VkPipeline createVulkanGraphicsPipeline(const SVulkanContext& context, const SVulkanPipelineKey& key,
+			const SVulkanPipelineShaders& shaders, const VkPipelineVertexInputStateCreateInfo& vertexInput,
+			SVulkanCreationFeedback& feedback)
+		{
 			// At most five stages, packed contiguously: an absent optional module simply adds nothing,
 			// which is how Vulkan expresses what D3D12 expresses with an empty bytecode slot.
 			VkPipelineShaderStageCreateInfo stages[5] = {};
 			u32 stageCount = 0;
-			auto addStage = [&](VkShaderStageFlagBits stage, VkShaderModule module, const c8* entryPoint)
+			auto addStage = [&](VkShaderStageFlagBits stage, const SVulkanPipelineShaders::SStage& shader)
 			{
-				if (module == VK_NULL_HANDLE)
+				if (shader.Module == VK_NULL_HANDLE)
 					return;
 				VkPipelineShaderStageCreateInfo& info = stages[stageCount++];
 				info.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 				info.stage = stage;
-				info.module = module;
-				info.pName = (entryPoint && entryPoint[0]) ? entryPoint : "main";
+				info.module = shader.Module;
+				info.pName = shader.EntryPoint.c_str();
 			};
-			addStage(key.Mesh ? VK_SHADER_STAGE_MESH_BIT_EXT : VK_SHADER_STAGE_VERTEX_BIT, vertexShader, entryPoints->Vertex);
-			addStage(key.Mesh ? VK_SHADER_STAGE_TASK_BIT_EXT : VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, tessControlShader,
-				entryPoints->TessControl);
-			addStage(VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, tessEvalShader, entryPoints->TessEval);
-			addStage(VK_SHADER_STAGE_GEOMETRY_BIT, geometryShader, entryPoints->Geometry);
+			addStage(key.Mesh ? VK_SHADER_STAGE_MESH_BIT_EXT : VK_SHADER_STAGE_VERTEX_BIT, shaders.Vertex);
+			addStage(key.Mesh ? VK_SHADER_STAGE_TASK_BIT_EXT : VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, shaders.TessControl);
+			addStage(VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, shaders.TessEval);
+			addStage(VK_SHADER_STAGE_GEOMETRY_BIT, shaders.Geometry);
 			// Without rasterization a pipeline has no fragment state, and may not have the stage either.
 			if (!key.RasterizerDiscard)
-				addStage(VK_SHADER_STAGE_FRAGMENT_BIT, fragmentShader, entryPoints->Fragment);
+				addStage(VK_SHADER_STAGE_FRAGMENT_BIT, shaders.Fragment);
 
 			VkPipelineInputAssemblyStateCreateInfo inputAssembly = {};
 			inputAssembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
@@ -475,50 +513,29 @@ namespace irr
 
 			VkGraphicsPipelineCreateInfo desc = {};
 			desc.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
-			desc.pNext = &renderingInfo;
+			desc.pNext = feedback.chain(&renderingInfo, stageCount);
 			if (key.RateImage)
 				desc.flags |= VK_PIPELINE_CREATE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
 			desc.stageCount = stageCount;
 			desc.pStages = stages;
 			desc.pVertexInputState = key.Mesh ? nullptr : &vertexInput;
 			desc.pInputAssemblyState = key.Mesh ? nullptr : &inputAssembly;
-			desc.pTessellationState = (tessControlShader && tessEvalShader) ? &tessellation : nullptr;
+			desc.pTessellationState = (shaders.TessControl.Module && shaders.TessEval.Module) ? &tessellation : nullptr;
 			desc.pViewportState = &viewportState;
 			desc.pRasterizationState = &rasterization;
 			desc.pMultisampleState = &multisample;
 			desc.pDepthStencilState = &depthStencil;
 			desc.pColorBlendState = &colorBlend;
 			desc.pDynamicState = &dynamicState;
-			desc.layout = pipelineLayout;
+			desc.layout = shaders.Layout;
 			// No render pass and no subpass index: both are replaced by renderingInfo above.
 			desc.renderPass = VK_NULL_HANDLE;
 
 			VkPipeline pipeline = VK_NULL_HANDLE;
-			if (vulkanFailed("CVulkanPipelineCache::getOrCreate: vkCreateGraphicsPipelines",
+			if (vulkanFailed("CVulkanPipelineCache: vkCreateGraphicsPipelines",
 				vk::CreateGraphicsPipelines(context.Device, context.PipelineCache, 1, &desc, nullptr, &pipeline)))
 				return VK_NULL_HANDLE;
-
-			Device = context.Device;
-			SEntry entry;
-			entry.Key = key;
-			entry.Bindings.assign(vertexInput.pVertexBindingDescriptions,
-				vertexInput.pVertexBindingDescriptions + vertexInput.vertexBindingDescriptionCount);
-			entry.Attributes.assign(vertexInput.pVertexAttributeDescriptions,
-				vertexInput.pVertexAttributeDescriptions + vertexInput.vertexAttributeDescriptionCount);
-			entry.Divisors.assign(divisors.pVertexBindingDivisors, divisors.pVertexBindingDivisors + divisors.vertexBindingDivisorCount);
-			entry.Pipeline = pipeline;
-			Cache[hash].push_back(std::move(entry));
 			return pipeline;
-		}
-
-		void CVulkanPipelineCache::clear()
-		{
-			if (Device)
-				for (auto& bucket : Cache)
-					for (SEntry& entry : bucket.second)
-						vk::DestroyPipeline(Device, entry.Pipeline, nullptr);
-			Cache.clear();
-			Device = VK_NULL_HANDLE;
 		}
 
 	} // end namespace video

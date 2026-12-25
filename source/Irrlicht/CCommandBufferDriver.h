@@ -131,6 +131,8 @@ namespace irr
 			virtual u32 getBindlessIndex(ITexture* texture) override;
 			virtual u32 getBindlessIndex(scene::IComputeBuffer* buffer) override;
 			virtual SShaderCompileStatistics getShaderCompileStatistics() const override;
+			virtual SPipelineCacheStatistics getPipelineCacheStatistics() const override;
+			virtual void savePipelineCache() override;
 			virtual bool bindPixelShaderBuffer(u32 slot, scene::IComputeBuffer* buffer) override;
 			virtual bool bindPixelShaderTexture(u32 slot, ITexture* texture) override;
 			virtual void unbindPixelShaderResources() override;

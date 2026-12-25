@@ -3,6 +3,7 @@
 // For conditions of distribution and use, see copyright notice in irrlicht.h
 
 #include "CVulkanUserMaterial.h"
+#include "CVulkanPipelineStore.h"
 #ifdef _IRR_COMPILE_WITH_VULKAN_
 #include "BindlessShaderInclude.h"
 #include "CVulkanCompute.h" // the register-to-binding convention
@@ -1075,6 +1076,7 @@ namespace irr
 				vk::CreateShaderModule(context.Device, &createInfo, nullptr, &module)))
 				return false;
 
+			context.PipelineStore->identify(module, createInfo.pCode, createInfo.codeSize);
 			Modules[stage] = module;
 			EntryPoints[stage] = entryPoint;
 			return true;
