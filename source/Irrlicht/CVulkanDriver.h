@@ -1410,7 +1410,7 @@ namespace irr
 			bool WarnedUserEntryPoints = false;
 			bool WarnedUserDescriptorType = false;
 			bool WarnedUnfedVertexInput = false;
-			//! ShaderManager registers materials from several threads; LayoutCache is not thread safe.
+			//! Materials are registered from several threads; LayoutCache is not thread safe.
 			std::mutex UserLayoutMutex;
 
 			//! Whether createLogicalDevice() could enable the geometry stage, which is what

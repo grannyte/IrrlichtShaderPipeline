@@ -1693,7 +1693,7 @@ namespace irr
 			// R8G8B8A8 and NOT B8G8R8A8, even though SColor (u32 0xAARRGGBB) is B,G,R,A in memory:
 			// CD3D11VertexDescriptor::getFormat() returns R8G8B8A8_UNORM for any UBYTE*4 and doesn't
 			// correct anything either. Engine shaders that care about the true color compensate
-			// themselves with a ".bgra" (see IrrRocketRenderer's RmlUI shader) -- same reasoning
+			// themselves with a ".bgra" (an RmlUi renderer, for one) -- same reasoning
 			// as for textures, see getD3D12ColorFormat() in CD3D12Texture.cpp.
 			{ "COLOR",    0, DXGI_FORMAT_R8G8B8A8_UNORM,  0, 24, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
 			{ "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,    0, 28, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
@@ -2364,7 +2364,7 @@ namespace irr
 				// R8G8B8A8_UNORM for a UBYTE*4, as on D3D11,
 				// and that's the (shifted) convention all of the engine's content is written against
 				// -- the engine's shaders carry a ".bgra" on the vertex color to compensate
-				// (see CD3D12DefaultShaders.h and IrrRocketRenderer's RmlUI shader), never on
+				// (see CD3D12DefaultShaders.h), never on
 				// textures. See also kS3DVertexInputLayout and getD3D12ColorFormat() (CD3D12Texture.cpp).
 				desc.Format = getVertexDXGIFormat(attr->getType(), attr->getElementCount());
 				desc.InputSlot = attr->getBufferID();
@@ -3849,7 +3849,7 @@ namespace irr
 		// stays at 1.0), EFT_FOG_LINEAR(1) actually matches FOGMODE_LINEAR, and EFT_FOG_EXP2(2)
 		// matches FOGMODE_EXP (not EXP2, which is in fact never reachable from
 		// E_FOG_TYPE). Only EFT_FOG_LINEAR therefore produces visually correct fog on
-		// D3D11 as well as here -- see CD3D12DriverTests.cpp for the type chosen in the tests.
+		// D3D11 as well as here.
 		void CD3D12Driver::bindFog(const SMaterial& material)
 		{
 			SD3D12FogConstants constants;
@@ -8139,7 +8139,7 @@ namespace irr
 				return;
 
 			// The open CommandList already transitioned the current back buffer; resizing now would
-			// orphan that barrier. Reached from IrrlichtDevice::run() with the game's scene open.
+			// orphan that barrier. Reached from IrrlichtDevice::run() with the application's scene open.
 			if (SceneOpen)
 			{
 				PendingResize = size;

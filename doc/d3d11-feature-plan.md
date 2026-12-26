@@ -420,7 +420,7 @@ the order they usually pay off:
    thread's queue (or make those calls thread-safe, see 9.2). Double-buffer the packet, hand
    over at `endScene()`. This is the model D3D11-era engines used to get their second core, and
    it composes with 9.2: the render thread can itself fan out deferred contexts. Three to four
-   days; the hard part is finding the calls the game makes from the wrong thread.
+   days; the hard part is finding the calls the application makes from the wrong thread.
 3. **Async compute for the physics pipeline.** The bullet3 pipeline dispatches on the graphics
    queue with a submit-and-wait per dispatch (the reason D3D12 was four times slower than D3D11
    in the harness). A compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`, a Vulkan compute-only
@@ -443,7 +443,7 @@ the order they usually pay off:
 
 Recommended order: 9.2 first, because the API is already public and the engine treats it as
 available; then 1 (scene traversal), which is where the CPU time is; then 3 for the physics
-pipeline; 2 if the game's simulation grows enough to want its own frame; 4 last, if at all.
+pipeline; 2 if an application's simulation grows enough to want its own frame; 4 last, if at all.
 
 ## 10. Not planned
 

@@ -648,7 +648,7 @@ namespace irr
 			//! Number of quality levels available for a format at numSamples samples
 			//! (D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS), 0 if numSamples isn't supported for that
 			//! format -- same contract/signature as CD3D11Driver::queryMultisampleLevels(). Not part of
-			//! IVideoDriver (like getClipPlane() just above): typical caller is CD3D12DriverTests, which
+			//! IVideoDriver (like getClipPlane() just above): typical caller is a test, which
 			//! has access to the concrete type. virtual (not _IRR_OVERRIDE_, nothing to override) to
 			//! stay consistent with CD3D11Driver.h and let a future derived driver override it.
 			virtual u32 queryMultisampleLevels(ECOLOR_FORMAT format, u32 numSamples) const;
@@ -832,7 +832,7 @@ namespace irr
 			//!  - Concurrency. The upload pipeline (UploadAllocator/UploadCommandList/UploadFence) is a
 			//!    single instance shared by the driver and all its deferred contexts, but the engine
 			//!    creates textures from multiple threads: CNullDriver::getTexture(files[],Type) loads
-			//!    its slices via concurrency::parallel_for, and the game creates textures from PPL
+			//!    its slices via concurrency::parallel_for, and an application creates textures from PPL
 			//!    tasks. Two concurrent Reset() calls on the same command list corrupt recording. D3D11
 			//!    didn't have this problem (ID3D11Device is free-threaded and takes initial data
 			//!    directly in CreateTexture2D(pInitialData), so no shared command list is involved) --
@@ -1050,7 +1050,7 @@ namespace irr
 
 			// ======================= Deferred GPU resource destruction =======================
 			//
-			// The D3D12 rule this driver used to violate, causing the client to crash at startup.
+			// The D3D12 rule this driver used to violate, causing applications to crash at startup.
 			//
 			// An ID3D12GraphicsCommandList holds NO reference on the resources recorded into it: keeping
 			// them alive until the GPU has finished executing the list is the application's
@@ -1809,7 +1809,7 @@ namespace irr
 			//! CNullDriver::setViewPort() is an empty stub and its getViewPort() returns a ViewPort that
 			//! was never set (zero width/height). Without these overrides, any caller driving the
 			//! viewport itself was ignored -- and worse, one that reads getViewPort() back got an empty
-			//! rectangle. This is what made the RmlUI interface disappear: IrrRocketRenderer::
+			//! rectangle. This is what made an RmlUi interface disappear: its renderer's
 			//! EnableScissorRegion() computes scale = screen / getViewPort().getWidth(), i.e. a division
 			//! by zero, producing an infinite scale and geometry projected off-screen. Irrlicht's native
 			//! UI never touches the viewport, which is why it kept rendering fine.
@@ -2563,7 +2563,7 @@ namespace irr
 			// (CurrentBackBuffer = DefaultBackBuffer when tex == NULL), and what the engine relies on.
 			// This driver used to "restore" a remembered PreviousRenderTarget instead, under a
 			// "setRenderTarget(0) restores the previous target" contract that doesn't actually exist:
-			// the PostProcessManager's final compositing and the whole UI (RmlUI + GUI) ended up back in
+			// the final post-process compositing and the whole UI (RmlUI + GUI) ended up back in
 			// the last bound render-target-texture instead of the back buffer, which stayed at the color
 			// it was cleared to in beginScene(). That was the cause of a black screen even though the
 			// whole pipeline ran without a single D3D12 error.

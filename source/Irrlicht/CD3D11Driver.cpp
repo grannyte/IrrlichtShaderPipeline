@@ -3566,7 +3566,7 @@ namespace irr
 			if (!Device || !SwapChain)
 				return;
 
-			// Reached from IrrlichtDevice::run(), which the game calls with a scene open.
+			// Reached from IrrlichtDevice::run(), which the application calls with a scene open.
 			if (SceneOpen)
 			{
 				PendingResize = size;

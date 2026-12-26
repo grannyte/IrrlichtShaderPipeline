@@ -108,11 +108,11 @@ namespace irr
 			//! ESNRP_VOLUMETRIC_EFFECT, both of which already have their own real meaning/users.
 			ESNRP_DISPLACEMENT_EFFECT = 256,
 
-			//! Own pass for CInstancedReachManager's coverage volumes -- a pass is the unit of RTT
+			//! Own pass for coverage volumes -- a pass is the unit of RTT
 			//! binding, so they cannot share the displacement pass and its accumulation target.
 			ESNRP_REACH_OVERLAY = 512,
 
-			//! Own pass for CloudVolumeSceneNode's near-field cloud march, which renders at reduced
+			//! Own pass for a near-field cloud march, which renders at reduced
 			//! resolution into its own target before being composited back.
 			ESNRP_CLOUD_VOLUME = 1024
 		};

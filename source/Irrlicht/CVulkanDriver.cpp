@@ -815,7 +815,7 @@ namespace irr
 
 			// A renderer this driver did not build leaves a null hole in both tables: still reachable
 			// through getMaterialRenderer(), but bindDrawState() can get no shader modules out of it.
-			// Same lock as MaterialRenderers, as on D3D12: ShaderManager registers from several threads.
+			// Same lock as MaterialRenderers, as on D3D12: materials are registered from several threads.
 			std::lock_guard<std::shared_mutex> lock(shaderArrayLock);
 			NativeRenderers.resize(MaterialRenderers.size(), nullptr);
 			UserRenderers.resize(MaterialRenderers.size(), nullptr);
