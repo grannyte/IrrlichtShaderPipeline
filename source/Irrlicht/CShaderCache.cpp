@@ -26,7 +26,7 @@ namespace video
 		//! Of the content of a file. Another one is read as no file.
 		const u32 FileFormat = 1;
 		const wchar_t* const FileExtension = L".shader";
-		//! Sets of includes one source is kept with, the last used first.
+		//! Sets of includes one source is kept with, the newest first.
 		const size_t MaxVariants = 8;
 		//! A file nobody read for that long goes away.
 		const std::chrono::hours MaxAge(24 * 90);
@@ -217,16 +217,14 @@ namespace video
 	{
 		if (Folder.empty())
 			return;
-		if (!ReadOnly)
-			removeOld();
+		removeOld();
 		const core::stringc text = core::stringc(Compiled.load()) + " compiled, " + core::stringc(Loaded.load()) + " loaded";
 		os::Printer::log("Shader cache: shaders", text.c_str(), ELL_INFORMATION);
 	}
 
-	void CShaderCache::init(const io::path& directory, bool verify, bool readOnly)
+	void CShaderCache::init(const io::path& directory, bool verify)
 	{
 		Verify = verify;
-		ReadOnly = readOnly;
 		if (directory.size())
 			Folder = CPipelineCacheFile::getPath(directory) / L"shaders";
 	}
@@ -276,8 +274,6 @@ namespace video
 		{
 			outCode.swap(variants[found].Code);
 			++Loaded;
-			if (ReadOnly)
-				return true;
 			std::error_code error;
 			const std::filesystem::file_time_type now = std::filesystem::file_time_type::clock::now();
 			const std::filesystem::file_time_type date = std::filesystem::last_write_time(path, error);
@@ -300,7 +296,7 @@ namespace video
 			os::Printer::log("Shader cache: the compiler gives other code than the saved one", label, ELL_ERROR);
 			variants.erase(variants.begin() + found);
 		}
-		if (ReadOnly || !store || includes.isMixed())
+		if (!store || includes.isMixed())
 			return true;
 
 		SVariant fresh;

@@ -253,8 +253,8 @@ namespace irr
 
 			DXGI_ADAPTER_DESC1 adapterDesc = {};
 			Adapter->GetDesc1(&adapterDesc);
-			PipelineLibrary.init(Device.Get(), adapterDesc, Params.ReadOnlyShaderCache ? io::path() : Params.PipelineCacheDirectory);
-			ShaderCache.init(Params.PipelineCacheDirectory, Params.VerifyShaderCache, Params.ReadOnlyShaderCache);
+			PipelineLibrary.init(Device.Get(), adapterDesc, Params.CacheShadersOnly ? io::path() : Params.PipelineCacheDirectory);
+			ShaderCache.init(Params.PipelineCacheDirectory, Params.VerifyShaderCache);
 
 			if (!createDescriptorHeaps())
 				return false;

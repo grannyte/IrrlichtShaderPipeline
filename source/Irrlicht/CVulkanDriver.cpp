@@ -478,9 +478,9 @@ namespace irr
 			vk::GetDeviceQueue(Context.Device, Context.GraphicsQueueFamily, 0, &Context.GraphicsQueue);
 			createComputeQueue();
 			createCopyQueue();
-			PipelineStore.init(Context, Params.ReadOnlyShaderCache ? io::path() : Params.PipelineCacheDirectory);
+			PipelineStore.init(Context, Params.CacheShadersOnly ? io::path() : Params.PipelineCacheDirectory);
 			Context.PipelineStore = &PipelineStore;
-			ShaderCache.init(Params.PipelineCacheDirectory, Params.VerifyShaderCache, Params.ReadOnlyShaderCache);
+			ShaderCache.init(Params.PipelineCacheDirectory, Params.VerifyShaderCache);
 			Context.ShaderCache = &ShaderCache;
 
 			VkCommandPoolCreateInfo poolInfo = {};
