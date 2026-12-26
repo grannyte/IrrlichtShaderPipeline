@@ -217,14 +217,16 @@ namespace video
 	{
 		if (Folder.empty())
 			return;
-		removeOld();
+		if (!ReadOnly)
+			removeOld();
 		const core::stringc text = core::stringc(Compiled.load()) + " compiled, " + core::stringc(Loaded.load()) + " loaded";
 		os::Printer::log("Shader cache: shaders", text.c_str(), ELL_INFORMATION);
 	}
 
-	void CShaderCache::init(const io::path& directory, bool verify)
+	void CShaderCache::init(const io::path& directory, bool verify, bool readOnly)
 	{
 		Verify = verify;
+		ReadOnly = readOnly;
 		if (directory.size())
 			Folder = CPipelineCacheFile::getPath(directory) / L"shaders";
 	}
@@ -274,6 +276,8 @@ namespace video
 		{
 			outCode.swap(variants[found].Code);
 			++Loaded;
+			if (ReadOnly)
+				return true;
 			std::error_code error;
 			const std::filesystem::file_time_type now = std::filesystem::file_time_type::clock::now();
 			const std::filesystem::file_time_type date = std::filesystem::last_write_time(path, error);
@@ -296,7 +300,7 @@ namespace video
 			os::Printer::log("Shader cache: the compiler gives other code than the saved one", label, ELL_ERROR);
 			variants.erase(variants.begin() + found);
 		}
-		if (!store || includes.isMixed())
+		if (ReadOnly || !store || includes.isMixed())
 			return true;
 
 		SVariant fresh;

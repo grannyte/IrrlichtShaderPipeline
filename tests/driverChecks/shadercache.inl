@@ -16,7 +16,7 @@ static void writeInclude(const std::filesystem::path& path, const char* text)
 	std::ofstream(path, std::ios::binary | std::ios::trunc) << text;
 }
 
-enum E_SHADER_CACHE_RUN { ESCR_FIRST, ESCR_SAVED, ESCR_VERIFY, ESCR_DAMAGED, ESCR_NO_FOLDER };
+enum E_SHADER_CACHE_RUN { ESCR_FIRST, ESCR_SAVED, ESCR_VERIFY, ESCR_DAMAGED, ESCR_NO_FOLDER, ESCR_READ_ONLY, ESCR_READ_ONLY_EMPTY };
 
 static void shaderCacheRun(video::E_DRIVER_TYPE type, const std::filesystem::path& directory, const std::filesystem::path& include,
 	E_SHADER_CACHE_RUN run)
@@ -27,6 +27,7 @@ static void shaderCacheRun(video::E_DRIVER_TYPE type, const std::filesystem::pat
 	params.Bits = 32;
 	params.LoggingLevel = ELL_WARNING;
 	params.VerifyShaderCache = run == ESCR_VERIFY;
+	params.ReadOnlyShaderCache = run == ESCR_READ_ONLY || run == ESCR_READ_ONLY_EMPTY;
 	params.PreferShaderModel6 = getenv("IRR_TEST_SM6") != 0;
 	const bool refusedTwice = type == video::EDT_DIRECT3D12 && params.PreferShaderModel6; // FXC gets what DXC refuses
 	const bool dxc = type == video::EDT_VULKAN || refusedTwice;
@@ -44,12 +45,12 @@ static void shaderCacheRun(video::E_DRIVER_TYPE type, const std::filesystem::pat
 	// without a folder or with VerifyShaderCache everything is compiled.
 	auto expect = [&](const char* what, u32 compiled, u32 loaded, const std::function<void()>& act)
 	{
-		if (run == ESCR_SAVED)
+		if (run == ESCR_SAVED || run == ESCR_READ_ONLY)
 		{
 			loaded += compiled;
 			compiled = 0;
 		}
-		else if (run == ESCR_VERIFY || run == ESCR_NO_FOLDER)
+		else if (run == ESCR_VERIFY || run == ESCR_NO_FOLDER || run == ESCR_READ_ONLY_EMPTY)
 		{
 			compiled += loaded;
 			loaded = 0;
@@ -109,10 +110,26 @@ static void shaderCacheRun(video::E_DRIVER_TYPE type, const std::filesystem::pat
 
 	const video::SShaderCompileStatistics total = d->getShaderCompileStatistics();
 	printf("INFO: shader cache run %d: %u compiled, %u loaded\n", (int)run, total.Compiled, total.Loaded);
-	if (run == ESCR_SAVED) // built-in shaders included
+	if (run == ESCR_SAVED || run == ESCR_READ_ONLY) // built-in shaders included
 		check(total.Compiled == (refusedTwice ? 2 : 1), "second run compiles only the shader without its include", total.Compiled, refusedTwice ? 2 : 1);
 	check(!total.Mismatched, "the compiler gives what was saved", total.Mismatched, 0);
 	device->drop();
+}
+
+//! Names, sizes and dates of all files below a folder.
+static std::string listFiles(const std::filesystem::path& directory)
+{
+	std::vector<std::string> lines;
+	std::error_code error;
+	for (const std::filesystem::directory_entry& file : std::filesystem::recursive_directory_iterator(directory, error))
+		if (file.is_regular_file())
+			lines.push_back(file.path().filename().string() + ' ' + std::to_string(file.file_size()) + ' '
+				+ std::to_string(file.last_write_time().time_since_epoch().count()) + '\n');
+	std::sort(lines.begin(), lines.end());
+	std::string all;
+	for (const std::string& line : lines)
+		all += line;
+	return all;
 }
 
 static void shaderCacheChecks(video::E_DRIVER_TYPE type)
@@ -127,6 +144,15 @@ static void shaderCacheChecks(video::E_DRIVER_TYPE type)
 	shaderCacheRun(type, directory, include, ESCR_FIRST);
 	shaderCacheRun(type, directory, include, ESCR_SAVED);
 	shaderCacheRun(type, directory, include, ESCR_VERIFY);
+	// Two days old: a run that may write would renew the date.
+	for (const fs::directory_entry& file : fs::directory_iterator(directory / "shaders", error))
+		fs::last_write_time(file.path(), fs::file_time_type::clock::now() - std::chrono::hours(48), error);
+	const std::string listed = listFiles(directory);
+	shaderCacheRun(type, directory, include, ESCR_READ_ONLY);
+	check(!listed.empty() && listFiles(directory) == listed, "a read-only run changes no file");
+	const fs::path none = directory / "none";
+	shaderCacheRun(type, none, include, ESCR_READ_ONLY_EMPTY);
+	check(!fs::exists(none), "nor creates the folder");
 	u32 files = 0, others = 0;
 	for (const fs::directory_entry& file : fs::directory_iterator(directory / "shaders", error))
 	{

@@ -97,7 +97,8 @@ namespace video
 
 		//! \param directory PipelineCacheDirectory. Without one get() only compiles and counts.
 		//! \param verify VerifyShaderCache.
-		void init(const io::path& directory, bool verify);
+		//! \param readOnly ReadOnlyShaderCache.
+		void init(const io::path& directory, bool verify, bool readOnly);
 
 		/** \param store To be cleared when the code should not be kept. true at first.
 		\return false when it did not compile. */
@@ -127,6 +128,7 @@ namespace video
 
 		std::filesystem::path Folder;
 		bool Verify = false;
+		bool ReadOnly = false;
 
 		std::mutex Mutex;
 		std::condition_variable TurnOver;

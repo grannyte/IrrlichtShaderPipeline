@@ -79,6 +79,7 @@ namespace irr
 			PreferShaderModel6(false),
 			WindowMode(EWM_WINDOWED),
 			VerifyShaderCache(false),
+			ReadOnlyShaderCache(false),
 			SDK_version_do_not_use(IRRLICHT_SDK_VERSION)
 		{
 		}
@@ -118,6 +119,7 @@ namespace irr
 			WindowMode = other.WindowMode;
 			PipelineCacheDirectory = other.PipelineCacheDirectory;
 			VerifyShaderCache = other.VerifyShaderCache;
+			ReadOnlyShaderCache = other.ReadOnlyShaderCache;
 			return *this;
 		}
 
@@ -378,6 +380,10 @@ namespace irr
 		//! Compiles every shader even if PipelineCacheDirectory has it, and logs an error where the two differ.
 		/** Default: false. */
 		bool VerifyShaderCache;
+
+		//! Reads the shaders PipelineCacheDirectory has, compiles the others, and changes nothing there. Pipelines are not read.
+		/** Default: false. */
+		bool ReadOnlyShaderCache;
 
 		//! Don't use or change this parameter.
 		/** Always set it to IRRLICHT_SDK_VERSION, which is done by default.

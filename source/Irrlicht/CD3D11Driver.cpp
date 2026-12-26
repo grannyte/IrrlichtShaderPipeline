@@ -352,7 +352,7 @@ namespace irr
 		bool CD3D11Driver::initDriver(HWND hwnd, bool pureSoftware)
 		{
 			HRESULT hr;
-			ShaderCache.init(Params.PipelineCacheDirectory, Params.VerifyShaderCache);
+			ShaderCache.init(Params.PipelineCacheDirectory, Params.VerifyShaderCache, Params.ReadOnlyShaderCache);
 
 			if (!Device)
 			{

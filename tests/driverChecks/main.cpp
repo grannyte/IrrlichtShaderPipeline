@@ -5,6 +5,7 @@
 #include <IDeferredContext.h>
 #include <ComputeBuffer.h>
 #include <CMeshBuffer.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <stdio.h>
