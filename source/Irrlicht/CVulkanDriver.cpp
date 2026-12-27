@@ -4,6 +4,7 @@
 
 #include "CVulkanDriver.h"
 #include "C2DPrimitiveList.h"
+#include "CFixedFunction.h"
 #include "CVulkanDeferredContext.h"
 #include "BindlessShaderInclude.h"
 #ifdef _IRR_COMPILE_WITH_VULKAN_
@@ -121,73 +122,6 @@ namespace irr
 
 			//! Vertex streams one drawMeshBuffer() will bind; the device limit is checked too.
 			const u32 kMaxVertexStreams = 16;
-
-			// ---- Uniform block mirrors. Byte-for-byte images of the std140 blocks in
-			// vulkan/shaders/common.glsl and ps_common.glsl, which were themselves written against
-			// the D3D12 constant buffers: nothing is reflected here, so a change on one side has to
-			// be mirrored on the other by hand.
-
-			//! set 4 binding 1. View/Proj transposed on upload (see bindDriverUniforms()).
-			struct SVulkanPerFrame
-			{
-				core::matrix4 View;
-				core::matrix4 Proj;
-				f32 CameraPosWorld[4];
-			};
-
-			//! set 4 binding 2. A disabled plane is (0,0,0,1): dot(p,1) == 1 > 0, never clipped.
-			struct SVulkanClipPlanes
-			{
-				f32 Planes[3][4];
-			};
-
-			//! SLightGPU, 5 * vec4 = 80 bytes.
-			struct SVulkanShaderLight
-			{
-				f32 Position[4];	//!< xyz world position, w unused
-				f32 Diffuse[4];
-				f32 Specular[4];
-				f32 Ambient[4];
-				f32 Atten[4];		//!< constant, linear, quadratic, unused
-			};
-
-			//! SLightMaterialGPU, 4 * vec4 = 64 bytes.
-			struct SVulkanShaderLightMaterial
-			{
-				f32 Ambient[4];
-				f32 Diffuse[4];
-				f32 Specular[4];
-				f32 Emissive[4];
-			};
-
-			//! set 4 binding 3, LightingCB: 640 + 64 + 16 = 720 bytes.
-			struct SVulkanLightingConstants
-			{
-				SVulkanShaderLight Lights[8];
-				SVulkanShaderLightMaterial Material;
-				s32 LightCount;
-				s32 EnableLighting;
-				s32 ColorMaterialMode;
-				s32 NormalizeNormalsFlag;
-			};
-
-			//! set 4 binding 4, FogCB: vec4 + 4 words + 2 words, padded to 48 bytes.
-			struct SVulkanFogConstants
-			{
-				f32 Color[4];
-				s32 Mode;
-				f32 Start;
-				f32 End;
-				f32 Density;
-				s32 EnableFog;
-				f32 ParallaxHeightScale;
-				f32 Pad[2];
-			};
-
-			void writeShaderColor(f32* dst, const video::SColorf& c)
-			{
-				dst[0] = c.r; dst[1] = c.g; dst[2] = c.b; dst[3] = c.a;
-			}
 
 			//! Strict parity with the D3D11/D3D12 mapping, fans included: D3D10+ has no fan either,
 			//! and both of those drivers render one as a strip rather than dropping the mesh.
@@ -321,6 +255,7 @@ namespace irr
 				Matrices[i].makeIdentity();
 			// EVT_STANDARD, the layout every 2D/immediate draw uses; never changes afterwards.
 			getS3DVertexInputState(S3DVertexInput);
+			getS3DVertexInputState(BuiltInVertexInput, false);
 		}
 
 		CVulkanDriver::~CVulkanDriver()
@@ -4086,12 +4021,12 @@ namespace irr
 			}
 
 			// EVT_2TCOORDS meshes take the second-UV variant of the 12 multi-texture materials;
-			// getVertexModule()/getFragmentModule() fall back on their own when there is none.
+			// getVertexModule() falls back on its own when there is none.
 			const bool use2TCoords = descriptor && descriptor->getID() == EVT_2TCOORDS;
 			const CVulkanMaterialRenderer* renderer = getNativeRenderer(material.MaterialType);
 
 			out.Vertex = renderer ? renderer->getVertexModule(use2TCoords) : VK_NULL_HANDLE;
-			out.Fragment = renderer ? renderer->getFragmentModule(use2TCoords) : VK_NULL_HANDLE;
+			out.Fragment = renderer ? renderer->PS : VK_NULL_HANDLE;
 			out.Layout = BuiltInPipelineLayout;
 
 			// Unregistered or foreign MaterialType: draw it opaque with the solid shaders rather
@@ -4100,7 +4035,7 @@ namespace irr
 			if (out.Vertex == VK_NULL_HANDLE && solid)
 				out.Vertex = solid->getVertexModule(false);
 			if (out.Fragment == VK_NULL_HANDLE && solid)
-				out.Fragment = solid->getFragmentModule(false);
+				out.Fragment = solid->PS;
 		}
 
 		void CVulkanDriver::warnSecondSource() const
@@ -4384,100 +4319,28 @@ namespace irr
 			// VkBuffer, so a growth partway through would leave the earlier bindings in a buffer
 			// this set no longer points at. Worst-case padding is one alignment per block.
 			const VkDeviceSize alignment = Context.DeviceProperties.limits.minUniformBufferOffsetAlignment;
-			if (!reserveUniforms(sizeof(f32) * 16 + sizeof(SVulkanPerFrame) + sizeof(SVulkanClipPlanes) +
-				sizeof(SVulkanLightingConstants) + sizeof(SVulkanFogConstants) + EVDU_COUNT * alignment))
+			if (!reserveUniforms(sizeof(SFixedFunctionObject) + sizeof(SFixedFunctionFrame) + sizeof(SFixedFunctionClip) +
+				sizeof(SFixedFunctionLighting) + sizeof(SFixedFunctionPixel) + EVDU_COUNT * alignment))
 				return false;
 
-			// Transposed on upload: core::matrix4 is row-major with a row-vector convention, while
-			// std140 packs a mat4 column-major, so the transpose is what makes the shaders' "v * M"
-			// reproduce v * M here. Identical bytes to what the D3D12 backend uploads.
-			const core::matrix4 worldT = world.getTransposed();
-			const VkDeviceSize worldOffset = allocateUniform(worldT.pointer(), sizeof(f32) * 16);
+			SFixedFunctionObject object;
+			fillFixedFunction(object, world, &material, RangeFog);
+			const VkDeviceSize worldOffset = allocateUniform(&object, sizeof(object));
 
-			SVulkanPerFrame perFrame;
-			perFrame.View = view.getTransposed();
-			perFrame.Proj = proj.getTransposed();
-			{
-				// World-space camera position: the origin of view space through the inverse view.
-				core::matrix4 viewInv = view;
-				viewInv.makeInverse();
-				f32 origin[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
-				viewInv.multiplyWith1x4Matrix(origin);
-				perFrame.CameraPosWorld[0] = origin[0];
-				perFrame.CameraPosWorld[1] = origin[1];
-				perFrame.CameraPosWorld[2] = origin[2];
-				perFrame.CameraPosWorld[3] = 0.0f;
-			}
+			SFixedFunctionFrame perFrame;
+			fillFixedFunction(perFrame, view, proj);
 			const VkDeviceSize frameOffset = allocateUniform(&perFrame, sizeof(perFrame));
 
-			SVulkanClipPlanes clipPlanes;
-			for (u32 i = 0; i < 3; ++i)
-			{
-				if (ClipPlaneEnabled[i])
-				{
-					clipPlanes.Planes[i][0] = ClipPlanes[i].Normal.X;
-					clipPlanes.Planes[i][1] = ClipPlanes[i].Normal.Y;
-					clipPlanes.Planes[i][2] = ClipPlanes[i].Normal.Z;
-					clipPlanes.Planes[i][3] = ClipPlanes[i].D;
-				}
-				else
-				{
-					// dot(worldPos1, (0,0,0,1)) == 1 > 0 for every point: nothing is discarded.
-					clipPlanes.Planes[i][0] = 0.0f;
-					clipPlanes.Planes[i][1] = 0.0f;
-					clipPlanes.Planes[i][2] = 0.0f;
-					clipPlanes.Planes[i][3] = 1.0f;
-				}
-			}
+			SFixedFunctionClip clipPlanes;
+			fillFixedFunction(clipPlanes, ClipPlanes, ClipPlaneEnabled);
 			const VkDeviceSize clipOffset = allocateUniform(&clipPlanes, sizeof(clipPlanes));
 
-			// The lighting block carries data only: calcLighting() in common.glsl does the work, on
-			// the vertex stage for the standard shaders and per pixel for the normal-map ones.
-			SVulkanLightingConstants lighting;
-			memset(&lighting, 0, sizeof(lighting));
-			lighting.EnableLighting = material.Lighting ? 1 : 0;
-			lighting.ColorMaterialMode = static_cast<s32>(material.ColorMaterial);
-			lighting.NormalizeNormalsFlag = material.NormalizeNormals ? 1 : 0;
-			// Filled even when lighting is off: the shader only reads it in the enabled branch.
-			writeShaderColor(lighting.Material.Ambient, material.AmbientColor);
-			writeShaderColor(lighting.Material.Diffuse, material.DiffuseColor);
-			writeShaderColor(lighting.Material.Specular, material.SpecularColor);
-			writeShaderColor(lighting.Material.Emissive, material.EmissiveColor);
-			if (material.Lighting)
-			{
-				u32 count = getDynamicLightCount();
-				if (count > 8)
-					count = 8; // MAX_LIGHTS in common.glsl
-				lighting.LightCount = static_cast<s32>(count);
-				for (u32 i = 0; i < count; ++i)
-				{
-					const SLight& dl = getDynamicLight(i);
-					SVulkanShaderLight& l = lighting.Lights[i];
-					l.Position[0] = dl.Position.X;
-					l.Position[1] = dl.Position.Y;
-					l.Position[2] = dl.Position.Z;
-					writeShaderColor(l.Diffuse, dl.DiffuseColor);
-					writeShaderColor(l.Specular, dl.SpecularColor);
-					writeShaderColor(l.Ambient, dl.AmbientColor);
-					l.Atten[0] = dl.Attenuation.X;
-					l.Atten[1] = dl.Attenuation.Y;
-					l.Atten[2] = dl.Attenuation.Z;
-				}
-			}
+			SFixedFunctionLighting lighting;
+			fillFixedFunction(lighting, material, *this, AmbientLight);
 			const VkDeviceSize lightingOffset = allocateUniform(&lighting, sizeof(lighting));
 
-			SVulkanFogConstants fog;
-			memset(&fog, 0, sizeof(fog));
-			fog.EnableFog = material.FogEnable ? 1 : 0;
-			writeShaderColor(fog.Color, video::SColorf(FogColor));
-			// E_FOG_TYPE is assigned straight to FogMode, which does not line up with the FOGMODE_*
-			// constants the shader switches on. Reproduced as-is for parity with D3D11/D3D12.
-			fog.Mode = static_cast<s32>(FogType);
-			fog.Start = FogStart;
-			fog.End = FogEnd;
-			fog.Density = FogDensity;
-			// EMT_PARALLAX_MAP_*: MaterialTypeParam of zero means the documented 0.02 default.
-			fog.ParallaxHeightScale = (material.MaterialTypeParam != 0.0f) ? material.MaterialTypeParam : 0.02f;
+			SFixedFunctionPixel fog;
+			fillFixedFunction(fog, material, FogColor, FogType, FogStart, FogEnd, FogDensity);
 			const VkDeviceSize fogOffset = allocateUniform(&fog, sizeof(fog));
 
 			// All five are tested together, after the fact: a partially written set would leave some
@@ -4497,7 +4360,7 @@ namespace irr
 			const VkDeviceSize offsets[EVDU_COUNT] =
 				{ worldOffset, frameOffset, clipOffset, lightingOffset, fogOffset };
 			const VkDeviceSize ranges[EVDU_COUNT] =
-				{ sizeof(f32) * 16, sizeof(perFrame), sizeof(clipPlanes), sizeof(lighting), sizeof(fog) };
+				{ sizeof(object), sizeof(perFrame), sizeof(clipPlanes), sizeof(lighting), sizeof(fog) };
 
 			VkWriteDescriptorSet writes[EVDU_COUNT] = {};
 			for (u32 i = 0; i < EVDU_COUNT; ++i)
@@ -5502,7 +5365,7 @@ namespace irr
 			// The descriptor's own layout, or the EVT_STANDARD fallback: resolved once and used both
 			// for the pipeline key and for pipeline creation, so the two cannot drift.
 			SVulkanVertexInputState vertexInput;
-			resolveVulkanVertexInputState(descriptor, vertexInput);
+			resolveVulkanVertexInputState(descriptor, vertexInput, getUserMaterial(Material.MaterialType) != nullptr);
 			const u32 controlPoints = scene::getPatchControlPoints(type);
 			if (!bindDrawState(Material, Matrices[ETS_WORLD], Matrices[ETS_VIEW], Matrices[ETS_PROJECTION],
 				descriptor, vertexInput, topology, nullptr, controlPoints ? controlPoints : 3))
@@ -5596,7 +5459,8 @@ namespace irr
 				return;
 
 			// No mesh buffer here, so no descriptor: the EVT_STANDARD layout built at construction.
-			if (!bindDrawState(material, world, view, proj, nullptr, S3DVertexInput, topology, stencil))
+			if (!bindDrawState(material, world, view, proj, nullptr,
+				getUserMaterial(material.MaterialType) ? S3DVertexInput : BuiltInVertexInput, topology, stencil))
 				return;
 
 			// The range carries its own VkBuffer: a ring that grew mid-frame is no longer the one

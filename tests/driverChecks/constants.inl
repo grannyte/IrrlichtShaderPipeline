@@ -435,7 +435,6 @@ static void constantChecks(video::E_DRIVER_TYPE type)
 		SLight light;
 		light.Position.set(0, 0, -.5f);
 		light.DiffuseColor.set(1, 1, 1, 1);
-		light.Radius = .8660254f;
 		const struct { E_MATERIAL_TYPE Type; const char* Name; } lit[] = { { EMT_NORMAL_MAP_SOLID, "a normal map" }, { EMT_PARALLAX_MAP_SOLID, "a parallax map" } };
 		for (const auto& l : lit)
 		{
@@ -459,9 +458,7 @@ static void constantChecks(video::E_DRIVER_TYPE type)
 				got = p[target->getPitch() * 16 + 16 * 4 + 1];
 				target->unlock();
 			}
-			// Direct3D 11: the radius over the distance to a corner, where its shader adds 1 to the squared distance. The
-			// other two take SLight::Attenuation instead.
-			check(type == EDT_DIRECT3D11 ? got >= 107 && got <= 113 : got > 100, l.Name, got, 110);
+			check(got >= 253, l.Name, got, 255);
 		}
 		// Two threads, and another vertex type for each draw. Both meshes were drawn before: the first draw makes their buffers.
 		SMaterial solid = flat(EMT_SOLID);

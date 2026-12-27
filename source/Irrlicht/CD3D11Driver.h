@@ -435,11 +435,6 @@ namespace irr
 			//! returns the maximal amount of dynamic lights the device can handle
 			virtual u32 getMaximalDynamicLightAmount() const;
 
-			//! Sets the dynamic ambient light color. The default color is
-			//! (0,0,0,0) which means it is dark.
-			//! \param color: New color of the ambient light.
-			virtual void setAmbientLight(const SColorf& color);
-
 			SColorf getAmbientLight() const;
 
 			//! Draws a shadow volume into the stencil buffer.
@@ -837,7 +832,6 @@ namespace irr
 				bool	DesireToBeOn;
 			};
 			core::array<RequestedLight> RequestedLights;
-			SColorf AmbientLight;
 			u32 MaxActiveLights;
 
 			std::vector<std::weak_ptr<CD3D11HardwareBuffer>> HardwareBuffer;

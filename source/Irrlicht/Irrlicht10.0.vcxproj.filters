@@ -1379,12 +1379,6 @@
     <ClInclude Include="CD3D11MaterialRenderer.h">
       <Filter>Irrlicht\video\Direct3D11</Filter>
     </ClInclude>
-    <ClInclude Include="CD3D11NormalMapRenderer.h">
-      <Filter>Irrlicht\video\Direct3D11</Filter>
-    </ClInclude>
-    <ClInclude Include="CD3D11ParallaxMapRenderer.h">
-      <Filter>Irrlicht\video\Direct3D11</Filter>
-    </ClInclude>
     <ClInclude Include="CD3D11Texture.h">
       <Filter>Irrlicht\video\Direct3D11</Filter>
     </ClInclude>
@@ -1542,6 +1536,9 @@
       <Filter>Irrlicht\video\Null</Filter>
     </ClInclude>
     <ClInclude Include="SSamplePositions.h">
+      <Filter>Irrlicht\video\Null</Filter>
+    </ClInclude>
+    <ClInclude Include="CFixedFunction.h">
       <Filter>Irrlicht\video\Null</Filter>
     </ClInclude>
     <ClInclude Include="CShaderConstantServices.h">
@@ -2536,12 +2533,6 @@
     <ClCompile Include="CD3D11MaterialRenderer.cpp">
       <Filter>Irrlicht\video\Direct3D11</Filter>
     </ClCompile>
-    <ClCompile Include="CD3D11NormalMapRenderer.cpp">
-      <Filter>Irrlicht\video\Direct3D11</Filter>
-    </ClCompile>
-    <ClCompile Include="CD3D11ParallaxMapRenderer.cpp">
-      <Filter>Irrlicht\video\Direct3D11</Filter>
-    </ClCompile>
     <ClCompile Include="CD3D11Texture.cpp">
       <Filter>Irrlicht\video\Direct3D11</Filter>
     </ClCompile>
@@ -2648,6 +2639,9 @@
       <Filter>Irrlicht\video\Direct3D11</Filter>
     </ClCompile>
     <ClCompile Include="CCommandBufferDriver.cpp">
+      <Filter>Irrlicht\video\Null</Filter>
+    </ClCompile>
+    <ClCompile Include="CFixedFunction.cpp">
       <Filter>Irrlicht\video\Null</Filter>
     </ClCompile>
     <ClCompile Include="CShaderConstantServices.cpp">

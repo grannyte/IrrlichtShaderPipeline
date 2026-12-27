@@ -26,22 +26,17 @@ semantic (DXC's `-fspv-reflect`). A draw from a captured buffer uses
 `vkCmdDrawIndirectByteCountEXT`, the equivalent of the D3D11 `DrawAuto` the D3D11 driver takes
 for an index-less buffer. GLSL materials that declare `layout(xfb_*)` themselves are left alone.
 
-**Vertex colour byte order is the one convention the three drivers do not share, and it needs
-a decision.** `S3DVertex::Color` is `0xAARRGGBB`, so B,G,R,A in memory. The D3D11 driver declares
-the attribute as `R8G8B8A8_UNORM`, which hands the shader B,G,R,A; the engine's own HLSL
-compensates with a `.bgra` swizzle, but the D3D11 built-in materials do not
-(`CD3D11FixedPipelineRenderer.cpp`: `diffuseSwizzle = input.color.rgba`), so a red vertex drawn
-with `EMT_SOLID` comes out blue on D3D11. The D3D12 driver reproduces that exactly. The Vulkan
-driver declares `B8G8R8A8_UNORM` and its built-in GLSL draws the true colour, red.
+**Vertex colour byte order depends on whose shader reads it.** `S3DVertex::Color` is `0xAARRGGBB`,
+so B,G,R,A in memory. Direct3D 9 swizzled that by itself (`D3DDECLTYPE_D3DCOLOR`); since Direct3D 10
+the format of the attribute has to say it. The shaders of an application get it as `R8G8B8A8_UNORM`,
+which hands them B,G,R,A, and compensate with a `.bgra` swizzle; that is the same on all three
+drivers. The built-in materials get it as `B8G8R8A8_UNORM`, so a red vertex drawn with `EMT_SOLID`
+is red, in 3D and 2D. Until December 2026 it came out blue: content that swapped its colours to look
+right then has to stop doing so.
 
-What was done: Vulkan now presents the D3D byte order to *user* materials (their HLSL carries the
-`.bgra`), so a D3D-authored shader draws the same colour on all three drivers; the built-in
-materials were left as they are on every driver, and the parity test prints the result instead
-of failing. What remains is a project call: either fix D3D11 and D3D12 (`.bgra` on every
-`input.Color` read in the built-in shaders, one line each) so a red vertex is red everywhere, or
-make Vulkan's built-ins swap too. The first is what Irrlicht semantics say; the second is what the
-shipped D3D11 build does. Content authored with pre-swapped vertex colours to look right on D3D11
-would change under the first option.
+The built-in materials themselves are the fixed-function pipeline of Direct3D 9 as one set of
+shaders for the three drivers, see `source/Irrlicht/CFixedFunction.h`. What differs from Direct3D 9
+is listed there; `driverChecks.exe <driver> fixedfunction` compares them.
 
 Three D3D11-side observations came out of the same test and are left as they are:
 

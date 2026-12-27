@@ -198,7 +198,7 @@ namespace irr
 				if (!code)
 				{
 					ComPtr<ID3DBlob> errors;
-					if (FAILED(D3DCompile(source, strlen(source), "D3D12DefaultShaderHLSL", nullptr, nullptr, entryPoint,
+					if (FAILED(D3DCompile(source, strlen(source), "FixedFunctionHLSL", nullptr, nullptr, entryPoint,
 						profile, flags, 0, &code, &errors)))
 					{
 						core::stringc message = "CD3D12MaterialRenderer: built-in shader ";
@@ -241,7 +241,7 @@ namespace irr
 		}
 
 		// BUILT-IN shaders compile at Shader Model 5.1, not 5.0: they declare their cbuffers in a
-		// dedicated register space ("register(b0, space4)", see CD3D12DefaultShaders.h /
+		// dedicated register space ("register(b0, space4)", see CFixedFunction.h /
 		// DriverConstantRegisterSpace), and the "spaceN" syntax only exists from SM 5.1 onward --
 		// it's a compile error under 5_0. SM 5.1 is available on all D3D12 hardware, so there's no
 		// compatibility cost.
@@ -250,7 +250,7 @@ namespace irr
 		// (compileFromHLSL(), typically 5_0): they use no register space, only the default space0,
 		// which 5_0 can express just fine.
 		bool CD3D12MaterialRenderer::compileBuiltIn(const c8* hlslSource, const c8* vertexShaderEntryPoint,
-			const c8* pixelShaderEntryPoint, const c8* vertexShaderEntryPoint2TCoords, const c8* pixelShaderEntryPointUV2)
+			const c8* pixelShaderEntryPoint, const c8* vertexShaderEntryPoint2TCoords)
 		{
 			const UINT compileFlags = getOptimizationFlags(hlslSource, pixelShaderEntryPoint, nullptr, true);
 			if (!compileBuiltInStage(hlslSource, vertexShaderEntryPoint, "vs_5_1", compileFlags, VS) ||
@@ -258,10 +258,10 @@ namespace irr
 				return false;
 
 			// EVT_2TCOORDS variant, optional (see the file header comment).
-			if (vertexShaderEntryPoint2TCoords && pixelShaderEntryPointUV2 &&
-				(!compileBuiltInStage(hlslSource, vertexShaderEntryPoint2TCoords, "vs_5_1", compileFlags, VS2TCoords) ||
-				!compileBuiltInStage(hlslSource, pixelShaderEntryPointUV2, "ps_5_1", compileFlags, PS2TCoords)))
+			if (vertexShaderEntryPoint2TCoords &&
+				!compileBuiltInStage(hlslSource, vertexShaderEntryPoint2TCoords, "vs_5_1", compileFlags, VS2TCoords))
 				return false;
+			BuiltIn = true;
 
 #ifdef _DEBUG
 			DebugVSSource = hlslSource;

@@ -16,8 +16,6 @@
 #include "CD3D11HardwareBuffer.h"
 #include "CD3D11FixedPipelineRenderer.h"
 #include "CD3D11MaterialRenderer.h"
-#include "CD3D11NormalMapRenderer.h"
-#include "CD3D11ParallaxMapRenderer.h"
 #include "CD3D11VertexDescriptor.h"
 #include "CDriverProfile.h"
 #include "CDXGIFormats.h"
@@ -300,34 +298,11 @@ namespace irr
 			addAndDropMaterialRenderer(new CD3D11MaterialRenderer_TRANSPARENT_VERTEX_ALPHA(Device, this, BridgeCalls)); // video::EMT_TRANSPARENT_VERTEX_ALPHA
 			addAndDropMaterialRenderer(new CD3D11MaterialRenderer_TRANSPARENT_REFLECTION_2_LAYER(Device, this, BridgeCalls)); // video::EMT_TRANSPARENT_REFLECTION_2_LAYER
 
-			// add normal map renderers
-			s32 tmp = 0;
-			video::IMaterialRenderer* renderer = 0;
-
-			renderer = new CD3D11NormalMapRenderer(Device, this, BridgeCalls, tmp,
-				MaterialRenderers[EMT_SOLID].Renderer);
-			renderer->drop();
-
-			renderer = new CD3D11NormalMapRenderer(Device, this, BridgeCalls, tmp,
-				MaterialRenderers[EMT_TRANSPARENT_ADD_COLOR].Renderer);
-			renderer->drop();
-
-			renderer = new CD3D11NormalMapRenderer(Device, this, BridgeCalls, tmp,
-				MaterialRenderers[EMT_TRANSPARENT_VERTEX_ALPHA].Renderer);
-			renderer->drop();
-
-			// The following shall be changed to parallax in future
-			renderer = new CD3D11ParallaxMapRenderer(Device, this, BridgeCalls, tmp,
-				MaterialRenderers[EMT_SOLID].Renderer);
-			renderer->drop();
-
-			renderer = new CD3D11ParallaxMapRenderer(Device, this, BridgeCalls, tmp,
-				MaterialRenderers[EMT_TRANSPARENT_ADD_COLOR].Renderer);
-			renderer->drop();
-
-			renderer = new CD3D11ParallaxMapRenderer(Device, this, BridgeCalls, tmp,
-				MaterialRenderers[EMT_TRANSPARENT_VERTEX_ALPHA].Renderer);
-			renderer->drop();
+			// normal maps, then parallax maps
+			for (u32 i = 0; i < 2; ++i)
+				for (E_MATERIAL_TYPE blending : { EMT_SOLID, EMT_TRANSPARENT_ADD_COLOR, EMT_TRANSPARENT_VERTEX_ALPHA })
+					addAndDropMaterialRenderer(new CD3D11MaterialRenderer_MAP(Device, this, BridgeCalls,
+						MaterialRenderers[blending].Renderer));
 
 			// The following shall be changed to one blend in future
 			addAndDropMaterialRenderer(new CD3D11MaterialRenderer_ONETEXTURE_BLEND(Device, this, BridgeCalls));
@@ -3445,11 +3420,6 @@ namespace irr
 		u32 CD3D11Driver::getMaximalDynamicLightAmount() const
 		{
 			return MaxActiveLights;
-		}
-
-		void CD3D11Driver::setAmbientLight(const SColorf& color)
-		{
-			AmbientLight = color;
 		}
 
 		void CD3D11Driver::drawStencilShadowVolume(const core::array<core::vector3df>& triangles, bool zfail, u32 debugDataVisible)

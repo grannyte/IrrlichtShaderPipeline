@@ -310,6 +310,7 @@ namespace irr
 			E_FOG_TYPE FogType;
 			bool PixelFog;
 			bool RangeFog;
+			SColorf AmbientLight = SColorf(0, 0, 0, 0);
 		};
 	}
 }

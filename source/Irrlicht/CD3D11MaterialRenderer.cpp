@@ -444,7 +444,7 @@ namespace irr
 			if (CallBack)
 				CallBack->OnSetConstants(service, UserData);
 			for (u32 stage = 0; stage < EST_COUNT; ++stage)
-				if (stages[stage] && (ConstantStages & (1u << stage)))
+				if (stages[stage])
 					stages[stage]->upload(service->getContext(), layout->getBuffers((E_SHADER_TYPE)stage), recorder.get());
 		}
 

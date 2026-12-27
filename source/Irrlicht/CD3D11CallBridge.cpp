@@ -721,7 +721,12 @@ namespace irr
 				}
 				else	// if not found, create and insert into layout
 				{
-					core::array<D3D11_INPUT_ELEMENT_DESC>& inputLayoutDesc = ((CD3D11VertexDescriptor*)VtxDescriptor)->getInputLayoutDescription();
+					core::array<D3D11_INPUT_ELEMENT_DESC> inputLayoutDesc = ((CD3D11VertexDescriptor*)VtxDescriptor)->getInputLayoutDescription();
+					// SColor is B, G, R, A in memory. The shaders of an application get it as R, G, B, A and know that.
+					if (static_cast<CD3D11MaterialRenderer*>(r)->isBuiltIn())
+						for (u32 i = 0; i < inputLayoutDesc.size(); ++i)
+							if (inputLayoutDesc[i].Format == DXGI_FORMAT_R8G8B8A8_UNORM && !strcmp(inputLayoutDesc[i].SemanticName, "COLOR"))
+								inputLayoutDesc[i].Format = DXGI_FORMAT_B8G8R8A8_UNORM;
 
 					HRESULT hr;
 					if (SUCCEEDED(hr = Device->CreateInputLayout(inputLayoutDesc.pointer(), inputLayoutDesc.size(),

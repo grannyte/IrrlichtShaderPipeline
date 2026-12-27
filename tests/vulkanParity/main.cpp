@@ -157,7 +157,7 @@ static core::position2d<s32> tileOrigin(u32 index)
 	return core::position2d<s32>(300 + (s32)(index % 10) * 32, 150 + (s32)(index / 10) * 32);
 }
 
-//! Sorted channels, so a check can ignore a driver's red/blue swap on clears and vertex colours.
+//! Sorted channels, so a check can ignore the red/blue swap of Direct3D 11 on clears.
 static void sortedRGB(const video::SColor& c, u32 out[3])
 {
 	out[0] = c.getRed(); out[1] = c.getGreen(); out[2] = c.getBlue();
@@ -1339,13 +1339,7 @@ int main(int argc, char** argv)
 			"4x MSAA target: white left, black right, resolved and sampleable");
 		check(near(msaaEdge.getRed(), 20, 140) && near(msaaEdge.getGreen(), 20, 140),
 			"4x MSAA target: quarter-covered edge pixel is grey (single-sample would be black)");
-		// Informational, not a check: the D3D11 and D3D12 built-in solid material draw a red
-		// S3DVertex blue (R8G8B8A8 input layout over 0xAARRGGBB memory, no swizzle in the shader),
-		// Vulkan's draws it red. Which of the two the content expects is a project decision, see
-		// doc/d3d11-feature-plan.md.
-		printf("INFO: S3DVertex red through EMT_SOLID renders as (%u %u %u) on this driver%s\n",
-			vertexRed.getRed(), vertexRed.getGreen(), vertexRed.getBlue(),
-			(vertexRed.getBlue() > 200 && vertexRed.getRed() < 40) ? " (red/blue swapped)" : "");
+		check(vertexRed.getRed() > 200 && vertexRed.getGreen() < 40 && vertexRed.getBlue() < 40, "a red S3DVertex is red with EMT_SOLID");
 		check(near(a2c.getRed(), 40, 215) && a2c.getRed() == a2c.getGreen() && a2c.getGreen() == a2c.getBlue(),
 			"alpha to coverage: alpha 128 quad resolves to partial white (opaque would be 255)");
 		check(near(mrtAPixel.getRed(), 40, 60) && near(mrtAPixel.getGreen(), 40, 60), "MRT target 0 overwritten with grey 50");

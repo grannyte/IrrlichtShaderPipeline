@@ -5,6 +5,7 @@
 #include "CVulkanMaterialRenderer.h"
 #ifdef _IRR_COMPILE_WITH_VULKAN_
 #include "CVulkanDefaultShaders.h"
+#include "CFixedFunction.h"
 #include "os.h"
 
 namespace irr
@@ -13,79 +14,42 @@ namespace irr
 	{
 		namespace
 		{
-			//! One built-in E_MATERIAL_TYPE: the embedded shaders it draws with and how it blends. The
-			//! row index must equal the type value -- the driver registers the rows in sequence.
 			struct SBuiltInMaterialDesc
 			{
 				E_MATERIAL_TYPE Type;
-				const c8* VertexShader;
-				const c8* FragmentShader;
-				//! Both null except on the 12 multi-texture types, which get a second UV set variant.
-				const c8* VertexShader2TCoords;
-				const c8* FragmentShaderUV2;
 				SVulkanPipelineKey::EBlendMode BlendMode;
 			};
 
-			const c8* const StandardVS = "standard.vert";
-			const c8* const Standard2TCoordsVS = "standard_2tcoords.vert";
-			const c8* const TangentsVS = "tangents.vert"; // EVT_TANGENTS, the 6 normal/parallax types only
-
-			//! Exhaustive over EMT_SOLID..EMT_ONETEXTURE_BLEND: no type falls through to a default.
+			//! Exhaustive over EMT_SOLID..EMT_ONETEXTURE_BLEND, in this order: the driver registers the rows in sequence.
+			//! They all draw with the shaders of CFixedFunction.h.
 			const SBuiltInMaterialDesc BuiltInMaterials[] =
 			{
-				{ EMT_SOLID, StandardVS, "solid.frag", 0, 0, SVulkanPipelineKey::EBlendMode::None },
-				{ EMT_SOLID_2_LAYER, StandardVS, "solid_2layer.frag",
-					Standard2TCoordsVS, "solid_2layer_uv2.frag", SVulkanPipelineKey::EBlendMode::None },
-				{ EMT_LIGHTMAP, StandardVS, "lightmap.frag",
-					Standard2TCoordsVS, "lightmap_uv2.frag", SVulkanPipelineKey::EBlendMode::None },
-				{ EMT_LIGHTMAP_ADD, StandardVS, "lightmap_add.frag",
-					Standard2TCoordsVS, "lightmap_add_uv2.frag", SVulkanPipelineKey::EBlendMode::None },
-				{ EMT_LIGHTMAP_M2, StandardVS, "lightmap_m2.frag",
-					Standard2TCoordsVS, "lightmap_m2_uv2.frag", SVulkanPipelineKey::EBlendMode::None },
-				{ EMT_LIGHTMAP_M4, StandardVS, "lightmap_m4.frag",
-					Standard2TCoordsVS, "lightmap_m4_uv2.frag", SVulkanPipelineKey::EBlendMode::None },
-				{ EMT_LIGHTMAP_LIGHTING, StandardVS, "lightmap_lighting.frag",
-					Standard2TCoordsVS, "lightmap_lighting_uv2.frag", SVulkanPipelineKey::EBlendMode::None },
-				{ EMT_LIGHTMAP_LIGHTING_M2, StandardVS, "lightmap_lighting_m2.frag",
-					Standard2TCoordsVS, "lightmap_lighting_m2_uv2.frag", SVulkanPipelineKey::EBlendMode::None },
-				{ EMT_LIGHTMAP_LIGHTING_M4, StandardVS, "lightmap_lighting_m4.frag",
-					Standard2TCoordsVS, "lightmap_lighting_m4_uv2.frag", SVulkanPipelineKey::EBlendMode::None },
-				{ EMT_DETAIL_MAP, StandardVS, "detail_map.frag",
-					Standard2TCoordsVS, "detail_map_uv2.frag", SVulkanPipelineKey::EBlendMode::None },
-				{ EMT_SPHERE_MAP, StandardVS, "sphere_map.frag",
-					Standard2TCoordsVS, "sphere_map_uv2.frag", SVulkanPipelineKey::EBlendMode::None },
-				{ EMT_REFLECTION_2_LAYER, StandardVS, "reflection_2layer.frag",
-					Standard2TCoordsVS, "reflection_2layer_uv2.frag", SVulkanPipelineKey::EBlendMode::None },
-				// The two plain transparent types reuse the solid shader; only the blend differs.
-				{ EMT_TRANSPARENT_ADD_COLOR, StandardVS, "solid.frag", 0, 0,
-					SVulkanPipelineKey::EBlendMode::AddColor },
-				{ EMT_TRANSPARENT_ALPHA_CHANNEL, StandardVS, "solid.frag", 0, 0,
-					SVulkanPipelineKey::EBlendMode::AlphaBlend },
-				// Alpha-test, NOT blending: punched through, not translucent, so isTransparent() is false.
-				{ EMT_TRANSPARENT_ALPHA_CHANNEL_REF, StandardVS, "alpha_test.frag", 0, 0,
-					SVulkanPipelineKey::EBlendMode::None },
-				{ EMT_TRANSPARENT_VERTEX_ALPHA, StandardVS, "vertex_alpha.frag", 0, 0,
-					SVulkanPipelineKey::EBlendMode::AlphaBlend },
-				{ EMT_TRANSPARENT_REFLECTION_2_LAYER, StandardVS, "transparent_reflection_2layer.frag",
-					Standard2TCoordsVS, "transparent_reflection_2layer_uv2.frag",
-					SVulkanPipelineKey::EBlendMode::AlphaBlend },
-				// Normal/parallax map, per-pixel lighting. _TRANSPARENT_ADD_COLOR reuses the opaque
-				// shader, _TRANSPARENT_VERTEX_ALPHA takes its alpha from the vertex instead.
-				{ EMT_NORMAL_MAP_SOLID, TangentsVS, "normal_map.frag", 0, 0,
-					SVulkanPipelineKey::EBlendMode::None },
-				{ EMT_NORMAL_MAP_TRANSPARENT_ADD_COLOR, TangentsVS, "normal_map.frag", 0, 0,
-					SVulkanPipelineKey::EBlendMode::AddColor },
-				{ EMT_NORMAL_MAP_TRANSPARENT_VERTEX_ALPHA, TangentsVS, "normal_map_vertex_alpha.frag", 0, 0,
-					SVulkanPipelineKey::EBlendMode::AlphaBlend },
-				{ EMT_PARALLAX_MAP_SOLID, TangentsVS, "parallax_map.frag", 0, 0,
-					SVulkanPipelineKey::EBlendMode::None },
-				{ EMT_PARALLAX_MAP_TRANSPARENT_ADD_COLOR, TangentsVS, "parallax_map.frag", 0, 0,
-					SVulkanPipelineKey::EBlendMode::AddColor },
-				{ EMT_PARALLAX_MAP_TRANSPARENT_VERTEX_ALPHA, TangentsVS, "parallax_map_vertex_alpha.frag", 0, 0,
-					SVulkanPipelineKey::EBlendMode::AlphaBlend },
+				{ EMT_SOLID, SVulkanPipelineKey::EBlendMode::None },
+				{ EMT_SOLID_2_LAYER, SVulkanPipelineKey::EBlendMode::None },
+				{ EMT_LIGHTMAP, SVulkanPipelineKey::EBlendMode::None },
+				{ EMT_LIGHTMAP_ADD, SVulkanPipelineKey::EBlendMode::None },
+				{ EMT_LIGHTMAP_M2, SVulkanPipelineKey::EBlendMode::None },
+				{ EMT_LIGHTMAP_M4, SVulkanPipelineKey::EBlendMode::None },
+				{ EMT_LIGHTMAP_LIGHTING, SVulkanPipelineKey::EBlendMode::None },
+				{ EMT_LIGHTMAP_LIGHTING_M2, SVulkanPipelineKey::EBlendMode::None },
+				{ EMT_LIGHTMAP_LIGHTING_M4, SVulkanPipelineKey::EBlendMode::None },
+				{ EMT_DETAIL_MAP, SVulkanPipelineKey::EBlendMode::None },
+				{ EMT_SPHERE_MAP, SVulkanPipelineKey::EBlendMode::None },
+				{ EMT_REFLECTION_2_LAYER, SVulkanPipelineKey::EBlendMode::None },
+				{ EMT_TRANSPARENT_ADD_COLOR, SVulkanPipelineKey::EBlendMode::AddColor },
+				{ EMT_TRANSPARENT_ALPHA_CHANNEL, SVulkanPipelineKey::EBlendMode::AlphaBlend },
+				// Alpha test, not blending: punched through, not translucent, so isTransparent() is false.
+				{ EMT_TRANSPARENT_ALPHA_CHANNEL_REF, SVulkanPipelineKey::EBlendMode::None },
+				{ EMT_TRANSPARENT_VERTEX_ALPHA, SVulkanPipelineKey::EBlendMode::AlphaBlend },
+				{ EMT_TRANSPARENT_REFLECTION_2_LAYER, SVulkanPipelineKey::EBlendMode::AlphaBlend },
+				{ EMT_NORMAL_MAP_SOLID, SVulkanPipelineKey::EBlendMode::None },
+				{ EMT_NORMAL_MAP_TRANSPARENT_ADD_COLOR, SVulkanPipelineKey::EBlendMode::AddColor },
+				{ EMT_NORMAL_MAP_TRANSPARENT_VERTEX_ALPHA, SVulkanPipelineKey::EBlendMode::AlphaBlend },
+				{ EMT_PARALLAX_MAP_SOLID, SVulkanPipelineKey::EBlendMode::None },
+				{ EMT_PARALLAX_MAP_TRANSPARENT_ADD_COLOR, SVulkanPipelineKey::EBlendMode::AddColor },
+				{ EMT_PARALLAX_MAP_TRANSPARENT_VERTEX_ALPHA, SVulkanPipelineKey::EBlendMode::AlphaBlend },
 				// Fallback value only: the real factors are per-instance, decoded by the driver.
-				{ EMT_ONETEXTURE_BLEND, StandardVS, "solid.frag", 0, 0,
-					SVulkanPipelineKey::EBlendMode::Custom },
+				{ EMT_ONETEXTURE_BLEND, SVulkanPipelineKey::EBlendMode::Custom },
 			};
 
 			const size_t BuiltInMaterialCount = sizeof(BuiltInMaterials) / sizeof(BuiltInMaterials[0]);
@@ -94,11 +58,12 @@ namespace irr
 		const VkDescriptorSetLayoutBinding* getVulkanDriverUniformBindings(u32& outCount)
 		{
 			// Hand-written union, never reflected -- see the header. Stage flags follow where the GLSL
-			// reads each block: matrices in the vertex stage, clip planes and fog in the fragment one.
+			// reads each block: the normal and parallax maps are lit in the fragment stage.
 			static const VkDescriptorSetLayoutBinding bindings[EVDU_COUNT] =
 			{
 				{ EVDU_PER_OBJECT, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr },
-				{ EVDU_PER_FRAME, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr },
+				{ EVDU_PER_FRAME, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
+					VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
 				{ EVDU_CLIP_PLANES, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
 				{ EVDU_LIGHTING, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
 					VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
@@ -195,20 +160,16 @@ namespace irr
 				CVulkanMaterialRenderer* renderer = new CVulkanMaterialRenderer();
 				renderer->BaseMaterialType = desc.Type;
 				renderer->BlendMode = desc.BlendMode;
-				renderer->VertexShaderName = desc.VertexShader;
-				renderer->FragmentShaderName = desc.FragmentShader;
-				renderer->VS = moduleCache.getOrCreate(context, desc.VertexShader);
-				renderer->PS = moduleCache.getOrCreate(context, desc.FragmentShader);
-
-				// The 2TCoords entries are declared as a pair, so one without the other is an error.
-				if (desc.VertexShader2TCoords && desc.FragmentShaderUV2)
-				{
-					renderer->VS2TCoords = moduleCache.getOrCreate(context, desc.VertexShader2TCoords);
-					renderer->PS2TCoords = moduleCache.getOrCreate(context, desc.FragmentShaderUV2);
-				}
+				const bool map = isFixedFunctionMap(desc.Type);
+				renderer->VertexShaderName = map ? "tangents.vert" : "standard.vert";
+				renderer->FragmentShaderName = map ? "tangents.frag" : "solid.frag";
+				renderer->VS = moduleCache.getOrCreate(context, renderer->VertexShaderName.c_str());
+				renderer->PS = moduleCache.getOrCreate(context, renderer->FragmentShaderName.c_str());
+				if (!map)
+					renderer->VS2TCoords = moduleCache.getOrCreate(context, "standard_2tcoords.vert");
 
 				const bool ok = renderer->VS != VK_NULL_HANDLE && renderer->PS != VK_NULL_HANDLE &&
-					(!desc.VertexShader2TCoords || renderer->has2TCoordsVariant());
+					(map || renderer->VS2TCoords != VK_NULL_HANDLE);
 				if (!ok)
 				{
 					renderer->drop();

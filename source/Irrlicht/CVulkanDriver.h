@@ -1408,6 +1408,7 @@ namespace irr
 			//! EVT_STANDARD vertex input, built once: the 2D and immediate paths have no mesh
 			//! buffer to resolve a layout from.
 			SVulkanVertexInputState S3DVertexInput;
+			SVulkanVertexInputState BuiltInVertexInput; //!< the same for the built-in shaders, which get the true colour
 			//! Scratch for the CVulkanImmediateGeometry builders, kept to avoid a per-call malloc.
 			core::array<S3DVertex> ImmediateVertices;
 

@@ -16,34 +16,14 @@ namespace irr
 	namespace video
 	{
 
-		namespace
-		{
-
-			struct SShaderMaterial
-			{
-				SColorf ambient;
-				SColorf diffuse;
-				SColorf specular;
-				SColorf emissive;
-				f32 shininess;
-				s32	type;	// video::E_MATERIAL_TYPE
-			};
-
-			struct SShaderLight
-			{
-				SColorf position;
-				SColorf diffuse;
-				SColorf specular;
-				SColorf ambient;
-				SColorf atten;
-			};
-		}
-
+		//! The built-in materials, see CFixedFunction.h
 		class CD3D11FixedPipelineRenderer : public CD3D11MaterialRenderer, IShaderConstantSetCallBack
 		{
 		public:
 			//! Constructor for fixed function effect
-			CD3D11FixedPipelineRenderer(ID3D11Device* device, IVideoDriver* driver, CD3D11CallBridge* bridgeCalls);
+			/** \param baseRenderer Whose blending to use, for the normal and parallax maps */
+			CD3D11FixedPipelineRenderer(ID3D11Device* device, IVideoDriver* driver, CD3D11CallBridge* bridgeCalls,
+				IMaterialRenderer* baseRenderer = NULL);
 
 			virtual ~CD3D11FixedPipelineRenderer();
 
@@ -75,39 +55,22 @@ namespace irr
 			//! \return Null for a vertex type that these materials can not draw.
 			const SVariant* getVariant(IVertexDescriptor* vtxtype) const;
 
-			struct SCbPerFrame
-			{
-				core::matrix4 mWorld;
-				core::matrix4 mView;
-				core::matrix4 mProj;
-				core::matrix4 mTexture;	//!< No shader reads it.
-			};
+			bool IsMap = false;
+		};
 
-			struct SCbPerTechnique
-			{
-				SColorf fogColor;
-				s32 fogMode;
-				f32 fogStart;
-				f32 fogEnd;
-				f32 fogDensity;
-				s32 enableAlpha;
-				s32 enableLighting;
-				s32 enableClipping;
-				s32 enableFog;
-				s32 enablePointScale;
-				f32 pointScaleA;
-				f32 pointScaleB;
-				f32 pointScaleC;
-				f32 pointSize;
-			};
+		//! Normal and parallax maps
+		class CD3D11MaterialRenderer_MAP : public CD3D11FixedPipelineRenderer
+		{
+		public:
+			CD3D11MaterialRenderer_MAP(ID3D11Device* device, IVideoDriver* driver, CD3D11CallBridge* bridgeCalls,
+				IMaterialRenderer* baseRenderer)
+				: CD3D11FixedPipelineRenderer(device, driver, bridgeCalls, baseRenderer) { IsMap = true; }
 
-			struct SCbLights
+			virtual void OnSetMaterial(const SMaterial& material, const SMaterial& lastMaterial,
+				bool resetAllRenderstates, IMaterialRendererServices* services)
 			{
-				SColorf clipPlanes[3];
-				SShaderLight lights[8];
-				SShaderMaterial material;
-				s32 lightCount;
-			};
+				CD3D11MaterialRenderer::OnSetMaterial(material, lastMaterial, resetAllRenderstates, services);
+			}
 		};
 
 		class CD3D11MaterialRenderer_SOLID : public CD3D11FixedPipelineRenderer

@@ -43,7 +43,7 @@ namespace irr
 		//! VkFormat for one engine attribute; `semantic` is read for EVAS_COLOR only, where byte order
 		//! matters (see the .cpp). VK_FORMAT_UNDEFINED, as on D3D11, for combinations never produced.
 		//! `d3dColorOrder` (the default) hands a four-byte colour over as R8G8B8A8_UNORM, the shifted order the
-		//! D3D11/D3D12 drivers use for built-in and user shaders alike; false gives B8G8R8A8_UNORM.
+		//! D3D11/D3D12 drivers use for user shaders; false gives B8G8R8A8_UNORM, the true one, for the built-in shaders.
 		VkFormat getVulkanVertexAttributeFormat(E_VERTEX_ATTRIBUTE_TYPE type, u32 elementCount,
 			E_VERTEX_ATTRIBUTE_SEMANTIC semantic = EVAS_CUSTOM, bool d3dColorOrder = true);
 
@@ -100,13 +100,12 @@ namespace irr
 
 		//! EVT_STANDARD fallback, counterpart of kS3DVertexInputLayout on the D3D12 side: position/
 		//! normal/colour/uv from one S3DVertex-strided binding, for callers with no mesh buffer on hand.
-		void getS3DVertexInputState(SVulkanVertexInputState& out);
+		void getS3DVertexInputState(SVulkanVertexInputState& out, bool d3dColorOrder = true);
 
 		//! "Which layout for this draw", in one place: the descriptor's state when it yields one, the
 		//! fallback otherwise. Mirrors CD3D12Driver::resolveInputLayout(), for its reason - whoever
 		//! hashes the layout and whoever builds the pipeline must resolve identically.
-		//! `d3dColorOrder` (the default) keeps the D3D drivers' shifted vertex colour for every material: user HLSL
-		//! compensates with ".bgra" and the built-in shaders show the same red/blue swap as D3D11.
+		//! `d3dColorOrder`: see getVulkanVertexAttributeFormat().
 		void resolveVulkanVertexInputState(IVertexDescriptor* descriptor, SVulkanVertexInputState& out,
 			bool d3dColorOrder = true);
 

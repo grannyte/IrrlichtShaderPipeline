@@ -111,7 +111,6 @@ namespace irr
 			ComPtr<ID3DBlob> PS;
 			//! EVT_2TCOORDS variant, non-null only for the multi-texture built-in materials.
 			ComPtr<ID3DBlob> VS2TCoords;
-			ComPtr<ID3DBlob> PS2TCoords;
 			ComPtr<ID3DBlob> GS;
 			//! HS/DS only exist together, except for Mesh; both present means this material draws with
 			//! PATCH topology.
@@ -151,6 +150,9 @@ namespace irr
 			D3D12_BLEND CustomSrcBlendAlpha = D3D12_BLEND_ONE;
 			D3D12_BLEND CustomDestBlendAlpha = D3D12_BLEND_ZERO;
 			D3D12_BLEND_OP CustomBlendOp = D3D12_BLEND_OP_ADD;
+
+			//! Its shaders are those of CFixedFunction.h, see CD3D12Driver::resolveInputLayout().
+			bool BuiltIn = false;
 
 			//! Base E_MATERIAL_TYPE of a user shader: the blend fields above are copied from it at
 			//! registration, as CD3D11MaterialRenderer delegates to its BaseRenderer. Also read so
@@ -198,10 +200,10 @@ namespace irr
 			}
 
 			//! Renderer for a built-in material: compiles the embedded default HLSL at Shader Model
-			//! 5.0 with no reflection (built-ins have no user cbuffer). The 2TCoords entry points,
-			//! if both given, additionally compile VS2TCoords/PS2TCoords.
+			//! 5.1 with no reflection (built-ins have no user cbuffer). The 2TCoords entry point, if given,
+			//! is for EVT_2TCOORDS: VS2TCoords.
 			bool compileBuiltIn(const c8* hlslSource, const c8* vertexShaderEntryPoint, const c8* pixelShaderEntryPoint,
-				const c8* vertexShaderEntryPoint2TCoords = nullptr, const c8* pixelShaderEntryPointUV2 = nullptr);
+				const c8* vertexShaderEntryPoint2TCoords = nullptr);
 
 			//! A built-in shader for a pipeline with view instancing, which takes no DXBC: compiled on first use.
 			//! Any other shader comes back as it is.

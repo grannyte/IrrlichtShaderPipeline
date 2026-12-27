@@ -1,6 +1,6 @@
 // Command ordering check: every result has to be what an immediate context would give, i.e. each
 // upload, dispatch, copy and readback takes effect exactly where it was issued.
-//   driverChecks.exe [vulkan|d3d11|d3d12] [devices|materials|capabilities|state|formats|draws|buffers|bindless|transfers|presentation|sharing|transient|mesh|views|constants|window], see README.md
+//   driverChecks.exe [vulkan|d3d11|d3d12] [devices|materials|capabilities|state|formats|draws|buffers|bindless|transfers|presentation|sharing|transient|mesh|views|constants|fixedfunction|window], see README.md
 #include <irrlicht.h>
 #include <IDeferredContext.h>
 #include <ComputeBuffer.h>
@@ -226,6 +226,7 @@ static bool close(long a, long b) { return a >= b - 1 && a <= b + 1; }
 #include "raypipe.inl"
 #include "threads.inl"
 #include "constants.inl"
+#include "fixedfunction.inl"
 
 int main(int argc, char** argv)
 {
@@ -376,6 +377,12 @@ int main(int argc, char** argv)
 	{
 		constantChecks(params.DriverType);
 		printf("%s CONSTANT CHECK %s (%d failures)\n", name, failures ? "FAILED" : "PASSED", failures);
+		return failures ? 1 : 0;
+	}
+	if (argc > 2 && !strcmp(argv[2], "fixedfunction"))
+	{
+		fixedFunctionChecks(params.DriverType);
+		printf("%s FIXED FUNCTION CHECK %s (%d failures)\n", name, failures ? "FAILED" : "PASSED", failures);
 		return failures ? 1 : 0;
 	}
 	if (argc > 2) // the checks that create devices of their own, as a process beside the others

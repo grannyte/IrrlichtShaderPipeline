@@ -34,7 +34,7 @@ namespace irr
 		//! Uniform buffers the built-in shaders declare in set DriverDescriptorSet, at these bindings.
 		enum E_VULKAN_DRIVER_UNIFORM
 		{
-			EVDU_PER_OBJECT = 0, //!< World matrix; EVDU_PER_FRAME is view/projection/camera position.
+			EVDU_PER_OBJECT = 0, //!< World and texture matrices; EVDU_PER_FRAME is view/projection/camera position.
 			EVDU_PER_FRAME,
 			EVDU_CLIP_PLANES,
 			EVDU_LIGHTING,
@@ -80,9 +80,8 @@ namespace irr
 			//! EVT_STANDARD/EVT_TANGENTS form, borrowed from a cache that outlives the renderer.
 			VkShaderModule VS = VK_NULL_HANDLE;
 			VkShaderModule PS = VK_NULL_HANDLE;
-			//! EVT_2TCOORDS variant, VK_NULL_HANDLE except on the 12 multi-texture built-ins.
+			//! EVT_2TCOORDS variant, VK_NULL_HANDLE except on the built-ins without a map.
 			VkShaderModule VS2TCoords = VK_NULL_HANDLE;
-			VkShaderModule PS2TCoords = VK_NULL_HANDLE;
 
 			//! Blend state baked at registration and read when the driver builds a pipeline key, except
 			//! for EMT_ONETEXTURE_BLEND, whose factors are per-instance and decoded there.
@@ -107,20 +106,10 @@ namespace irr
 				return BlendMode != SVulkanPipelineKey::EBlendMode::None;
 			}
 
-			//! Falls back to the shared form when this material has no EVT_2TCOORDS variant, as below.
+			//! Falls back to the shared form when this material has no EVT_2TCOORDS variant.
 			VkShaderModule getVertexModule(bool use2TCoords) const
 			{
 				return (use2TCoords && VS2TCoords != VK_NULL_HANDLE) ? VS2TCoords : VS;
-			}
-
-			VkShaderModule getFragmentModule(bool use2TCoords) const
-			{
-				return (use2TCoords && PS2TCoords != VK_NULL_HANDLE) ? PS2TCoords : PS;
-			}
-
-			bool has2TCoordsVariant() const
-			{
-				return VS2TCoords != VK_NULL_HANDLE && PS2TCoords != VK_NULL_HANDLE;
 			}
 		};
 

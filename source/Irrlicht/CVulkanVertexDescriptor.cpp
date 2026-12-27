@@ -123,9 +123,9 @@ namespace irr
 				default: return VK_FORMAT_UNDEFINED;
 				}
 			case EVAT_UBYTE:
-				// SColor packs 0xAARRGGBB, so the bytes read B,G,R,A. D3D11 declares them R8G8B8A8_UNORM
-				// and its built-in shaders read them as-is (red/blue swapped on screen), HLSL content undoes
-				// that with ".bgra"; d3dColorOrder follows D3D11, false gives the true colour in B8G8R8A8.
+				// SColor packs 0xAARRGGBB, so the bytes read B,G,R,A. The shaders of an application get them as
+				// R8G8B8A8, as on D3D11, and undo that with ".bgra"; d3dColorOrder is for these. The built-in ones
+				// get the true color.
 				if (semantic == EVAS_COLOR && elementCount == 4)
 					return d3dColorOrder ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_B8G8R8A8_UNORM;
 				switch (elementCount)
@@ -304,7 +304,7 @@ namespace irr
 			return !out.Attributes.empty();
 		}
 
-		void getS3DVertexInputState(SVulkanVertexInputState& out)
+		void getS3DVertexInputState(SVulkanVertexInputState& out, bool d3dColorOrder)
 		{
 			out.Bindings.clear();
 			out.Attributes.clear();
@@ -320,8 +320,8 @@ namespace irr
 
 			out.Attributes.push_back(makeAttribute(EVVL_POSITION, 0, VK_FORMAT_R32G32B32_SFLOAT, 0));
 			out.Attributes.push_back(makeAttribute(EVVL_NORMAL, 0, VK_FORMAT_R32G32B32_SFLOAT, 12));
-			// The D3D11 colour order, see getVulkanVertexAttributeFormat().
-			out.Attributes.push_back(makeAttribute(EVVL_COLOR, 0, VK_FORMAT_R8G8B8A8_UNORM, 24));
+			out.Attributes.push_back(makeAttribute(EVVL_COLOR, 0, getVulkanVertexAttributeFormat(EVAT_UBYTE, 4, EVAS_COLOR,
+				d3dColorOrder), 24));
 			out.Attributes.push_back(makeAttribute(EVVL_TEXCOORD0, 0, VK_FORMAT_R32G32_SFLOAT, 28));
 
 			out.finalize();
@@ -330,16 +330,8 @@ namespace irr
 		void resolveVulkanVertexInputState(IVertexDescriptor* descriptor, SVulkanVertexInputState& out,
 			bool d3dColorOrder)
 		{
-			if (buildVulkanVertexInputState(descriptor, out, d3dColorOrder))
-				return;
-			getS3DVertexInputState(out);
-			if (!d3dColorOrder)
-			{
-				for (size_t i = 0; i < out.Attributes.size(); ++i)
-					if (out.Attributes[i].location == EVVL_COLOR)
-						out.Attributes[i].format = VK_FORMAT_B8G8R8A8_UNORM;
-				out.finalize();
-			}
+			if (!buildVulkanVertexInputState(descriptor, out, d3dColorOrder))
+				getS3DVertexInputState(out, d3dColorOrder);
 		}
 
 		namespace

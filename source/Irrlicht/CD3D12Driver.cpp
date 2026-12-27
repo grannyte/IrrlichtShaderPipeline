@@ -25,6 +25,7 @@
 #include "CMeshManipulator.h"
 #include "coreutil.h"
 #include "CDriverProfile.h"
+#include "CFixedFunction.h"
 #include "CDXGIFormats.h"
 #include "CDXGISwapchainColorSpace.h"
 #include "CDXGIVideoMemory.h"
@@ -1051,31 +1052,18 @@ namespace irr
 			// FIXED and present in every material root signature -- bindTransformsAndTexture()/
 			// bindLighting()/bindFog() hardcode their indices (WorldConstantSlot..FogConstantSlot,
 			// CD3D12Driver.h) precisely so they need not know which material is bound:
-			//   [0] CBV b0, root descriptor  -- world matrix, per object, visible in VS.
-			//   [1] CBV b1, root descriptor  -- view+projection matrices, visible in VS.
+			//   [0] CBV b0, root descriptor  -- world and texture matrices, per object, visible in VS.
+			//   [1] CBV b1, root descriptor  -- view+projection matrices, camera position, visible to ALL.
 			//   [2] Descriptor table, MaxUserShaderTextureSlots SRVs t0.. -- textures, visible to ALL.
 			//   [3] Descriptor table, MaxUserShaderTextureSlots samplers s0.. -- filter/addressing per
 			//       SMaterialLayer, visible to ALL (see allocateSamplerTableSlot()).
 			//   [4] CBV b2, root descriptor -- user clip planes, visible in PS
 			//       (see setClipPlane()/bindTransformsAndTexture()).
-			//   [5] CBV b3 (LightingConstantSlot), root descriptor, visible in VS AND PS -- dynamic
-			//       lighting (SMaterial::Lighting/AmbientColor/DiffuseColor/SpecularColor/
-			//       EmissiveColor/ColorMaterial/NormalizeNormals + the light list
-			//       CNullDriver::Lights, see addDynamicLight()/getDynamicLight()). VSMain
-			//       (calcLighting(), D3D12DefaultShaderHLSL) reads it for per-vertex lighting of the
-			//       ~24 standard built-in types, same VS/PS split as
-			//       CD3D11FixedPipelineRenderer.cpp's standardVS()/coords2TVS()/tangentsVS() -- see
-			//       bindLighting() (CD3D12Driver.cpp) for the layout details.
-			//       PSMainNormalMap*/PSMainParallaxMap* read it TOO, on the PS side this time --
-			//       per-pixel lighting is needed for these 6 types (the normal perturbed by the
-			//       normal map varies per texel, a per-vertex normal wouldn't be enough), hence the
-			//       ALL visibility rather than VERTEX alone.
-			//   [6] CBV b4 (FogConstantSlot), root descriptor, visible in PS only -- fog (
-			//       SMaterial::FogEnable + setFog()/getFog(), see bindFog()/CD3D12DefaultShaders.h's
-			//       FogCB/calcFogFactor()). Same pattern as rootParams[4] (ClipPlanes): root
-			//       descriptor PS-only, content evaluated entirely in the pixel shader (fogDist is
-			//       computed by VSMain and interpolated, but the fog decision itself -- mode/
-			//       start/end/density/enableFog -- is only read by PSMainXxx).
+			//   [5] CBV b3 (LightingConstantSlot), root descriptor, visible to ALL -- the material's colors and
+			//       the lights: read per vertex, and per pixel by the normal and parallax maps.
+			//   [6] CBV b4 (FogConstantSlot), root descriptor, visible in PS -- fog, and what the material
+			//       does with its textures.
+			//       The contents of all five are in CFixedFunction.h.
 			//   [7..] Descriptor tables, CBV b0..b7 (see MaxUserShaderCBVSlotsPerStage) -- user
 			//       cbuffers, ONE PER (stage, register space) PAIR SET IN layoutKey, i.e. one per pair
 			//       the shader actually declares a cbuffer at (see reflectCBuffer()/
@@ -1095,7 +1083,7 @@ namespace irr
 			const D3D12_SHADER_VISIBILITY vertexVisibility = mesh ? D3D12_SHADER_VISIBILITY_MESH : D3D12_SHADER_VISIBILITY_VERTEX;
 
 			// The driver's internal CBVs (b0..b4) are in space4, NOT space0 -- see the long
-			// comment at the top of CD3D12DefaultShaders.h. In short: the engine's user shaders
+			// comment of DriverConstantRegisterSpace. In short: the engine's user shaders
 			// are written for D3D11 and declare their cbuffers as register(bN), hence
 			// space0. As long as the driver occupied space0 with its own constants, any PSO
 			// using a user shader with a cbuffer failed at creation ("Root Signature
@@ -1112,14 +1100,15 @@ namespace irr
 			rootParams[1].Descriptor.ShaderRegister = 1;
 			rootParams[1].Descriptor.RegisterSpace = DriverConstantRegisterSpace;
 			rootParams[1].Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
-			rootParams[1].ShaderVisibility = vertexVisibility;
+			// The normal and parallax maps want the camera position per pixel.
+			rootParams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
 			// MaxUserShaderTextureSlots (9) descriptors (t0..t8) instead of the earlier 2 (t0/t1)
 			// -- raised to 9 after surveying a real user shader catalog, whose most
 			// texture-hungry shaders declared 9. Covers both the ~12
 			// built-in multi-texture E_MATERIAL_TYPE values (EMT_SOLID_2_LAYER, EMT_LIGHTMAP*,
 			// EMT_DETAIL_MAP, EMT_SPHERE_MAP, EMT_REFLECTION_2_LAYER,
-			// EMT_TRANSPARENT_REFLECTION_2_LAYER -- see CD3D12DefaultShaders.h/
+			// EMT_TRANSPARENT_REFLECTION_2_LAYER -- see CFixedFunction.h/
 			// createBuiltInMaterialRenderers(), which only read t0/t1) and user shaders with
 			// N textures (addHighLevelShaderMaterial*). allocateSRVTableSlot() always fills all 9
 			// descriptors (NullTexture for any register beyond the layers actually used by
@@ -1171,7 +1160,7 @@ namespace irr
 			rootParams[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
 			// CBV b2 -- user clip planes (setClipPlane/enableClipPlane),
-			// evaluated on the pixel shader side (see CD3D12DefaultShaders.h).
+			// evaluated on the pixel shader side (see CFixedFunction.h).
 			rootParams[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
 			rootParams[4].Descriptor.ShaderRegister = 2;
 			rootParams[4].Descriptor.RegisterSpace = DriverConstantRegisterSpace;
@@ -1252,20 +1241,15 @@ namespace irr
 				rootParams[paramCount++] = params[1];
 			}
 
-			// CBV b3, space4 (DriverConstantRegisterSpace) -- dynamic lighting, same pattern as
-			// rootParams[4] (ClipPlanes) above: single root descriptor visible on the VS side only
-			// (see bindLighting()/CD3D12DefaultShaders.h).
+			// CBV b3, space4 (DriverConstantRegisterSpace) -- see bindLighting().
 			rootParams[LightingConstantSlot].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
 			rootParams[LightingConstantSlot].Descriptor.ShaderRegister = 3;
 			rootParams[LightingConstantSlot].Descriptor.RegisterSpace = DriverConstantRegisterSpace;
 			rootParams[LightingConstantSlot].Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
-			// ALL (not VERTEX alone) -- PSMainNormalMap*/PSMainParallaxMap* (CD3D12DefaultShaders.h)
-			// now call calcLighting() from the pixel shader, see the comment above.
+			// ALL (not VERTEX alone): the normal and parallax maps are lit per pixel.
 			rootParams[LightingConstantSlot].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
-			// CBV b4, space4 (DriverConstantRegisterSpace) -- fog, same pattern as rootParams[4]
-			// (ClipPlanes) above: single root descriptor, but visible on the PS side (see bindFog()/
-			// CD3D12DefaultShaders.h).
+			// CBV b4, space4 (DriverConstantRegisterSpace) -- see bindFog().
 			rootParams[FogConstantSlot].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
 			rootParams[FogConstantSlot].Descriptor.ShaderRegister = 4;
 			rootParams[FogConstantSlot].Descriptor.RegisterSpace = DriverConstantRegisterSpace;
@@ -1675,18 +1659,12 @@ namespace irr
 		}
 
 		// S3DVertex (Pos 12b + Normal 12b + Color 4b packed ARGB + TCoords 8b = 36b stride).
-		// See the comment at the top of CD3D12DefaultShaders.h -- must stay in sync
-		// with the layout expected by D3D12DefaultShaderHLSL.
+		// For the built-in shaders of CFixedFunction.h: see resolveInputLayout() for the format of the color.
 		static const D3D12_INPUT_ELEMENT_DESC kS3DVertexInputLayout[4] =
 		{
 			{ "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0,  D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
 			{ "NORMAL",   0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
-			// R8G8B8A8 and NOT B8G8R8A8, even though SColor (u32 0xAARRGGBB) is B,G,R,A in memory:
-			// CD3D11VertexDescriptor::getFormat() returns R8G8B8A8_UNORM for any UBYTE*4 and doesn't
-			// correct anything either. Engine shaders that care about the true color compensate
-			// themselves with a ".bgra" (see IrrRocketRenderer's RmlUI shader) -- same reasoning
-			// as for textures, see getD3D12ColorFormat() in CD3D12Texture.cpp.
-			{ "COLOR",    0, DXGI_FORMAT_R8G8B8A8_UNORM,  0, 24, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+			{ "COLOR",    0, DXGI_FORMAT_B8G8R8A8_UNORM,  0, 24, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
 			{ "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,    0, 28, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
 		};
 
@@ -1714,11 +1692,6 @@ namespace irr
 		ID3DBlob* CD3D12Driver::choosePixelShaderForMaterial(const SMaterial& material, IVertexDescriptor* descriptor) const
 		{
 			const CD3D12MaterialRenderer* renderer = getNativeMaterialRenderer(material);
-			// EVT_2TCOORDS mesh AND a renderer that has a UV2 variant (the 12
-			// multi-texture materials) -> Layer1Texture samples at its own UV (see
-			// CD3D12DefaultShaders.h) rather than at the same UV as BaseTexture.
-			if (renderer && renderer->PS2TCoords && descriptor && descriptor->getID() == EVT_2TCOORDS)
-				return renderer->PS2TCoords.Get();
 			// EMT_SOLID fallback: MaterialType never registered (registry not yet populated,
 			// corrupt material) or "foreign" renderer (see above) -- draw solid opaque
 			// rather than dereference a null ID3DBlob* in getOrCreate()/D3DCompile.
@@ -1854,7 +1827,7 @@ namespace irr
 			const CD3D12MaterialRenderer* renderer = getNativeMaterialRenderer(material);
 			key.Mesh = renderer && renderer->Mesh;
 			if (!key.Mesh)
-				resolveInputLayout(descriptor, layoutStorage, layoutElements, layoutCount);
+				resolveInputLayout(descriptor, !renderer || renderer->BuiltIn, layoutStorage, layoutElements, layoutCount);
 			key.InputLayoutHash = hashInputLayout(layoutElements, layoutCount);
 
 			// "Base" blend read from the CD3D12MaterialRenderer registered for this
@@ -1930,21 +1903,8 @@ namespace irr
 				// D3D11's ONETEXTURE_BLEND never sets the alpha factors: they stay at reset() ZERO/ZERO.
 				key.CustomSrcBlendAlpha = D3D12_BLEND_ZERO;
 				key.CustomDestBlendAlpha = D3D12_BLEND_ZERO;
-				// modulate and alphaSource are ignored, as in CD3D11MaterialRenderer_ONETEXTURE_BLEND.
+				// modulate and alphaSource are for the pixel shader, see fillFixedFunction().
 			}
-
-			// The 12 single-UV multi-texture types (EMT_SOLID_2_LAYER, EMT_LIGHTMAP*,
-			// EMT_DETAIL_MAP, EMT_SPHERE_MAP, EMT_REFLECTION_2_LAYER,
-			// EMT_TRANSPARENT_REFLECTION_2_LAYER) now have their own PS/BlendMode (see
-			// createBuiltInMaterialRenderers(), CD3D12DefaultShaders.h) -- no longer a "solid" fallback.
-			// The 6 normal map/parallax map types (EVT_TANGENTS) also have their own
-			// VS (VSMainTangents)/PS/BlendMode now (see createBuiltInMaterialRenderers()).
-			// The 12 types above now sample Layer1Texture at a dedicated UV
-			// (TEXCOORD1, distinct from BaseTexture) when the drawn mesh uses the
-			// "2tcoords" descriptor (EVT_2TCOORDS) -- see choosePixelShaderForMaterial()/
-			// chooseVertexShaderForMaterial() (VS2TCoords/PS2TCoords) and the comment at the top of
-			// CD3D12DefaultShaders.h. BlendMode/CustomSrcBlend/etc. above stay the same for
-			// both variants (only the PS/VS changes, not the PSO blend state).
 
 			// SMaterial::BlendOperation/BlendFactor, generic and independent of MaterialType --
 			// a mechanism that COpenGLDriver/CD3D9Driver/CD3D8Driver apply in their
@@ -2217,7 +2177,7 @@ namespace irr
 			const D3D12_INPUT_ELEMENT_DESC* layoutElements = nullptr;
 			UINT layoutCount = 0;
 			if (!key.Mesh)
-				resolveInputLayout(descriptor, layoutStorage, layoutElements, layoutCount);
+				resolveInputLayout(descriptor, !renderer || renderer->BuiltIn, layoutStorage, layoutElements, layoutCount);
 
 			// This material's OWN root signature (see CD3D12MaterialRenderer::RootSignature). Same
 			// rootSignatureForRenderer() buildPSOKeyFromMaterial() hashed into key.RootSignatureHash
@@ -2351,12 +2311,7 @@ namespace irr
 				E_VERTEX_ATTRIBUTE_SEMANTIC semantic = attr->getSemantic();
 				desc.SemanticIndex = (semantic >= EVAS_TEXCOORD0 && semantic <= EVAS_TEXCOORD15) ?
 					localIndex[EVAS_TEXCOORD0]++ : localIndex[semantic]++;
-				// No B8G8R8A8 "correction" for EVAS_COLOR: getVertexDXGIFormat() returns
-				// R8G8B8A8_UNORM for a UBYTE*4, as on D3D11,
-				// and that's the (shifted) convention all of the engine's content is written against
-				// -- the engine's shaders carry a ".bgra" on the vertex color to compensate
-				// (see CD3D12DefaultShaders.h and IrrRocketRenderer's RmlUI shader), never on
-				// textures. See also kS3DVertexInputLayout and getD3D12ColorFormat() (CD3D12Texture.cpp).
+				// R8G8B8A8_UNORM for a color, see resolveInputLayout().
 				desc.Format = getVertexDXGIFormat(attr->getType(), attr->getElementCount());
 				desc.InputSlot = attr->getBufferID();
 				desc.AlignedByteOffset = D3D12_APPEND_ALIGNED_ELEMENT;
@@ -2384,21 +2339,21 @@ namespace irr
 		// descriptor, hence this shared helper rather than two copies of the same fallback logic.
 		// A null descriptor (any caller without a scene::IMeshBuffer on hand: 2D/
 		// immediate drawing, shadow volumes, occlusion queries -- see their respective comments) falls back
-		// to kS3DVertexInputLayout, same behavior as before.
-		void CD3D12Driver::resolveInputLayout(IVertexDescriptor* descriptor,
+		// to kS3DVertexInputLayout.
+		// SColor is B, G, R, A in memory. The shaders of an application get it as R, G, B, A, as on Direct3D 11,
+		// and know that (".bgra"). The built-in ones get the color as it is.
+		void CD3D12Driver::resolveInputLayout(IVertexDescriptor* descriptor, bool builtIn,
 			std::vector<D3D12_INPUT_ELEMENT_DESC>& storage,
 			const D3D12_INPUT_ELEMENT_DESC*& outElements, UINT& outCount) const
 		{
-			if (descriptor && buildInputLayoutDescription(descriptor, storage))
-			{
-				outElements = storage.data();
-				outCount = static_cast<UINT>(storage.size());
-			}
-			else
-			{
-				outElements = kS3DVertexInputLayout;
-				outCount = _countof(kS3DVertexInputLayout);
-			}
+			if (!descriptor || !buildInputLayoutDescription(descriptor, storage))
+				storage.assign(kS3DVertexInputLayout, kS3DVertexInputLayout + _countof(kS3DVertexInputLayout));
+			for (D3D12_INPUT_ELEMENT_DESC& element : storage)
+				if ((element.Format == DXGI_FORMAT_R8G8B8A8_UNORM || element.Format == DXGI_FORMAT_B8G8R8A8_UNORM) &&
+					!strcmp(element.SemanticName, "COLOR"))
+					element.Format = builtIn ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+			outElements = storage.data();
+			outCount = static_cast<UINT>(storage.size());
 		}
 
 		// ================================ Phase 5: drawing ================================
@@ -3619,45 +3574,19 @@ namespace irr
 			const core::matrix4& proj, video::ITexture* texture, const SMaterialLayer& layer,
 			video::ITexture* texture2, const SMaterialLayer& layer2,
 			video::ITexture* const* extraTextures, const SMaterialLayer* extraLayers, UINT extraCount,
-			bool useMipMaps, const CD3D12MaterialRenderer* renderer)
+			bool useMipMaps, const CD3D12MaterialRenderer* renderer, const SMaterial* material)
 		{
-			// Transpose before upload: core::matrix4 is row-major/row-vector (v' = v*M, see
-			// matrix4.h) whereas an HLSL float4x4 not annotated "row_major" is packed
-			// column-major; transposing before upload makes mul(vector, M) on the shader
-			// side reproduce v*M -- same convention as CD3D11FixedPipelineRenderer (see also
-			// the analysis in CD3D12DefaultShaders.h).
-			core::matrix4 worldT = world.getTransposed();
-			D3D12_GPU_VIRTUAL_ADDRESS worldAddr = allocateConstant(worldT.pointer(), sizeof(f32) * 16);
+			SFixedFunctionObject object;
+			fillFixedFunction(object, world, material, RangeFog);
+			D3D12_GPU_VIRTUAL_ADDRESS worldAddr = allocateConstant(&object, sizeof(object));
 			if (worldAddr)
-				CommandList->SetGraphicsRootConstantBufferView(0, worldAddr);
+				CommandList->SetGraphicsRootConstantBufferView(WorldConstantSlot, worldAddr);
 
-			struct SPerFrameConstants
-			{
-				core::matrix4 View;
-				core::matrix4 Proj;
-				// See the comment on CameraPosWorld in the PerFrame cbuffer
-				// (D3D12DefaultShaderHLSL, CD3D12DefaultShaders.h) -- added at the end of the struct,
-				// doesn't affect any existing shader that only reads View/Proj from this CBV.
-				f32 CameraPosWorld[4];
-			} perFrame;
-			perFrame.View = view.getTransposed();
-			perFrame.Proj = proj.getTransposed();
-			// World-space camera position -- same technique as
-			// CD3D9ParallaxMapRenderer::OnSetConstants() (CD3D9ParallaxMapRenderer.cpp): the origin
-			// of view space (0,0,0,1) transformed by the inverse of the view matrix.
-			{
-				core::matrix4 viewInv = view;
-				viewInv.makeInverse();
-				f32 originPoint[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
-				viewInv.multiplyWith1x4Matrix(originPoint);
-				perFrame.CameraPosWorld[0] = originPoint[0];
-				perFrame.CameraPosWorld[1] = originPoint[1];
-				perFrame.CameraPosWorld[2] = originPoint[2];
-				perFrame.CameraPosWorld[3] = 0.0f;
-			}
+			SFixedFunctionFrame perFrame;
+			fillFixedFunction(perFrame, view, proj);
 			D3D12_GPU_VIRTUAL_ADDRESS frameAddr = allocateConstant(&perFrame, sizeof(perFrame));
 			if (frameAddr)
-				CommandList->SetGraphicsRootConstantBufferView(1, frameAddr);
+				CommandList->SetGraphicsRootConstantBufferView(ViewProjConstantSlot, frameAddr);
 
 			// Assembles the MaxUserShaderTextureSlots (9) textures/layers -- slots 0/1 from
 			// texture/texture2 (compat with all existing callers), slots 2..8 from
@@ -3688,180 +3617,30 @@ namespace irr
 			if (samplerTable.ptr != 0)
 				CommandList->SetGraphicsRootDescriptorTable(3, samplerTable);
 
-			// CBV b2 -- user clip planes, evaluated on the pixel shader side (see
-			// CD3D12DefaultShaders.h). A disabled plane is encoded as (0,0,0,1): the shader
-			// always computes dot(WorldPos.xyz1, plane), so a "neutral" plane must always
-			// give a positive result (never clipped) regardless of WorldPos -- (0,0,0,1) does
-			// exactly that (dot = 1 > 0 for every point).
-			struct SFloat4 { f32 X, Y, Z, W; };
-			struct SClipPlaneConstants
-			{
-				SFloat4 Planes[3];
-			} clipConstants;
-			for (u32 i = 0; i < 3; ++i)
-			{
-				if (ClipPlaneEnabled[i])
-					clipConstants.Planes[i] = { ClipPlanes[i].Normal.X,
-						ClipPlanes[i].Normal.Y, ClipPlanes[i].Normal.Z, ClipPlanes[i].D };
-				else
-					clipConstants.Planes[i] = { 0.0f, 0.0f, 0.0f, 1.0f };
-			}
+			SFixedFunctionClip clipConstants;
+			fillFixedFunction(clipConstants, ClipPlanes.const_pointer(), ClipPlaneEnabled);
 			D3D12_GPU_VIRTUAL_ADDRESS clipAddr = allocateConstant(&clipConstants, sizeof(clipConstants));
 			if (clipAddr)
 				CommandList->SetGraphicsRootConstantBufferView(4, clipAddr);
 		}
 
-		namespace
-		{
-			// EXACT C++ mirror layout of the LightingCB block (D3D12DefaultShaderHLSL,
-			// CD3D12DefaultShaders.h) -- no reflection here, like PerObject/PerFrame/
-			// ClipPlanesCB (see bindTransformsAndTexture() above), so any change on one
-			// side must be mirrored exactly on the other. Each "float[4]" is an
-			// HLSL float4 (16 bytes, already aligned); the trailing 4 ints (LightCount/EnableLighting/
-			// ColorMaterialMode/NormalizeNormalsFlag) fit together in a single 16-byte
-			// register, no padding needed.
-			struct SD3D12ShaderLight
-			{
-				f32 Position[4]; // xyz = world position, w = 0 (see vector3df::getAs4Values())
-				f32 Diffuse[4];
-				f32 Specular[4];
-				f32 Ambient[4];
-				f32 Atten[4];    // x=constant, y=linear, z=quadratic, w = 0 (same)
-			};
-
-			struct SD3D12ShaderLightMaterial
-			{
-				f32 Ambient[4];
-				f32 Diffuse[4];
-				f32 Specular[4];
-				f32 Emissive[4];
-			};
-
-			struct SD3D12LightingConstants
-			{
-				SD3D12ShaderLight Lights[8]; // MAX_LIGHTS on the HLSL side -- see getMaximalDynamicLightAmount()
-				SD3D12ShaderLightMaterial Material;
-				s32 LightCount;
-				s32 EnableLighting;
-				s32 ColorMaterialMode;
-				s32 NormalizeNormalsFlag;
-			};
-
-			void writeShaderColor(f32* dst, const video::SColorf& c)
-			{
-				dst[0] = c.r; dst[1] = c.g; dst[2] = c.b; dst[3] = c.a;
-			}
-
-			// EXACT C++ mirror layout of the FogCB block (D3D12DefaultShaderHLSL,
-			// CD3D12DefaultShaders.h) -- same absence of reflection as SD3D12LightingConstants
-			// above. Color is an HLSL float4 (16 bytes); Mode/Start/End/Density fit
-			// together in the next 16-byte register; EnableFog starts a third
-			// register. ParallaxHeightScale occupies the padding byte that follows EnableFog
-			// in that same register (now actually declared on the HLSL side, see FogCB); Pad[2]
-			// fills up to the 48-byte rounding the HLSL compiler applies (unchanged).
-			struct SD3D12FogConstants
-			{
-				f32 Color[4];
-				s32 Mode;
-				f32 Start;
-				f32 End;
-				f32 Density;
-				s32 EnableFog;
-				f32 ParallaxHeightScale;
-				f32 Pad[2];
-			};
-		}
-
-		// CBV b3 -- dynamic lighting. Same split of responsibilities as
-		// CD3D11FixedPipelineRenderer::OnSetConstants() (CD3D11FixedPipelineRenderer.cpp): reads
-		// SMaterial::Lighting/AmbientColor/DiffuseColor/SpecularColor/EmissiveColor/ColorMaterial/
-		// NormalizeNormals and, if Lighting is active, the dynamic light list
-		// (getDynamicLightCount()/getDynamicLight(), now the real CNullDriver
-		// implementations since CD3D12Driver.h no longer has the -1/0 stubs -- see its comment).
-		// The lighting computation itself stays entirely in VSMain (calcLighting(),
-		// D3D12DefaultShaderHLSL): this cbuffer is just a data carrier, same VS/PS split
-		// as the D3D11 renderer (per-vertex computation, not per-pixel).
 		void CD3D12Driver::bindLighting(const SMaterial& material)
 		{
-			SD3D12LightingConstants constants;
-			ZeroMemory(&constants, sizeof(constants));
-
-			constants.EnableLighting = material.Lighting ? 1 : 0;
-			constants.ColorMaterialMode = static_cast<s32>(material.ColorMaterial);
-			constants.NormalizeNormalsFlag = material.NormalizeNormals ? 1 : 0;
-
-			// Material term always filled in (even if Lighting==false) -- harmless, VSMain only
-			// reads it in the EnableLighting!=0 branch (see CD3D12DefaultShaders.h).
-			writeShaderColor(constants.Material.Ambient, material.AmbientColor);
-			writeShaderColor(constants.Material.Diffuse, material.DiffuseColor);
-			writeShaderColor(constants.Material.Specular, material.SpecularColor);
-			writeShaderColor(constants.Material.Emissive, material.EmissiveColor);
-
-			if (material.Lighting)
-			{
-				u32 count = getDynamicLightCount();
-				if (count > 8)
-					count = 8; // MAX_LIGHTS on the HLSL side -- same bound as calcLighting()'s min(MAX_LIGHTS, LightCount)
-				constants.LightCount = static_cast<s32>(count);
-
-				for (u32 i = 0; i < count; ++i)
-				{
-					const SLight& dl = getDynamicLight(i);
-					SD3D12ShaderLight& l = constants.Lights[i];
-					l.Position[0] = dl.Position.X;
-					l.Position[1] = dl.Position.Y;
-					l.Position[2] = dl.Position.Z;
-					l.Position[3] = 0.0f;
-					writeShaderColor(l.Diffuse, dl.DiffuseColor);
-					writeShaderColor(l.Specular, dl.SpecularColor);
-					writeShaderColor(l.Ambient, dl.AmbientColor);
-					l.Atten[0] = dl.Attenuation.X;
-					l.Atten[1] = dl.Attenuation.Y;
-					l.Atten[2] = dl.Attenuation.Z;
-					l.Atten[3] = 0.0f;
-				}
-			}
-
+			SFixedFunctionLighting constants;
+			fillFixedFunction(constants, material, *this, AmbientLight);
 			D3D12_GPU_VIRTUAL_ADDRESS addr = allocateConstant(&constants, sizeof(constants));
 			if (addr)
 				CommandList->SetGraphicsRootConstantBufferView(LightingConstantSlot, addr);
 		}
 
-		// CBV b4 -- fog. Same split of responsibilities as
-		// CD3D11FixedPipelineRenderer::OnSetConstants() (CD3D11FixedPipelineRenderer.cpp): reads
-		// SMaterial::FogEnable and the global parameters set by setFog()/getFog(). FAITHFULLY
-		// reproduces a quirk of the D3D11 renderer rather than "fixing" it here (bit-for-bit
-		// parity is required for this driver, same principle as the specular hardcoded to 64 in
-		// calcLighting()): cbPerTechnique.fogMode is assigned DIRECTLY from
-		// video::E_FOG_TYPE (EFT_FOG_EXP=0/EFT_FOG_LINEAR=1/EFT_FOG_EXP2=2), which does NOT correspond
-		// to the FOGMODE_* constants expected by calcFogFactor() (NONE=0/LINEAR=1/EXP=2/EXP2=3) --
-		// EFT_FOG_EXP(0) therefore falls back to FOGMODE_NONE (no switch case matches, fogCoeff
-		// stays at 1.0), EFT_FOG_LINEAR(1) actually matches FOGMODE_LINEAR, and EFT_FOG_EXP2(2)
-		// matches FOGMODE_EXP (not EXP2, which is in fact never reachable from
-		// E_FOG_TYPE). Only EFT_FOG_LINEAR therefore produces visually correct fog on
-		// D3D11 as well as here -- see CD3D12DriverTests.cpp for the type chosen in the tests.
 		void CD3D12Driver::bindFog(const SMaterial& material)
 		{
-			SD3D12FogConstants constants;
-			ZeroMemory(&constants, sizeof(constants));
-
-			constants.EnableFog = material.FogEnable ? 1 : 0;
-			writeShaderColor(constants.Color, video::SColorf(FogColor));
-			constants.Mode = static_cast<s32>(FogType);
-			constants.Start = FogStart;
-			constants.End = FogEnd;
-			constants.Density = FogDensity;
-			// See EMT_PARALLAX_MAP_SOLID (EMaterialTypes.h) -- "If set to zero, the
-			// default value (0.02f) will be applied", same fallback as
-			// CD3D9ParallaxMapRenderer::OnSetConstants(). Filled in unconditionally (like the
-			// rest of this cbuffer); only PSMainParallaxMap*/*(CD3D12DefaultShaders.h) reads it.
-			constants.ParallaxHeightScale = (material.MaterialTypeParam != 0.0f) ? material.MaterialTypeParam : 0.02f;
-
+			SFixedFunctionPixel constants;
+			fillFixedFunction(constants, material, FogColor, FogType, FogStart, FogEnd, FogDensity);
 			D3D12_GPU_VIRTUAL_ADDRESS addr = allocateConstant(&constants, sizeof(constants));
 			if (addr)
 				CommandList->SetGraphicsRootConstantBufferView(FogConstantSlot, addr);
 		}
-
 
 		bool CD3D12Driver::bindDrawState(const SMaterial& material, const core::matrix4& world,
 			const core::matrix4& view, const core::matrix4& proj, IVertexDescriptor* descriptor,
@@ -3980,18 +3759,10 @@ namespace irr
 
 			bindTransformsAndTexture(world, view, proj, material.getTexture(0), material.TextureLayer[0],
 				material.getTexture(1), material.TextureLayer[1],
-				extraTextures, extraLayers, MaxUserShaderTextureSlots - 2, material.UseMipMaps, activeRenderer);
+				extraTextures, extraLayers, MaxUserShaderTextureSlots - 2, material.UseMipMaps, activeRenderer, &material);
 
-			// CBV b3 -- dynamic lighting (see bindLighting() for the details). Independent
-			// of the OnSetConstants()/activeRenderer block above: the ~24 built-in materials (including
-			// EMT_SOLID) have no CallBack (see createBuiltInMaterialRenderers()), so nothing
-			// else would fill this cbuffer for them if bindDrawState() didn't call it
-			// explicitly here.
+			// The built-in materials have no callback that would set these.
 			bindLighting(material);
-
-			// CBV b4 -- fog (see bindFog() for the details). Same reasoning for
-			// independence from OnSetConstants()/activeRenderer as bindLighting()
-			// just above.
 			bindFog(material);
 
 			// Upload + bind of the CBV b0..b7 tables, with what ConstantRecorder has: the constants of
@@ -9960,8 +9731,8 @@ namespace irr
 				ID3DBlob* const hs = native->DS || native->Mesh ? native->HS.Get() : nullptr;
 				PipelineLibrary.prepare(native->RootSignature.Get(), native->VS.Get(), native->PS.Get(),
 					native->GS.Get(), hs, hs ? native->DS.Get() : nullptr);
-				if (native->VS2TCoords && native->PS2TCoords)
-					PipelineLibrary.prepare(native->RootSignature.Get(), native->VS2TCoords.Get(), native->PS2TCoords.Get());
+				if (native->VS2TCoords)
+					PipelineLibrary.prepare(native->RootSignature.Get(), native->VS2TCoords.Get(), native->PS.Get());
 			}
 			return index;
 		}
@@ -9971,9 +9742,6 @@ namespace irr
 			// Ordre = valeurs E_MATERIAL_TYPE (EMaterialTypes.h) : l'index d'enregistrement
 			// (addMaterialRenderer() ci-dessus) doit coincider avec le MaterialType, meme
 			// convention que CD3D11Driver::createMaterialRenderers()/CNullDriver::addMaterialRenderer().
-			// Chaque materiau autre que ceux explicitement geres ci-dessous retombe sur
-			// PSMain/BlendMode::None ("solid"), exactement le comportement du switch qu'il
-			// remplace (voir buildPSOKeyFromMaterial()/choosePixelShaderForMaterial()).
 			static const E_MATERIAL_TYPE order[] =
 			{
 				EMT_SOLID, EMT_SOLID_2_LAYER, EMT_LIGHTMAP, EMT_LIGHTMAP_ADD, EMT_LIGHTMAP_M2,
@@ -9990,137 +9758,33 @@ namespace irr
 			{
 				CD3D12MaterialRenderer* renderer = new CD3D12MaterialRenderer();
 
-				// Point d'entree vertex+pixel shader + mode de blend pour ce E_MATERIAL_TYPE — VSMain
-				// est le VS commun aux ~18 types a texture unique/UV partagee ; les 6 types normal
-				// map/parallax map ci-dessous passent a VSMainTangents
-				// (EVT_TANGENTS -- voir son commentaire dans CD3D12DefaultShaders.h). Chaque renderer
-				// compile sa propre copie via CD3D12MaterialRenderer::compileBuiltIn()
-				// (CD3D12MaterialRenderer.cpp) : meme repartition des responsabilites que
-				// CD3D11Driver::createMaterialRenderers()/CD3D11MaterialRenderer (le renderer
-				// compile, le driver decide juste quel point d'entree/mode de blend va avec quel type).
-				const c8* vsEntryPoint = "VSMain";
-				const c8* psEntryPoint = "PSMain";
-				// non nuls uniquement pour les 12 types multi-texture ci-dessous —
-				// voir CD3D12MaterialRenderer::compileBuiltIn()/VS2TCoords/PS2TCoords.
-				const c8* vsEntryPoint2T = nullptr;
-				const c8* psEntryPointUV2 = nullptr;
 				SPSOKey::EBlendMode blendMode = SPSOKey::EBlendMode::None;
 				switch (order[i])
 				{
+				case EMT_TRANSPARENT_ALPHA_CHANNEL:
 				case EMT_TRANSPARENT_VERTEX_ALPHA:
-					psEntryPoint = "PSMainVertexAlpha";
+				case EMT_TRANSPARENT_REFLECTION_2_LAYER:
+				case EMT_NORMAL_MAP_TRANSPARENT_VERTEX_ALPHA:
+				case EMT_PARALLAX_MAP_TRANSPARENT_VERTEX_ALPHA:
 					blendMode = SPSOKey::EBlendMode::AlphaBlend;
-					break;
-				case EMT_TRANSPARENT_ALPHA_CHANNEL_REF:
-					// Alpha-test (clip() a seuil fixe dans PSMainAlphaTest), PAS de blend — meme
-					// choix que CD3D9MaterialRenderer_TRANSPARENT_ALPHA_CHANNEL_REF::isTransparent()
-					// qui renvoie false (ce materiau n'est pas transparent, juste troue).
-					psEntryPoint = "PSMainAlphaTest";
-					blendMode = SPSOKey::EBlendMode::None;
 					break;
 				case EMT_TRANSPARENT_ADD_COLOR:
+				case EMT_NORMAL_MAP_TRANSPARENT_ADD_COLOR:
+				case EMT_PARALLAX_MAP_TRANSPARENT_ADD_COLOR:
 					blendMode = SPSOKey::EBlendMode::AddColor;
-					break;
-				case EMT_TRANSPARENT_ALPHA_CHANNEL:
-					blendMode = SPSOKey::EBlendMode::AlphaBlend;
 					break;
 				case EMT_ONETEXTURE_BLEND:
-					// Valeur de repli seulement : les vrais facteurs sont par-instance
-					// (SMaterial::MaterialTypeParam), voir buildPSOKeyFromMaterial().
+					// Only a fallback: the real factors are per instance (SMaterial::MaterialTypeParam),
+					// see buildPSOKeyFromMaterial().
 					blendMode = SPSOKey::EBlendMode::Custom;
-					break;
-				// les 12 types multi-texture ci-dessous — meme opaque/blend que leur
-				// CD3D11MaterialRenderer_* respectif (CD3D11FixedPipelineRenderer.h) : tous
-				// BlendEnable=FALSE sauf EMT_TRANSPARENT_REFLECTION_2_LAYER (SrcAlpha/InvSrcAlpha,
-				// meme reglage que EMT_TRANSPARENT_ALPHA_CHANNEL/VERTEX_ALPHA ci-dessus).
-				case EMT_SOLID_2_LAYER:
-					psEntryPoint = "PSMainSolid2Layer";
-					vsEntryPoint2T = "VSMain2TCoords"; psEntryPointUV2 = "PSMainSolid2LayerUV2";
-					break;
-				case EMT_LIGHTMAP:
-					psEntryPoint = "PSMainLightmap";
-					vsEntryPoint2T = "VSMain2TCoords"; psEntryPointUV2 = "PSMainLightmapUV2";
-					break;
-				case EMT_LIGHTMAP_ADD:
-					psEntryPoint = "PSMainLightmapAdd";
-					vsEntryPoint2T = "VSMain2TCoords"; psEntryPointUV2 = "PSMainLightmapAddUV2";
-					break;
-				case EMT_LIGHTMAP_M2:
-					psEntryPoint = "PSMainLightmapM2";
-					vsEntryPoint2T = "VSMain2TCoords"; psEntryPointUV2 = "PSMainLightmapM2UV2";
-					break;
-				case EMT_LIGHTMAP_M4:
-					psEntryPoint = "PSMainLightmapM4";
-					vsEntryPoint2T = "VSMain2TCoords"; psEntryPointUV2 = "PSMainLightmapM4UV2";
-					break;
-				case EMT_LIGHTMAP_LIGHTING:
-					psEntryPoint = "PSMainLightmapLighting";
-					vsEntryPoint2T = "VSMain2TCoords"; psEntryPointUV2 = "PSMainLightmapLightingUV2";
-					break;
-				case EMT_LIGHTMAP_LIGHTING_M2:
-					psEntryPoint = "PSMainLightmapLightingM2";
-					vsEntryPoint2T = "VSMain2TCoords"; psEntryPointUV2 = "PSMainLightmapLightingM2UV2";
-					break;
-				case EMT_LIGHTMAP_LIGHTING_M4:
-					psEntryPoint = "PSMainLightmapLightingM4";
-					vsEntryPoint2T = "VSMain2TCoords"; psEntryPointUV2 = "PSMainLightmapLightingM4UV2";
-					break;
-				case EMT_DETAIL_MAP:
-					psEntryPoint = "PSMainDetailMap";
-					vsEntryPoint2T = "VSMain2TCoords"; psEntryPointUV2 = "PSMainDetailMapUV2";
-					break;
-				case EMT_SPHERE_MAP:
-					psEntryPoint = "PSMainSphereMap";
-					vsEntryPoint2T = "VSMain2TCoords"; psEntryPointUV2 = "PSMainSphereMapUV2";
-					break;
-				case EMT_REFLECTION_2_LAYER:
-					psEntryPoint = "PSMainReflection2Layer";
-					vsEntryPoint2T = "VSMain2TCoords"; psEntryPointUV2 = "PSMainReflection2LayerUV2";
-					break;
-				case EMT_TRANSPARENT_REFLECTION_2_LAYER:
-					psEntryPoint = "PSMainTransparentReflection2Layer";
-					vsEntryPoint2T = "VSMain2TCoords"; psEntryPointUV2 = "PSMainTransparentReflection2LayerUV2";
-					blendMode = SPSOKey::EBlendMode::AlphaBlend;
-					break;
-				// Normal map/parallax map -- EVT_TANGENTS (VSMainTangents), eclairage
-				// par-pixel (voir le commentaire de tete de PSMainNormalMap/PSMainParallaxMap,
-				// CD3D12DefaultShaders.h). _TRANSPARENT_ADD_COLOR reutilise la formule "solide"
-				// (meme motif que EMT_TRANSPARENT_ADD_COLOR/PSMain plus haut, seul le blend differe) ;
-				// _TRANSPARENT_VERTEX_ALPHA a sa propre variante (alpha du vertex, pas de la
-				// texture -- meme motif que PSMainVertexAlpha).
-				case EMT_NORMAL_MAP_SOLID:
-					vsEntryPoint = "VSMainTangents";
-					psEntryPoint = "PSMainNormalMap";
-					break;
-				case EMT_NORMAL_MAP_TRANSPARENT_ADD_COLOR:
-					vsEntryPoint = "VSMainTangents";
-					psEntryPoint = "PSMainNormalMap";
-					blendMode = SPSOKey::EBlendMode::AddColor;
-					break;
-				case EMT_NORMAL_MAP_TRANSPARENT_VERTEX_ALPHA:
-					vsEntryPoint = "VSMainTangents";
-					psEntryPoint = "PSMainNormalMapVertexAlpha";
-					blendMode = SPSOKey::EBlendMode::AlphaBlend;
-					break;
-				case EMT_PARALLAX_MAP_SOLID:
-					vsEntryPoint = "VSMainTangents";
-					psEntryPoint = "PSMainParallaxMap";
-					break;
-				case EMT_PARALLAX_MAP_TRANSPARENT_ADD_COLOR:
-					vsEntryPoint = "VSMainTangents";
-					psEntryPoint = "PSMainParallaxMap";
-					blendMode = SPSOKey::EBlendMode::AddColor;
-					break;
-				case EMT_PARALLAX_MAP_TRANSPARENT_VERTEX_ALPHA:
-					vsEntryPoint = "VSMainTangents";
-					psEntryPoint = "PSMainParallaxMapVertexAlpha";
-					blendMode = SPSOKey::EBlendMode::AlphaBlend;
 					break;
 				default:
 					break;
 				}
 
-				if (!renderer->compileBuiltIn(D3D12DefaultShaderHLSL, vsEntryPoint, psEntryPoint, vsEntryPoint2T, psEntryPointUV2))
+				const bool map = isFixedFunctionMap(order[i]);
+				if (!renderer->compileBuiltIn(getFixedFunctionHLSL(true), map ? "VSMainTangents" : "VSMain",
+					map ? "PSMainTangents" : "PSMain", map ? nullptr : "VSMain2TCoords"))
 				{
 					renderer->drop();
 					os::Printer::log("CD3D12Driver: compilation d'un material renderer integre a echoue "

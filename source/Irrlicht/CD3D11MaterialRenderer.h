@@ -210,6 +210,9 @@ namespace irr
 			/** \param vtxtype That of the draw, as in OnRender() */
 			virtual ID3D10Blob* getSignature(IVertexDescriptor* vtxtype) const { return buffer; }
 
+			//! Whether the shaders are the engine's, which get the color of a vertex as it is: see CD3D11CallBridge::setInputLayout().
+			bool isBuiltIn() const { return BuiltIn; }
+
 			virtual std::shared_ptr<const SShaderConstantLayout> getConstantLayout() const override
 			{
 				return BuiltIn ? std::shared_ptr<const SShaderConstantLayout>() : Constants;
@@ -269,9 +272,6 @@ namespace irr
 
 			//! Whether the engine sets all the constants, and an application can not.
 			bool BuiltIn = false;
-
-			//! The stages whose constants are uploaded, 1 << E_SHADER_TYPE each. Those of the others stay 0.
-			u32 ConstantStages = ~0u;
 
 			CD3D11CallBridge* BridgeCalls;
 

@@ -624,7 +624,7 @@ namespace irr
 			virtual s32 addMaterialRenderer(IMaterialRenderer* renderer, const c8* name = 0) _IRR_OVERRIDE_;
 			virtual IGPUProgrammingServices* getGPUProgrammingServices() _IRR_OVERRIDE_ { return this; }
 			//! User-defined clip planes. Stored CPU-side (ClipPlanes/ClipPlaneEnabled) and evaluated in
-			//! the pixel shader (clip() on dot(WorldPos, plane), see CD3D12DefaultShaders.h and
+			//! the pixel shader (clip() on dot(WorldPos, plane), see CFixedFunction.h and
 			//! bindTransformsAndTexture()) -- D3D12 has no fixed-function equivalent, unlike D3D9/OpenGL.
 			virtual bool setClipPlane(u32 index, const core::plane3df& plane, bool enable = false) _IRR_OVERRIDE_;
 			virtual void enableClipPlane(u32 index, bool enable) _IRR_OVERRIDE_;
@@ -657,7 +657,7 @@ namespace irr
 			{
 				return core::dimension2du(D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION, D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION);
 			}
-			//! 8 == MAX_LIGHTS on the shader side (CD3D12DefaultShaders.h/bindLighting()) -- the
+			//! 8 == MAX_LIGHTS on the shader side (CFixedFunction.h) -- the
 			//! CNullDriver default (0) would be misleading now that dynamic lighting actually works.
 			//! Storage (CNullDriver::Lights) and the other five accessors belong to the base class.
 			virtual u32 getMaximalDynamicLightAmount() const _IRR_OVERRIDE_ { return 8; }
@@ -1118,19 +1118,14 @@ namespace irr
 			ID3D12PipelineState* getOrCreateMipGenPSO(DXGI_FORMAT rtvFormat);
 
 			// --- Material renderers + arbitrary input layout ---
-			// Covers EMT_SOLID, EMT_TRANSPARENT_ALPHA_CHANNEL, EMT_TRANSPARENT_ADD_COLOR,
-			// EMT_TRANSPARENT_VERTEX_ALPHA, EMT_TRANSPARENT_ALPHA_CHANNEL_REF and
-			// EMT_ONETEXTURE_BLEND via D3D12DefaultShaderHLSL (see CD3D12DefaultShaders.h).
+			// The built-in materials are drawn with the shaders of CFixedFunction.h.
 			// No IMaterialRenderer plugin path via addHighLevelShaderMaterial/addShaderMaterial --
 			// drawMeshBuffer() calls getPSOForMaterial() directly with the current SMaterial rather
 			// than going through the engine's standard material renderer system.
 			// descriptor: the IVertexDescriptor of the scene::IMeshBuffer currently being drawn -- null
 			// for any caller without a relevant mesh buffer (2D/immediate drawing, shadow volumes,
 			// occlusion queries), which then falls back to kS3DVertexInputLayout via
-			// resolveInputLayout(). The SMaterial->PSO shader mapping remains EVT_STANDARD-only (VSMain
-			// only reads POSITION/NORMAL/COLOR/TEXCOORD0): a "2tcoords"/"tangents" descriptor produces a
-			// correct input layout (extra TEXCOORD1/TANGENT/BINORMAL attributes are declared with the
-			// right offset/format) but those extra attributes are still ignored by the default shader.
+			// resolveInputLayout().
 			//! primitiveType: the topology actually submitted to IASetPrimitiveTopology by the caller
 			//! (drawMeshBuffer()) -- determines key.TopologyType (POINT/LINE/TRIANGLE), unless an HS is
 			//! bound on the active renderer (forces PATCH, see the implementation). Defaults to
@@ -1166,7 +1161,8 @@ namespace irr
 			//! outElements) if descriptor is non-null and valid, otherwise kS3DVertexInputLayout. Single
 			//! resolution point shared by buildPSOKeyFromMaterial()/getPSOForMaterial() so they always
 			//! agree on the same layout for the same descriptor.
-			void resolveInputLayout(IVertexDescriptor* descriptor,
+			//! \param builtIn For a built-in shader or for one of an application: they get a color differently.
+			void resolveInputLayout(IVertexDescriptor* descriptor, bool builtIn,
 				std::vector<D3D12_INPUT_ELEMENT_DESC>& storage,
 				const D3D12_INPUT_ELEMENT_DESC*& outElements, UINT& outCount) const;
 
@@ -1272,7 +1268,7 @@ namespace irr
 			//! (addMaterialRenderer()) matches MaterialType, same convention as
 			//! CD3D11Driver::createMaterialRenderers()/CNullDriver::sBuiltInMaterialTypeNames). Each
 			//! CD3D12MaterialRenderer compiles its own VS/PS (CD3D12MaterialRenderer::compileBuiltIn(),
-			//! see CD3D12MaterialRenderer.h/.cpp) from D3D12DefaultShaderHLSL -- same division of
+			//! see CD3D12MaterialRenderer.h/.cpp) from CFixedFunction.h -- same division of
 			//! responsibility as CD3D11Driver::createMaterialRenderers()/CD3D11MaterialRenderer (the
 			//! renderer compiles, the driver just orchestrates which entry point/blend mode goes with
 			//! which E_MATERIAL_TYPE). Called once from initDriver(), after createRootSignature().
@@ -1301,13 +1297,10 @@ namespace irr
 			//! (registerUserShaderMaterial()). Used both by buildPSOKeyFromMaterial() (to hash the right
 			//! PS into the key) and getPSOForMaterial() (to compile the PSO with the right bytecode) --
 			//! keeps the two in sync.
-			//! A non-null descriptor with getID()==EVT_2TCOORDS switches to renderer->PS2TCoords when
-			//! that renderer has one (the multi-texture materials), otherwise falls back silently to
-			//! renderer->PS.
 			ID3DBlob* choosePixelShaderForMaterial(const SMaterial& material, IVertexDescriptor* descriptor = nullptr) const;
 
-			//! Vertex-shader counterpart of choosePixelShaderForMaterial() above; same
-			//! descriptor->VS2TCoords switch.
+			//! Vertex-shader counterpart of choosePixelShaderForMaterial() above. EVT_2TCOORDS switches to
+			//! renderer->VS2TCoords when that renderer has one, as the built-in materials do.
 			ID3DBlob* chooseVertexShaderForMaterial(const SMaterial& material, IVertexDescriptor* descriptor = nullptr) const;
 
 			//! Shared registration path for addHighLevelShaderMaterial()/
@@ -1667,6 +1660,7 @@ namespace irr
 			//! the material actually being drawn.
 			//! renderer: the material's renderer, forwarded to allocateSRVTableSlot() so empty
 			//! registers get null descriptors of the dimension the shader declares.
+			//! material: for its texture matrices and texture coordinates, null for the plain EMT_SOLID.
 			void bindTransformsAndTexture(const core::matrix4& world, const core::matrix4& view,
 				const core::matrix4& proj, video::ITexture* texture,
 				const SMaterialLayer& layer = SMaterialLayer(),
@@ -1676,22 +1670,13 @@ namespace irr
 				const SMaterialLayer* extraLayers = nullptr,
 				UINT extraCount = 0,
 				bool useMipMaps = true,
-				const CD3D12MaterialRenderer* renderer = nullptr);
+				const CD3D12MaterialRenderer* renderer = nullptr,
+				const SMaterial* material = nullptr);
 
-			//! CBV b3 (root descriptor, see createRootSignature()) -- dynamic lighting
-			//! (SMaterial::Lighting/AmbientColor/DiffuseColor/SpecularColor/EmissiveColor/ColorMaterial/
-			//! NormalizeNormals plus the CNullDriver::Lights list, see addDynamicLight()/
-			//! getDynamicLight()). Called by bindDrawState() right after bindTransformsAndTexture() --
-			//! see its implementation comment (CD3D12Driver.cpp) for the exact layout, which must stay
-			//! identical to the LightingCB block in D3D12DefaultShaderHLSL (CD3D12DefaultShaders.h).
+			//! CBV b3 (root descriptor, see createRootSignature()): SFixedFunctionLighting.
 			void bindLighting(const SMaterial& material);
 
-			//! CBV b4 (root descriptor, see createRootSignature()) -- fog (SMaterial::FogEnable plus the
-			//! parameters set by setFog()/getFog(), see also
-			//! CNullDriverCommon::FogColor/FogType/FogStart/FogEnd/FogDensity). Called by bindDrawState()
-			//! right after bindLighting() -- see its implementation comment (CD3D12Driver.cpp) for the
-			//! exact layout, which must stay identical to the FogCB block in D3D12DefaultShaderHLSL
-			//! (CD3D12DefaultShaders.h).
+			//! CBV b4 (root descriptor, see createRootSignature()): SFixedFunctionPixel.
 			void bindFog(const SMaterial& material);
 
 			//! Auxiliary PSO key for stencil-marking a shadow volume: no color write
@@ -2386,9 +2371,9 @@ namespace irr
 			// signature only has to be a SUPERSET of what the shader declares (an unused parameter
 			// costs its DWORDs and nothing else), whereas a MISSING one fails
 			// CreateGraphicsPipelineState outright. Only the user CBV tables below are pruned.
-			//! CBV b0, space DriverConstantRegisterSpace -- per-object world matrix, VS.
+			//! CBV b0, space DriverConstantRegisterSpace -- per-object world and texture matrices, VS.
 			static const UINT WorldConstantSlot = 0;
-			//! CBV b1 -- per-frame view+projection+camera position, VS.
+			//! CBV b1 -- per-frame view+projection+camera position, ALL.
 			static const UINT ViewProjConstantSlot = 1;
 			//! Descriptor table, MaxUserShaderTextureSlots SRVs t0.. in space0 -- ALL stages (vertex
 			//! texture fetch, see createRootSignature()'s note on displacement-mapped terrain).
@@ -2397,8 +2382,7 @@ namespace irr
 			static const UINT SamplerTableSlot = 3;
 			//! CBV b2 -- user clip planes, PS.
 			static const UINT ClipPlaneConstantSlot = 4;
-			//! CBV b3 -- dynamic lighting, ALL (per-vertex in VSMain, per-pixel in
-			//! PSMainNormalMap*/PSMainParallaxMap*).
+			//! CBV b3 -- dynamic lighting, ALL (per vertex, per pixel for the maps).
 			static const UINT LightingConstantSlot = 5;
 			//! CBV b4 -- fog, PS.
 			static const UINT FogConstantSlot = 6;

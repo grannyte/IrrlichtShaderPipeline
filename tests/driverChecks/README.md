@@ -28,6 +28,7 @@ driverChecks.exe <driver> ray                 acceleration structures and ray qu
 driverChecks.exe <driver> raypipe             ray tracing pipelines
 driverChecks.exe <driver> threads             a scene that several threads take turns in, loading beside it
 driverChecks.exe <driver> constants           constants that each material holds
+driverChecks.exe <driver> fixedfunction       the built-in materials against Direct3D 9
 driverChecks.exe <driver> window              window modes; takes the whole screen, run one at a time
 ```
 
@@ -85,6 +86,8 @@ All but the last may run side by side, and so may the three drivers.
   loads textures and buffers meanwhile
 - `constants.inl`: `SMaterial::Constants`: objects of one material type set and drawn by several threads, with and without
   a callback, dispatches, whole buffers, every kind of matrix; lit normal and parallax maps; prints what a draw costs
+- `fixedfunction.inl`: every built-in material type with textures and colors, fog, lights, texture coordinates, clip planes
+  and 2D against the formulas of Direct3D 9, on the driver and in a deferred context; prints what a draw costs
 - `windowmode.inl`: `IrrlichtDevice::setWindowMode()` and the size of everything after it
 - `crash.cpp`: prints a stack on a crash, or after 60 seconds without a finished check
 
