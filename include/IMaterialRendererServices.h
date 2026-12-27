@@ -70,9 +70,10 @@ namespace irr
 			//! Int interface for the above.
 			virtual bool setVertexShaderConstant(s32 index, const s32* ints, int count) = 0;
 
-			//! Sets a vertex shader constant.
+			//! Sets vertex shader constants by register.
 			/** Can be used if you created a shader using pixel/vertex shader
-			assembler or ARB_fragment_program or ARB_vertex_program.
+			assembler or ARB_fragment_program or ARB_vertex_program. With Direct3D 11, 12 and
+			Vulkan it is for all shaders, see SMaterialConstants::setRegisters().
 			\param data: Data to be set in the constants
 			\param startRegister: First register to be set
 			\param constantAmount: Amount of registers to be set. One register consists of 4 floats. */
@@ -250,7 +251,7 @@ namespace irr
 			\param bytes Its size. What does not fit in the buffer is left out.
 			\param stage Which shader
 			\return True if successful. */
-			virtual bool setShaderConstantBuffer(s32 id, const void* data, u32 bytes, E_SHADER_TYPE stage) { return false; }
+			virtual bool setShaderConstantBuffer(s32 id, const void* data, u32 bytes, E_SHADER_TYPE stage, u32 offset = 0) { return false; }
 
 			//! Get pointer to the IVideoDriver interface
 			/** \return Pointer to the IVideoDriver interface */

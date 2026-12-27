@@ -18,13 +18,23 @@ the other drivers.
 
 - `set()` takes an id or a name, and the count of values like the setters of `IMaterialRendererServices`. `getID()` gives the
   id, which is the same for all materials of the type.
-- `setBuffer()` copies a struct over a whole constant buffer; the struct is laid out as in the shader.
+- `setBuffer()` copies a struct over a whole constant buffer, or over a part of it from a byte offset; the struct is laid out as
+  in the shader.
+- `setRegisters()` copies 4 floats per register, by the number of the first one, as in Direct3D 9. The registers are those of the
+  variables outside of any `cbuffer`, or else of the buffer at the first register.
 - A `core::matrix4` can be given as it is: `mul(vector, matrix)` in HLSL then does what the matrix does in the engine. This
   holds for `float4x4`, `float3x4`, `float4x3` and `float3x3`, and for each matrix of an array. A matrix always takes 16
-  floats of the source. `setBuffer()` and matrices of integers are not transposed.
+  floats of the source. `setBuffer()`, `setRegisters()` and matrices of integers are not transposed.
 - In Vulkan one register is one buffer for all the stages. In Direct3D each stage has its own, so what two stages read is
   set for both. Code that sets it for both works everywhere.
 - A copy of a material has values of its own. They share memory until one of them is set.
+
+Looking up a name is slow: keep the id. With it all setters are a copy, and the fewer calls the better: one `setBuffer()` for a
+whole buffer beats a `set()` for each variable. `setBuffer()` with an offset and `setRegisters()` are for a layout that does not
+change any more.
+
+The setters of `IMaterialRendererServices` do the same in a callback: those by id, `setShaderConstantBuffer()`, and those by
+register (`setVertexShaderConstant(data, startRegister, count)` and so on).
 
 Each change makes the material different from the one before it (`SMaterial::operator!=`), like any other member.
 

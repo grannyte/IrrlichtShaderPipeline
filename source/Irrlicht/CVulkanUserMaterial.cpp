@@ -782,7 +782,7 @@ namespace irr
 						continue;
 					}
 
-					if (!type.IsBlock)
+					if (!type.IsBlock || !self.Used) // as in D3D's reflection, see above
 						continue;
 
 					if (!pushConstant && binding == SpirvNoValue)

@@ -84,8 +84,15 @@ namespace video
 		/** An array of buffers has "name[0]", "name[1]" and so on; its bare name is the first. */
 		s32 getBufferID(const c8* name, E_SHADER_TYPE stage) const
 		{
-			const s32 id = find(getBuffers(stage), name);
-			return id >= 0 || !name ? id : find(getBuffers(stage), (core::stringc(name) + "[0]").c_str());
+			const std::vector<SShaderConstantBuffer>& buffers = getBuffers(stage);
+			const s32 id = find(buffers, name);
+			if (id >= 0 || !name)
+				return id;
+			const size_t length = strlen(name);
+			for (size_t i = 0; i < buffers.size(); ++i)
+				if (!strncmp(buffers[i].Name.c_str(), name, length) && !strcmp(buffers[i].Name.c_str() + length, "[0]"))
+					return (s32)i;
+			return -1;
 		}
 
 		//! For the drivers: adds a buffer and gives it room.
@@ -219,13 +226,42 @@ namespace video
 			return set(getID(name, stage), values, count, stage);
 		}
 
-		//! Sets a whole constant buffer from a struct that is laid out as in the shader. No matrix is transposed.
-		bool setBuffer(s32 id, const void* data, size_t bytes, E_SHADER_TYPE stage)
+		//! Sets a whole constant buffer, or a part of it, from a struct that is laid out as in the shader. No matrix is transposed.
+		/** \param id See getBufferID()
+		\param offset Where in the buffer to start, in bytes. What does not fit behind it is left out.
+		\return False if there is no such buffer or it ends before the offset. */
+		bool setBuffer(s32 id, const void* data, size_t bytes, E_SHADER_TYPE stage, u32 offset = 0)
 		{
 			if (!Layout || id < 0 || (size_t)id >= Layout->getBuffers(stage).size() || !data)
 				return false;
 			const SShaderConstantBuffer& buffer = Layout->getBuffers(stage)[id];
-			return write(buffer.Start, data, bytes < buffer.Size ? bytes : buffer.Size);
+			if (offset >= buffer.Size)
+				return false;
+			return write(buffer.Start + offset, data, bytes < buffer.Size - offset ? bytes : buffer.Size - offset);
+		}
+
+		//! Sets constants by register, as in Direct3D 9: 4 floats each, and no matrix is transposed.
+		/** The registers are those of the variables outside of any buffer, or else of the buffer at the first register. For
+		a shader whose layout does not change.
+		\return False if the stage has no such register. */
+		bool setRegisters(const f32* values, u32 startRegister, u32 count, E_SHADER_TYPE stage)
+		{
+			if (!Layout || startRegister > (~0u >> 5) || !count)
+				return false;
+			const std::vector<SShaderConstantBuffer>& buffers = Layout->getBuffers(stage);
+			s32 first = -1;
+			for (size_t i = 0; i < buffers.size(); ++i)
+			{
+				if (buffers[i].Name == "$Globals")
+				{
+					first = (s32)i;
+					break;
+				}
+				if (first < 0 || buffers[i].Space < buffers[first].Space ||
+					(buffers[i].Space == buffers[first].Space && buffers[i].Register < buffers[first].Register))
+					first = (s32)i;
+			}
+			return setBuffer(first, values, (size_t)count * 16, stage, startRegister * 16);
 		}
 
 		//! The values of a buffer of the layout, SShaderConstantBuffer::Size bytes

@@ -61,11 +61,12 @@ namespace irr
 			return -1;
 		}
 
-		void refuseConstantRegister()
+		void setConstantRegisters(SMaterialConstants* constants, const f32* values, s32 startRegister, s32 count, E_SHADER_TYPE stage)
 		{
 			static std::atomic<bool> said(false);
-			if (!said.exchange(true))
-				os::Printer::log("Shader constants can only be set by name: this driver has no assembler shaders", ELL_ERROR);
+			if (constants && (startRegister < 0 || count <= 0 || !constants->setRegisters(values, startRegister, count, stage)) &&
+				!said.exchange(true))
+				os::Printer::log("Setting shader constants by register: the shader has none at this register", ELL_WARNING);
 		}
 	}
 }

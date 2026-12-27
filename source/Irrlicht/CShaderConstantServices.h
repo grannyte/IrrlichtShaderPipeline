@@ -75,15 +75,15 @@ namespace irr
 			void begin(const std::shared_ptr<const SShaderConstantLayout>& layout, const SMaterial& material, bool callback);
 		};
 
-		//! Says once that constants can not be set by register.
-		void refuseConstantRegister();
+		//! \param constants Null outside a draw
+		void setConstantRegisters(SMaterialConstants* constants, const f32* values, s32 startRegister, s32 count, E_SHADER_TYPE stage);
 
 		//! The part of IMaterialRendererServices about constants, the same for Direct3D 11, 12 and Vulkan
 		/** \tparam T IMaterialRendererServices or an interface derived from it */
 		template <class T> class CShaderConstantServices : public T
 		{
 		public:
-// One stage: the id, a setter for each type, and the one by register for assembler shaders, which none of the three has.
+// One stage: the id, a setter for each type, and the one by register.
 #define IRR_CONSTANT_SETTER(STAGE, TYPE, VALUE) \
 			virtual bool set##STAGE##ShaderConstant(s32 index, const VALUE* values, int count) override \
 			{ return ConstantRecorder.getWritten() && ConstantRecorder.getWritten()->set(index, values, count, TYPE); }
@@ -96,7 +96,7 @@ namespace irr
 			IRR_CONSTANT_SETTER(STAGE, TYPE, s64) \
 			IRR_CONSTANT_SETTER(STAGE, TYPE, u64) \
 			virtual void set##STAGE##ShaderConstant(const f32* data, s32 startRegister, s32 constantAmount = 1) override \
-			{ refuseConstantRegister(); }
+			{ setConstantRegisters(ConstantRecorder.getWritten(), data, startRegister, constantAmount, TYPE); }
 
 			IRR_CONSTANT_STAGE(Vertex, EST_VERTEX_SHADER)
 			IRR_CONSTANT_STAGE(Pixel, EST_PIXEL_SHADER)
@@ -111,9 +111,9 @@ namespace irr
 			{
 				return ConstantRecorder.getBufferID(name, stage);
 			}
-			virtual bool setShaderConstantBuffer(s32 id, const void* data, u32 bytes, E_SHADER_TYPE stage) override
+			virtual bool setShaderConstantBuffer(s32 id, const void* data, u32 bytes, E_SHADER_TYPE stage, u32 offset = 0) override
 			{
-				return ConstantRecorder.getWritten() && ConstantRecorder.getWritten()->setBuffer(id, data, bytes, stage);
+				return ConstantRecorder.getWritten() && ConstantRecorder.getWritten()->setBuffer(id, data, bytes, stage, offset);
 			}
 
 		protected:

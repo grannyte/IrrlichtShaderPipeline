@@ -27,6 +27,16 @@ static const char* kConstantMatrices =
 	"	for (uint i = 0; i < 3; ++i) put(16 + 4 * i, mul(v, bones[i]));\n"
 	"	put(28, (float4)last); }\n";
 
+// Variables outside of any buffer, as in Direct3D 9, beside one that is in a buffer
+static const char* kConstantLoose =
+	"struct VSIn { float3 pos : POSITION; float3 n : NORMAL; float4 col : COLOR; float2 uv : TEXCOORD0; };\n"
+	"struct VSOut { float4 pos : SV_Position; };\n"
+	"cbuffer Look : register(b0) { float4 extra; };\n"
+	"float4 tint;\n"
+	"float4 more[2];\n"
+	"VSOut vsMain(VSIn i) { VSOut o; o.pos = float4(i.pos, 1.0); return o; }\n"
+	"float4 psMain(VSOut i) : SV_Target { return tint + more[1] + extra; }\n";
+
 struct SConstantCallback : public video::IShaderConstantSetCallBack
 {
 	std::atomic<long> Calls{ 0 };
@@ -41,9 +51,18 @@ struct SConstantBufferCallback : public video::IShaderConstantSetCallBack
 {
 	f32 Look[8] = {};
 	bool Missing = true;
+	bool ByRegister = false;
 	virtual void OnSetConstants(video::IMaterialRendererServices* s, s32)
 	{
 		s->setVertexShaderConstant(s->getVertexShaderConstantID("world"), core::IdentityMatrix.pointer(), 16);
+		if (ByRegister)
+		{
+			// The matrix as the shader reads it, which is transposed: the identity is the same.
+			s->setVertexShaderConstant(core::IdentityMatrix.pointer(), 0, 4);
+			s->setPixelShaderConstant(Look, 0);
+			s->setPixelShaderConstant(Look + 4, 1, 1);
+			return;
+		}
 		s->setShaderConstantBuffer(s->getShaderConstantBufferID("Look", video::EST_PIXEL_SHADER), Look, sizeof(Look), video::EST_PIXEL_SHADER);
 		Missing = Missing && s->getShaderConstantBufferID("Look", video::EST_GEOMETRY_SHADER) < 0 &&
 			!s->setShaderConstantBuffer(-1, Look, sizeof(Look), video::EST_PIXEL_SHADER);
@@ -76,10 +95,10 @@ static void constantChecks(video::E_DRIVER_TYPE type)
 	SConstantCallback* callback = new SConstantCallback();
 	SConstantBufferCallback* wholeCallback = new SConstantBufferCallback();
 	const s32 alone = graphics(kConstantObject, 0), called = graphics(kConstantObject, callback);
-	const s32 whole = graphics(kConstantObject, wholeCallback), shared = graphics(kConstantShared, 0);
+	const s32 whole = graphics(kConstantObject, wholeCallback), shared = graphics(kConstantShared, 0), loose = graphics(kConstantLoose, 0);
 	const s32 matrices = gpu->addComputeShader(kConstantMatrices, "main", ECST_CS_5_0, 0);
 	const s32 adds = gpu->addComputeShader(kAdd, "main", ECST_CS_5_0, 0);
-	check(alone >= 0 && called >= 0 && whole >= 0 && shared >= 0 && matrices >= 0 && adds >= 0, "constants: materials");
+	check(alone >= 0 && called >= 0 && whole >= 0 && shared >= 0 && loose >= 0 && matrices >= 0 && adds >= 0, "constants: materials");
 
 	auto grey = [](u32 g) { return SColor(255, g, g, g); };
 	const core::dimension2d<u32> size(32, 32);
@@ -170,6 +189,14 @@ static void constantChecks(video::E_DRIVER_TYPE type)
 			!a.Constants.setBuffer(-1, v, 16, EST_PIXEL_SHADER) && !SMaterial().Constants.set("tint", v, 4, EST_PIXEL_SHADER), "what is not there is refused");
 		const f32 many[64] = { 40 / 255.f };
 		check(a.Constants.set("tint", many, 64, EST_PIXEL_SHADER) && value(a) == 40, "more than fits is cut off", value(a), 40);
+		const f32 some[4] = { 50 / 255.f };
+		auto extra = [&](const SMaterial& m) { f32 v; memcpy(&v, m.Constants.getData(layout.getBuffers(EST_PIXEL_SHADER)[look]) + 16, 4); return (long)(v * 255 + .5f); };
+		check(a.Constants.setBuffer(look, some, 8, EST_PIXEL_SHADER, 16) && extra(a) == 50 && value(a) == 40, "a part of a buffer", extra(a), 50);
+		check(!a.Constants.setBuffer(look, some, 8, EST_PIXEL_SHADER, 32) && a.Constants.setBuffer(look, many, 256, EST_PIXEL_SHADER, 16) && extra(a) == 40,
+			"none behind its end", extra(a), 40);
+		check(!a.Constants.setRegisters(many, 2, 1, EST_PIXEL_SHADER) && !a.Constants.setRegisters(many, 0, 1, EST_GEOMETRY_SHADER) &&
+			!a.Constants.setRegisters(many, ~0u, 1, EST_PIXEL_SHADER) && a.Constants.setRegisters(some, 1, 1, EST_PIXEL_SHADER) && extra(a) == 50,
+			"by register", extra(a), 50);
 		a.Constants.clear();
 		check(a.Constants.empty() && a != b, "cleared");
 	}
@@ -286,6 +313,23 @@ static void constantChecks(video::E_DRIVER_TYPE type)
 		bad = wrong(t[0], [](u32 i) { return i & 1 ? 75 : 120; }) + wrong(t[1], [](u32 i) { return i & 1 ? 75 : 120; });
 		check(bad == 0, "whole buffers, of a material and by a callback: wrong cells", bad, 0);
 		check(wholeCallback->Missing, "a buffer that the stage does not have is refused");
+		wholeCallback->ByRegister = true;
+		wholeCallback->Look[1] = 90 / 255.f;
+		wholeCallback->Look[5] = 40 / 255.f;
+		frame([&]
+		{
+			for (u32 pass = 0; pass < 2; ++pass)
+				cells(pass ? ctx : d, t[pass], [&](u32) -> const SMaterial& { return set; });
+		});
+		bad = wrong(t[0], [](u32) { return 130; }) + wrong(t[1], [](u32) { return 130; });
+		check(bad == 0, "constants by register, by a callback: wrong cells", bad, 0);
+
+		SMaterial free = make(loose);
+		const f32 registers[12] = { 0, 60 / 255.f, 0, 0, 1, 1, 1, 1, 0, 30 / 255.f, 0, 0 };
+		check(free.Constants.setRegisters(registers, 0, 3, EST_PIXEL_SHADER) && tint(free, 5, "extra"), "registers of variables outside of a buffer");
+		frame([&] { cells(d, t[0], [&](u32) -> const SMaterial& { return free; }); });
+		bad = wrong(t[0], [](u32) { return 95; });
+		check(bad == 0, "and what they draw: wrong cells", bad, 0);
 	}
 
 	// ---- one buffer that both stages declare
