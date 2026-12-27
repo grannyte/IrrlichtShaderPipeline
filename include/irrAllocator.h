@@ -31,13 +31,20 @@ namespace irr
 			//! Allocate memory for an array of objects
 			T* allocate(size_t cnt)
 			{
-				return (T*)internal_new(cnt * sizeof(T));
+				// operator new alone only guarantees 16 bytes, a double SIMD vector needs 32
+				if constexpr (alignof(T) > __STDCPP_DEFAULT_NEW_ALIGNMENT__)
+					return (T*)operator new(cnt * sizeof(T), std::align_val_t(alignof(T)));
+				else
+					return (T*)internal_new(cnt * sizeof(T));
 			}
 
 			//! Deallocate memory for an array of objects
 			void deallocate(T* ptr)
 			{
-				internal_delete(ptr);
+				if constexpr (alignof(T) > __STDCPP_DEFAULT_NEW_ALIGNMENT__)
+					operator delete(ptr, std::align_val_t(alignof(T)));
+				else
+					internal_delete(ptr);
 			}
 
 			//! Construct an element
@@ -76,13 +83,19 @@ namespace irr
 			//! Allocate memory for an array of objects
 			T* allocate(size_t cnt)
 			{
-				return (T*)operator new(cnt * sizeof(T));
+				if constexpr (alignof(T) > __STDCPP_DEFAULT_NEW_ALIGNMENT__)
+					return (T*)operator new(cnt * sizeof(T), std::align_val_t(alignof(T)));
+				else
+					return (T*)operator new(cnt * sizeof(T));
 			}
 
 			//! Deallocate memory for an array of objects
 			void deallocate(T* ptr)
 			{
-				operator delete(ptr);
+				if constexpr (alignof(T) > __STDCPP_DEFAULT_NEW_ALIGNMENT__)
+					operator delete(ptr, std::align_val_t(alignof(T)));
+				else
+					operator delete(ptr);
 			}
 
 			//! Construct an element
