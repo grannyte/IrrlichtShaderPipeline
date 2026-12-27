@@ -143,7 +143,7 @@ namespace irr
 
 
 			void WaitForFenceValue(ID3D12Fence* fence, uint64_t fenceValue, HANDLE fenceEvent,
-				std::chrono::milliseconds duration = std::chrono::milliseconds::duration())
+				std::chrono::milliseconds duration = std::chrono::milliseconds::zero())
 			{
 				if (fence->GetCompletedValue() < fenceValue)
 				{

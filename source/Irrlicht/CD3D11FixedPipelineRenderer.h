@@ -16,41 +16,20 @@ namespace irr
 	namespace video
 	{
 
-		namespace
-		{
-
-			struct SShaderMaterial
-			{
-				SColorf ambient;
-				SColorf diffuse;
-				SColorf specular;
-				SColorf emissive;
-				f32 shininess;
-				s32	type;	// video::E_MATERIAL_TYPE
-			};
-
-			struct SShaderLight
-			{
-				SColorf position;
-				SColorf diffuse;
-				SColorf specular;
-				SColorf ambient;
-				SColorf atten;
-			};
-
-			core::matrix4 SphereMapMatrix;
-			core::matrix4 UnitMapMatrix;
-		}
-
+		//! The built-in materials, see CFixedFunction.h
 		class CD3D11FixedPipelineRenderer : public CD3D11MaterialRenderer, IShaderConstantSetCallBack
 		{
 		public:
 			//! Constructor for fixed function effect
-			CD3D11FixedPipelineRenderer(ID3D11Device* device, IVideoDriver* driver, CD3D11CallBridge* bridgeCalls);
+			/** \param baseRenderer Whose blending to use, for the normal and parallax maps */
+			CD3D11FixedPipelineRenderer(ID3D11Device* device, IVideoDriver* driver, CD3D11CallBridge* bridgeCalls,
+				IMaterialRenderer* baseRenderer = NULL);
 
 			virtual ~CD3D11FixedPipelineRenderer();
 
 			virtual bool OnRender(IMaterialRendererServices* service, IVertexDescriptor* vtxtype);
+
+			virtual ID3D10Blob* getSignature(IVertexDescriptor* vtxtype) const override;
 
 			virtual void OnSetMaterial(const SMaterial& material);
 
@@ -63,54 +42,35 @@ namespace irr
 			virtual void OnSetConstants(IMaterialRendererServices* service, s32 userData);
 
 		protected:
-			s32 cbPerFrameId;
-			s32	cbPerTechniqueId;
-			s32	cbLightsId;
-
-			SShader* vsStandardShader;
-			SShader* psStandardShader;
-			SShader* vsTangentsShader;
-			SShader* psTangentsShader;
-			SShader* vsCoords2TShader;
-			SShader* psCoords2TShader;
-
-			ID3DBlob* standardBuffer;
-			ID3DBlob* coords2TBuffer;
-			ID3DBlob* tangentsBuffer;
-
-			struct SCbPerFrame
+			//! The shaders for one vertex type
+			struct SVariant
 			{
-				core::matrix4 mWorld;
-				core::matrix4 mView;
-				core::matrix4 mProj;
-				core::matrix4 mTexture;
-			} cbPerFrame;
+				SShader* Vertex = NULL;
+				SShader* Pixel = NULL;
+				ID3DBlob* Code = NULL;
+				std::shared_ptr<SShaderConstantLayout> Constants;
+			};
+			SVariant Variants[EVT_TANGENTS + 1];
 
-			struct SCbPerTechnique
-			{
-				SColorf fogColor;
-				s32 fogMode;
-				f32 fogStart;
-				f32 fogEnd;
-				f32 fogDensity;
-				s32 enableAlpha;
-				s32 enableLighting;
-				s32 enableClipping;
-				s32 enableFog;
-				s32 enablePointScale;
-				f32 pointScaleA;
-				f32 pointScaleB;
-				f32 pointScaleC;
-				f32 pointSize;
-			} cbPerTechnique;
+			//! \return Null for a vertex type that these materials can not draw.
+			const SVariant* getVariant(IVertexDescriptor* vtxtype) const;
 
-			struct SCbLights
+			bool IsMap = false;
+		};
+
+		//! Normal and parallax maps
+		class CD3D11MaterialRenderer_MAP : public CD3D11FixedPipelineRenderer
+		{
+		public:
+			CD3D11MaterialRenderer_MAP(ID3D11Device* device, IVideoDriver* driver, CD3D11CallBridge* bridgeCalls,
+				IMaterialRenderer* baseRenderer)
+				: CD3D11FixedPipelineRenderer(device, driver, bridgeCalls, baseRenderer) { IsMap = true; }
+
+			virtual void OnSetMaterial(const SMaterial& material, const SMaterial& lastMaterial,
+				bool resetAllRenderstates, IMaterialRendererServices* services)
 			{
-				SColorf clipPlanes[3];
-				SShaderLight lights[8];
-				SShaderMaterial material;
-				s32 lightCount;
-			} cbLights;
+				CD3D11MaterialRenderer::OnSetMaterial(material, lastMaterial, resetAllRenderstates, services);
+			}
 		};
 
 		class CD3D11MaterialRenderer_SOLID : public CD3D11FixedPipelineRenderer
@@ -200,17 +160,6 @@ namespace irr
 				D3D11_BLEND_DESC& blendDesc = static_cast<CD3D11Driver*>(services->getVideoDriver())->getBlendDesc();
 
 				blendDesc.RenderTarget[0].BlendEnable = FALSE;
-
-				// set texture matrix
-				cbPerFrame.mTexture = SphereMapMatrix;
-				
-			}
-
-			virtual void OnUnsetMaterial()
-			{
-				cbPerFrame.mTexture = UnitMapMatrix;
-
-				CD3D11FixedPipelineRenderer::OnUnsetMaterial();
 			}
 		};
 
@@ -228,17 +177,6 @@ namespace irr
 				D3D11_BLEND_DESC& blendDesc = static_cast<CD3D11Driver*>(services->getVideoDriver())->getBlendDesc();
 
 				blendDesc.RenderTarget[0].BlendEnable = false;
-
-				// set texture matrix
-				cbPerFrame.mTexture = SphereMapMatrix;
-				
-			}
-
-			virtual void OnUnsetMaterial()
-			{
-				cbPerFrame.mTexture = UnitMapMatrix;
-
-				CD3D11FixedPipelineRenderer::OnUnsetMaterial();
 			}
 		};
 

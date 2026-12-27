@@ -14,6 +14,7 @@
 #include "dimension2d.h"
 #include "position2d.h"
 #include "SMaterial.h"
+#include "IMaterialRenderer.h"
 #include "IMeshBuffer.h"
 #include "triangle3d.h"
 #include "EDriverTypes.h"
@@ -1728,6 +1729,17 @@ namespace irr
 			addMaterialRenderer().
 			\return Pointer to material renderer or null if not existing. */
 			virtual IMaterialRenderer* getMaterialRenderer(u32 idx) = 0;
+
+			//! Gives a material shader constants of its own, all 0. See SMaterial::Constants.
+			/** \param material Its MaterialType is that of a material with shaders.
+			\return False if the type has no shaders of the application, or the driver no such constants. The material then
+			has none. */
+			bool createMaterialConstants(SMaterial& material)
+			{
+				IMaterialRenderer* const renderer = getMaterialRenderer((u32)material.MaterialType);
+				material.Constants = SMaterialConstants(renderer ? renderer->getConstantLayout() : std::shared_ptr<const SShaderConstantLayout>());
+				return !material.Constants.empty();
+			}
 
 			//! Get amount of currently available material renderers.
 			/** \return Amount of currently available material renderers. */

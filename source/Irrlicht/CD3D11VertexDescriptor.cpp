@@ -6,6 +6,7 @@
 #include "os.h"
 
 #include <d3d11.h>
+#include <mutex>
 
 namespace irr
 {
@@ -80,8 +81,15 @@ namespace irr
 			clear();
 		}
 
+		namespace
+		{
+			//! Deferred contexts on other threads can be the first to ask for a description as well.
+			std::mutex DescriptionMutex;
+		}
+
 		core::array<D3D11_INPUT_ELEMENT_DESC>& CD3D11VertexDescriptor::getInputLayoutDescription()
 		{
+			std::lock_guard<std::mutex> lock(DescriptionMutex);
 			if (InputLayoutDesc.empty())
 				rebuild();
 
@@ -90,6 +98,7 @@ namespace irr
 
 		core::array<D3D11_SO_DECLARATION_ENTRY>& CD3D11VertexDescriptor::getOutputLayoutDescription()
 		{
+			std::lock_guard<std::mutex> lock(DescriptionMutex);
 			if (OutputLayoutDesc.empty())
 				rebuildOutput();
 

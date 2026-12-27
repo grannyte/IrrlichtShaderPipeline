@@ -37,6 +37,7 @@
 #include "CVulkanOcclusionQuery.h"
 #include "CVulkanGpuTimer.h"
 #include "CVulkanSamplerCache.h"
+#include "CShaderConstantServices.h"
 #include "IDeferredContext.h"
 #include "SIrrCreationParameters.h"
 #include "CDisplayHDRInfo.h"
@@ -95,6 +96,8 @@ namespace irr
 			u8* UniformRingMapped = nullptr;
 			VkDeviceSize UniformRingCapacity = 0;
 			VkDeviceSize UniformRingNext = 0;
+			//! CShaderConstantRecorder::startRecording()
+			u64 ConstantRecording = 0;
 			//! Rings this frame outgrew, plus whatever retire() was handed while it was recorded.
 			//! Descriptor sets and commands already recorded still point into them, so they are only
 			//! destroyed once the fence proves the GPU is done with this frame.
@@ -133,7 +136,7 @@ namespace irr
 		};
 
 		class CVulkanDriver : public CNullDriver, public IVulkanUploadContext,
-			public IMaterialRendererServices
+			public CShaderConstantServices<IMaterialRendererServices>
 		{
 			//! The deferred context is a second driver on the same device (see CVulkanDeferredContext.h);
 			//! it reaches the immediate driver's members the way CD3D12DeferredContext reaches its owner's.
@@ -615,10 +618,7 @@ namespace irr
 				io::IReadFile* pixelShaderProgram, IShaderConstantSetCallBack* callback = 0,
 				E_MATERIAL_TYPE baseMaterial = EMT_SOLID, s32 userData = 0) _IRR_OVERRIDE_;
 
-			// --- IMaterialRendererServices, the IShaderConstantSetCallBack side of the API. Every
-			// method below only means anything during the CallBack->OnSetConstants() bindDrawState()
-			// issues: ActiveMaterialRendererIndex names the user material being drawn there, and is
-			// -1 the rest of the time, so a stray call fails cleanly with -1/false.
+			// --- IMaterialRendererServices, but for the constants, see CShaderConstantServices ---
 
 			//! Nothing to do: Vulkan wants every render state at pipeline-creation time, so the
 			//! material is already baked into the SVulkanPipelineKey by the time a renderer could
@@ -626,70 +626,7 @@ namespace irr
 			virtual void setBasicRenderStates(const SMaterial& material, const SMaterial& lastMaterial,
 				bool resetAllRenderstates) _IRR_OVERRIDE_ {}
 
-			virtual s32 getVertexShaderConstantID(const c8* name) _IRR_OVERRIDE_;
-			virtual s32 getPixelShaderConstantID(const c8* name) _IRR_OVERRIDE_;
-			virtual s32 getGeometryShaderConstantID(const c8* name) _IRR_OVERRIDE_;
-			virtual s32 getHullShaderConstantID(const c8* name) _IRR_OVERRIDE_;
-			virtual s32 getDomainShaderConstantID(const c8* name) _IRR_OVERRIDE_;
-
-			virtual bool setVertexShaderConstant(s32 index, const f32* floats, int count) _IRR_OVERRIDE_;
-			virtual bool setVertexShaderConstant(s32 index, const s32* ints, int count) _IRR_OVERRIDE_;
-			virtual bool setPixelShaderConstant(s32 index, const f32* floats, int count) _IRR_OVERRIDE_;
-			virtual bool setPixelShaderConstant(s32 index, const s32* ints, int count) _IRR_OVERRIDE_;
-			virtual bool setGeometryShaderConstant(s32 index, const f32* floats, int count) _IRR_OVERRIDE_;
-			virtual bool setGeometryShaderConstant(s32 index, const s32* ints, int count) _IRR_OVERRIDE_;
-			virtual bool setHullShaderConstant(s32 index, const f32* floats, int count) _IRR_OVERRIDE_;
-			virtual bool setHullShaderConstant(s32 index, const s32* ints, int count) _IRR_OVERRIDE_;
-			virtual bool setDomainShaderConstant(s32 index, const f32* floats, int count) _IRR_OVERRIDE_;
-			virtual bool setDomainShaderConstant(s32 index, const s32* ints, int count) _IRR_OVERRIDE_;
-
-			//! Wider scalar types, every stage. These never transpose: only the f32 path can be
-			//! looking at a 4x4 matrix. What the shader may actually declare is a shader-model
-			//! question, not an API one.
-			virtual bool setVertexShaderConstant(s32 index, const u32* uints, int count) _IRR_OVERRIDE_;
-			virtual bool setVertexShaderConstant(s32 index, const f64* doubles, int count) _IRR_OVERRIDE_;
-			virtual bool setVertexShaderConstant(s32 index, const s64* longs, int count) _IRR_OVERRIDE_;
-			virtual bool setVertexShaderConstant(s32 index, const u64* ulongs, int count) _IRR_OVERRIDE_;
-			virtual bool setPixelShaderConstant(s32 index, const u32* uints, int count) _IRR_OVERRIDE_;
-			virtual bool setPixelShaderConstant(s32 index, const f64* doubles, int count) _IRR_OVERRIDE_;
-			virtual bool setPixelShaderConstant(s32 index, const s64* longs, int count) _IRR_OVERRIDE_;
-			virtual bool setPixelShaderConstant(s32 index, const u64* ulongs, int count) _IRR_OVERRIDE_;
-			virtual bool setGeometryShaderConstant(s32 index, const u32* uints, int count) _IRR_OVERRIDE_;
-			virtual bool setGeometryShaderConstant(s32 index, const f64* doubles, int count) _IRR_OVERRIDE_;
-			virtual bool setGeometryShaderConstant(s32 index, const s64* longs, int count) _IRR_OVERRIDE_;
-			virtual bool setGeometryShaderConstant(s32 index, const u64* ulongs, int count) _IRR_OVERRIDE_;
-			virtual bool setHullShaderConstant(s32 index, const u32* uints, int count) _IRR_OVERRIDE_;
-			virtual bool setHullShaderConstant(s32 index, const f64* doubles, int count) _IRR_OVERRIDE_;
-			virtual bool setHullShaderConstant(s32 index, const s64* longs, int count) _IRR_OVERRIDE_;
-			virtual bool setHullShaderConstant(s32 index, const u64* ulongs, int count) _IRR_OVERRIDE_;
-			virtual bool setDomainShaderConstant(s32 index, const u32* uints, int count) _IRR_OVERRIDE_;
-			virtual bool setDomainShaderConstant(s32 index, const f64* doubles, int count) _IRR_OVERRIDE_;
-			virtual bool setDomainShaderConstant(s32 index, const s64* longs, int count) _IRR_OVERRIDE_;
-			virtual bool setDomainShaderConstant(s32 index, const u64* ulongs, int count) _IRR_OVERRIDE_;
-
-			//! Compute stage: meaningful only during a compute material's OnSetConstants(), which
-			//! dispatchComputeShader() issues with ActiveMaterialRendererIndex naming that material.
-			virtual s32 getComputeShaderConstantID(const c8* name) _IRR_OVERRIDE_;
-			virtual bool setComputeShaderConstant(s32 index, const f32* floats, int count) _IRR_OVERRIDE_;
-			virtual bool setComputeShaderConstant(s32 index, const s32* ints, int count) _IRR_OVERRIDE_;
-			virtual bool setComputeShaderConstant(s32 index, const u32* uints, int count) _IRR_OVERRIDE_;
-			virtual bool setComputeShaderConstant(s32 index, const f64* doubles, int count) _IRR_OVERRIDE_;
-			virtual bool setComputeShaderConstant(s32 index, const s64* longs, int count) _IRR_OVERRIDE_;
-			virtual bool setComputeShaderConstant(s32 index, const u64* ulongs, int count) _IRR_OVERRIDE_;
-
-			//! Register-based path: assembly shaders have no Vulkan equivalent, see addShaderMaterial().
-			virtual void setVertexShaderConstant(const f32* data, s32 startRegister,
-				s32 constantAmount = 1) _IRR_OVERRIDE_;
-			virtual void setPixelShaderConstant(const f32* data, s32 startRegister,
-				s32 constantAmount = 1) _IRR_OVERRIDE_;
-
 			virtual IVideoDriver* getVideoDriver() _IRR_OVERRIDE_ { return this; }
-
-			//! Whole-block access next to the per-variable setters above, for a caller that would
-			//! rather hand over its own struct than name every field. Not part of
-			//! IMaterialRendererServices; same -1/false-outside-OnSetConstants() rule as the rest.
-			s32 getShaderConstantBufferID(const c8* name, E_SHADER_TYPE stage);
-			bool setShaderConstantBuffer(s32 id, const void* data, size_t dataSizeBytes, E_SHADER_TYPE stage);
 
 			// --- IVulkanUploadContext: command recording for textures and buffers ---
 			virtual VkCommandBuffer beginUpload() _IRR_OVERRIDE_;
@@ -744,7 +681,7 @@ namespace irr
 			std::vector<SVulkanUpload> FreeUploads;
 			VkDeviceSize PendingStagingBytes = 0;
 			u64 UploadSerial = 0;
-			u64 CompletedUploadSerial = 0;
+			std::atomic<u64> CompletedUploadSerial{ 0 };
 			//! Recycles every finished submission, waiting for those up to `waitSerial`. Takes the lock.
 			void reclaimUploads(u64 waitSerial);
 			//! Frees everything the one-shot submissions and retire() still hold; the device is idle.
@@ -855,6 +792,11 @@ namespace irr
 			u64 FrameComputeWait = 0;	//!< The batch those commands have to follow.
 			void createComputeQueue();
 			void destroyComputeQueue();
+			//! For the constant buffers of the materials: what the device has reached, see SVulkanComputeConstants
+			u64 getConstantsCompleted(E_CONSTANT_QUEUE queue) const
+			{
+				return queue == ECQ_COMPUTE ? ResourceOwner->CompletedCompute : ResourceOwner->CompletedUploadSerial;
+			}
 			bool onComputeQueue() const { return ComputeQueue && ComputeThread.load() == std::this_thread::get_id(); }
 			//! Makes OpenBatch one that runs behind everything issued so far.
 			bool openBatch();
@@ -999,17 +941,6 @@ namespace irr
 			//! That of the current material, for a dispatch: 0 as well when it is one for dispatchRays().
 			CVulkanComputeMaterial* getDispatchMaterial() const;
 
-			//! What this driver has set on the uniform blocks of a material, zeros the first time.
-			SVulkanUserConstants& getConstants(const CVulkanUserMaterial& material);
-			SVulkanComputeConstants& getConstants(const CVulkanComputeMaterial& material);
-			//! The constant setters of IMaterialRendererServices, on the material whose callback runs.
-			bool setUserFloats(s32 index, const f32* floats, int count, E_SHADER_TYPE stage);
-			bool setUserInts(s32 index, const s32* ints, int count, E_SHADER_TYPE stage);
-			//! Wider-than-4-byte scalars: the typed setters above assume 4-byte elements, so a 64-bit
-			//! type set through them would copy half its bytes.
-			bool setUserRaw(s32 index, const void* data, u32 byteCount, E_SHADER_TYPE stage);
-			bool setComputeRaw(s32 index, const void* data, u32 byteCount);
-
 			//! Brings `buffer`'s hardware copy up to date (creating it on first use) and returns it.
 			//! 0 (logged) when the buffer is empty or the allocation failed.
 			CVulkanHardwareBuffer* prepareComputeBuffer(scene::IComputeBuffer* buffer);
@@ -1035,8 +966,8 @@ namespace irr
 			void compactRayMesh(CVulkanAccelerationStructure& mesh);
 			//! What a shader finds at t0 to t15.
 			void getRayScenes(VkAccelerationStructureKHR* scenes) const;
-			//! The same for the dispatch of a material that asks for it.
-			void prepareRayScenes(VkCommandBuffer commandBuffer, const CVulkanComputeMaterial& material);
+			//! What ConstantRecorder has for a dispatch, and the scenes if the material asks for them.
+			SVulkanComputeConstants prepareComputeConstants(VkCommandBuffer commandBuffer, const CVulkanComputeMaterial& material);
 			//! The shader tables of a material with a pipeline. False (logged) on failure.
 			bool createRayTables(CVulkanComputeMaterial& material);
 			//! The ResourceOwner's only.
@@ -1047,8 +978,7 @@ namespace irr
 			std::vector<std::pair<CVulkanAccelerationStructure*, std::vector<std::shared_ptr<SVulkanRayMemory> > > > RecordedRayScenes;
 			void finishRecordedRayScenes(bool executed);
 
-			//! Runs the active compute material's OnSetConstants() with ActiveMaterialRendererIndex
-			//! set, so the compute constant setters above write into that material's scratch.
+			//! In the CShaderConstantRecorder::CScope of a dispatch.
 			void runComputeCallback(CVulkanComputeMaterial* material);
 
 			//! The shared tail of dispatchComputeShaderBound() and dispatchComputeShaderIndirect():
@@ -1184,8 +1114,8 @@ namespace irr
 
 			//! Sets 0..MaxUserDescriptorSets-1 of a user shader, one descriptor set per used set:
 			//! every uniform block through the frame's ring, every sampler from the matching
-			//! SMaterial::TextureLayer. A block declared by two stages is ONE descriptor with two
-			//! scratch mirrors, so the first mirror found is the one uploaded.
+			//! SMaterial::TextureLayer. A block declared by two stages is one
+			//! descriptor with one set of values; the longest declaration is the one uploaded.
 			bool bindUserMaterialDescriptors(CVulkanUserMaterial& shader, const SMaterial& material,
 				const SVulkanUserLayout& layout);
 
@@ -1329,8 +1259,6 @@ namespace irr
 			//! D3D12 side; a given index is a built-in or a user shader, never both.
 			std::vector<CVulkanMaterialRenderer*> NativeRenderers;
 			std::vector<CVulkanUserMaterial*> UserRenderers;
-			std::unordered_map<const CVulkanUserMaterial*, SVulkanUserConstants> UserConstants;
-			std::unordered_map<const CVulkanComputeMaterial*, SVulkanComputeConstants> ComputeConstants;
 			//! Only the UserRenderers entries carry anything; a built-in draws with
 			//! BuiltInPipelineLayout and needs no per-material layout.
 			std::vector<SVulkanUserLayout> UserLayouts;
@@ -1403,10 +1331,6 @@ namespace irr
 			//! null until initDriver().
 			CVulkanGpuTimer* GpuTimer = nullptr;
 
-			//! The user material bindDrawState() is currently drawing, i.e. the one every
-			//! IMaterialRendererServices method reads; -1 outside a draw. Equal to
-			//! SMaterial::MaterialType, the two registries being one.
-			s32 ActiveMaterialRendererIndex = -1;
 			bool WarnedUserEntryPoints = false;
 			bool WarnedUserDescriptorType = false;
 			bool WarnedUnfedVertexInput = false;
@@ -1493,6 +1417,7 @@ namespace irr
 			//! EVT_STANDARD vertex input, built once: the 2D and immediate paths have no mesh
 			//! buffer to resolve a layout from.
 			SVulkanVertexInputState S3DVertexInput;
+			SVulkanVertexInputState BuiltInVertexInput; //!< the same for the built-in shaders, which get the true colour
 			//! Scratch for the CVulkanImmediateGeometry builders, kept to avoid a per-call malloc.
 			core::array<S3DVertex> ImmediateVertices;
 
@@ -1534,7 +1459,7 @@ namespace irr
 			//! suspendRendering() ended the instance and the next draw has to reopen it.
 			bool RenderingSuspended = false;
 
-			SMaterial Material;
+			SDrawnMaterial Material;
 			core::matrix4 Matrices[ETS_COUNT];
 			core::rect<s32> ViewPort;
 			//! setClipPlane()/enableClipPlane(); three, the count ClipPlanesCB declares.

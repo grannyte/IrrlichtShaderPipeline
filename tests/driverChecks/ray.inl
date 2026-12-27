@@ -981,8 +981,8 @@ static void rayMemory(SRayTest& t)
 	const SRayPart part = rayGrid(129); // 32768 triangles
 	auto settle = [&] { for (u32 i = 0; i < 8; ++i) t.frame(0, [] {}); };
 	auto usage = [&] { IVideoDriver::SVideoMemoryInfo info; t.D->getVideoMemoryInfo(info); return (s64)info.Usage; };
-	// The driver keeps some of the first round for the next: that one shows the growth, the last whether any of it stays.
-	for (u32 round = 0; round < 3; ++round)
+	// The driver keeps some of the first rounds for the next: the first one shows the growth, the last whether it goes on.
+	for (u32 round = 0; round < 8; ++round)
 	{
 		settle();
 		const s64 start = usage();
@@ -1002,7 +1002,7 @@ static void rayMemory(SRayTest& t)
 		printf("MEMORY of 6 meshes of 32768 triangles: %d KB said, %d KB more in use, %d KB after they went\n", (s32)(said >> 10), (s32)((with - start) / 1024), (s32)((after - start) / 1024));
 		if (!round)
 			check(with - start >= (s64)said * 3 / 4, "the memory in use grows", (long)((with - start) / 1024), (long)(said >> 10));
-		if (round == 2)
+		if (round == 7)
 			check(after - start < (s64)said / 20, "and goes back", (long)((after - start) / 1024), 0);
 	}
 }

@@ -19,6 +19,7 @@ namespace irr
 	namespace video
 	{
 		class CD3D11CallBridge;
+		class CShaderConstantRecorder;
 
 		// D3D11-specific extension of IMaterialRendererServices. Exists so
 		// CD3D11MaterialRenderer::OnRender/OnCompute can resolve the
@@ -28,7 +29,7 @@ namespace irr
 		//
 		// This is the fix for a real bug: the old code called
 		// `this->BridgeCalls->setVertexShader(...)` and
-		// `shader->UnMapAll(this->Context)` directly, using members
+		// `shader->upload(this->Context)` directly, using members
 		// permanently bound to whichever context was "immediate" when
 		// createMaterialRenderers() ran. Any deferred-recording context
 		// (same instance with swapped Context/BridgeCalls, or a genuinely
@@ -48,6 +49,8 @@ namespace irr
 			//! The material being drawn. The renderers are shared by every context, so the one a renderer
 			//! was last told about may be another context's.
 			virtual const SMaterial& getDrawnMaterial() const = 0;
+			//! The shader constants of this context.
+			virtual CShaderConstantRecorder& getConstantRecorder() = 0;
 		};
 	}
 }

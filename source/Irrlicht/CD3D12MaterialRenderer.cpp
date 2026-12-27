@@ -52,10 +52,8 @@ namespace irr
 			const c8* EntryPoint;
 			const c8* Profile;	//!< of FXC; 0: only DXC can compile the material
 			UINT Flags;
-			//! Where compileAndReflect() puts the results.
+			//! Where compileAndReflect() puts the result.
 			ComPtr<ID3DBlob>* Code;
-			std::vector<SD3D12UserShaderCBuffer>* Buffers;
-			std::vector<SD3D12UserShaderVariable>* Variables;
 			bool Bindless = false;	//!< filled in by compileStages()
 		};
 
@@ -147,7 +145,7 @@ namespace irr
 				if (!code)
 				{
 					ComPtr<ID3DBlob> errors;
-					if (FAILED(compileWithFxc(cache, nullptr, source, "D3D12DefaultShaderHLSL", nullptr, entryPoint, profile, flags, &code, &errors)))
+					if (FAILED(compileWithFxc(cache, nullptr, source, "FixedFunctionHLSL", nullptr, entryPoint, profile, flags, &code, &errors)))
 					{
 						core::stringc message = "CD3D12MaterialRenderer: built-in shader ";
 						message += entryPoint;
@@ -189,7 +187,7 @@ namespace irr
 		}
 
 		// BUILT-IN shaders compile at Shader Model 5.1, not 5.0: they declare their cbuffers in a
-		// dedicated register space ("register(b0, space4)", see CD3D12DefaultShaders.h /
+		// dedicated register space ("register(b0, space4)", see CFixedFunction.h /
 		// DriverConstantRegisterSpace), and the "spaceN" syntax only exists from SM 5.1 onward --
 		// it's a compile error under 5_0. SM 5.1 is available on all D3D12 hardware, so there's no
 		// compatibility cost.
@@ -198,7 +196,7 @@ namespace irr
 		// (compileFromHLSL(), typically 5_0): they use no register space, only the default space0,
 		// which 5_0 can express just fine.
 		bool CD3D12MaterialRenderer::compileBuiltIn(CShaderCache& cache, const c8* hlslSource, const c8* vertexShaderEntryPoint,
-			const c8* pixelShaderEntryPoint, const c8* vertexShaderEntryPoint2TCoords, const c8* pixelShaderEntryPointUV2)
+			const c8* pixelShaderEntryPoint, const c8* vertexShaderEntryPoint2TCoords)
 		{
 			const UINT compileFlags = getOptimizationFlags(hlslSource, pixelShaderEntryPoint, nullptr, true);
 			if (!compileBuiltInStage(cache, hlslSource, vertexShaderEntryPoint, "vs_5_1", compileFlags, VS) ||
@@ -206,10 +204,10 @@ namespace irr
 				return false;
 
 			// EVT_2TCOORDS variant, optional (see the file header comment).
-			if (vertexShaderEntryPoint2TCoords && pixelShaderEntryPointUV2 &&
-				(!compileBuiltInStage(cache, hlslSource, vertexShaderEntryPoint2TCoords, "vs_5_1", compileFlags, VS2TCoords) ||
-				!compileBuiltInStage(cache, hlslSource, pixelShaderEntryPointUV2, "ps_5_1", compileFlags, PS2TCoords)))
+			if (vertexShaderEntryPoint2TCoords &&
+				!compileBuiltInStage(cache, hlslSource, vertexShaderEntryPoint2TCoords, "vs_5_1", compileFlags, VS2TCoords))
 				return false;
+			BuiltIn = true;
 
 #ifdef _DEBUG
 			DebugVSSource = hlslSource;
@@ -244,8 +242,10 @@ namespace irr
 		/** \param shared What is there already is of other shaders that use the same buffers: one at the same register has
 		to be the same one, or this returns false. */
 		template <class T> static bool addCBuffers(T& reflector, UINT count, bool shared,
-			std::vector<SD3D12UserShaderCBuffer>& outBuffers, std::vector<SD3D12UserShaderVariable>& outVariables)
+			SShaderConstantLayout& layout, E_SHADER_TYPE stage)
 		{
+			const std::vector<SShaderConstantBuffer>& buffers = layout.getBuffers(stage);
+			const std::vector<SShaderConstant>& constants = layout.getConstants(stage);
 			for (UINT i = 0; i < count; ++i)
 			{
 				D3D12_SHADER_INPUT_BIND_DESC bindDesc = {};
@@ -281,27 +281,27 @@ namespace irr
 				cbuffer->GetDesc(&bufferDesc);
 
 				s32 bufferIndex = 0;
-				while (bufferIndex < (s32)outBuffers.size() && (outBuffers[bufferIndex].BindPoint != bindDesc.BindPoint ||
-					outBuffers[bufferIndex].Space != bindDesc.Space))
+				while (bufferIndex < (s32)buffers.size() && (buffers[bufferIndex].Register != bindDesc.BindPoint ||
+					buffers[bufferIndex].Space != bindDesc.Space))
 					++bufferIndex;
-				const bool duplicate = bufferIndex < (s32)outBuffers.size();
+				const bool duplicate = bufferIndex < (s32)buffers.size();
 				if (duplicate && !shared)
 				{
 					os::Printer::log("CD3D12MaterialRenderer: two cbuffers reflected at the same "
 						"register/space, keeping the first, skipped: ", bindDesc.Name, ELL_WARNING);
 					continue;
 				}
-				const auto inBuffer = [&](const SD3D12UserShaderVariable& v) { return v.Buffer == bufferIndex; };
-				bool same = !duplicate || (outBuffers[bufferIndex].Name == bindDesc.Name && outBuffers[bufferIndex].Size == bufferDesc.Size &&
-					std::count_if(outVariables.begin(), outVariables.end(), inBuffer) == (ptrdiff_t)bufferDesc.Variables);
+				const auto inBuffer = [&](const SShaderConstant& v) { return v.Buffer == bufferIndex; };
+				bool same = !duplicate || (buffers[bufferIndex].Name == bindDesc.Name && buffers[bufferIndex].Size == bufferDesc.Size &&
+					std::count_if(constants.begin(), constants.end(), inBuffer) == (ptrdiff_t)bufferDesc.Variables);
 				if (!duplicate)
 				{
-					SD3D12UserShaderCBuffer newBuffer;
+					SShaderConstantBuffer newBuffer;
 					newBuffer.Name = bindDesc.Name;
-					newBuffer.BindPoint = bindDesc.BindPoint;
+					newBuffer.Register = bindDesc.BindPoint;
 					newBuffer.Space = bindDesc.Space;
 					newBuffer.Size = bufferDesc.Size;
-					outBuffers.push_back(newBuffer);
+					layout.addBuffer(stage, newBuffer, false);
 				}
 
 				for (UINT v = 0; v < bufferDesc.Variables; ++v)
@@ -310,31 +310,27 @@ namespace irr
 					D3D12_SHADER_VARIABLE_DESC varDesc = {};
 					var->GetDesc(&varDesc);
 
-					SD3D12UserShaderVariable sv;
+					SShaderConstant sv;
 					sv.Name = varDesc.Name;
 					sv.Buffer = bufferIndex;
 					sv.Offset = varDesc.StartOffset;
 					sv.Size = varDesc.Size;
 
-					// See SD3D12UserShaderVariable::TransposeFloats: this is where column-major
-					// float4x4 (HLSL's default) is detected, so it can be transposed on write like
-					// CD3D11MaterialRenderer::setVariable() does.
+					// See SShaderConstant::TransposeFloats: column-major is HLSL's default.
 					if (ID3D12ShaderReflectionType* varType = var->GetType())
 					{
 						D3D12_SHADER_TYPE_DESC typeDesc = {};
 						if (SUCCEEDED(varType->GetDesc(&typeDesc)))
 						{
-							// Restricted to what a core::matrix4 fills: float4x4 and float4x3.
-							if (typeDesc.Class == D3D_SVC_MATRIX_COLUMNS && typeDesc.Type == D3D_SVT_FLOAT &&
-								typeDesc.Rows == 4 && (typeDesc.Columns == 4 || typeDesc.Columns == 3))
+							if (typeDesc.Class == D3D_SVC_MATRIX_COLUMNS && typeDesc.Type == D3D_SVT_FLOAT && typeDesc.Columns >= 3)
 								sv.TransposeFloats = static_cast<u8>(4 * typeDesc.Columns);
 						}
 					}
 
 					if (duplicate)
-						same = same && std::find(outVariables.begin(), outVariables.end(), sv) != outVariables.end();
+						same = same && std::find(constants.begin(), constants.end(), sv) != constants.end();
 					else
-						outVariables.push_back(sv);
+						layout.addConstant(stage, sv);
 				}
 				if (!same)
 				{
@@ -347,11 +343,8 @@ namespace irr
 			return true;
 		}
 
-		bool CD3D12MaterialRenderer::reflectCBuffer(ID3DBlob* code, std::vector<SD3D12UserShaderCBuffer>& outBuffers,
-			std::vector<SD3D12UserShaderVariable>& outVariables)
+		bool CD3D12MaterialRenderer::reflectCBuffer(ID3DBlob* code, E_SHADER_TYPE stage)
 		{
-			outBuffers.clear();
-			outVariables.clear();
 			if (!code)
 				return true; // stage absent (PS/VS optional in the generic API) -- nothing to reflect
 
@@ -365,7 +358,7 @@ namespace irr
 
 			D3D12_SHADER_DESC shaderDesc = {};
 			reflector->GetDesc(&shaderDesc);
-			return addCBuffers(*reflector.Get(), shaderDesc.BoundResources, false, outBuffers, outVariables);
+			return addCBuffers(*reflector.Get(), shaderDesc.BoundResources, false, *Constants, stage);
 		}
 
 		bool CD3D12MaterialRenderer::reflectTextureDimensions(ID3DBlob* code, bool& declaresUAV)
@@ -503,19 +496,19 @@ namespace irr
 			SD3D12StageSource stages[5];
 			u32 count = 0;
 			stages[count++] = { EST_VERTEX_SHADER, "user vertex shader", vertexShaderProgram, entryOrMain(vertexShaderEntryPointName),
-				VERTEX_SHADER_TYPE_NAMES[vsCompileTarget], vsFlags, &VS, &VSBuffers, &VSVariables };
+				VERTEX_SHADER_TYPE_NAMES[vsCompileTarget], vsFlags, &VS };
 			if (hasPixel)
 				stages[count++] = { EST_PIXEL_SHADER, "user pixel shader", pixelShaderProgram, entryOrMain(pixelShaderEntryPointName),
-					PIXEL_SHADER_TYPE_NAMES[psCompileTarget], compileFlags, &PS, &PSBuffers, &PSVariables };
+					PIXEL_SHADER_TYPE_NAMES[psCompileTarget], compileFlags, &PS };
 			if (hasGeometry)
 				stages[count++] = { EST_GEOMETRY_SHADER, "user geometry shader", geometryShaderProgram, entryOrMain(geometryShaderEntryPointName),
-					GEOMETRY_SHADER_TYPE_NAMES[gsCompileTarget], compileFlags, &GS, &GSBuffers, &GSVariables };
+					GEOMETRY_SHADER_TYPE_NAMES[gsCompileTarget], compileFlags, &GS };
 			if (hasHull)
 			{
 				stages[count++] = { EST_HULL_SHADER, "user hull shader", hullShaderProgram, entryOrMain(hullShaderEntryPointName),
-					HULL_SHADER_TYPE_NAMES[hsCompileTarget], compileFlags, &HS, &HSBuffers, &HSVariables };
+					HULL_SHADER_TYPE_NAMES[hsCompileTarget], compileFlags, &HS };
 				stages[count++] = { EST_DOMAIN_SHADER, "user domain shader", domainShaderProgram, entryOrMain(domainShaderEntryPointName),
-					DOMAIN_SHADER_TYPE_NAMES[dsCompileTarget], compileFlags, &DS, &DSBuffers, &DSVariables };
+					DOMAIN_SHADER_TYPE_NAMES[dsCompileTarget], compileFlags, &DS };
 			}
 
 			// Without a pixel shader of its own the material is drawn with the built-in one, which is FXC's.
@@ -561,9 +554,10 @@ namespace irr
 			if (!compileStages(stages, count, cache, fileSystem, dxil, bindless, code))
 				return false;
 			TextureDimensions = {};
+			Constants = std::make_shared<SShaderConstantLayout>();
 			for (u32 i = 0; i < count; ++i)
 			{
-				if (!reflectCBuffer(code[i].Get(), *stages[i].Buffers, *stages[i].Variables))
+				if (!reflectCBuffer(code[i].Get(), stages[i].Stage))
 					return false;
 				bool declaresUAV;
 				if (!reflectTextureDimensions(code[i].Get(), declaresUAV))
@@ -582,11 +576,11 @@ namespace irr
 			const UINT flags = getOptimizationFlags(desc.Pixel.Source, desc.Pixel.EntryPoint, nullptr, false);
 			SD3D12StageSource stages[3] = {
 				{ EST_MESH_SHADER, "mesh shader", desc.Mesh.Source, entryOrMain(desc.Mesh.EntryPoint), nullptr, flags,
-					&VS, &VSBuffers, &VSVariables },
+					&VS },
 				{ EST_PIXEL_SHADER, "pixel shader", desc.Pixel.Source, entryOrMain(desc.Pixel.EntryPoint), nullptr, flags,
-					&PS, &PSBuffers, &PSVariables },
+					&PS },
 				{ EST_AMPLIFICATION_SHADER, "amplification shader", desc.Amplification.Source,
-					entryOrMain(desc.Amplification.EntryPoint), nullptr, flags, &HS, &HSBuffers, &HSVariables } };
+					entryOrMain(desc.Amplification.EntryPoint), nullptr, flags, &HS } };
 			Mesh = true;
 			return compileAndReflect(stages, desc.Amplification.isUsed() ? 3 : 2, cache, fileSystem, dxil, bindless);
 		}
@@ -610,7 +604,7 @@ namespace irr
 
 			ComPtr<ID3DBlob> cs;
 			SD3D12StageSource stage = { EST_COMPUTE_SHADER, "user compute shader", computeShaderProgram,
-				entryOrMain(computeShaderEntryPointName), COMPUTE_SHADER_TYPE_NAMES[csCompileTarget], compileFlags, nullptr, nullptr, nullptr };
+				entryOrMain(computeShaderEntryPointName), COMPUTE_SHADER_TYPE_NAMES[csCompileTarget], compileFlags, nullptr };
 			if (!compileStages(&stage, 1, cache, fileSystem, dxil, bindless, &cs))
 				return false;
 
@@ -618,7 +612,8 @@ namespace irr
 			UAVTextureDimensions = {};
 			bool declaresUAV;
 			reflectTextureDimensions(cs.Get(), declaresUAV);
-			if (!reflectCBuffer(cs.Get(), CSBuffers, CSVariables))
+			Constants = std::make_shared<SShaderConstantLayout>();
+			if (!reflectCBuffer(cs.Get(), EST_COMPUTE_SHADER))
 				return false;
 
 			// Unlike the graphics stages (VS/PS/GS/HS/DS), createComputeRootSignature() still only
@@ -646,7 +641,7 @@ namespace irr
 
 		bool CD3D12MaterialRenderer::areComputeBuffersInSpace0() const
 		{
-			for (const SD3D12UserShaderCBuffer& buf : CSBuffers)
+			for (const SShaderConstantBuffer& buf : Constants->getBuffers(EST_COMPUTE_SHADER))
 				if (buf.Space != UserShaderRegisterSpace)
 				{
 					os::Printer::log("CD3D12MaterialRenderer: the cbuffers of a compute or ray tracing shader must use space0 "
@@ -694,11 +689,12 @@ namespace irr
 			for (const c8* source : shaders.Sources)
 				stages.push_back({ EST_RAY_TRACING_SHADER, "ray tracing shader", source, "", nullptr,
 					// A branch around TraceRay() can not be flattened.
-					getOptimizationFlags(nullptr, nullptr, source, false) & ~(UINT)D3DCOMPILE_AVOID_FLOW_CONTROL, nullptr, nullptr, nullptr });
+					getOptimizationFlags(nullptr, nullptr, source, false) & ~(UINT)D3DCOMPILE_AVOID_FLOW_CONTROL, nullptr });
 			Rays->Libraries.resize(stages.size());
 			if (!compileStages(stages.data(), (u32)stages.size(), cache, fileSystem, dxil, bindless, Rays->Libraries.data()))
 				return false;
 
+			Constants = std::make_shared<SShaderConstantLayout>();
 			for (u32 library = 0; library < stages.size(); ++library)
 			{
 				ComPtr<ID3D12LibraryReflection> reflector;
@@ -714,7 +710,7 @@ namespace irr
 					D3D12_FUNCTION_DESC desc = {};
 					bool declaresUAV = false;
 					ID3D12FunctionReflection* const function = findRayShader(*reflector.Get(), shader, desc);
-					if (!function || !addCBuffers(*function, desc.BoundResources, true, CSBuffers, CSVariables) ||
+					if (!function || !addCBuffers(*function, desc.BoundResources, true, *Constants, EST_RAY_TRACING_SHADER) ||
 						!recordResources(*function, desc.BoundResources, declaresUAV))
 						return false;
 				}
@@ -722,49 +718,12 @@ namespace irr
 			return areComputeBuffersInSpace0();
 		}
 
-		std::vector<SD3D12UserShaderCBuffer>* CD3D12MaterialRenderer::getStageBuffers(E_D3D12_USER_CBV_STAGE stage)
+		const std::vector<SShaderConstantBuffer>& CD3D12MaterialRenderer::getStageBuffers(E_D3D12_USER_CBV_STAGE stage) const
 		{
-			// const_cast on the const overload rather than duplicating the switch -- the object is
-			// non-const here by construction, so this hands back a legitimately mutable reference.
-			return const_cast<std::vector<SD3D12UserShaderCBuffer>*>(
-				static_cast<const CD3D12MaterialRenderer*>(this)->getStageBuffers(stage));
-		}
-
-		const std::vector<SD3D12UserShaderCBuffer>* CD3D12MaterialRenderer::getStageBuffers(E_D3D12_USER_CBV_STAGE stage) const
-		{
-			switch (stage)
-			{
-			case ED3D12UCS_VERTEX:   return &VSBuffers;
-			case ED3D12UCS_PIXEL:    return &PSBuffers;
-			case ED3D12UCS_GEOMETRY: return &GSBuffers;
-			case ED3D12UCS_HULL:     return &HSBuffers;
-			case ED3D12UCS_DOMAIN:   return &DSBuffers;
-			default:                 return nullptr;
-			}
-		}
-
-		s32 CD3D12MaterialRenderer::getConstantBufferID(const c8* name, E_SHADER_TYPE stage) const
-		{
-			const std::vector<SD3D12UserShaderCBuffer>* buffers = nullptr;
-			if (stage == EST_VERTEX_SHADER)
-				buffers = &VSBuffers;
-			else if (stage == EST_PIXEL_SHADER)
-				buffers = &PSBuffers;
-			else if (stage == EST_GEOMETRY_SHADER)
-				buffers = &GSBuffers;
-			else if (stage == EST_HULL_SHADER)
-				buffers = &HSBuffers;
-			else if (stage == EST_DOMAIN_SHADER)
-				buffers = &DSBuffers;
-			else if (stage == EST_COMPUTE_SHADER)
-				buffers = &CSBuffers;
-			if (!buffers || !name)
-				return -1;
-
-			for (size_t i = 0; i < buffers->size(); ++i)
-				if ((*buffers)[i].Name == name)
-					return static_cast<s32>(i);
-			return -1;
+			static const E_SHADER_TYPE types[ED3D12UCS_COUNT] = { EST_VERTEX_SHADER, EST_PIXEL_SHADER, EST_GEOMETRY_SHADER,
+				EST_HULL_SHADER, EST_DOMAIN_SHADER };
+			static const std::vector<SShaderConstantBuffer> none;
+			return Constants ? Constants->getBuffers(types[stage]) : none;
 		}
 
 	} // end namespace video

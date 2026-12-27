@@ -16,8 +16,6 @@
 #include "CD3D11HardwareBuffer.h"
 #include "CD3D11FixedPipelineRenderer.h"
 #include "CD3D11MaterialRenderer.h"
-#include "CD3D11NormalMapRenderer.h"
-#include "CD3D11ParallaxMapRenderer.h"
 #include "CD3D11VertexDescriptor.h"
 #include "CDriverProfile.h"
 #include "CDXGIFormats.h"
@@ -103,14 +101,6 @@ namespace irr
 			ClipPlanes.push_back(core::plane3df());
 			ClipPlanes.push_back(core::plane3df());
 			ClipPlaneEnabled[0] = ClipPlaneEnabled[1] = ClipPlaneEnabled[2] = false;
-
-			UnitMapMatrix = core::matrix4();
-			float s[] = { 0.5f, 0.0f, 0.0f, 0.0f,
-				0.0f, -0.5f, 0.0f, 0.0f,
-				0.0f, 0.0f, 1.0f, 0.0f,
-				0.5f, 0.5f, 0.0f, 1.0f };
-
-			SphereMapMatrix.setM(s);
 		}
 
 		CD3D11Driver::~CD3D11Driver()
@@ -175,6 +165,7 @@ namespace irr
 
 			if (BridgeCalls)
 				delete BridgeCalls;
+			ConstantRecorder.closeHeap();
 
 			// Set windowed mode before release swap chain
 			if (SwapChain)
@@ -308,34 +299,11 @@ namespace irr
 			addAndDropMaterialRenderer(new CD3D11MaterialRenderer_TRANSPARENT_VERTEX_ALPHA(Device, this, BridgeCalls)); // video::EMT_TRANSPARENT_VERTEX_ALPHA
 			addAndDropMaterialRenderer(new CD3D11MaterialRenderer_TRANSPARENT_REFLECTION_2_LAYER(Device, this, BridgeCalls)); // video::EMT_TRANSPARENT_REFLECTION_2_LAYER
 
-			// add normal map renderers
-			s32 tmp = 0;
-			video::IMaterialRenderer* renderer = 0;
-
-			renderer = new CD3D11NormalMapRenderer(Device, this, BridgeCalls, tmp,
-				MaterialRenderers[EMT_SOLID].Renderer);
-			renderer->drop();
-
-			renderer = new CD3D11NormalMapRenderer(Device, this, BridgeCalls, tmp,
-				MaterialRenderers[EMT_TRANSPARENT_ADD_COLOR].Renderer);
-			renderer->drop();
-
-			renderer = new CD3D11NormalMapRenderer(Device, this, BridgeCalls, tmp,
-				MaterialRenderers[EMT_TRANSPARENT_VERTEX_ALPHA].Renderer);
-			renderer->drop();
-
-			// The following shall be changed to parallax in future
-			renderer = new CD3D11ParallaxMapRenderer(Device, this, BridgeCalls, tmp,
-				MaterialRenderers[EMT_SOLID].Renderer);
-			renderer->drop();
-
-			renderer = new CD3D11ParallaxMapRenderer(Device, this, BridgeCalls, tmp,
-				MaterialRenderers[EMT_TRANSPARENT_ADD_COLOR].Renderer);
-			renderer->drop();
-
-			renderer = new CD3D11ParallaxMapRenderer(Device, this, BridgeCalls, tmp,
-				MaterialRenderers[EMT_TRANSPARENT_VERTEX_ALPHA].Renderer);
-			renderer->drop();
+			// normal maps, then parallax maps
+			for (u32 i = 0; i < 2; ++i)
+				for (E_MATERIAL_TYPE blending : { EMT_SOLID, EMT_TRANSPARENT_ADD_COLOR, EMT_TRANSPARENT_VERTEX_ALPHA })
+					addAndDropMaterialRenderer(new CD3D11MaterialRenderer_MAP(Device, this, BridgeCalls,
+						MaterialRenderers[blending].Renderer));
 
 			// The following shall be changed to one blend in future
 			addAndDropMaterialRenderer(new CD3D11MaterialRenderer_ONETEXTURE_BLEND(Device, this, BridgeCalls));
@@ -614,6 +582,7 @@ namespace irr
 
 			if (!BridgeCalls)
 				BridgeCalls = new CD3D11CallBridge(Device, this);
+			createConstantHeap();
 
 			// init creates vertex descriptors based on the driver for built-in vertex structures.
 			createVertexDescriptors();
@@ -1566,6 +1535,72 @@ namespace irr
 			return true;
 		}
 
+		namespace
+		{
+			//! Each constant buffer is one of its own: a context can write a new version of a whole one at any time.
+			class CD3D11ConstantHeap : public CConstantHeap
+			{
+			public:
+				CD3D11ConstantHeap(ID3D11Device* device, CD3D11Driver& driver) : Device(device), Driver(driver) {}
+
+				virtual bool isRenamed() const override { return true; }
+
+				virtual bool write(SConstantMemory& memory, const void* data, u32 bytes) override
+				{
+					ID3D11Buffer* const buffer = reinterpret_cast<ID3D11Buffer*>(memory.Buffer);
+					D3D11_MAPPED_SUBRESOURCE mapped = {};
+					ID3D11DeviceContext* const context = Driver.getContext();
+					const HRESULT hr = context->Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+					if (FAILED(hr))
+					{
+						logFormatError(hr, "Could not map constant buffer");
+						return false;
+					}
+					memcpy(mapped.pData, data, bytes);
+					context->Unmap(buffer, 0);
+					return true;
+				}
+
+			protected:
+				virtual bool create(u32& bytes, u32 minimum, SConstantMemory& out) override
+				{
+					bytes = minimum;
+					D3D11_BUFFER_DESC desc = {};
+					desc.ByteWidth = minimum;
+					desc.Usage = D3D11_USAGE_DYNAMIC;
+					desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+					desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+					ID3D11Buffer* buffer = nullptr;
+					const HRESULT hr = Device->CreateBuffer(&desc, nullptr, &buffer);
+					if (FAILED(hr))
+					{
+						logFormatError(hr, "Could not create constant buffer");
+						return false;
+					}
+					Buffers.push_back(buffer);
+					out.Buffer = reinterpret_cast<u64>(buffer);
+					return true;
+				}
+
+				virtual void destroy() override
+				{
+					for (ID3D11Buffer* buffer : Buffers)
+						buffer->Release();
+					Buffers.clear();
+				}
+
+			private:
+				ID3D11Device* const Device; // both only until close(), which the driver calls
+				CD3D11Driver& Driver;
+				std::vector<ID3D11Buffer*> Buffers;
+			};
+		}
+
+		void CD3D11Driver::createConstantHeap()
+		{
+			ConstantRecorder.setHeap(std::make_shared<CD3D11ConstantHeap>(Device, *this));
+		}
+
 		//! sets a material
 		void CD3D11Driver::setMaterial(const SMaterial& material)
 		{
@@ -1587,6 +1622,12 @@ namespace irr
 
 		bool CD3D11Driver::bindMeshBuffer(const scene::IMeshBuffer* mb, CD3D11HardwareBuffer* instances, u32 instanceStride)
 		{
+			// Ahead of the buffers: the callback of the material may draw something else. It can leave another material as well.
+			const s32 type = Material.MaterialType;
+			if (!setRenderStates3DMode((CD3D11VertexDescriptor*)mb->getVertexDescriptor()) || type < 0)
+				return false;
+			IMaterialRenderer* const renderer = getRendererFor(type);
+
 			std::array<ID3D11Buffer*, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> vbuffers = {};
 			std::array<u32, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> strides = {};
 			std::array<UINT, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> offsets = {};
@@ -1637,10 +1678,7 @@ namespace irr
 			else
 				Context->IASetIndexBuffer(NULL, DXGI_FORMAT_R32_UINT, 0);
 
-			if (!setRenderStates3DMode((CD3D11VertexDescriptor*)mb->getVertexDescriptor()) || Material.MaterialType < 0)
-				return false;
-
-			BridgeCalls->setInputLayout(mb->getVertexDescriptor(), getRendererFor(Material.MaterialType));
+			BridgeCalls->setInputLayout(mb->getVertexDescriptor(), renderer);
 			return true;
 		}
 
@@ -3456,11 +3494,6 @@ namespace irr
 			return MaxActiveLights;
 		}
 
-		void CD3D11Driver::setAmbientLight(const SColorf& color)
-		{
-			AmbientLight = color;
-		}
-
 		void CD3D11Driver::drawStencilShadowVolume(const core::array<core::vector3df>& triangles, bool zfail, u32 debugDataVisible)
 		{
 			const u32 count = triangles.size() / 3 * 3;
@@ -3540,7 +3573,7 @@ namespace irr
 
 		void CD3D11Driver::drawWithMaterial(const SMaterial& material, const core::array<S3DVertex>& vertices, const core::array<u32>& indices)
 		{
-			const SMaterial before = Material;
+			const SDrawnMaterial before = Material;
 			setMaterial(material);
 			if (setRenderStates3DMode((CD3D11VertexDescriptor*)getVertexDescriptor(EVT_STANDARD)))
 				draw2DVertexPrimitiveList(vertices.const_pointer(), vertices.size(), indices.const_pointer(), indices.size() / 3,
@@ -5937,456 +5970,6 @@ namespace irr
 		////////////// IGPUProgrammingServices methods end ////////////////////////////////////////////
 
 		////////////// IMaterialRenderer methods start ////////////////////////////////////////////
-
-		//! Get a vertex shader constant index.
-		s32 CD3D11Driver::getVertexShaderConstantID(const c8* name)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11FixedPipelineRenderer* r = (CD3D11FixedPipelineRenderer*)getRendererFor(Material.MaterialType);
-				return r->getVariableID(name, EST_VERTEX_SHADER);
-			}
-
-			return -1;
-		}
-		//! Get a pixel shader constant index.
-		s32 CD3D11Driver::getPixelShaderConstantID(const c8* name)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11FixedPipelineRenderer* r = (CD3D11FixedPipelineRenderer*)getRendererFor(Material.MaterialType);
-				return r->getVariableID(name, EST_PIXEL_SHADER);
-			}
-
-			return -1;
-		}
-		s32 CD3D11Driver::getGeometryShaderConstantID(const c8* name)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11FixedPipelineRenderer* r = (CD3D11FixedPipelineRenderer*)getRendererFor(Material.MaterialType);
-				return r->getVariableID(name, EST_GEOMETRY_SHADER);
-			}
-
-			return -1;
-		}
-		s32 CD3D11Driver::getHullShaderConstantID(const c8* name)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11FixedPipelineRenderer* r = (CD3D11FixedPipelineRenderer*)getRendererFor(Material.MaterialType);
-				return r->getVariableID(name, EST_HULL_SHADER);
-			}
-
-			return -1;
-		}
-		s32 CD3D11Driver::getDomainShaderConstantID(const c8* name)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11FixedPipelineRenderer* r = (CD3D11FixedPipelineRenderer*)getRendererFor(Material.MaterialType);
-				return r->getVariableID(name, EST_DOMAIN_SHADER);
-			}
-
-			return -1;
-		}
-		s32 CD3D11Driver::getComputeShaderConstantID(const c8* name)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11FixedPipelineRenderer* r = (CD3D11FixedPipelineRenderer*)getRendererFor(Material.MaterialType);
-				return r->getVariableID(name, EST_COMPUTE_SHADER);
-			}
-			return -1;
-		}
-
-		void CD3D11Driver::setVertexShaderConstant(const f32* data, s32 startRegister, s32 constantAmount)
-		{
-			os::Printer::log("\"setVertexShaderConstant\" with offset is not supported.", ELL_ERROR);
-		}
-
-		void CD3D11Driver::setPixelShaderConstant(const f32* data, s32 startRegister, s32 constantAmount)
-		{
-			os::Printer::log("\"setPixelShaderConstant\" with offset is not supported.", ELL_ERROR);
-		}
-		void CD3D11Driver::setGeometryShaderConstant(const f32* data, s32 startRegister, s32 constantAmount)
-		{
-			os::Printer::log("\"setGeometryShaderConstant\" with offset is not supported.", ELL_ERROR);
-		}
-
-		void CD3D11Driver::setHullShaderConstant(const f32* data, s32 startRegister, s32 constantAmount)
-		{
-			os::Printer::log("\"setHullShaderConstant\" with offset is not supported.", ELL_ERROR);
-		}
-		void CD3D11Driver::setDomainShaderConstant(const f32* data, s32 startRegister, s32 constantAmount)
-		{
-			os::Printer::log("\"setDomainShaderConstant\" with offset is not supported.", ELL_ERROR);
-		}
-
-		bool CD3D11Driver::setVertexShaderConstant(s32 index, const f32* floats, int count)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11MaterialRenderer* r = (CD3D11MaterialRenderer*)getRendererFor(Material.MaterialType);
-				return r->setVariable(index, floats, count, EST_VERTEX_SHADER);
-			}
-
-			return false;
-		}
-
-		bool CD3D11Driver::setPixelShaderConstant(s32 index, const f32* floats, int count)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11MaterialRenderer* r = (CD3D11MaterialRenderer*)getRendererFor(Material.MaterialType);
-				return r->setVariable(index, floats, count, EST_PIXEL_SHADER);
-			}
-
-			return false;
-		}
-
-		bool CD3D11Driver::setGeometryShaderConstant(s32 index, const f32* floats, int count)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11MaterialRenderer* r = (CD3D11MaterialRenderer*)getRendererFor(Material.MaterialType);
-				return r->setVariable(index, floats, count, EST_GEOMETRY_SHADER);
-			}
-
-			return false;
-		}
-
-		bool CD3D11Driver::setHullShaderConstant(s32 index, const f32* floats, int count)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11MaterialRenderer* r = (CD3D11MaterialRenderer*)getRendererFor(Material.MaterialType);
-				return r->setVariable(index, floats, count, EST_HULL_SHADER);
-			}
-
-			return false;
-		}
-		bool CD3D11Driver::setDomainShaderConstant(s32 index, const f32* floats, int count)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11MaterialRenderer* r = (CD3D11MaterialRenderer*)getRendererFor(Material.MaterialType);
-				return r->setVariable(index, floats, count, EST_DOMAIN_SHADER);
-			}
-
-			return false;
-		}
-		bool CD3D11Driver::setComputeShaderConstant(s32 index, const f32* floats, int count)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11MaterialRenderer* r = (CD3D11MaterialRenderer*)getRendererFor(Material.MaterialType);
-				return r->setVariable(index, floats, count, EST_COMPUTE_SHADER);
-			}
-			return false;
-		}
-
-		bool CD3D11Driver::setVertexShaderConstant(s32 index, const u32* uints, int count)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11MaterialRenderer* r = (CD3D11MaterialRenderer*)getRendererFor(Material.MaterialType);
-				return r->setVariableRaw(index, uints, (u32)(count * sizeof(u32)), EST_VERTEX_SHADER);
-			}
-			return false;
-		}
-
-		bool CD3D11Driver::setVertexShaderConstant(s32 index, const f64* doubles, int count)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11MaterialRenderer* r = (CD3D11MaterialRenderer*)getRendererFor(Material.MaterialType);
-				return r->setVariableRaw(index, doubles, (u32)(count * sizeof(f64)), EST_VERTEX_SHADER);
-			}
-			return false;
-		}
-
-		bool CD3D11Driver::setVertexShaderConstant(s32 index, const s64* longs, int count)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11MaterialRenderer* r = (CD3D11MaterialRenderer*)getRendererFor(Material.MaterialType);
-				return r->setVariableRaw(index, longs, (u32)(count * sizeof(s64)), EST_VERTEX_SHADER);
-			}
-			return false;
-		}
-
-		bool CD3D11Driver::setVertexShaderConstant(s32 index, const u64* ulongs, int count)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11MaterialRenderer* r = (CD3D11MaterialRenderer*)getRendererFor(Material.MaterialType);
-				return r->setVariableRaw(index, ulongs, (u32)(count * sizeof(u64)), EST_VERTEX_SHADER);
-			}
-			return false;
-		}
-
-		bool CD3D11Driver::setPixelShaderConstant(s32 index, const u32* uints, int count)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11MaterialRenderer* r = (CD3D11MaterialRenderer*)getRendererFor(Material.MaterialType);
-				return r->setVariableRaw(index, uints, (u32)(count * sizeof(u32)), EST_PIXEL_SHADER);
-			}
-			return false;
-		}
-
-		bool CD3D11Driver::setPixelShaderConstant(s32 index, const f64* doubles, int count)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11MaterialRenderer* r = (CD3D11MaterialRenderer*)getRendererFor(Material.MaterialType);
-				return r->setVariableRaw(index, doubles, (u32)(count * sizeof(f64)), EST_PIXEL_SHADER);
-			}
-			return false;
-		}
-
-		bool CD3D11Driver::setPixelShaderConstant(s32 index, const s64* longs, int count)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11MaterialRenderer* r = (CD3D11MaterialRenderer*)getRendererFor(Material.MaterialType);
-				return r->setVariableRaw(index, longs, (u32)(count * sizeof(s64)), EST_PIXEL_SHADER);
-			}
-			return false;
-		}
-
-		bool CD3D11Driver::setPixelShaderConstant(s32 index, const u64* ulongs, int count)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11MaterialRenderer* r = (CD3D11MaterialRenderer*)getRendererFor(Material.MaterialType);
-				return r->setVariableRaw(index, ulongs, (u32)(count * sizeof(u64)), EST_PIXEL_SHADER);
-			}
-			return false;
-		}
-
-		bool CD3D11Driver::setGeometryShaderConstant(s32 index, const u32* uints, int count)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11MaterialRenderer* r = (CD3D11MaterialRenderer*)getRendererFor(Material.MaterialType);
-				return r->setVariableRaw(index, uints, (u32)(count * sizeof(u32)), EST_GEOMETRY_SHADER);
-			}
-			return false;
-		}
-
-		bool CD3D11Driver::setGeometryShaderConstant(s32 index, const f64* doubles, int count)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11MaterialRenderer* r = (CD3D11MaterialRenderer*)getRendererFor(Material.MaterialType);
-				return r->setVariableRaw(index, doubles, (u32)(count * sizeof(f64)), EST_GEOMETRY_SHADER);
-			}
-			return false;
-		}
-
-		bool CD3D11Driver::setGeometryShaderConstant(s32 index, const s64* longs, int count)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11MaterialRenderer* r = (CD3D11MaterialRenderer*)getRendererFor(Material.MaterialType);
-				return r->setVariableRaw(index, longs, (u32)(count * sizeof(s64)), EST_GEOMETRY_SHADER);
-			}
-			return false;
-		}
-
-		bool CD3D11Driver::setGeometryShaderConstant(s32 index, const u64* ulongs, int count)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11MaterialRenderer* r = (CD3D11MaterialRenderer*)getRendererFor(Material.MaterialType);
-				return r->setVariableRaw(index, ulongs, (u32)(count * sizeof(u64)), EST_GEOMETRY_SHADER);
-			}
-			return false;
-		}
-
-		bool CD3D11Driver::setHullShaderConstant(s32 index, const u32* uints, int count)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11MaterialRenderer* r = (CD3D11MaterialRenderer*)getRendererFor(Material.MaterialType);
-				return r->setVariableRaw(index, uints, (u32)(count * sizeof(u32)), EST_HULL_SHADER);
-			}
-			return false;
-		}
-
-		bool CD3D11Driver::setHullShaderConstant(s32 index, const f64* doubles, int count)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11MaterialRenderer* r = (CD3D11MaterialRenderer*)getRendererFor(Material.MaterialType);
-				return r->setVariableRaw(index, doubles, (u32)(count * sizeof(f64)), EST_HULL_SHADER);
-			}
-			return false;
-		}
-
-		bool CD3D11Driver::setHullShaderConstant(s32 index, const s64* longs, int count)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11MaterialRenderer* r = (CD3D11MaterialRenderer*)getRendererFor(Material.MaterialType);
-				return r->setVariableRaw(index, longs, (u32)(count * sizeof(s64)), EST_HULL_SHADER);
-			}
-			return false;
-		}
-
-		bool CD3D11Driver::setHullShaderConstant(s32 index, const u64* ulongs, int count)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11MaterialRenderer* r = (CD3D11MaterialRenderer*)getRendererFor(Material.MaterialType);
-				return r->setVariableRaw(index, ulongs, (u32)(count * sizeof(u64)), EST_HULL_SHADER);
-			}
-			return false;
-		}
-
-		bool CD3D11Driver::setDomainShaderConstant(s32 index, const u32* uints, int count)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11MaterialRenderer* r = (CD3D11MaterialRenderer*)getRendererFor(Material.MaterialType);
-				return r->setVariableRaw(index, uints, (u32)(count * sizeof(u32)), EST_DOMAIN_SHADER);
-			}
-			return false;
-		}
-
-		bool CD3D11Driver::setDomainShaderConstant(s32 index, const f64* doubles, int count)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11MaterialRenderer* r = (CD3D11MaterialRenderer*)getRendererFor(Material.MaterialType);
-				return r->setVariableRaw(index, doubles, (u32)(count * sizeof(f64)), EST_DOMAIN_SHADER);
-			}
-			return false;
-		}
-
-		bool CD3D11Driver::setDomainShaderConstant(s32 index, const s64* longs, int count)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11MaterialRenderer* r = (CD3D11MaterialRenderer*)getRendererFor(Material.MaterialType);
-				return r->setVariableRaw(index, longs, (u32)(count * sizeof(s64)), EST_DOMAIN_SHADER);
-			}
-			return false;
-		}
-
-		bool CD3D11Driver::setDomainShaderConstant(s32 index, const u64* ulongs, int count)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11MaterialRenderer* r = (CD3D11MaterialRenderer*)getRendererFor(Material.MaterialType);
-				return r->setVariableRaw(index, ulongs, (u32)(count * sizeof(u64)), EST_DOMAIN_SHADER);
-			}
-			return false;
-		}
-
-		bool CD3D11Driver::setComputeShaderConstant(s32 index, const u32* uints, int count)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11MaterialRenderer* r = (CD3D11MaterialRenderer*)getRendererFor(Material.MaterialType);
-				return r->setVariableRaw(index, uints, (u32)(count * sizeof(u32)), EST_COMPUTE_SHADER);
-			}
-			return false;
-		}
-
-		bool CD3D11Driver::setComputeShaderConstant(s32 index, const f64* doubles, int count)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11MaterialRenderer* r = (CD3D11MaterialRenderer*)getRendererFor(Material.MaterialType);
-				return r->setVariableRaw(index, doubles, (u32)(count * sizeof(f64)), EST_COMPUTE_SHADER);
-			}
-			return false;
-		}
-
-		bool CD3D11Driver::setComputeShaderConstant(s32 index, const s64* longs, int count)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11MaterialRenderer* r = (CD3D11MaterialRenderer*)getRendererFor(Material.MaterialType);
-				return r->setVariableRaw(index, longs, (u32)(count * sizeof(s64)), EST_COMPUTE_SHADER);
-			}
-			return false;
-		}
-
-		bool CD3D11Driver::setComputeShaderConstant(s32 index, const u64* ulongs, int count)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11MaterialRenderer* r = (CD3D11MaterialRenderer*)getRendererFor(Material.MaterialType);
-				return r->setVariableRaw(index, ulongs, (u32)(count * sizeof(u64)), EST_COMPUTE_SHADER);
-			}
-			return false;
-		}
-
-		bool CD3D11Driver::setComputeShaderConstant(s32 index, const s32* ints, int count)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11MaterialRenderer* r = (CD3D11MaterialRenderer*)getRendererFor(Material.MaterialType);
-				return r->setVariable(index, ints, count, EST_COMPUTE_SHADER);
-			}
-			return false;
-		}
-
-		bool CD3D11Driver::setGeometryShaderConstant(s32 index, const s32* ints, int count)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11MaterialRenderer* r = (CD3D11MaterialRenderer*)getRendererFor(Material.MaterialType);
-				return r->setVariable(index, ints, count, EST_GEOMETRY_SHADER);
-			}
-			return false;
-		}
-
-		bool CD3D11Driver::setHullShaderConstant(s32 index, const s32* ints, int count)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11MaterialRenderer* r = (CD3D11MaterialRenderer*)getRendererFor(Material.MaterialType);
-				return r->setVariable(index, ints, count, EST_HULL_SHADER);
-			}
-			return false;
-		}
-
-		bool CD3D11Driver::setDomainShaderConstant(s32 index, const s32* ints, int count)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11MaterialRenderer* r = (CD3D11MaterialRenderer*)getRendererFor(Material.MaterialType);
-				return r->setVariable(index, ints, count, EST_DOMAIN_SHADER);
-			}
-			return false;
-		}
-
-		bool CD3D11Driver::setVertexShaderConstant(s32 index, const s32* ints, int count)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11MaterialRenderer* r = (CD3D11MaterialRenderer*)getRendererFor(Material.MaterialType);
-				return r->setVariable(index, ints, count, EST_VERTEX_SHADER);
-			}
-
-			return false;
-		}
-		//! Int interface for the above.
-		bool CD3D11Driver::setPixelShaderConstant(s32 index, const s32* ints, int count)
-		{
-			if (Material.MaterialType >= 0 && Material.MaterialType < (s32)getMaterialRendererCount())
-			{
-				CD3D11MaterialRenderer* r = (CD3D11MaterialRenderer*)getRendererFor(Material.MaterialType);
-				return r->setVariable(index, ints, count, EST_PIXEL_SHADER);
-			}
-
-			return false;
-		}
 
 		////////////// IMaterialRenderer methods end ////////////////////////////////////////////
 

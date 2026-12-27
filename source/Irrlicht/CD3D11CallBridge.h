@@ -218,6 +218,8 @@ namespace irr
 			CD3D11CallBridge(ID3D11Device* device, CD3D11Driver* driver, ID3D11DeviceContext* explicitContext = 0);
 			~CD3D11CallBridge();
 
+			//! By register, from b0. The context keeps none beyond `count` that a shader of now reads.
+			void setConstantBuffers(E_SHADER_TYPE stage, ID3D11Buffer* const* buffers, u32 count);
 			void setVertexShader(SShader* shader);
 			void setPixelShader(SShader* shader);
 			void setGeometryShader(SShader* shader);
@@ -306,6 +308,7 @@ namespace irr
 			CD3D11Driver* Driver;
 
 			SShader* shaders[EST_COUNT];
+			ID3D11Buffer* ConstantBuffers[EST_COUNT][D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
 
 			//! What the context has in each stage. UnknownTexture: changed behind this cache.
 			ITexture* StageTextures[EST_COUNT][MATERIAL_MAX_TEXTURES];

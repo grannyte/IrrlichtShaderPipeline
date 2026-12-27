@@ -181,6 +181,7 @@
 #include "SKeyMap.h"
 #include "SLight.h"
 #include "SMaterial.h"
+#include "SMaterialConstants.h"
 #include "SMesh.h"
 #include "SParticle.h"
 #include "SViewFrustum.h"

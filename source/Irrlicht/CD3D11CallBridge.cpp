@@ -60,6 +60,7 @@ namespace irr
 
 			for (int i = 0; i < EST_COUNT; ++i)
 				shaders[i] = NULL;
+			ZeroMemory(ConstantBuffers, sizeof(ConstantBuffers));
 
 			ZeroMemory(CurrentTextures, sizeof(CurrentTextures[0]) * MATERIAL_MAX_TEXTURES);
 			CurrentMultisampled = 0;
@@ -285,6 +286,32 @@ namespace irr
 				StageTextures[EST_COMPUTE_SHADER][i] = UnknownTexture;
 		}
 
+		void CD3D11CallBridge::setConstantBuffers(E_SHADER_TYPE stage, ID3D11Buffer* const* buffers, u32 count)
+		{
+			ID3D11Buffer** const bound = ConstantBuffers[stage];
+			// From the first to the last one that changes; what is behind the count is read by no shader of now.
+			while (count && bound[count - 1] == buffers[count - 1])
+				--count;
+			u32 first = 0;
+			while (first < count && bound[first] == buffers[first])
+				++first;
+			if (first == count)
+				return;
+			memcpy(bound + first, buffers + first, (count - first) * sizeof(*buffers));
+			buffers += first;
+			count -= first;
+			switch (stage)
+			{
+			case EST_VERTEX_SHADER: Context->VSSetConstantBuffers(first, count, buffers); break;
+			case EST_PIXEL_SHADER: Context->PSSetConstantBuffers(first, count, buffers); break;
+			case EST_GEOMETRY_SHADER: Context->GSSetConstantBuffers(first, count, buffers); break;
+			case EST_HULL_SHADER: Context->HSSetConstantBuffers(first, count, buffers); break;
+			case EST_DOMAIN_SHADER: Context->DSSetConstantBuffers(first, count, buffers); break;
+			case EST_COMPUTE_SHADER: Context->CSSetConstantBuffers(first, count, buffers); break;
+			default: break;
+			}
+		}
+
 		void CD3D11CallBridge::setVertexShader(SShader* shader)
 		{
 			if (shaders[EST_VERTEX_SHADER] != shader)
@@ -295,14 +322,6 @@ namespace irr
 				{
 					//os::Printer::log((irr::core::stringc("Setting VertexShader : ") += shader->Name).c_str(), irr::ELL_DEBUG);
 					Context->VSSetShader((ID3D11VertexShader*)shader->shader, NULL, 0);
-
-					const u32 size = shader->bufferArray.size();
-
-					if (size != 0)
-					{
-						shader->RealocateBufferPointers();
-						Context->VSSetConstantBuffers(0, (UINT)shader->buffs.size(), &shader->buffs[0]);
-					}
 				}
 				else
 				{
@@ -325,14 +344,6 @@ namespace irr
 				{
 					//os::Printer::log((irr::core::stringc("Setting PixelShader : ") += shader->Name).c_str(), irr::ELL_DEBUG);
 					Context->PSSetShader((ID3D11PixelShader*)shader->shader, NULL, 0);
-
-					const u32 size = shader->bufferArray.size();
-
-					if (size != 0)
-					{
-						shader->RealocateBufferPointers();
-						Context->PSSetConstantBuffers(0, (UINT)shader->buffs.size(), &shader->buffs[0]);
-					}
 				}
 				else {
 					Context->PSSetShader(NULL, NULL, 0);
@@ -354,15 +365,6 @@ namespace irr
 				{
 					//os::Printer::log((irr::core::stringc("Setting PixelShader : ") += shader->Name).c_str(), irr::ELL_DEBUG);
 					Context->GSSetShader((ID3D11GeometryShader*)shader->shader, NULL, 0);
-
-					const u32 size = shader->bufferArray.size();
-
-					if (size != 0)
-					{
-						shader->RealocateBufferPointers();
-
-						Context->GSSetConstantBuffers(0, (UINT)shader->buffs.size(), &shader->buffs[0]);
-					}
 				}
 				else
 				{
@@ -385,14 +387,6 @@ namespace irr
 				if (shader)
 				{
 					Context->HSSetShader((ID3D11HullShader*)shader->shader, NULL, 0);
-
-					const u32 size = shader->bufferArray.size();
-
-					if (size != 0)
-					{
-						shader->RealocateBufferPointers();
-						Context->HSSetConstantBuffers(0, (UINT)shader->buffs.size(), &shader->buffs[0]);
-					}
 				}
 				else
 					Context->HSSetShader(NULL, NULL, 0);
@@ -411,14 +405,6 @@ namespace irr
 				if (shader)
 				{
 					Context->DSSetShader((ID3D11DomainShader*)shader->shader, NULL, 0);
-
-					const u32 size = shader->bufferArray.size();
-
-					if (size != 0)
-					{
-						shader->RealocateBufferPointers();
-						Context->DSSetConstantBuffers(0, (UINT)shader->buffs.size(), &shader->buffs[0]);
-					}
 				}
 				else
 					Context->DSSetShader(NULL, NULL, 0);
@@ -437,15 +423,6 @@ namespace irr
 				if (shader)
 				{
 					Context->CSSetShader((ID3D11ComputeShader*)shader->shader, NULL, 0);
-
-					const u32 size = shader->bufferArray.size();
-
-					if (size != 0)
-					{
-						shader->RealocateBufferPointers();
-
-						Context->CSSetConstantBuffers(0, (UINT)shader->buffs.size(), &shader->buffs[0]);
-					}
 				}
 				else
 					Context->CSSetShader(NULL, NULL, 0);
@@ -707,15 +684,17 @@ namespace irr
 
 		void CD3D11CallBridge::setInputLayout(IVertexDescriptor* vtxDescriptor, IMaterialRenderer* r)
 		{
-			CD3D11MaterialRenderer* renderer = (CD3D11MaterialRenderer*)r;
+			ID3D10Blob* const code = static_cast<CD3D11MaterialRenderer*>(r)->getSignature(vtxDescriptor);
+			void* const shaderByteCode = code ? code->GetBufferPointer() : NULL;
+			const u32 shaderByteCodeSize = code ? (u32)code->GetBufferSize() : 0;
 
 			const size_t stepRates = vtxDescriptor ? static_cast<CD3D11VertexDescriptor*>(vtxDescriptor)->getStepRateHash() : 0;
-			if (VtxDescriptor != vtxDescriptor || StepRateHash != stepRates || renderer->getShaderByteCode() != ShaderByteCode || renderer->getShaderByteCodeSize() != ShaderByteCodeSize)
+			if (VtxDescriptor != vtxDescriptor || StepRateHash != stepRates || shaderByteCode != ShaderByteCode || shaderByteCodeSize != ShaderByteCodeSize)
 			{
 				VtxDescriptor = vtxDescriptor;
 				StepRateHash = stepRates;
-				ShaderByteCode = renderer->getShaderByteCode();
-				ShaderByteCodeSize = renderer->getShaderByteCodeSize();
+				ShaderByteCode = shaderByteCode;
+				ShaderByteCodeSize = shaderByteCodeSize;
 
 				ID3D11InputLayout* state = NULL;
 
@@ -727,11 +706,16 @@ namespace irr
 				}
 				else	// if not found, create and insert into layout
 				{
-					core::array<D3D11_INPUT_ELEMENT_DESC>& inputLayoutDesc = ((CD3D11VertexDescriptor*)VtxDescriptor)->getInputLayoutDescription();
+					core::array<D3D11_INPUT_ELEMENT_DESC> inputLayoutDesc = ((CD3D11VertexDescriptor*)VtxDescriptor)->getInputLayoutDescription();
+					// SColor is B, G, R, A in memory. The shaders of an application get it as R, G, B, A and know that.
+					if (static_cast<CD3D11MaterialRenderer*>(r)->isBuiltIn())
+						for (u32 i = 0; i < inputLayoutDesc.size(); ++i)
+							if (inputLayoutDesc[i].Format == DXGI_FORMAT_R8G8B8A8_UNORM && !strcmp(inputLayoutDesc[i].SemanticName, "COLOR"))
+								inputLayoutDesc[i].Format = DXGI_FORMAT_B8G8R8A8_UNORM;
 
 					HRESULT hr;
 					if (SUCCEEDED(hr = Device->CreateInputLayout(inputLayoutDesc.pointer(), inputLayoutDesc.size(),
-						renderer->getShaderByteCode(), renderer->getShaderByteCodeSize(), &state)))
+						shaderByteCode, shaderByteCodeSize, &state)))
 					{
 						LayoutMap[signature] = state;
 					}
@@ -802,6 +786,7 @@ namespace irr
 			// makes the next set a no-op and the draw runs with nothing bound.
 			for (int i = 0; i < EST_COUNT; ++i)
 				shaders[i] = NULL;
+			ZeroMemory(ConstantBuffers, sizeof(ConstantBuffers));
 
 			memset(&DepthStencilDesc, 0xFF, sizeof(DepthStencilDesc));
 			memset(&BlendDesc, 0xFF, sizeof(BlendDesc));

@@ -2,64 +2,66 @@
 // This file is part of the "Irrlicht Engine".
 // For conditions of distribution and use, see copyright notice in irrlicht.h
 
-// Shared uniform blocks + per-vertex/per-pixel lighting. Port of the LightingCB block and
-// calcLighting() from CD3D12DefaultShaders.h. Driver constants live in descriptor set 4,
-// mirroring DriverConstantRegisterSpace (space4) on the D3D12 side; sets 0..3 stay free.
+// The built-in materials, see CFixedFunction.h: the same as its HLSL, and a change goes into both.
+// The constants are in descriptor set 4, which leaves sets 0..3 to the application.
 //
-// Matrix convention: the HLSL uses mul(row_vector, matrix). GLSL's `v * M` is the exact
-// equivalent for the same bytes (HLSL column_major cbuffer packing == std140 column_major),
-// so no transpose is needed on upload.
+// Matrices are uploaded transposed, so "v * M" is that of core::matrix4, and the rows of a matrix
+// are those of transpose(M).
 
 #ifndef IRR_VK_COMMON_GLSL
 #define IRR_VK_COMMON_GLSL
 
-#define MAX_LIGHTS 8
-
 layout(std140, set = 4, binding = 0) uniform PerObject
 {
     mat4 World;
+    vec4 TextureRows[4];
+    ivec2 Coordinates;
+    int RangeFog;
+    int ObjectPad;
 };
 
 layout(std140, set = 4, binding = 1) uniform PerFrame
 {
     mat4 View;
     mat4 Proj;
-    // World-space camera position (inverse view). Only the tangent VS reads it.
     vec4 CameraPosWorld;
 };
 
-// Layout must stay byte-compatible with SD3D12ShaderLight (CD3D12Driver.cpp): 5 * vec4 = 80 b.
-struct SLightGPU
+#define MAX_LIGHTS 8
+
+struct SLight
 {
-    vec4 Position; // xyz = world position, w unused (0)
+    vec4 Position;
+    vec4 Direction;
     vec4 Diffuse;
     vec4 Specular;
     vec4 Ambient;
-    vec4 Atten;    // x=constant, y=linear, z=quadratic, w unused (0)
+    vec4 Attenuation;
+    vec4 Cone;
 };
 
-// Mirrors SD3D12ShaderLightMaterial: 4 * vec4 = 64 b.
-struct SLightMaterialGPU
-{
-    vec4 Ambient;
-    vec4 Diffuse;
-    vec4 Specular;
-    vec4 Emissive;
-};
-
-// Mirrors SD3D12LightingConstants: Lights[8] (640 b) + Mat (64 b) + 4 ints (16 b) = 720 b.
 layout(std140, set = 4, binding = 3) uniform LightingCB
 {
-    SLightGPU Lights[MAX_LIGHTS];
-    SLightMaterialGPU Mat;
+    vec4 MaterialAmbient;
+    vec4 MaterialDiffuse;
+    vec4 MaterialSpecular;
+    vec4 MaterialEmissive;
+    vec4 GlobalAmbient;
     int LightCount;
     int EnableLighting;
-    // E_COLOR_MATERIAL: ECM_NONE=0, ECM_DIFFUSE=1, ECM_AMBIENT=2, ECM_EMISSIVE=3,
-    // ECM_SPECULAR=4, ECM_DIFFUSE_AND_AMBIENT=5.
-    int ColorMaterialMode;
-    // SMaterial::NormalizeNormals -- normals are normalized unconditionally, same as D3D12.
-    int NormalizeNormalsFlag;
+    int ColorMaterial;
+    float Shininess;
+    SLight Lights[MAX_LIGHTS];
 };
+
+// By the inverse transpose of the world matrix, but for a positive factor.
+vec3 toWorldNormal(vec3 normal)
+{
+    mat3 m = transpose(mat3(World));
+    vec3 x = cross(m[1], m[2]);
+    return (normal.x * x + normal.y * cross(m[2], m[0]) + normal.z * cross(m[0], m[1])) *
+        (dot(m[0], x) < 0.0 ? -1.0 : 1.0);
+}
 
 struct SLitColors
 {
@@ -67,47 +69,70 @@ struct SLitColors
     vec4 Specular;
 };
 
-// N.L diffuse + N.H specular summed over the active lights. Specular exponent hardcoded to
-// 64 (Shininess never read), kept for parity with the D3D12/D3D11 path.
-// cameraPos is the view-space position, matching the HLSL naming.
-SLitColors calcLighting(vec3 worldNormal, vec3 worldPos, vec3 cameraPos, vec4 vertexColour)
+SLitColors calcLighting(vec3 normal, vec3 worldPos, vec4 vertexColor)
 {
     SLitColors result;
-    result.Diffuse = vec4(0.0);
+    result.Diffuse = vertexColor;
     result.Specular = vec4(0.0);
-
-    vec4 matAmbient  = Mat.Ambient;
-    vec4 matDiffuse  = Mat.Diffuse;
-    vec4 matSpecular = Mat.Specular;
-    vec4 matEmissive = Mat.Emissive;
-    if (ColorMaterialMode == 1 || ColorMaterialMode == 5) // ECM_DIFFUSE / ECM_DIFFUSE_AND_AMBIENT
-        matDiffuse *= vertexColour;
-    if (ColorMaterialMode == 2 || ColorMaterialMode == 5) // ECM_AMBIENT / ECM_DIFFUSE_AND_AMBIENT
-        matAmbient *= vertexColour;
-    if (ColorMaterialMode == 3) // ECM_EMISSIVE
-        matEmissive *= vertexColour;
-    if (ColorMaterialMode == 4) // ECM_SPECULAR
-        matSpecular *= vertexColour;
-
-    int nLights = min(MAX_LIGHTS, LightCount);
-    for (int i = 0; i < nLights; ++i)
+    if (EnableLighting != 0)
     {
-        vec3 toLight = Lights[i].Position.xyz - worldPos;
-        float lightDist = length(toLight);
-        float fAtten = 1.0 / dot(Lights[i].Atten, vec4(1.0, lightDist, lightDist * lightDist, 0.0));
-        vec3 lightDir = normalize(toLight);
-        vec3 halfAngle = normalize(normalize(-cameraPos) + lightDir);
+        // ECM_DIFFUSE 1, ECM_AMBIENT 2, ECM_EMISSIVE 3, ECM_SPECULAR 4, ECM_DIFFUSE_AND_AMBIENT 5
+        vec4 matDiffuse = ColorMaterial == 1 || ColorMaterial == 5 ? vertexColor : MaterialDiffuse;
+        vec3 matAmbient = ColorMaterial == 2 || ColorMaterial == 5 ? vertexColor.rgb : MaterialAmbient.rgb;
+        vec3 matEmissive = ColorMaterial == 3 ? vertexColor.rgb : MaterialEmissive.rgb;
+        vec3 matSpecular = ColorMaterial == 4 ? vertexColor.rgb : MaterialSpecular.rgb;
 
-        vec4 _Ambient  = Lights[i].Ambient * matAmbient;
-        vec4 _Diffuse  = Lights[i].Diffuse * matDiffuse;
-        vec4 _Specular = Lights[i].Specular * matSpecular;
-        vec4 _Emissive = matEmissive;
-
-        result.Diffuse += max(vec4(0.0), dot(lightDir, worldNormal) * _Diffuse * fAtten) + _Ambient + _Emissive;
-        result.Specular += max(vec4(0.0), pow(abs(dot(halfAngle, worldNormal)), 64.0) * _Specular * fAtten);
+        vec3 toEye = normalize(CameraPosWorld.xyz - worldPos);
+        vec3 ambient = GlobalAmbient.rgb;
+        vec3 diffuse = vec3(0.0);
+        vec3 specular = vec3(0.0);
+        for (int i = 0; i < min(LightCount, MAX_LIGHTS); ++i)
+        {
+            vec3 toLight = -Lights[i].Direction.xyz;
+            float strength = 1.0;
+            if (Lights[i].Position.w != 2.0) // not directional
+            {
+                toLight = Lights[i].Position.xyz - worldPos;
+                float range = length(toLight);
+                toLight /= max(range, 1e-6);
+                strength = range > Lights[i].Attenuation.w ? 0.0 :
+                    1.0 / max(dot(Lights[i].Attenuation.xyz, vec3(1.0, range, range * range)), 1e-6);
+                if (Lights[i].Position.w == 1.0) // spot
+                {
+                    float inCone = clamp((dot(-toLight, Lights[i].Direction.xyz) - Lights[i].Cone.y) /
+                        max(Lights[i].Cone.x - Lights[i].Cone.y, 1e-6), 0.0, 1.0);
+                    strength *= inCone > 0.0 ? pow(inCone, Lights[i].Direction.w) : 0.0;
+                }
+            }
+            ambient += Lights[i].Ambient.rgb * strength;
+            float facing = dot(normal, toLight);
+            if (facing > 0.0)
+            {
+                diffuse += Lights[i].Diffuse.rgb * (facing * strength);
+                if (Shininess > 0.0)
+                    specular += Lights[i].Specular.rgb *
+                        (pow(max(dot(normal, normalize(toLight + toEye)), 1e-6), Shininess) * strength);
+            }
+        }
+        result.Diffuse = clamp(vec4(matEmissive + matAmbient * ambient + matDiffuse.rgb * diffuse, matDiffuse.a), 0.0, 1.0);
+        result.Specular = vec4(clamp(matSpecular * specular, 0.0, 1.0), 0.0);
     }
-
     return result;
+}
+
+float calcFogDistance(vec3 viewPos)
+{
+    return RangeFog != 0 ? length(viewPos) : viewPos.z;
+}
+
+// Vulkan NDC has +y down where D3D has +y up: flipped here so the driver can use a plain
+// positive-height VkViewport. Depth needs nothing: Proj is already the reversed-Z matrix
+// (near -> ~1, far -> ~0) and Vulkan's z range [0,1] matches D3D's.
+vec4 toClipSpace(vec4 viewPos)
+{
+    vec4 clipPos = viewPos * Proj;
+    clipPos.y = -clipPos.y;
+    return clipPos;
 }
 
 #endif

@@ -180,19 +180,27 @@ namespace irr
 				}
 			}
 
-			//! The floats of a matrix a core::matrix4 fills transposed (float4x4, float4x3), or 0.
-			//! See SVulkanComputeVariable.
-			u8 spirvTransposeFloats(const std::vector<SSpirvId>& ids, u32 typeId, u8 major)
+			//! See SShaderConstant::TransposeFloats, and the one in CVulkanUserMaterial.cpp.
+			u8 spirvTransposeFloats(const std::vector<SSpirvId>& ids, u32 typeId, u32 matrixStride, u8 major)
 			{
-				if (major != SpirvMajorRow || typeId >= ids.size())
+				if (major != SpirvMajorRow || matrixStride != 16)
+					return 0;
+				u32 arrayStride = 0;
+				if (typeId < ids.size() && ids[typeId].Op == SpvOpTypeArray)
+				{
+					arrayStride = ids[typeId].ArrayStride;
+					typeId = ids[typeId].Word0;
+				}
+				if (typeId >= ids.size())
 					return 0;
 
 				const SSpirvId& matrix = ids[typeId];
-				if (matrix.Op != SpvOpTypeMatrix || matrix.Word1 != 4 || matrix.Word0 >= ids.size())
+				if (matrix.Op != SpvOpTypeMatrix || matrix.Word0 >= ids.size())
 					return 0;
 
 				const SSpirvId& column = ids[matrix.Word0];
-				if (column.Op != SpvOpTypeVector || (column.Word1 != 4 && column.Word1 != 3) || column.Word0 >= ids.size())
+				if (column.Op != SpvOpTypeVector || (column.Word1 != 4 && column.Word1 != 3) || column.Word0 >= ids.size() ||
+					(arrayStride && arrayStride != 16 * column.Word1))
 					return 0;
 
 				const SSpirvId& component = ids[column.Word0];
@@ -295,9 +303,9 @@ namespace irr
 
 		s32 CVulkanComputeMaterial::findBlock(const SVulkanComputeBinding& binding, u32 element) const
 		{
-			for (size_t i = 0; i < Blocks.size(); ++i)
-				if (!Blocks[i].PushConstant && Blocks[i].Set == binding.Set &&
-					Blocks[i].Binding == binding.Binding && Blocks[i].Element == element)
+			const std::vector<SShaderConstantBuffer>& blocks = getBlocks();
+			for (size_t i = 0; i < blocks.size(); ++i)
+				if (blocks[i].Space == binding.Set && blocks[i].Register == binding.Binding && blocks[i].Element == element)
 					return (s32)i;
 			return -1;
 		}
@@ -571,7 +579,9 @@ namespace irr
 			}
 
 			// What other modules of the material have declared.
-			const size_t otherBindings = Bindings.size(), otherBlocks = Blocks.size();
+			const std::vector<SShaderConstantBuffer>& blocks = getBlocks();
+			const std::vector<SShaderConstant>& members = Constants->getConstants(EST_COMPUTE_SHADER);
+			const size_t otherBindings = Bindings.size(), otherBlocks = blocks.size();
 			const auto differs = [](const core::stringc& name)
 			{
 				logCompute("the shaders of the material declare different things at one register, or one with another type: ",
@@ -580,8 +590,7 @@ namespace irr
 			};
 
 			// Pass two: every variable is complete now, whatever order its parts appeared in. Each
-			// descriptor becomes one SVulkanComputeBinding; a uniform block additionally gets its
-			// scratch mirror and member table.
+			// descriptor becomes one SVulkanComputeBinding; a uniform block goes into Constants as well.
 			for (size_t v = 0; v < variables.size(); ++v)
 			{
 				const SSpirvVariable& variable = variables[v];
@@ -754,11 +763,10 @@ namespace irr
 					(blockName.size() > 15 && blockName.subString(0, 15) == "ConstantBuffer.")) && self.Name.size()))
 					blockName = self.Name;
 
-				SVulkanComputeUniformBlock block;
+				SShaderConstantBuffer block;
 				block.Name = blockName;
-				block.Set = set;
-				block.Binding = binding;
-				block.PushConstant = pushConstant;
+				block.Space = pushConstant ? SShaderConstantBuffer::PUSH_CONSTANTS : set;
+				block.Register = pushConstant ? 0 : binding;
 				block.Size = spirvTypeSize(ids, typeId, 0, (u8)SpirvMajorUndecorated, 0);
 
 				if (block.Size == 0)
@@ -771,9 +779,9 @@ namespace irr
 				// When another module has it already, the members have to be the same.
 				s32 known = shared ? findBlock(*shared, 0) : -1;
 				for (size_t b = 0; pushConstant && b < otherBlocks; ++b)
-					if (Blocks[b].PushConstant)
+					if (blocks[b].Space == SShaderConstantBuffer::PUSH_CONSTANTS)
 						known = (s32)b;
-				if (known >= 0 ? Blocks[known].Size != block.Size || (Blocks[known].Name != blockName && Blocks[known].Name != blockName + "[0]") :
+				if (known >= 0 ? blocks[known].Size != block.Size || (blocks[known].Name != blockName && blocks[known].Name != blockName + "[0]") :
 					shared != nullptr)
 					return differs(blockName);
 
@@ -787,9 +795,9 @@ namespace irr
 					SetCount = core::max_(SetCount, set + 1);
 				}
 
-				const s32 blockIndex = known >= 0 ? known : (s32)Blocks.size();
-				const auto inBlock = [&](const SVulkanComputeVariable& v) { return v.Block == blockIndex && v.Name.findFirst('.') < 0; };
-				size_t others = known >= 0 ? std::count_if(Variables.begin(), Variables.end(), inBlock) : 0;
+				const s32 blockIndex = known >= 0 ? known : (s32)blocks.size();
+				const auto inBlock = [&](const SShaderConstant& v) { return v.Buffer == blockIndex && v.Name.findFirst('.') < 0; };
+				size_t others = known >= 0 ? std::count_if(members.begin(), members.end(), inBlock) : 0;
 				for (u32 element = 0; known < 0 && element < descriptorCount; ++element)
 				{
 					block.Element = element;
@@ -800,7 +808,7 @@ namespace irr
 						block.Name += core::stringc(element);
 						block.Name += "]";
 					}
-					Blocks.push_back(block);
+					Constants->addBuffer(EST_COMPUTE_SHADER, block, true);
 				}
 
 				for (size_t m = 0; m < type.MemberTypes.size(); ++m)
@@ -809,36 +817,36 @@ namespace irr
 					if (memberOffset == SpirvNoValue)
 						continue;
 
-					SVulkanComputeVariable member;
+					SShaderConstant member;
 					member.Name = (m < type.MemberNames.size()) ? type.MemberNames[m] : core::stringc();
 					if (member.Name.size() == 0)
 						continue; // a module stripped of its debug names has nothing to look up
 
 					const u32 memberStride = (m < type.MemberMatrixStrides.size()) ? type.MemberMatrixStrides[m] : 0;
 					const u8 memberMajor = (m < type.MemberMajor.size()) ? type.MemberMajor[m] : (u8)SpirvMajorUndecorated;
-					member.Block = blockIndex;
+					member.Buffer = blockIndex;
 					member.Offset = memberOffset;
 					member.Size = spirvTypeSize(ids, type.MemberTypes[m], memberStride, memberMajor, 1);
-					member.TransposeFloats = spirvTransposeFloats(ids, type.MemberTypes[m], memberMajor);
+					member.TransposeFloats = spirvTransposeFloats(ids, type.MemberTypes[m], memberStride, memberMajor);
 					if (known >= 0)
 					{
-						if (std::find(Variables.begin(), Variables.end(), member) == Variables.end())
+						if (std::find(members.begin(), members.end(), member) == members.end())
 							return differs(blockName);
 						--others;
 						continue;
 					}
-					Variables.push_back(member);
+					Constants->addConstant(EST_COMPUTE_SHADER, member);
 
 					// In an array of blocks the plain name is element 0's; every element has
 					// "block[i].member".
 					const core::stringc memberName = member.Name;
 					for (u32 element = 0; descriptorCount != 1 && element < descriptorCount; ++element)
 					{
-						member.Block = blockIndex + (s32)element;
-						member.Name = Blocks[member.Block].Name;
+						member.Buffer = blockIndex + (s32)element;
+						member.Name = blocks[member.Buffer].Name;
 						member.Name += ".";
 						member.Name += memberName;
-						Variables.push_back(member);
+						Constants->addConstant(EST_COMPUTE_SHADER, member);
 					}
 				}
 				if (others)
@@ -847,99 +855,6 @@ namespace irr
 
 			std::sort(Bindings.begin(), Bindings.end(), bindingLess);
 			return true;
-		}
-
-		s32 CVulkanComputeMaterial::getConstantBufferID(const c8* name) const
-		{
-			if (!name)
-				return -1;
-
-			for (size_t i = 0; i < Blocks.size(); ++i)
-				if (Blocks[i].Name == name)
-					return (s32)i;
-
-			return -1;
-		}
-
-		void CVulkanComputeMaterial::initConstants(SVulkanComputeConstants& constants) const
-		{
-			constants.Blocks.resize(Blocks.size());
-			for (size_t b = 0; b < Blocks.size(); ++b)
-				constants.Blocks[b].assign(Blocks[b].Size, 0);
-		}
-
-		bool CVulkanComputeMaterial::setConstantBuffer(SVulkanComputeConstants& constants, s32 id,
-			const void* data, size_t dataSizeBytes) const
-		{
-			if (id < 0 || (size_t)id >= constants.Blocks.size() || !data)
-				return false;
-
-			// Truncating rather than refusing keeps a caller passing an oversized struct working, the
-			// same tolerance the D3D12 constant setters have.
-			std::vector<u8>& scratch = constants.Blocks[id];
-			memcpy(scratch.data(), data, dataSizeBytes < scratch.size() ? dataSizeBytes : scratch.size());
-			return true;
-		}
-
-		s32 CVulkanComputeMaterial::getVariableID(const c8* name) const
-		{
-			if (!name)
-				return -1;
-
-			for (size_t i = 0; i < Variables.size(); ++i)
-				if (Variables[i].Name == name)
-					return (s32)i;
-
-			return -1;
-		}
-
-		bool CVulkanComputeMaterial::setVariableRaw(SVulkanComputeConstants& constants, s32 id,
-			const void* data, u32 byteCount) const
-		{
-			if (id < 0 || (size_t)id >= Variables.size() || !data || byteCount == 0)
-				return false;
-
-			const SVulkanComputeVariable& variable = Variables[id];
-			if (variable.Block < 0 || (size_t)variable.Block >= constants.Blocks.size())
-				return false;
-
-			std::vector<u8>& scratch = constants.Blocks[variable.Block];
-			if (variable.Offset >= scratch.size())
-				return false;
-
-			// Up to the end of the block, not of the variable: a struct may be written over a whole
-			// cbuffer through its first member, as on D3D.
-			const u32 bytes = core::min_(byteCount, (u32)scratch.size() - variable.Offset);
-
-			memcpy(scratch.data() + variable.Offset, data, bytes);
-			return true;
-		}
-
-		bool CVulkanComputeMaterial::setVariable(SVulkanComputeConstants& constants, s32 id,
-			const f32* floats, int count) const
-		{
-			if (id < 0 || (size_t)id >= Variables.size() || !floats || count <= 0)
-				return false;
-
-			// core::matrix4 is the only shape worth transposing, and only when the reflector saw the
-			// RowMajor decoration DXC emits -- see SVulkanComputeVariable.
-			if (Variables[id].TransposeFloats && count >= Variables[id].TransposeFloats)
-			{
-				core::matrix4 transposed;
-				memcpy(transposed.pointer(), floats, 16 * sizeof(f32));
-				transposed = transposed.getTransposed();
-				return setVariableRaw(constants, id, transposed.pointer(), Variables[id].TransposeFloats * sizeof(f32));
-			}
-
-			return setVariableRaw(constants, id, floats, (u32)count * sizeof(f32));
-		}
-
-		bool CVulkanComputeMaterial::setVariable(SVulkanComputeConstants& constants, s32 id,
-			const s32* ints, int count) const
-		{
-			if (!ints || count <= 0)
-				return false;
-			return setVariableRaw(constants, id, ints, (u32)count * sizeof(s32));
 		}
 
 		// ================================ CVulkanComputeArena ================================
@@ -1368,48 +1283,6 @@ namespace irr
 			return true;
 		}
 
-		bool CVulkanCompute::uploadUniformBlocks(CVulkanComputeArena& arena, const CVulkanComputeMaterial* material,
-			const SVulkanComputeConstants& constants,
-			VkBuffer& outBuffer, std::vector<VkDeviceSize>& outOffsets)
-		{
-			outBuffer = VK_NULL_HANDLE;
-			outOffsets.clear();
-			if (material->Blocks.empty())
-				return true;
-
-			// Every block at an offset the device accepts for a uniform descriptor.
-			const VkDeviceSize alignment = Context.DeviceProperties.limits.minUniformBufferOffsetAlignment
-				? Context.DeviceProperties.limits.minUniformBufferOffsetAlignment : 16;
-			VkDeviceSize total = 0;
-			for (size_t b = 0; b < material->Blocks.size(); ++b)
-			{
-				outOffsets.push_back(total);
-				if (!material->Blocks[b].PushConstant)
-					total += (material->Blocks[b].Size + alignment - 1) & ~(alignment - 1);
-			}
-
-			if (total == 0)
-				return true;
-
-			VkDeviceSize base = 0;
-			u8* mapped = arena.allocateUniform(total, outBuffer, base);
-			if (!mapped)
-			{
-				outOffsets.clear();
-				return false;
-			}
-
-			// HOST_COHERENT memory, so no explicit flush is needed before the queue reads it.
-			for (size_t b = 0; b < material->Blocks.size(); ++b)
-			{
-				if (material->Blocks[b].PushConstant)
-					continue;
-				memcpy(mapped + outOffsets[b], constants.Blocks[b].data(), material->Blocks[b].Size);
-				outOffsets[b] += base;
-			}
-			return true;
-		}
-
 		void CVulkanCompute::findOrdinalBindings(const CVulkanComputeMaterial* material,
 			const SVulkanComputeBinding*& outFirstBuffer, const SVulkanComputeBinding*& outSecondBuffer,
 			const SVulkanComputeBinding*& outImage) const
@@ -1504,10 +1377,20 @@ namespace irr
 			const VkPipelineStageFlags stage = material->getPipelineStage();
 			const VkPipelineBindPoint bindPoint = material->getBindPoint();
 
-			VkBuffer uniformBuffer = VK_NULL_HANDLE;
-			std::vector<VkDeviceSize> uniformOffsets;
-			if (!uploadUniformBlocks(arena, material, constants, uniformBuffer, uniformOffsets))
-				return false;
+			// Values that are new. HOST_COHERENT memory, so no explicit flush is needed before the queue reads it.
+			const CConstantStream stream = [&arena](const void* data, u32 bytes, SConstantAddress& out)
+			{
+				VkBuffer buffer = VK_NULL_HANDLE;
+				VkDeviceSize offset = 0;
+				u8* const mapped = arena.allocateUniform(bytes, buffer, offset);
+				if (!mapped)
+					return false;
+				memcpy(mapped, data, bytes);
+				out.Buffer = reinterpret_cast<u64>(buffer);
+				out.Address = offset;
+				return true;
+			};
+			const CShaderConstantRecorder::STarget target = { constants.Queue, constants.Serial, stream };
 
 			// Reserved up front: the write structs point into these.
 			const size_t bindingCount = material->Bindings.size();
@@ -1564,14 +1447,18 @@ namespace irr
 					{
 					case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
 					{
-						// Uniform blocks come from the recording driver's constants, never from the slots.
+						// Uniform blocks come from the constants of the material, never from the slots.
 						const s32 block = material->findBlock(binding, element);
 						if (block < 0)
 							return false;
+						SConstantAddress address;
+						if (!constants.Recorder->getAddress(material->getBlocks()[block], address,
+							constants.Queue == ECQ_FRAME ? nullptr : &target))
+							return false;
 						VkDescriptorBufferInfo info = {};
-						info.buffer = uniformBuffer;
-						info.offset = uniformOffsets[block];
-						info.range = material->Blocks[block].Size;
+						info.buffer = reinterpret_cast<VkBuffer>(address.Buffer);
+						info.offset = address.Address;
+						info.range = material->getBlocks()[block].Size;
 						buffers.push_back(info);
 						break;
 					}
@@ -1741,10 +1628,10 @@ namespace irr
 				vk::CmdBindDescriptorSets(cmd, bindPoint, material->PipelineLayout,
 					BindlessTextureSet, 2, bindless, 0, nullptr);
 			}
-			for (size_t b = 0; b < material->Blocks.size(); ++b)
-				if (material->Blocks[b].PushConstant)
+			for (const SShaderConstantBuffer& block : material->getBlocks())
+				if (block.Space == SShaderConstantBuffer::PUSH_CONSTANTS)
 					vk::CmdPushConstants(cmd, material->PipelineLayout, material->getShaderStages(), 0,
-						material->Blocks[b].Size, constants.Blocks[b].data());
+						block.Size, constants.Recorder->get().getData(block));
 			if (indirectBuffer != VK_NULL_HANDLE)
 				vk::CmdDispatchIndirect(cmd, indirectBuffer, indirectOffset);
 			else if (material->Rays)

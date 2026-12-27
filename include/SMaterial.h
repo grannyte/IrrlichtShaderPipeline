@@ -12,6 +12,7 @@
 #include "EMaterialTypes.h"
 #include "EMaterialFlags.h"
 #include "SMaterialLayer.h"
+#include "SMaterialConstants.h"
 
 namespace irr
 {
@@ -463,6 +464,7 @@ namespace video
 			DepthBoundsMax = other.DepthBoundsMax;
 			DepthClamp = other.DepthClamp;
 			ShadingRate = other.ShadingRate;
+			Constants = other.Constants;
 
 			return *this;
 		}
@@ -751,6 +753,22 @@ namespace video
 		see SRenderPassDesc::ShadingRateImage. */
 		u8 ShadingRate;
 
+		//! The shader constants of this material, with the constant buffers that hold them on the device. Default: none
+		/** Each object can so have constants of its own with one material type, and set them on any thread, before it is
+		drawn or dispatched:
+		\code
+		material.MaterialType = (video::E_MATERIAL_TYPE)type; // of addHighLevelShaderMaterial()
+		driver->createMaterialConstants(material);
+		material.Constants.set("tint", &tint.r, 4, video::EST_PIXEL_SHADER);
+		\endcode
+		Copies of a material have values of their own. A draw writes the values that have changed and binds the other buffers
+		as they are. Where the type has an IShaderConstantSetCallBack, it sets the constants of the material that is
+		drawn, over the values that are there; a material without constants then gets them from its first draw.
+		The driver takes the values when it draws, not in setMaterial().
+		Needs a new createMaterialConstants() after a change of MaterialType. Not written by
+		IVideoDriver::createAttributesFromMaterial(). Direct3D 11, Direct3D 12 and Vulkan. */
+		SMaterialConstants Constants;
+
 		//! Gets the texture transformation matrix for level i
 		/** \param i The desired level. Must not be larger than MATERIAL_MAX_TEXTURES.
 		\return Texture matrix for texture level i. */
@@ -1019,7 +1037,7 @@ namespace video
 			{
 				different |= (TextureLayer[i] != b.TextureLayer[i]);
 			}
-			return different;
+			return different || Constants != b.Constants;
 		}
 
 		//! Equality operator

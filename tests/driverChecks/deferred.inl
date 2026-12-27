@@ -147,7 +147,7 @@ static void deferredChecks(IrrlichtDevice* device, video::E_DRIVER_TYPE type, s3
 		{
 			device->run();
 			d->beginScene(true, true, grey(0));
-			if (!round || d3d11) // D3D11 materials hold their constants themselves
+			if (!round)
 			{
 				cells(ctx, t[2], true);
 				cells(d, t[3], false);

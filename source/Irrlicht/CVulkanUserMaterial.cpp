@@ -308,19 +308,30 @@ namespace irr
 				}
 			}
 
-			//! The floats of a matrix a core::matrix4 fills transposed, or 0: a 32-bit float4x4 or float4x3 laid out the
-			//! way DXC lays out HLSL's default column_major. See SVulkanUserShaderVariable.
-			u8 spirvTransposeFloats(const std::vector<SSpirvId>& ids, u32 typeId, u8 major)
+			//! See SShaderConstant::TransposeFloats.
+			/** DXC decorates HLSL's default column_major as RowMajor, as a SPIR-V matrix is a list of columns and an
+			HLSL one of rows. GLSL's default is the other way round and is not transposed: the 16 floats of a
+			core::matrix4 are the intended transform as they are in a mat4 with column vectors. */
+			u8 spirvTransposeFloats(const std::vector<SSpirvId>& ids, u32 typeId, u32 matrixStride, u8 major)
 			{
-				if (major != SpirvMajorRow || typeId >= ids.size())
+				if (major != SpirvMajorRow || matrixStride != 16)
+					return 0;
+				u32 arrayStride = 0;
+				if (typeId < ids.size() && ids[typeId].Op == SpvOpTypeArray)
+				{
+					arrayStride = ids[typeId].ArrayStride;
+					typeId = ids[typeId].Word0;
+				}
+				if (typeId >= ids.size())
 					return 0;
 
 				const SSpirvId& matrix = ids[typeId];
-				if (matrix.Op != SpvOpTypeMatrix || matrix.Word1 != 4 || matrix.Word0 >= ids.size())
+				if (matrix.Op != SpvOpTypeMatrix || matrix.Word0 >= ids.size())
 					return 0;
 
 				const SSpirvId& column = ids[matrix.Word0];
-				if (column.Op != SpvOpTypeVector || (column.Word1 != 4 && column.Word1 != 3) || column.Word0 >= ids.size())
+				if (column.Op != SpvOpTypeVector || (column.Word1 != 4 && column.Word1 != 3) || column.Word0 >= ids.size() ||
+					(arrayStride && arrayStride != 16 * column.Word1))
 					return 0;
 
 				const SSpirvId& component = ids[column.Word0];
@@ -401,33 +412,15 @@ namespace irr
 			return EntryPoints[stage].c_str();
 		}
 
-		bool CVulkanUserMaterial::stageFromShaderType(E_SHADER_TYPE type, E_VULKAN_USER_STAGE& outStage)
+		const SShaderConstantBuffer* CVulkanUserMaterial::findBlock(u32 set, u32 binding, u32 element) const
 		{
-			switch (type)
-			{
-			case EST_VERTEX_SHADER:   outStage = EVUS_VERTEX; return true;
-			case EST_PIXEL_SHADER:    outStage = EVUS_FRAGMENT; return true;
-			case EST_GEOMETRY_SHADER: outStage = EVUS_GEOMETRY; return true;
-			case EST_STREAM_OUTPUT_SHADER: outStage = EVUS_GEOMETRY; return true;
-			case EST_HULL_SHADER:     outStage = EVUS_HULL; return true;
-			case EST_DOMAIN_SHADER:   outStage = EVUS_DOMAIN; return true;
-			default:                  return false;
-			}
-		}
-
-		std::vector<SVulkanUserUniformBlock>* CVulkanUserMaterial::getStageBlocks(E_VULKAN_USER_STAGE stage)
-		{
-			// const_cast on the const overload rather than a second bounds check -- the object is
-			// non-const here by construction, so this hands back a legitimately mutable reference.
-			return const_cast<std::vector<SVulkanUserUniformBlock>*>(
-				static_cast<const CVulkanUserMaterial*>(this)->getStageBlocks(stage));
-		}
-
-		const std::vector<SVulkanUserUniformBlock>* CVulkanUserMaterial::getStageBlocks(E_VULKAN_USER_STAGE stage) const
-		{
-			if ((u32)stage >= (u32)EVUS_COUNT)
-				return nullptr;
-			return &Blocks[stage];
+			const SShaderConstantBuffer* longest = nullptr;
+			for (const SVulkanUserStageInfo& stage : StageInfos)
+				for (const SShaderConstantBuffer& block : Constants->getBuffers(stage.ShaderType))
+					if (block.Space == set && block.Register == binding && block.Element == element &&
+						(!longest || block.Size > longest->Size))
+						longest = &block;
+			return longest;
 		}
 
 		void CVulkanUserMaterial::getDescriptorSetLayoutBindings(u32 set,
@@ -790,7 +783,7 @@ namespace irr
 						continue;
 					}
 
-					if (!type.IsBlock)
+					if (!type.IsBlock || !self.Used) // as in D3D's reflection, see above
 						continue;
 
 					if (!pushConstant && binding == SpirvNoValue)
@@ -820,10 +813,10 @@ namespace irr
 						(blockName.size() > 15 && blockName.subString(0, 15) == "ConstantBuffer.")) && self.Name.size()))
 						blockName = self.Name;
 
-					SVulkanUserUniformBlock block;
+					SShaderConstantBuffer block;
 					block.Name = blockName;
-					block.Set = pushConstant ? VulkanPushConstantSet : set;
-					block.Binding = pushConstant ? 0 : binding;
+					block.Space = pushConstant ? SShaderConstantBuffer::PUSH_CONSTANTS : set;
+					block.Register = pushConstant ? 0 : binding;
 					block.Size = spirvTypeSize(ids, typeId, 0, (u8)SpirvMajorUndecorated, 0);
 
 					if (block.Size == 0)
@@ -833,7 +826,9 @@ namespace irr
 						continue;
 					}
 
-					const s32 blockIndex = (s32)Blocks[stage].size();
+					const E_SHADER_TYPE shaderType = StageInfos[stage].ShaderType;
+					const std::vector<SShaderConstantBuffer>& blocks = Constants->getBuffers(shaderType);
+					const s32 blockIndex = (s32)blocks.size();
 					for (u32 element = 0; element < descriptorCount; ++element)
 					{
 						block.Element = element;
@@ -844,7 +839,7 @@ namespace irr
 							block.Name += core::stringc(element);
 							block.Name += "]";
 						}
-						Blocks[stage].push_back(block);
+						Constants->addBuffer(shaderType, block, true);
 					}
 
 					for (size_t m = 0; m < type.MemberTypes.size(); ++m)
@@ -853,29 +848,29 @@ namespace irr
 						if (memberOffset == SpirvNoValue)
 							continue;
 
-						SVulkanUserShaderVariable member;
+						SShaderConstant member;
 						member.Name = (m < type.MemberNames.size()) ? type.MemberNames[m] : core::stringc();
 						if (member.Name.size() == 0)
 							continue; // a module stripped of its debug names has nothing to look up
 
 						const u32 memberStride = (m < type.MemberMatrixStrides.size()) ? type.MemberMatrixStrides[m] : 0;
 						const u8 memberMajor = (m < type.MemberMajor.size()) ? type.MemberMajor[m] : (u8)SpirvMajorUndecorated;
-						member.Block = blockIndex;
+						member.Buffer = blockIndex;
 						member.Offset = memberOffset;
 						member.Size = spirvTypeSize(ids, type.MemberTypes[m], memberStride, memberMajor, 1);
-						member.TransposeFloats = spirvTransposeFloats(ids, type.MemberTypes[m], memberMajor);
-						Variables[stage].push_back(member);
+						member.TransposeFloats = spirvTransposeFloats(ids, type.MemberTypes[m], memberStride, memberMajor);
+						Constants->addConstant(shaderType, member);
 
 						// In an array of blocks the plain name is element 0's; every element has
 						// "block[i].member".
 						const core::stringc memberName = member.Name;
 						for (u32 element = 0; descriptorCount != 1 && element < descriptorCount; ++element)
 						{
-							member.Block = blockIndex + (s32)element;
-							member.Name = Blocks[stage][member.Block].Name;
+							member.Buffer = blockIndex + (s32)element;
+							member.Name = blocks[member.Buffer].Name;
 							member.Name += ".";
 							member.Name += memberName;
-							Variables[stage].push_back(member);
+							Constants->addConstant(shaderType, member);
 						}
 					}
 
@@ -1141,174 +1136,6 @@ namespace irr
 					return false;
 			}
 
-			return true;
-		}
-
-		//! Names come from OpName/OpMemberName, so a module compiled with its debug information
-		//! stripped reflects its bindings but nothing addressable by name -- as on the D3D12 side,
-		//! where a stripped blob loses its cbuffer names too.
-		s32 CVulkanUserMaterial::getConstantBufferID(const c8* name, E_SHADER_TYPE stage) const
-		{
-			E_VULKAN_USER_STAGE userStage = EVUS_VERTEX;
-			if (!name || !stageFromShaderType(stage, userStage))
-				return -1;
-
-			for (size_t i = 0; i < Blocks[userStage].size(); ++i)
-				if (Blocks[userStage][i].Name == name)
-					return (s32)i;
-
-			// An array of blocks answers to its bare name with its first element.
-			core::stringc first = name;
-			first += "[0]";
-			for (size_t i = 0; i < Blocks[userStage].size(); ++i)
-				if (Blocks[userStage][i].Name == first)
-					return (s32)i;
-
-			return -1;
-		}
-
-		void CVulkanUserMaterial::initConstants(SVulkanUserConstants& constants) const
-		{
-			for (u32 stage = 0; stage < EVUS_COUNT; ++stage)
-			{
-				constants.Blocks[stage].resize(Blocks[stage].size());
-				for (size_t b = 0; b < Blocks[stage].size(); ++b)
-					constants.Blocks[stage][b].assign(Blocks[stage][b].Size, 0);
-			}
-		}
-
-		bool CVulkanUserMaterial::setConstantBuffer(SVulkanUserConstants& constants, s32 id, const void* data,
-			size_t dataSizeBytes, E_SHADER_TYPE stage) const
-		{
-			E_VULKAN_USER_STAGE userStage = EVUS_VERTEX;
-			if (!data || !stageFromShaderType(stage, userStage))
-				return false;
-			if (id < 0 || (size_t)id >= Blocks[userStage].size())
-				return false;
-
-			std::vector<u8>& scratch = constants.Blocks[userStage][(size_t)id];
-			const size_t bytes = std::min<size_t>(dataSizeBytes, scratch.size());
-			memcpy(scratch.data(), data, bytes);
-			mirrorBlockWrite(constants, userStage, (size_t)id, 0, scratch.data(), (u32)bytes);
-			return true;
-		}
-
-		s32 CVulkanUserMaterial::getVariableID(const c8* name, E_SHADER_TYPE stage) const
-		{
-			E_VULKAN_USER_STAGE userStage = EVUS_VERTEX;
-			if (!name || !stageFromShaderType(stage, userStage))
-				return -1;
-
-			for (size_t i = 0; i < Variables[userStage].size(); ++i)
-				if (Variables[userStage][i].Name == name)
-					return (s32)i;
-
-			return -1;
-		}
-
-		void CVulkanUserMaterial::mirrorBlockWrite(SVulkanUserConstants& constants, E_VULKAN_USER_STAGE stage,
-			size_t blockIndex, u32 offset, const void* data, u32 byteCount) const
-		{
-			// Copied by (set, binding) rather than by name: that pair is what the descriptor actually
-			// is, and two stages may well spell the same block differently.
-			const u32 set = Blocks[stage][blockIndex].Set;
-			const u32 binding = Blocks[stage][blockIndex].Binding;
-			const u32 element = Blocks[stage][blockIndex].Element;
-
-			for (u32 other = 0; other < EVUS_COUNT; ++other)
-			{
-				if ((E_VULKAN_USER_STAGE)other == stage)
-					continue;
-
-				for (size_t b = 0; b < Blocks[other].size(); ++b)
-				{
-					const SVulkanUserUniformBlock& target = Blocks[other][b];
-					std::vector<u8>& scratch = constants.Blocks[other][b];
-					if (target.Set != set || target.Binding != binding || target.Element != element ||
-						offset >= scratch.size())
-						continue;
-
-					const size_t bytes = std::min<size_t>(byteCount, scratch.size() - offset);
-					memcpy(scratch.data() + offset, data, bytes);
-				}
-			}
-		}
-
-		// The writers below truncate silently instead of overflowing when the shader declares a
-		// variable smaller than what the caller supplies -- same defensive spirit as the rest of the
-		// backend, and the same behaviour as the D3D12 one.
-
-		bool CVulkanUserMaterial::setVariable(SVulkanUserConstants& constants, s32 id, const f32* floats, int count,
-			E_SHADER_TYPE stage) const
-		{
-			E_VULKAN_USER_STAGE userStage = EVUS_VERTEX;
-			if (!floats || count <= 0 || !stageFromShaderType(stage, userStage))
-				return false;
-			if (id < 0 || (size_t)id >= Variables[userStage].size())
-				return false;
-
-			const SVulkanUserShaderVariable& variable = Variables[userStage][(size_t)id];
-			if (variable.Block < 0 || (size_t)variable.Block >= Blocks[userStage].size())
-				return false;
-
-			std::vector<u8>& scratch = constants.Blocks[userStage][(size_t)variable.Block];
-			if (variable.Offset >= scratch.size())
-				return false;
-
-			size_t bytes = (size_t)count * sizeof(f32);
-			const size_t available = scratch.size() - variable.Offset;
-			if (bytes > available)
-				bytes = available;
-
-			if (variable.TransposeFloats && count >= variable.TransposeFloats && bytes >= sizeof(f32) * variable.TransposeFloats)
-			{
-				// Transposed into a local copy, never in place: rewriting the caller's array would
-				// silently corrupt the matrix it still holds.
-				core::matrix4 source;
-				memcpy(source.pointer(), floats, sizeof(f32) * 16);
-				const core::matrix4 transposed = source.getTransposed();
-				memcpy(scratch.data() + variable.Offset, transposed.pointer(), sizeof(f32) * variable.TransposeFloats);
-				bytes = sizeof(f32) * 16;
-			}
-			else
-				memcpy(scratch.data() + variable.Offset, floats, bytes);
-
-			mirrorBlockWrite(constants, userStage, (size_t)variable.Block, variable.Offset,
-				scratch.data() + variable.Offset, (u32)bytes);
-			return true;
-		}
-
-		bool CVulkanUserMaterial::setVariable(SVulkanUserConstants& constants, s32 id, const s32* ints, int count,
-			E_SHADER_TYPE stage) const
-		{
-			// Straight to the raw writer: an integer variable is never a matrix, so the transpose
-			// branch above would only be a trap here.
-			if (count <= 0)
-				return false;
-			return setVariableRaw(constants, id, ints, (u32)((size_t)count * sizeof(s32)), stage);
-		}
-
-		bool CVulkanUserMaterial::setVariableRaw(SVulkanUserConstants& constants, s32 id, const void* data,
-			u32 byteCount, E_SHADER_TYPE stage) const
-		{
-			E_VULKAN_USER_STAGE userStage = EVUS_VERTEX;
-			if (!data || byteCount == 0 || !stageFromShaderType(stage, userStage))
-				return false;
-			if (id < 0 || (size_t)id >= Variables[userStage].size())
-				return false;
-
-			const SVulkanUserShaderVariable& variable = Variables[userStage][(size_t)id];
-			if (variable.Block < 0 || (size_t)variable.Block >= Blocks[userStage].size())
-				return false;
-
-			std::vector<u8>& scratch = constants.Blocks[userStage][(size_t)variable.Block];
-			if (variable.Offset >= scratch.size())
-				return false;
-
-			const size_t bytes = std::min<size_t>(byteCount, scratch.size() - variable.Offset);
-			memcpy(scratch.data() + variable.Offset, data, bytes);
-			mirrorBlockWrite(constants, userStage, (size_t)variable.Block, variable.Offset,
-				scratch.data() + variable.Offset, (u32)bytes);
 			return true;
 		}
 

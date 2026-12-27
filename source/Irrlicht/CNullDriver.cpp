@@ -1321,6 +1321,7 @@ namespace irr
 		//! \param color: New color of the ambient light.
 		void CNullDriver::setAmbientLight(const SColorf& color)
 		{
+			AmbientLight = color;
 		}
 
 		//! \return Returns the name of the video driver. Example: In case of the DIRECT3D8

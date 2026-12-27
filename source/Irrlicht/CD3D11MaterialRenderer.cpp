@@ -158,7 +158,7 @@ namespace irr
 
 		CD3D11MaterialRenderer::CD3D11MaterialRenderer(ID3D11Device* device, video::IVideoDriver* driver, CD3D11CallBridge* bridgeCalls, IShaderConstantSetCallBack* callback, IMaterialRenderer* baseRenderer, io::IFileSystem* fileSystem, s32 userData)
 			: Driver(driver), Device(device), Context(NULL), BridgeCalls(bridgeCalls), BaseRenderer(baseRenderer), CallBack(callback), UserData(userData),
-			FileSystem(fileSystem), buffer(NULL), StreamOutputFormat(NULL), Lang(EGSL_DEFAULT)
+			FileSystem(fileSystem), buffer(NULL), StreamOutputFormat(NULL), Lang(EGSL_DEFAULT), BuiltIn(true)
 		{
 #ifdef _DEBUG
 			setDebugName("CD3D11MaterialRenderer");
@@ -362,256 +362,76 @@ namespace irr
 			return true;
 		}
 
-		SShaderVariable* CD3D11MaterialRenderer::getVariable(SShader* sh, s32 id)
+		void CD3D11MaterialRenderer::setConstants(ID3D11MaterialRendererServices* service, SShader* const* stages,
+			const std::shared_ptr<SShaderConstantLayout>& layout)
 		{
-			if (id < 0 || id >= (s32)sh->variableArray.size())
-				return NULL;
-
-			return sh->variableArray[id];
-		}
-
-		SShaderBuffer* CD3D11MaterialRenderer::getBuffer(E_SHADER_TYPE type, s32 id)
-		{
-			SShader* sh = shaders[type];
-
-			if (!sh)
-				return NULL;
-
-			if (id < 0 || id >= (s32)sh->bufferArray.size())
-				return NULL;
-
-			return sh->bufferArray[id];
-		}
-
-		bool CD3D11MaterialRenderer::setVariableRaw(s32 id, const void* data, u32 byteCount, E_SHADER_TYPE type)
-		{
-			SShader* sh = shaders[type];
-
-			if (!sh || !data)
-				return false;
-
-			SShaderVariable* var = getVariable(sh, id);
-
-			if (!var)
-				return false;
-
-			SShaderBuffer* buff = getBuffer(type, var->buffer);
-			if (buff == NULL)
-				return false;
-
-			if (byteCount > buff->size - var->offset)
+			CShaderConstantRecorder& recorder = service->getConstantRecorder();
+			const CShaderConstantRecorder::CScope recorded(recorder, layout, service->getDrawnMaterial(), CallBack != NULL);
+			if (CallBack)
+				CallBack->OnSetConstants(service, UserData);
+			for (u32 stage = 0; stage < EST_COUNT; ++stage)
 			{
-				os::Printer::log((irr::core::stringw(L"Failed to set shader constant ") + irr::core::stringw(var->name) + L" entity to large").c_str());
-				return false;
-			}
-
-			memcpy((c8*)buff->cData + var->offset, data, byteCount);
-			return true;
-		}
-
-		bool CD3D11MaterialRenderer::setVariable(s32 id, const f32* floats, int count, E_SHADER_TYPE type)
-		{
-			SShader* sh = shaders[type];
-
-			if (!sh)
-				return false;
-
-			SShaderVariable* var = getVariable(sh, id);
-
-			if (!var)
-				return false;
-
-			// if it is a matrix transpose it, in a copy: the caller may hand the same one over again.
-			// The floats are a core::matrix4 even when fewer than 16 are asked for (float4x3).
-			core::matrix4 transposed;
-			const bool isMatrix = var->classType == D3D_SVC_MATRIX_COLUMNS;
-			if (isMatrix)
-			{
-				memcpy(transposed.pointer(), floats, 16 * sizeof(f32));
-				transposed = transposed.getTransposed();
-			}
-			SShaderBuffer* buff = getBuffer(type, var->buffer);
-			if (buff == NULL)
-				return false;
-			c8* byteData = (c8*)buff->cData;
-			byteData += var->offset;
-
-			if (count * sizeof(f32) > buff->size - var->offset)
-			{
-				os::Printer::log((irr::core::stringw(L"Failed to set shader constant ") + irr::core::stringw(var->name) + L" entity to large").c_str());
-				return false;
-			}
-
-			memcpy(byteData, floats, count * sizeof(f32));
-			if (isMatrix)
-				memcpy(byteData, transposed.pointer(), core::min_(count, 16) * sizeof(f32));
-
-			return true;
-		}
-
-		bool CD3D11MaterialRenderer::setVariable(s32 id, const s32* ints, int count, E_SHADER_TYPE type)
-		{
-			SShader* sh = shaders[type];
-
-			if (!sh)
-				return false;
-
-			SShaderVariable* var = getVariable(sh, id);
-
-			if (!var)
-				return false;
-
-			SShaderBuffer* buff = getBuffer(type, var->buffer);
-			if (buff == NULL)
-				return false;
-			c8* byteData = (c8*)buff->cData;
-			byteData += var->offset;
-			memcpy(byteData, ints, count * sizeof(s32));
-			;
-
-			return true;
-		}
-
-		bool CD3D11MaterialRenderer::setConstantBuffer(s32 id, const void* data, E_SHADER_TYPE type, ID3D11DeviceContext* context)
-		{
-			SShaderBuffer* buff = getBuffer(type, id);
-
-			if (!buff)
-				return false;
-
-			if (!context)
-				context = Context;
-
-			D3D11_MAPPED_SUBRESOURCE mappedData;
-
-			HRESULT hr = context->Map(buff->data, 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedData);
-
-			if (FAILED(hr))
-			{
-				logFormatError(hr, "Could not map constant buffer in shader");
-				return false;
-			}
-
-			memcpy(mappedData.pData, data, buff->size);
-
-			context->Unmap(buff->data, 0);
-
-			return false;
-		}
-
-		s32 CD3D11MaterialRenderer::getConstantBufferID(const c8* name, E_SHADER_TYPE type)
-		{
-			SShader* sh = shaders[type];
-
-			if (sh)
-			{
-				const u32 size = sh->bufferArray.size();
-
-				for (u32 i = 0; i < size; ++i)
+				if (!stages[stage])
+					continue;
+				ID3D11Buffer* buffers[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT] = {};
+				u32 count = 0;
+				for (const SShaderConstantBuffer& declared : layout->getBuffers((E_SHADER_TYPE)stage))
 				{
-					if (sh->bufferArray[i]->name == name)
-						return i;
+					SConstantAddress address;
+					if (declared.Register >= _countof(buffers) || !recorder.getAddress(declared, address))
+						continue;
+					buffers[declared.Register] = reinterpret_cast<ID3D11Buffer*>(address.Buffer);
+					count = core::max_(count, declared.Register + 1);
 				}
+				service->getBridgeCalls()->setConstantBuffers((E_SHADER_TYPE)stage, buffers, count);
 			}
-
-			core::stringc s = "HLSL buffer to get ID not found: '";
-			s += name;
-			s += "'. Available buffers are:";
-			os::Printer::log(s.c_str(), ELL_WARNING);
-
-			printBuffers(type);
-
-			return -1;
-		}
-
-		s32 CD3D11MaterialRenderer::getVariableID(const c8* name, E_SHADER_TYPE type)
-		{
-			SShader* sh = shaders[type];
-
-			if (sh)
-			{
-				const u32 size = sh->variableArray.size();
-
-				for (u32 i = 0; i < size; ++i)
-				{
-					if (strcmp(sh->variableArray[i]->name.c_str(), name) == 0)
-						return i;
-				}
-			}
-
-			core::stringc s = "HLSL variable to get ID not found: '";
-			s += name;
-			s += "'. Available variables are:";
-			os::Printer::log(s.c_str(), ELL_WARNING);
-
-			printVariables(type);
-
-			return -1;
 		}
 
 		bool CD3D11MaterialRenderer::OnRender(IMaterialRendererServices* service, IVertexDescriptor* vtxtype)
+		{
+			return render(service, vtxtype, shaders, Constants);
+		}
+
+		bool CD3D11MaterialRenderer::render(IMaterialRendererServices* service, IVertexDescriptor* vtxtype, SShader* const* stages,
+			const std::shared_ptr<SShaderConstantLayout>& layout)
 		{
 			// Resolve from `service` (the driver actually drawing, possibly a deferred recording
 			// context), never the members captured at createMaterialRenderers() time -- those are
 			// permanently the immediate context. See ID3D11MaterialRendererServices.
 			ID3D11MaterialRendererServices* d3dService = static_cast<ID3D11MaterialRendererServices*>(service);
-			ID3D11DeviceContext* context = d3dService ? d3dService->getContext() : Context;
-			CD3D11CallBridge* bridge = d3dService ? d3dService->getBridgeCalls() : BridgeCalls;
+			CD3D11CallBridge* bridge = d3dService->getBridgeCalls();
 
-			if (!context || !bridge)
+			if (!d3dService->getContext() || !bridge || !layout)
 				return false;
 
 			//	if(BaseRenderer && (vtxtype == EVT_STANDARD || vtxtype == EVT_2TCOORDS || vtxtype == EVT_TANGENTS))
 			//		BaseRenderer->OnRender(service, vtxtype);
 
-			if (CallBack)
-				CallBack->OnSetConstants(service, UserData);
-			if (BaseRenderer)
-			{
-				if (shaders[EST_VERTEX_SHADER])
-					shaders[EST_VERTEX_SHADER]->UnMapAll(context);
-
-				if (shaders[EST_PIXEL_SHADER])
-					shaders[EST_PIXEL_SHADER]->UnMapAll(context);
-
-				if (shaders[EST_GEOMETRY_SHADER])
-					shaders[EST_GEOMETRY_SHADER]->UnMapAll(context);
-				else if (shaders[EST_STREAM_OUTPUT_SHADER])
-					shaders[EST_STREAM_OUTPUT_SHADER]->UnMapAll(context);
-
-				if (shaders[EST_HULL_SHADER])
-					shaders[EST_HULL_SHADER]->UnMapAll(context);
-
-				if (shaders[EST_DOMAIN_SHADER])
-					shaders[EST_DOMAIN_SHADER]->UnMapAll(context);
-
-				if (shaders[EST_COMPUTE_SHADER])
-					shaders[EST_COMPUTE_SHADER]->UnMapAll(context);
-			}
+			setConstants(d3dService, stages, layout);
 
 			// Binding a null VS is what the debug layer reports as DEVICE_DRAW_VERTEX_SHADER_NOT_SET
 			// one draw later -- name the offender here instead, where we still know what it is.
-			if (!shaders[EST_VERTEX_SHADER])
+			if (!stages[EST_VERTEX_SHADER])
 			{
 				core::stringc msg = "OnRender: NO VERTEX SHADER, vtx=";
 				msg += (vtxtype && vtxtype->getName().size()) ? vtxtype->getName().c_str() : "?";
 				msg += " renderer="; msg += (s32)(size_t)this;
 				msg += " base="; msg += (s32)(BaseRenderer != 0);
 				msg += " cb="; msg += (s32)(CallBack != 0);
-				msg += " ps="; msg += (s32)(shaders[EST_PIXEL_SHADER] != 0);
+				msg += " ps="; msg += (s32)(stages[EST_PIXEL_SHADER] != 0);
 				os::Printer::log(msg.c_str(), ELL_ERROR);
 			}
 
-			bridge->setVertexShader(shaders[EST_VERTEX_SHADER]);
-			bridge->setPixelShader(shaders[EST_PIXEL_SHADER]);
-			if (shaders[EST_GEOMETRY_SHADER])
-				bridge->setGeometryShader(shaders[EST_GEOMETRY_SHADER]);
+			bridge->setVertexShader(stages[EST_VERTEX_SHADER]);
+			bridge->setPixelShader(stages[EST_PIXEL_SHADER]);
+			if (stages[EST_GEOMETRY_SHADER])
+				bridge->setGeometryShader(stages[EST_GEOMETRY_SHADER]);
 			else
-				bridge->setGeometryShader(shaders[EST_STREAM_OUTPUT_SHADER]);
+				bridge->setGeometryShader(stages[EST_STREAM_OUTPUT_SHADER]);
 
-			bridge->setHullShader(shaders[EST_HULL_SHADER]);
-			bridge->setDomainShader(shaders[EST_DOMAIN_SHADER]);
-			bridge->setComputeShader(shaders[EST_COMPUTE_SHADER]);
+			bridge->setHullShader(stages[EST_HULL_SHADER]);
+			bridge->setDomainShader(stages[EST_DOMAIN_SHADER]);
+			bridge->setComputeShader(stages[EST_COMPUTE_SHADER]);
 
 			return true;
 		}
@@ -620,20 +440,15 @@ namespace irr
 		{
 			// Same per-call resolution as OnRender above.
 			ID3D11MaterialRendererServices* d3dService = static_cast<ID3D11MaterialRendererServices*>(service);
-			ID3D11DeviceContext* context = d3dService ? d3dService->getContext() : Context;
-			CD3D11CallBridge* bridge = d3dService ? d3dService->getBridgeCalls() : BridgeCalls;
+			CD3D11CallBridge* bridge = d3dService->getBridgeCalls();
 
-			if (!context || !bridge)
+			if (!d3dService->getContext() || !bridge || !Constants)
 				return false;
 
 			//	if(BaseRenderer && (vtxtype == EVT_STANDARD || vtxtype == EVT_2TCOORDS || vtxtype == EVT_TANGENTS))
 			//		BaseRenderer->OnRender(service, vtxtype);
 
-			if (CallBack)
-				CallBack->OnSetConstants(service, UserData);
-			// A compute material has no BaseRenderer, so gating this left its cbuffers never uploaded.
-			if (shaders[EST_COMPUTE_SHADER])
-				shaders[EST_COMPUTE_SHADER]->UnMapAll(context);
+			setConstants(d3dService, shaders, Constants);
 			bridge->setComputeShader(shaders[EST_COMPUTE_SHADER]);
 
 			return true;
@@ -663,64 +478,6 @@ namespace irr
 				BaseRenderer->OnUnsetMaterial();
 		}
 
-		//! get shader signature
-		void* CD3D11MaterialRenderer::getShaderByteCode() const
-		{
-			return buffer ? buffer->GetBufferPointer() : NULL;
-		}
-
-		//! get shader signature size
-		u32 CD3D11MaterialRenderer::getShaderByteCodeSize() const
-		{
-			return buffer ? buffer->GetBufferSize() : 0;
-		}
-
-		void CD3D11MaterialRenderer::printVariables(E_SHADER_TYPE type)
-		{
-			SShader* sh = shaders[type];
-
-			if (!sh)
-				return;
-
-			core::stringc text = "";
-
-			const u32 size = sh->variableArray.size();
-			for (u32 i = 0; i < size; ++i)
-			{
-				text += "Name: ";
-				text += sh->variableArray[i]->name;
-				text += " Size: ";
-				text += sh->variableArray[i]->size;
-				text += " Offset: ";
-				text += sh->variableArray[i]->offset;
-				text += "\n";
-			}
-			os::Printer::log(text.c_str());
-		}
-
-		void CD3D11MaterialRenderer::printBuffers(E_SHADER_TYPE type)
-		{
-			SShader* sh = shaders[type];
-
-			if (!sh)
-				return;
-
-			core::stringc text = "";
-
-			const u32 size = sh->bufferArray.size();
-
-			for (u32 i = 0; i < size; ++i)
-			{
-				text += "Name: ";
-				text += sh->bufferArray[i]->name;
-				text += " Size: ";
-				text += sh->bufferArray[i]->size;
-				text += "\n";
-			}
-
-			os::Printer::log(text.c_str());
-		}
-
 		bool CD3D11MaterialRenderer::init(const c8* vertexShaderProgram, const c8* vertexShaderEntryPointName, E_VERTEX_SHADER_TYPE vsCompileTarget,
 			const c8* pixelShaderProgram, const c8* pixelShaderEntryPointName, E_PIXEL_SHADER_TYPE psCompileTarget,
 			const c8* geometryShaderProgram, const c8* geometryShaderEntryPointName, E_GEOMETRY_SHADER_TYPE gsCompileTarget,
@@ -728,6 +485,7 @@ namespace irr
 			const c8* domainShaderProgram, const c8* domainShaderEntryPointName, E_DOMAIN_SHADER_TYPE dsCompileTarget,
 			const c8* computeShaderProgram, const c8* computeShaderEntryPointName, E_COMPUTE_SHADER_TYPE csCompileTarget)
 		{
+			Constants = std::make_shared<SShaderConstantLayout>();
 			if (vsCompileTarget < 0 || vsCompileTarget > EVST_COUNT)
 			{
 				os::Printer::log("Invalid HLSL vertex shader compilation target.", ELL_ERROR);
@@ -857,71 +615,6 @@ namespace irr
 			return true;
 		}
 
-		SShaderBuffer* CD3D11MaterialRenderer::createConstantBuffer(D3D11_SHADER_BUFFER_DESC& bufferDesc, E_SHADER_TYPE  type)
-		{
-			SShaderBuffer* sBuffer = NULL;
-
-			// take the same buffer from the other shader if it has the same name
-
-			SShader* shader = shaders[type];
-
-			if (shader == NULL)
-				return NULL;
-
-			bool found = false;
-
-			for (u32 j = 0; j < shader->bufferArray.size(); ++j)
-			{
-				if (shader->bufferArray[j]->name == bufferDesc.Name)
-				{
-					sBuffer = shader->bufferArray[j];
-					sBuffer->AddRef();
-					found = true;
-					break;
-				}
-			}
-
-			// no buffer found so create a new one
-			if (!sBuffer)
-			{
-				sBuffer = new SShaderBuffer();
-				sBuffer->name = bufferDesc.Name;
-				sBuffer->size = bufferDesc.Size;
-			}
-
-			if (!sBuffer->data)
-			{
-				D3D11_BUFFER_DESC cbDesc;
-				cbDesc.ByteWidth = sBuffer->size;
-				cbDesc.Usage = D3D11_USAGE_DYNAMIC;
-				cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-				cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-				cbDesc.MiscFlags = 0;
-				cbDesc.StructureByteStride = 0;
-
-				// Create the buffer.
-				HRESULT hr = Device->CreateBuffer(&cbDesc, NULL, &sBuffer->data);
-
-				if (FAILED(hr) || !sBuffer->data)
-				{
-					core::stringc error = "Could not create constant buffer \"";
-					error += sBuffer->name;
-					error += "\"";
-
-					logFormatError(hr, error);
-
-					delete sBuffer;
-
-					return NULL;
-				}
-
-				// Zero until set, as on the other drivers: a constant nobody sets would read what was there.
-				sBuffer->cData = calloc(1, sBuffer->size);
-			}
-
-			return sBuffer;
-		}
-
 		void CD3D11MaterialRenderer::createResources(ID3DBlob* code, E_SHADER_TYPE type)
 		{
 			// D3DXCompile
@@ -958,41 +651,33 @@ namespace irr
 					ZeroMemory(&bufferDesc, sizeof(D3D11_SHADER_BUFFER_DESC));
 					reflectionBuffer->GetDesc(&bufferDesc);
 
-					SShaderBuffer* sBuffer = createConstantBuffer(bufferDesc, type);
+					SShaderConstantBuffer constants;
+					constants.Name = bufferDesc.Name;
+					constants.Register = resourceDesc.BindPoint;
+					constants.Size = bufferDesc.Size;
+					const s32 constantBuffer = Constants->addBuffer(type, constants, false);
 
-					if (sBuffer)
+					// add vars to shader
+					for (u32 j = 0; j < bufferDesc.Variables; j++)
 					{
-						irr::core::stringc bufferstring = sBuffer->name;
-						bufferstring += " Bind Point : ";
-						bufferstring += resourceDesc.BindPoint;
+						ID3D11ShaderReflectionVariable* var = reflectionBuffer->GetVariableByIndex(j);
 
-						os::Printer::log(bufferstring.c_str(), irr::ELL_DEBUG);
-						sBuffer->bindPoint = resourceDesc.BindPoint;
-						sh->bufferArray.push_back(sBuffer);
+						D3D11_SHADER_VARIABLE_DESC varDesc;
+						ZeroMemory(&varDesc, sizeof(D3D11_SHADER_VARIABLE_DESC));
+						var->GetDesc(&varDesc);
 
-						// add vars to shader
-						for (u32 j = 0; j < bufferDesc.Variables; j++)
-						{
-							ID3D11ShaderReflectionVariable* var = reflectionBuffer->GetVariableByIndex(j);
+						D3D11_SHADER_TYPE_DESC typeDesc;
+						ZeroMemory(&typeDesc, sizeof(D3D11_SHADER_TYPE_DESC));
+						var->GetType()->GetDesc(&typeDesc);
 
-							D3D11_SHADER_VARIABLE_DESC varDesc;
-							ZeroMemory(&varDesc, sizeof(D3D11_SHADER_VARIABLE_DESC));
-							var->GetDesc(&varDesc);
-
-							D3D11_SHADER_TYPE_DESC typeDesc;
-							ZeroMemory(&typeDesc, sizeof(D3D11_SHADER_TYPE_DESC));
-							var->GetType()->GetDesc(&typeDesc);
-
-							SShaderVariable* sv = new SShaderVariable();
-							sv->name = varDesc.Name;
-							sv->buffer = sh->bufferArray.size() - 1;
-							sv->offset = varDesc.StartOffset;
-							sv->size = varDesc.Size;
-							sv->baseType = typeDesc.Type;
-							sv->classType = typeDesc.Class;
-
-							sh->variableArray.push_back(sv);
-						}
+						SShaderConstant constant;
+						constant.Name = varDesc.Name;
+						constant.Buffer = constantBuffer;
+						constant.Offset = varDesc.StartOffset;
+						constant.Size = varDesc.Size;
+						if (typeDesc.Class == D3D_SVC_MATRIX_COLUMNS && typeDesc.Type == D3D_SVT_FLOAT && typeDesc.Columns >= 3)
+							constant.TransposeFloats = (u8)(4 * typeDesc.Columns);
+						Constants->addConstant(type, constant);
 					}
 
 					break;

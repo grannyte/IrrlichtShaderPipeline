@@ -15,6 +15,7 @@
 
 #include "IMaterialRenderer.h"
 #include "ID3D11MaterialRendererServices.h"
+#include "SMaterialConstants.h"
 
 #include <d3d11.h>
 #include "CD3D11VertexDescriptor.h"
@@ -39,81 +40,6 @@ namespace irr
 		class CD3D11VertexDeclaration;
 		class CD3D11CallBridge;
 
-		struct SShaderBuffer
-		{
-			SShaderBuffer()
-				: data(NULL), name(""), size(-1), cData(NULL)
-			{
-			}
-
-			~SShaderBuffer()
-			{
-				os::Printer::log((irr::core::stringc("SShaderBuffer:") + name).c_str());
-				if (cData)
-					free(cData);
-			}
-
-			void AddRef()
-			{
-				if (data)
-					data->AddRef();
-			};
-
-			void Release()
-			{
-				if (data)
-					if (!data->Release())
-					{
-						delete this;
-					}
-			};
-
-			// name of the buffer
-			core::stringc name;
-
-			// size in bytes
-			s32 size;
-
-			// size in bytes
-			u32 bindPoint;
-
-			// data on the gpu
-			ID3D11Buffer* data;
-
-			// whole data that will be pushed to the gpu
-			void* cData;
-		};
-
-		struct SShaderVariable
-		{
-			SShaderVariable()
-				: offset(-1), name(""), buffer(NULL), size(-1), baseType(-1), classType(-1)
-			{
-			}
-
-			~SShaderVariable()
-			{
-				os::Printer::log((irr::core::stringc("SShaderVariable:") + name).c_str());
-			}
-
-			s32 buffer;
-
-			// name of the var
-			core::stringc name;
-
-			// offset in the buffer
-			s32 offset;
-
-			// eg sizeof(float)
-			s32 size;
-
-			// eg float, int etc
-			s32 baseType;
-
-			// eg matrix, vector etc
-			s32 classType;
-		};
-
 		struct SShader
 		{
 			SShader()
@@ -125,89 +51,21 @@ namespace irr
 				typedBuffersUsed = 0;
 			}
 
-			~SShader()
-			{
-				const u32 size = variableArray.size();
-
-				for (u32 i = 0; i < size; ++i)
-				{
-					delete variableArray[i];
-				}
-
-				variableArray.clear();
-				bufferArray.clear();
-			}
-
 			void AddRef()
 			{
-				const u32 size = bufferArray.size();
-
-				for (u32 i = 0; i < size; ++i)
-					bufferArray[i]->AddRef();
-
 				if (shader)
 					shader->AddRef();
 			}
 
 			void Release()
 			{
-				const u32 size = bufferArray.size();
-
-				for (u32 i = 0; i < size; ++i)
-				{
-					bufferArray[i]->Release();
-				}
-
 				if (shader)
 					if (!shader->Release())
 					{
 						delete this;
 					}
 			}
-			void UnMapAll(ID3D11DeviceContext* Context)
-			{
-				buffs.resize(bufferArray.size());
-				for (int i = 0; i < bufferArray.size(); ++i)
-				{
-					D3D11_MAPPED_SUBRESOURCE mappedData;
-					ZeroMemory(&mappedData, sizeof(D3D11_MAPPED_SUBRESOURCE));
-					HRESULT hr = Context->Map(bufferArray[i]->data, 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedData);
-					if (FAILED(hr))
-					{
-						irr::core::stringc Map = "Could not map Buffer";
-						Map += bufferArray[i]->name;
-						irr::video::logFormatError(hr, Map.c_str());;
-						return;
-					}
 
-					memcpy(mappedData.pData, bufferArray[i]->cData, bufferArray[i]->size);
-
-					Context->Unmap(bufferArray[i]->data, 0);
-					buffs[i] = bufferArray[i]->data;
-				}
-			}
-			void RealocateBufferPointers()
-			{
-				// one slot per register up to the highest one used
-				u32 BuffCnt = 0;
-
-				for (int i = 0; i < bufferArray.size(); ++i)
-				{
-					BuffCnt = std::max<u32>(bufferArray[i]->bindPoint + 1, BuffCnt);
-				}
-
-				buffs.assign(BuffCnt, 0);
-
-				for (int i = 0; i < bufferArray.size(); ++i)
-				{
-					buffs[bufferArray[i]->bindPoint] = bufferArray[i]->data;
-				}
-			}
-			// constant buffers in the shader
-			std::vector<SShaderBuffer*> bufferArray;
-
-			std::vector<ID3D11Buffer*> buffs;
-			//
 			u32 samplersUsed;
 			u32 texturesUsed;
 			//! t# registers of a StructuredBuffer, ByteAddressBuffer or Buffer<T>; the last kind again apart.
@@ -215,10 +73,6 @@ namespace irr
 			u32 typedBuffersUsed;
 			u32 multisampledUsed = 0;	//!< The textures declared as Texture2DMS.
 			bool StreamOutput = false;	//!< A geometry shader whose primitives are captured and never drawn.
-
-			// all vars in all buffers
-			// all vars are in one array for quicker access (no searching is needed)
-			std::vector<SShaderVariable*> variableArray;
 
 			IUnknown* shader;
 
@@ -256,30 +110,6 @@ namespace irr
 			//! Destructor
 			virtual ~CD3D11MaterialRenderer();
 
-			//! sets a variable in the shader.
-			//! \param id: Id of the variable
-			//! \param floats: Pointer to array of floats
-			//! \param count: Amount of floats in array.
-			//! \param type: Shader type.
-			virtual bool setVariable(s32 id, const f32* floats, int count, E_SHADER_TYPE type);
-
-			virtual bool setVariable(s32 id, const s32* ints, int count, E_SHADER_TYPE type);
-
-			//! Width-aware write, so a 64-bit type does not copy only half its bytes.
-			virtual bool setVariableRaw(s32 id, const void* data, u32 byteCount, E_SHADER_TYPE type);
-
-			virtual s32 getVariableID(const c8* name, E_SHADER_TYPE type);
-
-			virtual s32 getConstantBufferID(const c8* name, E_SHADER_TYPE type);
-
-			//! sets a constant buffer in the shader (only use this if you are know what you are doing).
-			//! Hint: http://blog.signalsondisplay.com/?p=244
-			//! \param id: Id of the constant buffer
-			//! \param data: Pointer to a structure that represents the buffer
-			//! \param type: Shader type.
-			//! \param context: Context to map on; null uses the immediate one captured at construction. Pass the caller's own (see ID3D11MaterialRendererServices) when recording.
-			virtual bool setConstantBuffer(s32 id, const void* data, E_SHADER_TYPE type, ID3D11DeviceContext* context = nullptr);
-
 			virtual bool OnRender(IMaterialRendererServices* service, IVertexDescriptor* vtxtype)_IRR_OVERRIDE_;
 
 			virtual bool OnCompute(IMaterialRendererServices* service) _IRR_OVERRIDE_;
@@ -295,11 +125,17 @@ namespace irr
 				return BaseRenderer ? BaseRenderer->isTransparent() : false;
 			}
 
-			//! get shader signature
-			virtual void* getShaderByteCode() const;
+			//! The compiled shader that input layouts are made for, null if there is none.
+			/** \param vtxtype That of the draw, as in OnRender() */
+			virtual ID3D10Blob* getSignature(IVertexDescriptor* vtxtype) const { return buffer; }
 
-			//! get shader signature size
-			virtual u32 getShaderByteCodeSize() const;
+			//! Whether the shaders are the engine's, which get the color of a vertex as it is: see CD3D11CallBridge::setInputLayout().
+			bool isBuiltIn() const { return BuiltIn; }
+
+			virtual std::shared_ptr<const SShaderConstantLayout> getConstantLayout() const override
+			{
+				return BuiltIn ? std::shared_ptr<const SShaderConstantLayout>() : Constants;
+			}
 
 		protected:
 			CD3D11MaterialRenderer(ID3D11Device* device, video::IVideoDriver* driver, CD3D11CallBridge* bridgeCalls, IShaderConstantSetCallBack* callback, IMaterialRenderer* baseRenderer, io::IFileSystem* fileSystem = 0, s32 userData = 0);
@@ -313,12 +149,17 @@ namespace irr
 
 			bool createShader(const char* code, const char* entryPointName, const char* targetName, UINT flags, E_SHADER_TYPE type);
 
-			SShaderBuffer* createConstantBuffer(D3D11_SHADER_BUFFER_DESC& bufferDesc, E_SHADER_TYPE  type);
 
 			void createResources(ID3D10Blob* program, E_SHADER_TYPE type);
 
-			void printVariables(E_SHADER_TYPE type);
-			void printBuffers(E_SHADER_TYPE type);
+			//! Sets the constants and binds the shaders. Writes to no member: other contexts may draw meanwhile.
+			/** \param stages Null where there is no shader, by E_SHADER_TYPE
+			\param layout Of their constants */
+			bool render(IMaterialRendererServices* service, IVertexDescriptor* vtxtype, SShader* const* stages,
+				const std::shared_ptr<SShaderConstantLayout>& layout);
+
+			//! The part that a dispatch has as well.
+			void setConstants(ID3D11MaterialRendererServices* service, SShader* const* stages, const std::shared_ptr<SShaderConstantLayout>& layout);
 
 			void addMacros(core::array<D3D_SHADER_MACRO>& macroArray);
 
@@ -326,9 +167,6 @@ namespace irr
 				UINT flags, ID3DBlob** ppCode);
 
 			E_GPU_SHADING_LANGUAGE Lang;
-
-			SShaderVariable* getVariable(SShader* sh, s32 id);
-			SShaderBuffer* getBuffer(E_SHADER_TYPE type, s32 id);
 
 			// DX 11 objects
 			ID3D11Device* Device;
@@ -339,8 +177,6 @@ namespace irr
 			IVideoDriver* Driver;
 			IMaterialRenderer* BaseRenderer;
 
-			SMaterial CurrentMaterial;
-
 			s32 UserData;
 
 			ID3D10Blob* buffer;
@@ -348,6 +184,12 @@ namespace irr
 			io::IFileSystem* FileSystem;	//!< of the includes, may be 0
 
 			SShader* shaders[EST_COUNT];
+
+			//! Of the shaders above, made by init()
+			std::shared_ptr<SShaderConstantLayout> Constants;
+
+			//! Whether the engine sets all the constants, and an application can not.
+			bool BuiltIn = false;
 
 			CD3D11CallBridge* BridgeCalls;
 

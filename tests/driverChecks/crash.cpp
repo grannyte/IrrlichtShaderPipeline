@@ -9,7 +9,8 @@ static void walk(CONTEXT c, HANDLE thread)
 {
 	HANDLE p = GetCurrentProcess();
 	SymSetOptions(SYMOPT_LOAD_LINES | SYMOPT_UNDNAME);
-	SymInitialize(p, 0, TRUE);
+	static const BOOL ready = SymInitialize(p, 0, TRUE);
+	(void)ready;
 	STACKFRAME64 f = {};
 	f.AddrPC.Offset = c.Rip; f.AddrFrame.Offset = c.Rbp; f.AddrStack.Offset = c.Rsp;
 	f.AddrPC.Mode = f.AddrFrame.Mode = f.AddrStack.Mode = AddrModeFlat;
@@ -26,8 +27,13 @@ static void walk(CONTEXT c, HANDLE thread)
 volatile long gProgress = 0;
 static LONG WINAPI onCrash(EXCEPTION_POINTERS* e)
 {
+	// Two threads at once where they got in each other's way: dbghelp can only be used by one, and both matter.
+	static SRWLOCK lock = SRWLOCK_INIT;
+	AcquireSRWLockExclusive(&lock);
 	printf("CRASH %08lx\n", e->ExceptionRecord->ExceptionCode);
 	walk(*e->ContextRecord, GetCurrentThread());
+	ReleaseSRWLockExclusive(&lock);
+	Sleep(1000);
 	TerminateProcess(GetCurrentProcess(), 139);
 	return EXCEPTION_EXECUTE_HANDLER;
 }

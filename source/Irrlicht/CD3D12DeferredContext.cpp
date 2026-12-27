@@ -197,6 +197,7 @@ namespace irr
 				return;
 
 			frame.ConstantRingOffset = 0;
+			ConstantRecorder.startRecording(frame.ConstantRecording);
 			frame.ShaderVisibleSRVNext = 0;
 			BindlessTable.Heap = nullptr;
 			frame.VertexRingOffset = 0;

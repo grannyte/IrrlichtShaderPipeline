@@ -66,36 +66,6 @@ namespace irr
 		//! not a per-material total. Shared with CD3D12Driver.h, which includes this.
 		static const UINT MaxUserShaderCBVSlotsPerStage = 8;
 
-		//! A reflected constant buffer variable, the same Name->{buffer, offset, size} table
-		//! CD3D11MaterialRenderer::createResources() builds.
-		struct SD3D12UserShaderVariable
-		{
-			core::stringc Name;
-			s32 Buffer = 0; //!< Index into VSBuffers/PSBuffers, not the HLSL register.
-			UINT Offset = 0;
-			UINT Size = 0;
-			//! Set for a float4x4 or float4x3 reflected as D3D_SVC_MATRIX_COLUMNS (HLSL's default column-major
-			//! packing). core::matrix4 is row-major, so these must be transposed on the way in or
-			//! every matrix arrives transposed and the geometry is destroyed.
-			u8 TransposeFloats = 0; // 16 for a float4x4, 12 for a float4x3
-
-			bool operator==(const SD3D12UserShaderVariable& other) const
-			{
-				return Name == other.Name && Buffer == other.Buffer && Offset == other.Offset && Size == other.Size &&
-					TransposeFloats == other.TransposeFloats;
-			}
-		};
-
-		//! A reflected cbuffer. BindPoint/Space decide which descriptor table covers it. Its values
-		//! are in the driver recording the draw, see CD3D12Driver::getConstants().
-		struct SD3D12UserShaderCBuffer
-		{
-			core::stringc Name;
-			UINT BindPoint = 0;
-			UINT Space = 0;
-			UINT Size = 0; //!< Bytes.
-		};
-
 		//! The 5 programmable graphics stages, in the order buildMaterialRootSignature() assigns
 		//! root parameter indices -- so materials declaring cbuffers at the same (stage, space)
 		//! pairs get an identical layout and can share one root signature.
@@ -135,35 +105,23 @@ namespace irr
 		class CD3D12MaterialRenderer : public IMaterialRenderer
 		{
 		public:
-			//! compileMeshFromHLSL(): VS is the mesh shader and HS the amplification shader, if any,
-			//! the VSBuffers, HSBuffers and so on included.
+			//! compileMeshFromHLSL(): VS is the mesh shader and HS the amplification shader, if any.
 			bool Mesh = false;
 			ComPtr<ID3DBlob> VS;
 			ComPtr<ID3DBlob> PS;
 			//! EVT_2TCOORDS variant, non-null only for the multi-texture built-in materials.
 			ComPtr<ID3DBlob> VS2TCoords;
-			ComPtr<ID3DBlob> PS2TCoords;
 			ComPtr<ID3DBlob> GS;
 			//! HS/DS only exist together, except for Mesh; both present means this material draws with
 			//! PATCH topology.
 			ComPtr<ID3DBlob> HS;
 			ComPtr<ID3DBlob> DS;
 			ComPtr<ID3DBlob> CS;
-			//! Only of compileRayTracing(), which has none of the stages above. CSBuffers and CSVariables are those of all
-			//! its shaders.
+			//! Only of compileRayTracing(), which has none of the stages above.
 			std::unique_ptr<SD3D12RayPipeline> Rays;
-			std::vector<SD3D12UserShaderCBuffer> VSBuffers;
-			std::vector<SD3D12UserShaderCBuffer> PSBuffers;
-			std::vector<SD3D12UserShaderCBuffer> GSBuffers;
-			std::vector<SD3D12UserShaderCBuffer> HSBuffers;
-			std::vector<SD3D12UserShaderCBuffer> DSBuffers;
-			std::vector<SD3D12UserShaderCBuffer> CSBuffers;
-			std::vector<SD3D12UserShaderVariable> VSVariables;
-			std::vector<SD3D12UserShaderVariable> PSVariables;
-			std::vector<SD3D12UserShaderVariable> GSVariables;
-			std::vector<SD3D12UserShaderVariable> HSVariables;
-			std::vector<SD3D12UserShaderVariable> DSVariables;
-			std::vector<SD3D12UserShaderVariable> CSVariables;
+			//! The reflected cbuffers, null for a built-in material. Those of all the shaders of a ray tracing material
+			//! are in the compute stage. The values are in the material or the driver, see CShaderConstantRecorder.
+			std::shared_ptr<SShaderConstantLayout> Constants;
 			//! Non-null means this GS writes stream-output rather than rasterizing. D3D12 has no
 			//! equivalent of CreateGeometryShaderWithStreamOutput -- the same blob serves both, only
 			//! the PSO differs. grab()/drop()'d.
@@ -192,6 +150,9 @@ namespace irr
 			D3D12_BLEND CustomSrcBlendAlpha = D3D12_BLEND_ONE;
 			D3D12_BLEND CustomDestBlendAlpha = D3D12_BLEND_ZERO;
 			D3D12_BLEND_OP CustomBlendOp = D3D12_BLEND_OP_ADD;
+
+			//! Its shaders are those of CFixedFunction.h, see CD3D12Driver::resolveInputLayout().
+			bool BuiltIn = false;
 
 			//! Base E_MATERIAL_TYPE of a user shader: the blend fields above are copied from it at
 			//! registration, as CD3D11MaterialRenderer delegates to its BaseRenderer. Also read so
@@ -226,8 +187,9 @@ namespace irr
 			UINT BindlessRootSlot = 0;
 
 			//! The reflected cbuffers of one stage, so callers can walk all 5 in a loop.
-			std::vector<SD3D12UserShaderCBuffer>* getStageBuffers(E_D3D12_USER_CBV_STAGE stage);
-			const std::vector<SD3D12UserShaderCBuffer>* getStageBuffers(E_D3D12_USER_CBV_STAGE stage) const;
+			const std::vector<SShaderConstantBuffer>& getStageBuffers(E_D3D12_USER_CBV_STAGE stage) const;
+
+			virtual std::shared_ptr<const SShaderConstantLayout> getConstantLayout() const override { return Constants; }
 
 			CD3D12MaterialRenderer() = default;
 			virtual ~CD3D12MaterialRenderer();
@@ -238,10 +200,10 @@ namespace irr
 			}
 
 			//! Renderer for a built-in material: compiles the embedded default HLSL at Shader Model
-			//! 5.0 with no reflection (built-ins have no user cbuffer). The 2TCoords entry points,
-			//! if both given, additionally compile VS2TCoords/PS2TCoords.
+			//! 5.1 with no reflection (built-ins have no user cbuffer). The 2TCoords entry point, if given,
+			//! is for EVT_2TCOORDS: VS2TCoords.
 			bool compileBuiltIn(CShaderCache& cache, const c8* hlslSource, const c8* vertexShaderEntryPoint, const c8* pixelShaderEntryPoint,
-				const c8* vertexShaderEntryPoint2TCoords = nullptr, const c8* pixelShaderEntryPointUV2 = nullptr);
+				const c8* vertexShaderEntryPoint2TCoords = nullptr);
 
 			//! A built-in shader for a pipeline with view instancing, which takes no DXBC: compiled on first use.
 			//! Any other shader comes back as it is.
@@ -280,19 +242,15 @@ namespace irr
 			bool compileRayTracing(const SRayTracingDesc& desc, CShaderCache& cache, io::IFileSystem* fileSystem, const SD3D12DxilSupport& dxil,
 				bool bindless);
 
-			//! Mirrors CD3D11MaterialRenderer::getConstantBufferID().
-			s32 getConstantBufferID(const c8* name, E_SHADER_TYPE stage) const;
-
 		private:
 			//! Compiles the stages, at most 5, reflects them and keeps their code.
 			bool compileAndReflect(SD3D12StageSource* stages, u32 count, CShaderCache& cache, io::IFileSystem* fileSystem,
 				const SD3D12DxilSupport& dxil, bool bindless);
 
-			//! Reflects a compiled blob into outBuffers/outVariables. A cbuffer whose register
+			//! Reflects a compiled blob into one stage of Constants. A cbuffer whose register
 			//! overflows the table, or a duplicate at an already-used register, is skipped with a
 			//! warning rather than failing the whole compilation.
-			static bool reflectCBuffer(ID3DBlob* code, std::vector<SD3D12UserShaderCBuffer>& outBuffers,
-				std::vector<SD3D12UserShaderVariable>& outVariables);
+			bool reflectCBuffer(ID3DBlob* code, E_SHADER_TYPE stage);
 
 			/**
 			 * @brief Records into TextureDimensions (and UAVTextureDimensions) the dimension of every texture register of space0

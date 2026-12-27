@@ -4,6 +4,7 @@
 
 #include "CVulkanDriver.h"
 #include "C2DPrimitiveList.h"
+#include "CFixedFunction.h"
 #include "CVulkanDeferredContext.h"
 #include "BindlessShaderInclude.h"
 #ifdef _IRR_COMPILE_WITH_VULKAN_
@@ -121,73 +122,6 @@ namespace irr
 
 			//! Vertex streams one drawMeshBuffer() will bind; the device limit is checked too.
 			const u32 kMaxVertexStreams = 16;
-
-			// ---- Uniform block mirrors. Byte-for-byte images of the std140 blocks in
-			// vulkan/shaders/common.glsl and ps_common.glsl, which were themselves written against
-			// the D3D12 constant buffers: nothing is reflected here, so a change on one side has to
-			// be mirrored on the other by hand.
-
-			//! set 4 binding 1. View/Proj transposed on upload (see bindDriverUniforms()).
-			struct SVulkanPerFrame
-			{
-				core::matrix4 View;
-				core::matrix4 Proj;
-				f32 CameraPosWorld[4];
-			};
-
-			//! set 4 binding 2. A disabled plane is (0,0,0,1): dot(p,1) == 1 > 0, never clipped.
-			struct SVulkanClipPlanes
-			{
-				f32 Planes[3][4];
-			};
-
-			//! SLightGPU, 5 * vec4 = 80 bytes.
-			struct SVulkanShaderLight
-			{
-				f32 Position[4];	//!< xyz world position, w unused
-				f32 Diffuse[4];
-				f32 Specular[4];
-				f32 Ambient[4];
-				f32 Atten[4];		//!< constant, linear, quadratic, unused
-			};
-
-			//! SLightMaterialGPU, 4 * vec4 = 64 bytes.
-			struct SVulkanShaderLightMaterial
-			{
-				f32 Ambient[4];
-				f32 Diffuse[4];
-				f32 Specular[4];
-				f32 Emissive[4];
-			};
-
-			//! set 4 binding 3, LightingCB: 640 + 64 + 16 = 720 bytes.
-			struct SVulkanLightingConstants
-			{
-				SVulkanShaderLight Lights[8];
-				SVulkanShaderLightMaterial Material;
-				s32 LightCount;
-				s32 EnableLighting;
-				s32 ColorMaterialMode;
-				s32 NormalizeNormalsFlag;
-			};
-
-			//! set 4 binding 4, FogCB: vec4 + 4 words + 2 words, padded to 48 bytes.
-			struct SVulkanFogConstants
-			{
-				f32 Color[4];
-				s32 Mode;
-				f32 Start;
-				f32 End;
-				f32 Density;
-				s32 EnableFog;
-				f32 ParallaxHeightScale;
-				f32 Pad[2];
-			};
-
-			void writeShaderColor(f32* dst, const video::SColorf& c)
-			{
-				dst[0] = c.r; dst[1] = c.g; dst[2] = c.b; dst[3] = c.a;
-			}
 
 			//! Strict parity with the D3D11/D3D12 mapping, fans included: D3D10+ has no fan either,
 			//! and both of those drivers render one as a strip rather than dropping the mesh.
@@ -321,6 +255,7 @@ namespace irr
 				Matrices[i].makeIdentity();
 			// EVT_STANDARD, the layout every 2D/immediate draw uses; never changes afterwards.
 			getS3DVertexInputState(S3DVertexInput);
+			getS3DVertexInputState(BuiltInVertexInput, false);
 		}
 
 		CVulkanDriver::~CVulkanDriver()
@@ -2101,8 +2036,64 @@ namespace irr
 			return true;
 		}
 
+		namespace
+		{
+			//! The constant buffers of the materials: mapped once, and written once until they are given back
+			class CVulkanConstantHeap : public CConstantHeap
+			{
+			public:
+				typedef std::function<u64(E_CONSTANT_QUEUE queue)> CCompleted;
+
+				CVulkanConstantHeap(const SVulkanContext& context, const CCompleted& completed) : Context(context), Completed(completed) {}
+
+			protected:
+				virtual bool create(u32& bytes, u32 minimum, SConstantMemory& out) override
+				{
+					bytes = core::max_(bytes, minimum);
+					VkBuffer buffer = VK_NULL_HANDLE;
+					VkDeviceMemory memory = VK_NULL_HANDLE;
+					if (!createVulkanBuffer(Context, bytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+						VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, buffer, memory))
+						return false;
+					Buffers.push_back(std::make_pair(buffer, memory));
+					void* mapped = nullptr;
+					if (vulkanFailed("CVulkanDriver: constant buffer map",
+						vk::MapMemory(Context.Device, memory, 0, bytes, 0, &mapped)))
+						return false;
+					out.Buffer = reinterpret_cast<u64>(buffer);
+					out.Mapped = static_cast<u8*>(mapped);
+					return true;
+				}
+
+				virtual void destroy() override
+				{
+					for (const std::pair<VkBuffer, VkDeviceMemory>& buffer : Buffers)
+					{
+						vk::DestroyBuffer(Context.Device, buffer.first, nullptr);
+						vk::FreeMemory(Context.Device, buffer.second, nullptr);
+					}
+					Buffers.clear();
+				}
+
+				virtual u64 getCompleted(E_CONSTANT_QUEUE queue) const override { return Completed(queue); }
+
+			private:
+				const SVulkanContext& Context; // the driver's, only until close()
+				const CCompleted Completed;
+				std::vector<std::pair<VkBuffer, VkDeviceMemory>> Buffers;
+			};
+		}
+
 		bool CVulkanDriver::createFrameContexts()
 		{
+			ConstantRecorder.setHeap(std::make_shared<CVulkanConstantHeap>(Context,
+				[this](E_CONSTANT_QUEUE queue) { return getConstantsCompleted(queue); }),
+				[this](const void* data, u32 bytes, SConstantAddress& out)
+				{
+					out.Address = allocateUniform(data, bytes);
+					out.Buffer = reinterpret_cast<u64>(Frames[CurrentFrameIndex].UniformRing); // behind the call, which may replace it
+					return out.Address != VK_WHOLE_SIZE;
+				});
 			for (u32 i = 0; i < FrameCount; ++i)
 			{
 				SVulkanFrameContext& frame = Frames[i];
@@ -2183,6 +2174,7 @@ namespace irr
 					vk::DestroyCommandPool(Context.Device, frame.CommandPool, nullptr);
 				frame = SVulkanFrameContext();
 			}
+			ConstantRecorder.closeHeap();
 			if (FlushFence)
 				vk::DestroyFence(Context.Device, FlushFence, nullptr);
 			FlushFence = VK_NULL_HANDLE;
@@ -2213,6 +2205,7 @@ namespace irr
 				vk::ResetDescriptorPool(Context.Device, frame.DescriptorPools[p], 0);
 			frame.CurrentDescriptorPool = 0;
 			frame.UniformRingNext = 0;
+			ConstantRecorder.startRecording(frame.ConstantRecording);
 			for (size_t r = 0; r < frame.Retired.size(); ++r)
 				destroyRetired(frame.Retired[r]);
 			frame.Retired.clear();
@@ -4075,12 +4068,12 @@ namespace irr
 			}
 
 			// EVT_2TCOORDS meshes take the second-UV variant of the 12 multi-texture materials;
-			// getVertexModule()/getFragmentModule() fall back on their own when there is none.
+			// getVertexModule() falls back on its own when there is none.
 			const bool use2TCoords = descriptor && descriptor->getID() == EVT_2TCOORDS;
 			const CVulkanMaterialRenderer* renderer = getNativeRenderer(material.MaterialType);
 
 			out.Vertex = renderer ? renderer->getVertexModule(use2TCoords) : VK_NULL_HANDLE;
-			out.Fragment = renderer ? renderer->getFragmentModule(use2TCoords) : VK_NULL_HANDLE;
+			out.Fragment = renderer ? renderer->PS : VK_NULL_HANDLE;
 			out.Layout = BuiltInPipelineLayout;
 
 			// Unregistered or foreign MaterialType: draw it opaque with the solid shaders rather
@@ -4089,7 +4082,7 @@ namespace irr
 			if (out.Vertex == VK_NULL_HANDLE && solid)
 				out.Vertex = solid->getVertexModule(false);
 			if (out.Fragment == VK_NULL_HANDLE && solid)
-				out.Fragment = solid->getFragmentModule(false);
+				out.Fragment = solid->PS;
 		}
 
 		void CVulkanDriver::warnSecondSource() const
@@ -4373,100 +4366,28 @@ namespace irr
 			// VkBuffer, so a growth partway through would leave the earlier bindings in a buffer
 			// this set no longer points at. Worst-case padding is one alignment per block.
 			const VkDeviceSize alignment = Context.DeviceProperties.limits.minUniformBufferOffsetAlignment;
-			if (!reserveUniforms(sizeof(f32) * 16 + sizeof(SVulkanPerFrame) + sizeof(SVulkanClipPlanes) +
-				sizeof(SVulkanLightingConstants) + sizeof(SVulkanFogConstants) + EVDU_COUNT * alignment))
+			if (!reserveUniforms(sizeof(SFixedFunctionObject) + sizeof(SFixedFunctionFrame) + sizeof(SFixedFunctionClip) +
+				sizeof(SFixedFunctionLighting) + sizeof(SFixedFunctionPixel) + EVDU_COUNT * alignment))
 				return false;
 
-			// Transposed on upload: core::matrix4 is row-major with a row-vector convention, while
-			// std140 packs a mat4 column-major, so the transpose is what makes the shaders' "v * M"
-			// reproduce v * M here. Identical bytes to what the D3D12 backend uploads.
-			const core::matrix4 worldT = world.getTransposed();
-			const VkDeviceSize worldOffset = allocateUniform(worldT.pointer(), sizeof(f32) * 16);
+			SFixedFunctionObject object;
+			fillFixedFunction(object, world, &material, RangeFog);
+			const VkDeviceSize worldOffset = allocateUniform(&object, sizeof(object));
 
-			SVulkanPerFrame perFrame;
-			perFrame.View = view.getTransposed();
-			perFrame.Proj = proj.getTransposed();
-			{
-				// World-space camera position: the origin of view space through the inverse view.
-				core::matrix4 viewInv = view;
-				viewInv.makeInverse();
-				f32 origin[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
-				viewInv.multiplyWith1x4Matrix(origin);
-				perFrame.CameraPosWorld[0] = origin[0];
-				perFrame.CameraPosWorld[1] = origin[1];
-				perFrame.CameraPosWorld[2] = origin[2];
-				perFrame.CameraPosWorld[3] = 0.0f;
-			}
+			SFixedFunctionFrame perFrame;
+			fillFixedFunction(perFrame, view, proj);
 			const VkDeviceSize frameOffset = allocateUniform(&perFrame, sizeof(perFrame));
 
-			SVulkanClipPlanes clipPlanes;
-			for (u32 i = 0; i < 3; ++i)
-			{
-				if (ClipPlaneEnabled[i])
-				{
-					clipPlanes.Planes[i][0] = ClipPlanes[i].Normal.X;
-					clipPlanes.Planes[i][1] = ClipPlanes[i].Normal.Y;
-					clipPlanes.Planes[i][2] = ClipPlanes[i].Normal.Z;
-					clipPlanes.Planes[i][3] = ClipPlanes[i].D;
-				}
-				else
-				{
-					// dot(worldPos1, (0,0,0,1)) == 1 > 0 for every point: nothing is discarded.
-					clipPlanes.Planes[i][0] = 0.0f;
-					clipPlanes.Planes[i][1] = 0.0f;
-					clipPlanes.Planes[i][2] = 0.0f;
-					clipPlanes.Planes[i][3] = 1.0f;
-				}
-			}
+			SFixedFunctionClip clipPlanes;
+			fillFixedFunction(clipPlanes, ClipPlanes, ClipPlaneEnabled);
 			const VkDeviceSize clipOffset = allocateUniform(&clipPlanes, sizeof(clipPlanes));
 
-			// The lighting block carries data only: calcLighting() in common.glsl does the work, on
-			// the vertex stage for the standard shaders and per pixel for the normal-map ones.
-			SVulkanLightingConstants lighting;
-			memset(&lighting, 0, sizeof(lighting));
-			lighting.EnableLighting = material.Lighting ? 1 : 0;
-			lighting.ColorMaterialMode = static_cast<s32>(material.ColorMaterial);
-			lighting.NormalizeNormalsFlag = material.NormalizeNormals ? 1 : 0;
-			// Filled even when lighting is off: the shader only reads it in the enabled branch.
-			writeShaderColor(lighting.Material.Ambient, material.AmbientColor);
-			writeShaderColor(lighting.Material.Diffuse, material.DiffuseColor);
-			writeShaderColor(lighting.Material.Specular, material.SpecularColor);
-			writeShaderColor(lighting.Material.Emissive, material.EmissiveColor);
-			if (material.Lighting)
-			{
-				u32 count = getDynamicLightCount();
-				if (count > 8)
-					count = 8; // MAX_LIGHTS in common.glsl
-				lighting.LightCount = static_cast<s32>(count);
-				for (u32 i = 0; i < count; ++i)
-				{
-					const SLight& dl = getDynamicLight(i);
-					SVulkanShaderLight& l = lighting.Lights[i];
-					l.Position[0] = dl.Position.X;
-					l.Position[1] = dl.Position.Y;
-					l.Position[2] = dl.Position.Z;
-					writeShaderColor(l.Diffuse, dl.DiffuseColor);
-					writeShaderColor(l.Specular, dl.SpecularColor);
-					writeShaderColor(l.Ambient, dl.AmbientColor);
-					l.Atten[0] = dl.Attenuation.X;
-					l.Atten[1] = dl.Attenuation.Y;
-					l.Atten[2] = dl.Attenuation.Z;
-				}
-			}
+			SFixedFunctionLighting lighting;
+			fillFixedFunction(lighting, material, *this, AmbientLight);
 			const VkDeviceSize lightingOffset = allocateUniform(&lighting, sizeof(lighting));
 
-			SVulkanFogConstants fog;
-			memset(&fog, 0, sizeof(fog));
-			fog.EnableFog = material.FogEnable ? 1 : 0;
-			writeShaderColor(fog.Color, video::SColorf(FogColor));
-			// E_FOG_TYPE is assigned straight to FogMode, which does not line up with the FOGMODE_*
-			// constants the shader switches on. Reproduced as-is for parity with D3D11/D3D12.
-			fog.Mode = static_cast<s32>(FogType);
-			fog.Start = FogStart;
-			fog.End = FogEnd;
-			fog.Density = FogDensity;
-			// EMT_PARALLAX_MAP_*: MaterialTypeParam of zero means the documented 0.02 default.
-			fog.ParallaxHeightScale = (material.MaterialTypeParam != 0.0f) ? material.MaterialTypeParam : 0.02f;
+			SFixedFunctionPixel fog;
+			fillFixedFunction(fog, material, FogColor, FogType, FogStart, FogEnd, FogDensity);
 			const VkDeviceSize fogOffset = allocateUniform(&fog, sizeof(fog));
 
 			// All five are tested together, after the fact: a partially written set would leave some
@@ -4486,7 +4407,7 @@ namespace irr
 			const VkDeviceSize offsets[EVDU_COUNT] =
 				{ worldOffset, frameOffset, clipOffset, lightingOffset, fogOffset };
 			const VkDeviceSize ranges[EVDU_COUNT] =
-				{ sizeof(f32) * 16, sizeof(perFrame), sizeof(clipPlanes), sizeof(lighting), sizeof(fog) };
+				{ sizeof(object), sizeof(perFrame), sizeof(clipPlanes), sizeof(lighting), sizeof(fog) };
 
 			VkWriteDescriptorSet writes[EVDU_COUNT] = {};
 			for (u32 i = 0; i < EVDU_COUNT; ++i)
@@ -4685,14 +4606,12 @@ namespace irr
 			return !shader || !shader->UsesBindless || prepareBindless(frame.CommandBuffer);
 		}
 
-		// Per-draw upload of a user shader's uniform blocks, the counterpart of the D3D12 driver's
-		// CBV table loop: OnSetConstants() has just written into the CPU scratch mirrors, and each
-		// one is copied into the frame's ring here, one descriptor set per used set.
+		// Binds the uniform blocks of a user shader, with the buffers that the material has for them,
+		// and its other resources: one descriptor set per used set.
 		bool CVulkanDriver::bindUserMaterialDescriptors(CVulkanUserMaterial& shader,
 			const SMaterial& material, const SVulkanUserLayout& layout)
 		{
 			SVulkanFrameContext& frame = Frames[CurrentFrameIndex];
-			const SVulkanUserConstants& constants = getConstants(shader);
 
 			for (u32 set = 0; set < MaxUserDescriptorSets; ++set)
 			{
@@ -4722,35 +4641,6 @@ namespace irr
 				sceneWrites.reserve(bindingCount);
 				writes.reserve(bindingCount);
 
-				// Same reason as bindDriverUniforms(): every uniform binding in this set has to end
-				// up in the ring that the writes below name, so the whole set's worth is reserved
-				// before the first allocateUniform().
-				const VkDeviceSize alignment = Context.DeviceProperties.limits.minUniformBufferOffsetAlignment;
-				VkDeviceSize uniformBytes = 0;
-				for (size_t i = 0; i < bindingCount; ++i)
-				{
-					const SVulkanUserDescriptorBinding& binding = shader.DescriptorBindings[i];
-					if (binding.Set != set)
-						continue;
-					if (binding.Type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
-						binding.Type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)
-						continue;
-
-					// 16 is the padding block an unreflected binding falls back to below.
-					size_t blockBytes = 16;
-					for (u32 stage = 0; stage < EVUS_COUNT; ++stage)
-					{
-						const std::vector<SVulkanUserUniformBlock>& blocks = shader.Blocks[stage];
-						for (size_t b = 0; b < blocks.size(); ++b)
-							if (blocks[b].Set == set && blocks[b].Binding == binding.Binding &&
-								blocks[b].Size > blockBytes)
-								blockBytes = blocks[b].Size;
-					}
-					uniformBytes += (blockBytes + alignment) * binding.Count;
-				}
-				if (uniformBytes && !reserveUniforms(uniformBytes))
-					return false;
-
 				for (size_t i = 0; i < bindingCount; ++i)
 				{
 					const SVulkanUserDescriptorBinding& binding = shader.DescriptorBindings[i];
@@ -4767,45 +4657,32 @@ namespace irr
 					if (binding.Type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
 						binding.Type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)
 					{
-						// One Vulkan descriptor, but one scratch mirror per stage that declared the
-						// block: the mirrors are kept in step by the material's own setters, so the
-						// first one found is as good as any.
 						write.descriptorCount = binding.Count;
 						write.pBufferInfo = buffers.data() + buffers.size();
 						for (u32 element = 0; element < binding.Count; ++element)
 						{
-							const std::vector<u8>* block = nullptr;
-							for (u32 stage = 0; stage < EVUS_COUNT && !block; ++stage)
-							{
-								const std::vector<SVulkanUserUniformBlock>& blocks = shader.Blocks[stage];
-								for (size_t b = 0; b < blocks.size(); ++b)
-									if (blocks[b].Set == set && blocks[b].Binding == binding.Binding &&
-										blocks[b].Element == element)
-									{
-										block = &constants.Blocks[stage][b];
-										break;
-									}
-							}
-
-							// A binding with no reflected block, or an empty one, still has to point at
-							// real memory: a descriptor the shader reads and nobody wrote is undefined.
-							const u8 padding[16] = {};
-							const void* data = padding;
-							size_t sizeBytes = sizeof(padding);
-							if (block && !block->empty())
-							{
-								data = block->data();
-								sizeBytes = block->size();
-							}
-
-							const VkDeviceSize offset = allocateUniform(data, sizeBytes);
-							if (offset == VK_WHOLE_SIZE)
-								return false;
-
+							// A binding with no reflected block still has to point at real memory: a
+							// descriptor the shader reads and nobody wrote is undefined.
+							const SShaderConstantBuffer* const block = shader.findBlock(set, binding.Binding, element);
 							VkDescriptorBufferInfo info = {};
-							info.buffer = frame.UniformRing;
-							info.offset = offset;
-							info.range = sizeBytes;
+							if (block)
+							{
+								SConstantAddress address;
+								if (!ConstantRecorder.getAddress(*block, address))
+									return false;
+								info.buffer = reinterpret_cast<VkBuffer>(address.Buffer);
+								info.offset = address.Address;
+								info.range = block->Size;
+							}
+							else
+							{
+								const u8 padding[16] = {};
+								info.offset = allocateUniform(padding, sizeof(padding));
+								if (info.offset == VK_WHOLE_SIZE)
+									return false;
+								info.buffer = frame.UniformRing; // behind the call, which may replace it
+								info.range = sizeof(padding);
+							}
 							buffers.push_back(info);
 						}
 					}
@@ -4972,20 +4849,11 @@ namespace irr
 				vk::CmdBindDescriptorSets(frame.CommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, layout.PipelineLayout,
 					BindlessTextureSet, BindlessKinds, CurrentBindlessSets, 0, nullptr);
 
+			// One range over every stage that declares a block.
 			if (shader.PushConstantSize)
-			{
-				// One range over every stage that declares a block; the setters keep the mirrors in
-				// step, so the longest one holds everything.
-				const std::vector<u8>* block = nullptr;
-				for (u32 stage = 0; stage < EVUS_COUNT; ++stage)
-					for (size_t b = 0; b < shader.Blocks[stage].size(); ++b)
-						if (shader.Blocks[stage][b].Set == VulkanPushConstantSet &&
-							(!block || shader.Blocks[stage][b].Size > block->size()))
-							block = &constants.Blocks[stage][b];
-				if (block)
+				if (const SShaderConstantBuffer* const block = shader.findBlock(SShaderConstantBuffer::PUSH_CONSTANTS, 0, 0))
 					vk::CmdPushConstants(frame.CommandBuffer, layout.PipelineLayout, shader.PushConstantStages,
-						0, (u32)block->size(), block->data());
-			}
+						0, block->Size, ConstantRecorder.get().getData(*block));
 			return true;
 		}
 
@@ -5074,16 +4942,10 @@ namespace irr
 			if (pipeline == VK_NULL_HANDLE)
 				return false;
 
-			// The active material, exactly as on the D3D12 side: every IMaterialRendererServices
-			// method reads ActiveMaterialRendererIndex, and OnSetConstants() below is the only place
-			// they are meant to be called from. A built-in type resolves to a null user material, so
-			// the callback block is simply skipped for it.
-			ActiveMaterialRendererIndex = -1;
-			if (material.MaterialType >= 0 &&
-				static_cast<u32>(material.MaterialType) < getMaterialRendererCount())
-				ActiveMaterialRendererIndex = material.MaterialType;
-
-			CVulkanUserMaterial* shader = getUserMaterial(ActiveMaterialRendererIndex);
+			// Null for a built-in type, which has neither a callback nor constants.
+			CVulkanUserMaterial* shader = getUserMaterial(material.MaterialType);
+			const CShaderConstantRecorder::CScope recorded(ConstantRecorder, shader ? shader->Constants : nullptr, material,
+				shader && shader->CallBack);
 			if (shader && shader->CallBack)
 			{
 				shader->CallBack->OnSetMaterial(material);
@@ -5137,10 +4999,9 @@ namespace irr
 				return false;
 
 			// A user shader owns sets 0..3 outright, so its own descriptors go there instead of the
-			// built-in two-texture set 0. The uploads must come after OnSetConstants() above: that
-			// is what just filled the scratch mirrors.
+			// built-in two-texture set 0. The uploads must come after OnSetConstants() above.
 			const bool bound = shader ?
-				bindUserMaterialDescriptors(*shader, material, getUserLayout(ActiveMaterialRendererIndex)) :
+				bindUserMaterialDescriptors(*shader, material, getUserLayout(material.MaterialType)) :
 				bindMaterialTextures(material, program.Layout);
 
 			// Last, once nothing can fail any more: the draw site that follows ends it, and a begin
@@ -5535,7 +5396,7 @@ namespace irr
 			// The descriptor's own layout, or the EVT_STANDARD fallback: resolved once and used both
 			// for the pipeline key and for pipeline creation, so the two cannot drift.
 			SVulkanVertexInputState vertexInput;
-			resolveVulkanVertexInputState(descriptor, vertexInput);
+			resolveVulkanVertexInputState(descriptor, vertexInput, getUserMaterial(Material.MaterialType) != nullptr);
 			const u32 controlPoints = scene::getPatchControlPoints(type);
 			if (!bindDrawState(Material, Matrices[ETS_WORLD], Matrices[ETS_VIEW], Matrices[ETS_PROJECTION],
 				descriptor, vertexInput, topology, nullptr, controlPoints ? controlPoints : 3))
@@ -5629,7 +5490,8 @@ namespace irr
 				return;
 
 			// No mesh buffer here, so no descriptor: the EVT_STANDARD layout built at construction.
-			if (!bindDrawState(material, world, view, proj, nullptr, S3DVertexInput, topology, stencil))
+			if (!bindDrawState(material, world, view, proj, nullptr,
+				getUserMaterial(material.MaterialType) ? S3DVertexInput : BuiltInVertexInput, topology, stencil))
 				return;
 
 			// The range carries its own VkBuffer: a ring that grew mid-frame is no longer the one
@@ -6904,296 +6766,6 @@ namespace irr
 				nullptr, userData, EGSL_DEFAULT);
 		}
 
-		// --- IMaterialRendererServices. ActiveMaterialRendererIndex is set by bindDrawState() around
-		// the CallBack->OnSetConstants() call and is -1 everywhere else, so a call made outside that
-		// window resolves to no material and fails cleanly. A built-in type resolves to none either:
-		// only a user shader has reflection to look a name up in.
-
-		SVulkanUserConstants& CVulkanDriver::getConstants(const CVulkanUserMaterial& material)
-		{
-			const auto inserted = UserConstants.emplace(&material, SVulkanUserConstants());
-			if (inserted.second)
-				material.initConstants(inserted.first->second);
-			return inserted.first->second;
-		}
-
-		SVulkanComputeConstants& CVulkanDriver::getConstants(const CVulkanComputeMaterial& material)
-		{
-			const auto inserted = ComputeConstants.emplace(&material, SVulkanComputeConstants());
-			if (inserted.second)
-				material.initConstants(inserted.first->second);
-			return inserted.first->second;
-		}
-
-		bool CVulkanDriver::setUserFloats(s32 index, const f32* floats, int count, E_SHADER_TYPE stage)
-		{
-			const CVulkanUserMaterial* shader = getUserMaterial(ActiveMaterialRendererIndex);
-			return shader && shader->setVariable(getConstants(*shader), index, floats, count, stage);
-		}
-
-		bool CVulkanDriver::setUserInts(s32 index, const s32* ints, int count, E_SHADER_TYPE stage)
-		{
-			const CVulkanUserMaterial* shader = getUserMaterial(ActiveMaterialRendererIndex);
-			return shader && shader->setVariable(getConstants(*shader), index, ints, count, stage);
-		}
-
-		bool CVulkanDriver::setUserRaw(s32 index, const void* data, u32 byteCount, E_SHADER_TYPE stage)
-		{
-			const CVulkanUserMaterial* shader = getUserMaterial(ActiveMaterialRendererIndex);
-			return shader && shader->setVariableRaw(getConstants(*shader), index, data, byteCount, stage);
-		}
-
-		bool CVulkanDriver::setComputeRaw(s32 index, const void* data, u32 byteCount)
-		{
-			const CVulkanComputeMaterial* material = getComputeMaterial(ActiveMaterialRendererIndex);
-			return material && material->setVariableRaw(getConstants(*material), index, data, byteCount);
-		}
-
-		s32 CVulkanDriver::getVertexShaderConstantID(const c8* name)
-		{
-			CVulkanUserMaterial* shader = getUserMaterial(ActiveMaterialRendererIndex);
-			return shader ? shader->getVariableID(name, EST_VERTEX_SHADER) : -1;
-		}
-
-		s32 CVulkanDriver::getPixelShaderConstantID(const c8* name)
-		{
-			CVulkanUserMaterial* shader = getUserMaterial(ActiveMaterialRendererIndex);
-			return shader ? shader->getVariableID(name, EST_PIXEL_SHADER) : -1;
-		}
-
-		s32 CVulkanDriver::getGeometryShaderConstantID(const c8* name)
-		{
-			CVulkanUserMaterial* shader = getUserMaterial(ActiveMaterialRendererIndex);
-			return shader ? shader->getVariableID(name, EST_GEOMETRY_SHADER) : -1;
-		}
-
-		s32 CVulkanDriver::getHullShaderConstantID(const c8* name)
-		{
-			CVulkanUserMaterial* shader = getUserMaterial(ActiveMaterialRendererIndex);
-			return shader ? shader->getVariableID(name, EST_HULL_SHADER) : -1;
-		}
-
-		s32 CVulkanDriver::getDomainShaderConstantID(const c8* name)
-		{
-			CVulkanUserMaterial* shader = getUserMaterial(ActiveMaterialRendererIndex);
-			return shader ? shader->getVariableID(name, EST_DOMAIN_SHADER) : -1;
-		}
-
-		s32 CVulkanDriver::getShaderConstantBufferID(const c8* name, E_SHADER_TYPE stage)
-		{
-			if (stage == EST_COMPUTE_SHADER)
-			{
-				const CVulkanComputeMaterial* material = getComputeMaterial(ActiveMaterialRendererIndex);
-				return material ? material->getConstantBufferID(name) : -1;
-			}
-			CVulkanUserMaterial* shader = getUserMaterial(ActiveMaterialRendererIndex);
-			return shader ? shader->getConstantBufferID(name, stage) : -1;
-		}
-
-		bool CVulkanDriver::setShaderConstantBuffer(s32 id, const void* data, size_t dataSizeBytes,
-			E_SHADER_TYPE stage)
-		{
-			if (stage == EST_COMPUTE_SHADER)
-			{
-				const CVulkanComputeMaterial* material = getComputeMaterial(ActiveMaterialRendererIndex);
-				return material && material->setConstantBuffer(getConstants(*material), id, data, dataSizeBytes);
-			}
-			const CVulkanUserMaterial* shader = getUserMaterial(ActiveMaterialRendererIndex);
-			return shader && shader->setConstantBuffer(getConstants(*shader), id, data, dataSizeBytes, stage);
-		}
-
-		bool CVulkanDriver::setVertexShaderConstant(s32 index, const f32* floats, int count)
-		{
-			return setUserFloats(index, floats, count,
-				EST_VERTEX_SHADER);
-		}
-
-		bool CVulkanDriver::setVertexShaderConstant(s32 index, const s32* ints, int count)
-		{
-			return setUserInts(index, ints, count,
-				EST_VERTEX_SHADER);
-		}
-
-		bool CVulkanDriver::setPixelShaderConstant(s32 index, const f32* floats, int count)
-		{
-			return setUserFloats(index, floats, count,
-				EST_PIXEL_SHADER);
-		}
-
-		bool CVulkanDriver::setPixelShaderConstant(s32 index, const s32* ints, int count)
-		{
-			return setUserInts(index, ints, count,
-				EST_PIXEL_SHADER);
-		}
-
-		bool CVulkanDriver::setGeometryShaderConstant(s32 index, const f32* floats, int count)
-		{
-			return setUserFloats(index, floats, count,
-				EST_GEOMETRY_SHADER);
-		}
-
-		bool CVulkanDriver::setGeometryShaderConstant(s32 index, const s32* ints, int count)
-		{
-			return setUserInts(index, ints, count,
-				EST_GEOMETRY_SHADER);
-		}
-
-		bool CVulkanDriver::setHullShaderConstant(s32 index, const f32* floats, int count)
-		{
-			return setUserFloats(index, floats, count,
-				EST_HULL_SHADER);
-		}
-
-		bool CVulkanDriver::setHullShaderConstant(s32 index, const s32* ints, int count)
-		{
-			return setUserInts(index, ints, count,
-				EST_HULL_SHADER);
-		}
-
-		bool CVulkanDriver::setDomainShaderConstant(s32 index, const f32* floats, int count)
-		{
-			return setUserFloats(index, floats, count,
-				EST_DOMAIN_SHADER);
-		}
-
-		bool CVulkanDriver::setDomainShaderConstant(s32 index, const s32* ints, int count)
-		{
-			return setUserInts(index, ints, count,
-				EST_DOMAIN_SHADER);
-		}
-
-		bool CVulkanDriver::setVertexShaderConstant(s32 index, const u32* uints, int count)
-		{
-			return setUserRaw(index, uints,
-				(u32)(count * sizeof(u32)), EST_VERTEX_SHADER);
-		}
-
-		bool CVulkanDriver::setVertexShaderConstant(s32 index, const f64* doubles, int count)
-		{
-			return setUserRaw(index, doubles,
-				(u32)(count * sizeof(f64)), EST_VERTEX_SHADER);
-		}
-
-		bool CVulkanDriver::setVertexShaderConstant(s32 index, const s64* longs, int count)
-		{
-			return setUserRaw(index, longs,
-				(u32)(count * sizeof(s64)), EST_VERTEX_SHADER);
-		}
-
-		bool CVulkanDriver::setVertexShaderConstant(s32 index, const u64* ulongs, int count)
-		{
-			return setUserRaw(index, ulongs,
-				(u32)(count * sizeof(u64)), EST_VERTEX_SHADER);
-		}
-
-		bool CVulkanDriver::setPixelShaderConstant(s32 index, const u32* uints, int count)
-		{
-			return setUserRaw(index, uints,
-				(u32)(count * sizeof(u32)), EST_PIXEL_SHADER);
-		}
-
-		bool CVulkanDriver::setPixelShaderConstant(s32 index, const f64* doubles, int count)
-		{
-			return setUserRaw(index, doubles,
-				(u32)(count * sizeof(f64)), EST_PIXEL_SHADER);
-		}
-
-		bool CVulkanDriver::setPixelShaderConstant(s32 index, const s64* longs, int count)
-		{
-			return setUserRaw(index, longs,
-				(u32)(count * sizeof(s64)), EST_PIXEL_SHADER);
-		}
-
-		bool CVulkanDriver::setPixelShaderConstant(s32 index, const u64* ulongs, int count)
-		{
-			return setUserRaw(index, ulongs,
-				(u32)(count * sizeof(u64)), EST_PIXEL_SHADER);
-		}
-
-		bool CVulkanDriver::setGeometryShaderConstant(s32 index, const u32* uints, int count)
-		{
-			return setUserRaw(index, uints,
-				(u32)(count * sizeof(u32)), EST_GEOMETRY_SHADER);
-		}
-
-		bool CVulkanDriver::setGeometryShaderConstant(s32 index, const f64* doubles, int count)
-		{
-			return setUserRaw(index, doubles,
-				(u32)(count * sizeof(f64)), EST_GEOMETRY_SHADER);
-		}
-
-		bool CVulkanDriver::setGeometryShaderConstant(s32 index, const s64* longs, int count)
-		{
-			return setUserRaw(index, longs,
-				(u32)(count * sizeof(s64)), EST_GEOMETRY_SHADER);
-		}
-
-		bool CVulkanDriver::setGeometryShaderConstant(s32 index, const u64* ulongs, int count)
-		{
-			return setUserRaw(index, ulongs,
-				(u32)(count * sizeof(u64)), EST_GEOMETRY_SHADER);
-		}
-
-		bool CVulkanDriver::setHullShaderConstant(s32 index, const u32* uints, int count)
-		{
-			return setUserRaw(index, uints,
-				(u32)(count * sizeof(u32)), EST_HULL_SHADER);
-		}
-
-		bool CVulkanDriver::setHullShaderConstant(s32 index, const f64* doubles, int count)
-		{
-			return setUserRaw(index, doubles,
-				(u32)(count * sizeof(f64)), EST_HULL_SHADER);
-		}
-
-		bool CVulkanDriver::setHullShaderConstant(s32 index, const s64* longs, int count)
-		{
-			return setUserRaw(index, longs,
-				(u32)(count * sizeof(s64)), EST_HULL_SHADER);
-		}
-
-		bool CVulkanDriver::setHullShaderConstant(s32 index, const u64* ulongs, int count)
-		{
-			return setUserRaw(index, ulongs,
-				(u32)(count * sizeof(u64)), EST_HULL_SHADER);
-		}
-
-		bool CVulkanDriver::setDomainShaderConstant(s32 index, const u32* uints, int count)
-		{
-			return setUserRaw(index, uints,
-				(u32)(count * sizeof(u32)), EST_DOMAIN_SHADER);
-		}
-
-		bool CVulkanDriver::setDomainShaderConstant(s32 index, const f64* doubles, int count)
-		{
-			return setUserRaw(index, doubles,
-				(u32)(count * sizeof(f64)), EST_DOMAIN_SHADER);
-		}
-
-		bool CVulkanDriver::setDomainShaderConstant(s32 index, const s64* longs, int count)
-		{
-			return setUserRaw(index, longs,
-				(u32)(count * sizeof(s64)), EST_DOMAIN_SHADER);
-		}
-
-		bool CVulkanDriver::setDomainShaderConstant(s32 index, const u64* ulongs, int count)
-		{
-			return setUserRaw(index, ulongs,
-				(u32)(count * sizeof(u64)), EST_DOMAIN_SHADER);
-		}
-
-		void CVulkanDriver::setVertexShaderConstant(const f32* data, s32 startRegister, s32 constantAmount)
-		{
-			os::Printer::log("CVulkanDriver::setVertexShaderConstant(register): SPIR-V has no register "
-				"file to write into, use the by-name variant", ELL_ERROR);
-		}
-
-		void CVulkanDriver::setPixelShaderConstant(const f32* data, s32 startRegister, s32 constantAmount)
-		{
-			os::Printer::log("CVulkanDriver::setPixelShaderConstant(register): SPIR-V has no register "
-				"file to write into, use the by-name variant", ELL_ERROR);
-		}
-
 		// ============================ rendering instance control ============================
 
 		void CVulkanDriver::suspendRendering()
@@ -7381,7 +6953,7 @@ namespace irr
 			if (Occlusion->getPendingRecord(node) != RecordSerial)
 				updateOcclusionQuery(node, true);
 
-			const SMaterial savedMaterial = Material;
+			const SDrawnMaterial savedMaterial = Material;
 			const core::matrix4 savedWorld = Matrices[ETS_WORLD];
 			Matrices[ETS_WORLD] = node->getAbsoluteTransformation();
 
@@ -7903,10 +7475,7 @@ namespace irr
 
 		void CVulkanDriver::runComputeCallback(CVulkanComputeMaterial* material)
 		{
-			// Same convention as bindDrawState(): the index is set before the callback so
-			// getComputeShaderConstantID()/setComputeShaderConstant() know which material is active.
-			ActiveMaterialRendererIndex = Material.MaterialType;
-			if (material && material->CallBack)
+			if (material->CallBack)
 			{
 				material->CallBack->OnSetMaterial(Material);
 				material->CallBack->OnSetConstants(this, material->UserData);
@@ -7944,6 +7513,7 @@ namespace irr
 				return;
 			}
 
+			const CShaderConstantRecorder::CScope recorded(ConstantRecorder, material->Constants, Material, material->CallBack != nullptr);
 			runComputeCallback(material);
 
 			VkCommandBuffer cmd = beginOrdered();
@@ -7951,14 +7521,13 @@ namespace irr
 			{
 				noteUse(cmd, src->ComputeUse, false);
 				noteUse(cmd, dst->ComputeUse, true);
-				prepareRayScenes(cmd, *material);
+				const SVulkanComputeConstants constants = prepareComputeConstants(cmd, *material);
 				CVulkanCompute::barrierBeforeDispatch(cmd, src->getBuffer(), dst->getBuffer());
-				if (Compute->dispatch(cmd, getComputeArena(cmd), material, getConstants(*material),
+				if (Compute->dispatch(cmd, getComputeArena(cmd), material, constants,
 					src, dst, groupCount, material->UsesBindless ? prepareBindless(cmd) : nullptr))
 					CVulkanCompute::barrierAfterDispatch(cmd, dst->getBuffer());
 				endOrdered(cmd);
 			}
-			ActiveMaterialRendererIndex = -1;
 		}
 
 		void CVulkanDriver::dispatchComputeShaderToTexture(const core::vector3d<u32>& groupCount,
@@ -7997,6 +7566,7 @@ namespace irr
 				return;
 			}
 
+			const CShaderConstantRecorder::CScope recorded(ConstantRecorder, material->Constants, Material, material->CallBack != nullptr);
 			runComputeCallback(material);
 
 			VkCommandBuffer cmd = beginOrdered();
@@ -8004,15 +7574,14 @@ namespace irr
 			{
 				noteUse(cmd, src->ComputeUse, false);
 				noteUse(cmd, dstTexture->getComputeUse(), true);
-				prepareRayScenes(cmd, *material);
+				const SVulkanComputeConstants constants = prepareComputeConstants(cmd, *material);
 				CVulkanCompute::barrierBeforeDispatch(cmd, src->getBuffer(), VK_NULL_HANDLE);
-				Compute->dispatchToTexture(cmd, getComputeArena(cmd), material, getConstants(*material),
+				Compute->dispatchToTexture(cmd, getComputeArena(cmd), material, constants,
 					src, dstTexture, groupCount, material->UsesBindless ? prepareBindless(cmd) : nullptr);
 				// Left ready to be sampled by the next draw.
 				CVulkanCompute::barrierImageToShaderRead(cmd, dstTexture);
 				endOrdered(cmd);
 			}
-			ActiveMaterialRendererIndex = -1;
 		}
 
 		void CVulkanDriver::bindComputeBuffer(u32 slot, scene::IComputeBuffer* buffer, E_HARDWARE_BUFFER_TYPE binding)
@@ -8171,6 +7740,7 @@ namespace irr
 					resources.Samplers[i] = getLayerSampler(Material, i, resources.ByBinding[i].Texture);
 			}
 
+			const CShaderConstantRecorder::CScope recorded(ConstantRecorder, material->Constants, Material, material->CallBack != nullptr);
 			runComputeCallback(material);
 
 			bool sharedTextures = !material->UsesBindless || isBindlessForComputeQueue();
@@ -8194,7 +7764,7 @@ namespace irr
 					noteUse(cmd, writeBuffers[i]->ComputeUse, true);
 				if (indirectArgs)
 					noteUse(cmd, indirectArgs->ComputeUse, false);
-				prepareRayScenes(cmd, *material);
+				const SVulkanComputeConstants constants = prepareComputeConstants(cmd, *material);
 
 				// Whatever produced each buffer -- an upload, a previous dispatch, the host -- is made
 				// visible to this one; the argument buffer of an indirect dispatch as well.
@@ -8207,7 +7777,7 @@ namespace irr
 						VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
 						VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
 
-				dispatched = Compute->dispatchBound(cmd, getComputeArena(cmd), material, getConstants(*material),
+				dispatched = Compute->dispatchBound(cmd, getComputeArena(cmd), material, constants,
 					resources, groupCount, material->UsesBindless ? prepareBindless(cmd) : nullptr,
 					indirectArgs ? indirectArgs->getBuffer() : VK_NULL_HANDLE, indirectOffset);
 
@@ -8222,7 +7792,6 @@ namespace irr
 				}
 				endOrdered(cmd);
 			}
-			ActiveMaterialRendererIndex = -1;
 			return dispatched;
 		}
 
@@ -8581,44 +8150,6 @@ namespace irr
 				prepareCompute(material);
 			material->drop();
 			return materialType;
-		}
-
-		s32 CVulkanDriver::getComputeShaderConstantID(const c8* name)
-		{
-			CVulkanComputeMaterial* material = getComputeMaterial(ActiveMaterialRendererIndex);
-			return (material && name) ? material->getVariableID(name) : -1;
-		}
-
-		bool CVulkanDriver::setComputeShaderConstant(s32 index, const f32* floats, int count)
-		{
-			const CVulkanComputeMaterial* material = getComputeMaterial(ActiveMaterialRendererIndex);
-			return material && material->setVariable(getConstants(*material), index, floats, count);
-		}
-
-		bool CVulkanDriver::setComputeShaderConstant(s32 index, const s32* ints, int count)
-		{
-			const CVulkanComputeMaterial* material = getComputeMaterial(ActiveMaterialRendererIndex);
-			return material && material->setVariable(getConstants(*material), index, ints, count);
-		}
-
-		bool CVulkanDriver::setComputeShaderConstant(s32 index, const u32* uints, int count)
-		{
-			return setComputeRaw(index, uints, (u32)(count * sizeof(u32)));
-		}
-
-		bool CVulkanDriver::setComputeShaderConstant(s32 index, const f64* doubles, int count)
-		{
-			return setComputeRaw(index, doubles, (u32)(count * sizeof(f64)));
-		}
-
-		bool CVulkanDriver::setComputeShaderConstant(s32 index, const s64* longs, int count)
-		{
-			return setComputeRaw(index, longs, (u32)(count * sizeof(s64)));
-		}
-
-		bool CVulkanDriver::setComputeShaderConstant(s32 index, const u64* ulongs, int count)
-		{
-			return setComputeRaw(index, ulongs, (u32)(count * sizeof(u64)));
 		}
 
 		// ============================ textures and render targets ============================

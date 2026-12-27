@@ -2205,6 +2205,7 @@ namespace irr
 		//! Typedef for f32 matrix
 #ifdef _IRR_SSE
 		typedef __declspec(align(16)) CMatrix4<f32> matrix4;
+		// Only this typedef is aligned, a plain CMatrix4<f32> is not: hence unaligned loads and stores below
 		template<>
 		inline void  CMatrix4<f32>::rotateVect(vector3df& vect) const
 		{
@@ -2212,9 +2213,9 @@ namespace irr
 			__m128 tempY = _mm_set1_ps(vect.Y);
 			__m128 tempZ = _mm_set1_ps(vect.Z);
 
-			__m128 M0 = _mm_load_ps(&M[0]);
-			__m128 M4 = _mm_load_ps(&M[4]);
-			__m128 M8 = _mm_load_ps(&M[8]);
+			__m128 M0 = _mm_loadu_ps(&M[0]);
+			__m128 M4 = _mm_loadu_ps(&M[4]);
+			__m128 M8 = _mm_loadu_ps(&M[8]);
 			__m128 result = _mm_add_ps(_mm_add_ps(_mm_mul_ps(tempX, M0), _mm_mul_ps(tempY, M4)), _mm_mul_ps(tempZ, M8));
 			/*vector3df tmp = vect;
 			vect.X = tmp.X*M[0] + tmp.Y*M[4] + tmp.Z*M[8];
@@ -2231,9 +2232,9 @@ namespace irr
 			__m128 tempY = _mm_load1_ps(&in.Y);
 			__m128 tempZ = _mm_load1_ps(&in.Z);
 
-			__m128 M0 = _mm_load_ps(&M[0]);
-			__m128 M4 = _mm_load_ps(&M[4]);
-			__m128 M8 = _mm_load_ps(&M[8]);
+			__m128 M0 = _mm_loadu_ps(&M[0]);
+			__m128 M4 = _mm_loadu_ps(&M[4]);
+			__m128 M8 = _mm_loadu_ps(&M[8]);
 			__m128 result = _mm_add_ps(_mm_add_ps(_mm_mul_ps(tempX, M0), _mm_mul_ps(tempY, M4)), _mm_mul_ps(tempZ, M8));
 			/*vector3df tmp = vect;
 			vect.X = tmp.X*M[0] + tmp.Y*M[4] + tmp.Z*M[8];
@@ -2253,9 +2254,9 @@ namespace irr
 			__m128 tempY = _mm_load1_ps(&in.Y);
 			__m128 tempZ = _mm_load1_ps(&in.Z);
 
-			__m128 M0 = _mm_load_ps(&M[0]);
-			__m128 M4 = _mm_load_ps(&M[4]);
-			__m128 M8 = _mm_load_ps(&M[8]);
+			__m128 M0 = _mm_loadu_ps(&M[0]);
+			__m128 M4 = _mm_loadu_ps(&M[4]);
+			__m128 M8 = _mm_loadu_ps(&M[8]);
 			__m128 result = _mm_add_ps(_mm_add_ps(_mm_mul_ps(tempX, M0), _mm_mul_ps(tempY, M4)), _mm_mul_ps(tempZ, M8));
 			/*vector3df tmp = vect;
 			vect.X = tmp.X*M[0] + tmp.Y*M[4] + tmp.Z*M[8];
@@ -2272,9 +2273,9 @@ namespace irr
 		{
 			__m128 tempX = _mm_set_ps(0, vect.Z, vect.Y, vect.X);
 
-			__m128 M0 = _mm_load_ps(&M[0]);
-			__m128 M4 = _mm_load_ps(&M[4]);
-			__m128 M8 = _mm_load_ps(&M[8]);
+			__m128 M0 = _mm_loadu_ps(&M[0]);
+			__m128 M4 = _mm_loadu_ps(&M[4]);
+			__m128 M8 = _mm_loadu_ps(&M[8]);
 
 			__m128 R0 = _mm_mul_ps(tempX, M0);
 			__m128 R1 = _mm_mul_ps(tempX, M4);
@@ -2310,10 +2311,10 @@ namespace irr
 		{
 			__declspec(align(16)) f32 vector[4];
 
-			__m128 M0 = _mm_load_ps(&M[0]);
-			__m128 M4 = _mm_load_ps(&M[4]);
-			__m128 M8 = _mm_load_ps(&M[8]);
-			__m128 M12 = _mm_load_ps(&M[12]);
+			__m128 M0 = _mm_loadu_ps(&M[0]);
+			__m128 M4 = _mm_loadu_ps(&M[4]);
+			__m128 M8 = _mm_loadu_ps(&M[8]);
+			__m128 M12 = _mm_loadu_ps(&M[12]);
 
 			__m128 X = _mm_load1_ps(&vect.X);
 			__m128 Y = _mm_load1_ps(&vect.Y);
@@ -2339,10 +2340,10 @@ namespace irr
 		template <>
 		inline void CMatrix4<f32>::transformVect(vector3df& out, const vector3df& in) const
 		{
-			__m128 M0 = _mm_load_ps(&M[0]);
-			__m128 M4 = _mm_load_ps(&M[4]);
-			__m128 M8 = _mm_load_ps(&M[8]);
-			__m128 M12 = _mm_load_ps(&M[12]);
+			__m128 M0 = _mm_loadu_ps(&M[0]);
+			__m128 M4 = _mm_loadu_ps(&M[4]);
+			__m128 M8 = _mm_loadu_ps(&M[8]);
+			__m128 M12 = _mm_loadu_ps(&M[12]);
 
 			__m128 X = _mm_load1_ps(&in.X);
 			__m128 Y = _mm_load1_ps(&in.Y);
@@ -2367,10 +2368,10 @@ namespace irr
 		template <>
 		inline void CMatrix4<f32>::transformVect(f32* out, const core::vector3df& in) const
 		{
-			__m128 M0 = _mm_load_ps(&M[0]);
-			__m128 M4 = _mm_load_ps(&M[4]);
-			__m128 M8 = _mm_load_ps(&M[8]);
-			__m128 M12 = _mm_load_ps(&M[12]);
+			__m128 M0 = _mm_loadu_ps(&M[0]);
+			__m128 M4 = _mm_loadu_ps(&M[4]);
+			__m128 M8 = _mm_loadu_ps(&M[8]);
+			__m128 M12 = _mm_loadu_ps(&M[12]);
 
 			__m128 X = _mm_load1_ps(&in.X);
 			__m128 Y = _mm_load1_ps(&in.Y);
@@ -2394,10 +2395,10 @@ namespace irr
 		template <>
 		inline void CMatrix4<f32>::transformVec3(f32* out, const f32* in) const
 		{
-			__m128 M0 = _mm_load_ps(&M[0]);
-			__m128 M4 = _mm_load_ps(&M[4]);
-			__m128 M8 = _mm_load_ps(&M[8]);
-			__m128 M12 = _mm_load_ps(&M[12]);
+			__m128 M0 = _mm_loadu_ps(&M[0]);
+			__m128 M4 = _mm_loadu_ps(&M[4]);
+			__m128 M8 = _mm_loadu_ps(&M[8]);
+			__m128 M12 = _mm_loadu_ps(&M[12]);
 
 			__m128 X = _mm_load1_ps(&in[0]);
 			__m128 Y = _mm_load1_ps(&in[1]);
@@ -2424,10 +2425,10 @@ namespace irr
 		{
 			CMatrix4<f32> temp(EM4CONST_NOTHING);
 
-			_mm_store_ps(&temp[0], _mm_add_ps(_mm_load_ps(&M[0]), _mm_load_ps(&other[0])));
-			_mm_store_ps(&temp[4], _mm_add_ps(_mm_load_ps(&M[4]), _mm_load_ps(&other[4])));
-			_mm_store_ps(&temp[8], _mm_add_ps(_mm_load_ps(&M[8]), _mm_load_ps(&other[8])));
-			_mm_store_ps(&temp[12], _mm_add_ps(_mm_load_ps(&M[12]), _mm_load_ps(&other[12])));
+			_mm_storeu_ps(&temp[0], _mm_add_ps(_mm_loadu_ps(&M[0]), _mm_loadu_ps(&other[0])));
+			_mm_storeu_ps(&temp[4], _mm_add_ps(_mm_loadu_ps(&M[4]), _mm_loadu_ps(&other[4])));
+			_mm_storeu_ps(&temp[8], _mm_add_ps(_mm_loadu_ps(&M[8]), _mm_loadu_ps(&other[8])));
+			_mm_storeu_ps(&temp[12], _mm_add_ps(_mm_loadu_ps(&M[12]), _mm_loadu_ps(&other[12])));
 
 			return temp;
 		}
@@ -2436,10 +2437,10 @@ namespace irr
 		template <>
 		inline CMatrix4<f32>& CMatrix4<f32>::operator+=(const CMatrix4<f32>& other)
 		{
-			_mm_store_ps(&M[0], _mm_add_ps(_mm_load_ps(&M[0]), _mm_load_ps(&other[0])));
-			_mm_store_ps(&M[4], _mm_add_ps(_mm_load_ps(&M[4]), _mm_load_ps(&other[4])));
-			_mm_store_ps(&M[8], _mm_add_ps(_mm_load_ps(&M[8]), _mm_load_ps(&other[8])));
-			_mm_store_ps(&M[12], _mm_add_ps(_mm_load_ps(&M[12]), _mm_load_ps(&other[12])));
+			_mm_storeu_ps(&M[0], _mm_add_ps(_mm_loadu_ps(&M[0]), _mm_loadu_ps(&other[0])));
+			_mm_storeu_ps(&M[4], _mm_add_ps(_mm_loadu_ps(&M[4]), _mm_loadu_ps(&other[4])));
+			_mm_storeu_ps(&M[8], _mm_add_ps(_mm_loadu_ps(&M[8]), _mm_loadu_ps(&other[8])));
+			_mm_storeu_ps(&M[12], _mm_add_ps(_mm_loadu_ps(&M[12]), _mm_loadu_ps(&other[12])));
 
 			return *this;
 		}
@@ -2450,10 +2451,10 @@ namespace irr
 		{
 			CMatrix4<f32> temp(EM4CONST_NOTHING);
 
-			_mm_store_ps(&temp[0], _mm_sub_ps(_mm_load_ps(&M[0]), _mm_load_ps(&other[0])));
-			_mm_store_ps(&temp[4], _mm_sub_ps(_mm_load_ps(&M[4]), _mm_load_ps(&other[4])));
-			_mm_store_ps(&temp[8], _mm_sub_ps(_mm_load_ps(&M[8]), _mm_load_ps(&other[8])));
-			_mm_store_ps(&temp[12], _mm_sub_ps(_mm_load_ps(&M[12]), _mm_load_ps(&other[12])));
+			_mm_storeu_ps(&temp[0], _mm_sub_ps(_mm_loadu_ps(&M[0]), _mm_loadu_ps(&other[0])));
+			_mm_storeu_ps(&temp[4], _mm_sub_ps(_mm_loadu_ps(&M[4]), _mm_loadu_ps(&other[4])));
+			_mm_storeu_ps(&temp[8], _mm_sub_ps(_mm_loadu_ps(&M[8]), _mm_loadu_ps(&other[8])));
+			_mm_storeu_ps(&temp[12], _mm_sub_ps(_mm_loadu_ps(&M[12]), _mm_loadu_ps(&other[12])));
 
 			return temp;
 		}
@@ -2462,10 +2463,10 @@ namespace irr
 		template <>
 		inline CMatrix4<f32>& CMatrix4<f32>::operator-=(const CMatrix4<f32>& other)
 		{
-			_mm_store_ps(&M[0], _mm_sub_ps(_mm_load_ps(&M[0]), _mm_load_ps(&other[0])));
-			_mm_store_ps(&M[4], _mm_sub_ps(_mm_load_ps(&M[4]), _mm_load_ps(&other[4])));
-			_mm_store_ps(&M[8], _mm_sub_ps(_mm_load_ps(&M[8]), _mm_load_ps(&other[8])));
-			_mm_store_ps(&M[12], _mm_sub_ps(_mm_load_ps(&M[12]), _mm_load_ps(&other[12])));
+			_mm_storeu_ps(&M[0], _mm_sub_ps(_mm_loadu_ps(&M[0]), _mm_loadu_ps(&other[0])));
+			_mm_storeu_ps(&M[4], _mm_sub_ps(_mm_loadu_ps(&M[4]), _mm_loadu_ps(&other[4])));
+			_mm_storeu_ps(&M[8], _mm_sub_ps(_mm_loadu_ps(&M[8]), _mm_loadu_ps(&other[8])));
+			_mm_storeu_ps(&M[12], _mm_sub_ps(_mm_loadu_ps(&M[12]), _mm_loadu_ps(&other[12])));
 
 			return *this;
 		}
@@ -2476,10 +2477,10 @@ namespace irr
 		{
 			CMatrix4<f32> temp(EM4CONST_NOTHING);
 
-			_mm_store_ps(&temp[0], _mm_mul_ps(_mm_load_ps(&M[0]), _mm_load1_ps(&scalar)));
-			_mm_store_ps(&temp[4], _mm_mul_ps(_mm_load_ps(&M[4]), _mm_load1_ps(&scalar)));
-			_mm_store_ps(&temp[8], _mm_mul_ps(_mm_load_ps(&M[8]), _mm_load1_ps(&scalar)));
-			_mm_store_ps(&temp[12], _mm_mul_ps(_mm_load_ps(&M[12]), _mm_load1_ps(&scalar)));
+			_mm_storeu_ps(&temp[0], _mm_mul_ps(_mm_loadu_ps(&M[0]), _mm_load1_ps(&scalar)));
+			_mm_storeu_ps(&temp[4], _mm_mul_ps(_mm_loadu_ps(&M[4]), _mm_load1_ps(&scalar)));
+			_mm_storeu_ps(&temp[8], _mm_mul_ps(_mm_loadu_ps(&M[8]), _mm_load1_ps(&scalar)));
+			_mm_storeu_ps(&temp[12], _mm_mul_ps(_mm_loadu_ps(&M[12]), _mm_load1_ps(&scalar)));
 
 			return temp;
 		}
@@ -2488,10 +2489,10 @@ namespace irr
 		template <>
 		inline CMatrix4<f32>& CMatrix4<f32>::operator*=(const f32& scalar)
 		{
-			_mm_store_ps(&M[0], _mm_mul_ps(_mm_load_ps(&M[0]), _mm_load1_ps(&scalar)));
-			_mm_store_ps(&M[4], _mm_mul_ps(_mm_load_ps(&M[4]), _mm_load1_ps(&scalar)));
-			_mm_store_ps(&M[8], _mm_mul_ps(_mm_load_ps(&M[8]), _mm_load1_ps(&scalar)));
-			_mm_store_ps(&M[12], _mm_mul_ps(_mm_load_ps(&M[12]), _mm_load1_ps(&scalar)));
+			_mm_storeu_ps(&M[0], _mm_mul_ps(_mm_loadu_ps(&M[0]), _mm_load1_ps(&scalar)));
+			_mm_storeu_ps(&M[4], _mm_mul_ps(_mm_loadu_ps(&M[4]), _mm_load1_ps(&scalar)));
+			_mm_storeu_ps(&M[8], _mm_mul_ps(_mm_loadu_ps(&M[8]), _mm_load1_ps(&scalar)));
+			_mm_storeu_ps(&M[12], _mm_mul_ps(_mm_loadu_ps(&M[12]), _mm_load1_ps(&scalar)));
 			return *this;
 		}
 
@@ -2513,7 +2514,7 @@ namespace irr
 				row = _mm_add_ps(row, _mm_mul_ps(_mm_set1_ps(m2[4 * i + 1]), row2));
 				row = _mm_add_ps(row, _mm_mul_ps(_mm_set1_ps(m2[4 * i + 2]), row3));
 				row = _mm_add_ps(row, _mm_mul_ps(_mm_set1_ps(m2[4 * i + 3]), row4));
-				_mm_store_ps(&M[4 * i], row);
+				_mm_storeu_ps(&M[4 * i], row);
 			}
 
 #if defined (USE_MATRIX_TEST)

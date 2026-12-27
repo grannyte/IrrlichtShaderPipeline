@@ -2,16 +2,36 @@
 // This file is part of the "Irrlicht Engine".
 // For conditions of distribution and use, see copyright notice in irrlicht.h
 
-// EMT_SOLID / EMT_TRANSPARENT_ALPHA_CHANNEL / EMT_TRANSPARENT_ADD_COLOR /
-// EMT_ONETEXTURE_BLEND. Same colour formula, blend state differs per pipeline.
-// Reduces to tex * vertex colour when lighting is off (vColorD = colour, vColorS = 0).
+// All the built-in materials but the normal and parallax maps. The constants say what each does.
 #version 450
 #extension GL_GOOGLE_include_directive : require
-#include "ps_standard_in.glsl"
+#include "ps_common.glsl"
+
+layout(location = 0) in vec4 vColorD;
+layout(location = 1) in vec4 vColorS;
+layout(location = 2) in vec2 vUV;
+layout(location = 3) in vec3 vWorldPos;
+layout(location = 4) in float vFogDist;
+layout(location = 5) in vec2 vUV2;
 
 void main()
 {
     applyClipPlanes(vWorldPos);
-    vec4 texColor = texture(BaseTexture, vUV);
-    FragColor = applyFog((texColor * vColorD) + vColorS, vFogDist);
+    vec4 base = texture(BaseTexture, vUV);
+    vec3 color = base.rgb;
+    if (UseDiffuse != 0)
+        color *= vColorD.rgb;
+    if (Operation != 0)
+    {
+        vec3 layer = texture(Layer1Texture, vUV2).rgb;
+        if (Operation == 1)
+            color *= layer;
+        else if (Operation == 2)
+            color += layer;
+        else if (Operation == 3)
+            color = max(color + layer - 0.5, 0.0);
+        else
+            color = mix(color, layer, vColorD.a);
+    }
+    FragColor = finish(color * Scale, base.a, vColorD.a, vColorS.rgb, vFogDist);
 }
