@@ -96,6 +96,8 @@ namespace irr
 			u8* UniformRingMapped = nullptr;
 			VkDeviceSize UniformRingCapacity = 0;
 			VkDeviceSize UniformRingNext = 0;
+			//! CShaderConstantRecorder::startRecording()
+			u64 ConstantRecording = 0;
 			//! Rings this frame outgrew, plus whatever retire() was handed while it was recorded.
 			//! Descriptor sets and commands already recorded still point into them, so they are only
 			//! destroyed once the fence proves the GPU is done with this frame.
@@ -1450,7 +1452,7 @@ namespace irr
 			//! suspendRendering() ended the instance and the next draw has to reopen it.
 			bool RenderingSuspended = false;
 
-			SMaterial Material;
+			SDrawnMaterial Material;
 			core::matrix4 Matrices[ETS_COUNT];
 			core::rect<s32> ViewPort;
 			//! setClipPlane()/enableClipPlane(); three, the count ClipPlanesCB declares.

@@ -198,6 +198,7 @@ namespace irr
 			}
 			if (Async.Queue)
 				waitStreamLocked(Async, ComputeFenceValue); // signalFence() submitted it all
+			ConstantRecorder.closeHeap();
 			PipelineLibrary.shutdown(); // does nothing on a deferred context, which never opened its own
 			// Only after the wait: the slot's next holder continues from FenceValue.
 			if (ResourceOwner != this)
@@ -2358,8 +2359,63 @@ namespace irr
 
 		// ================================ Phase 5: drawing ================================
 
+		namespace
+		{
+			//! The constant buffers of the materials: upload buffers, mapped once and written once until they are given back
+			class CD3D12ConstantHeap : public CConstantHeap
+			{
+			public:
+				CD3D12ConstantHeap(ID3D12Device* device) : Device(device) {}
+
+			protected:
+				virtual bool create(u32& bytes, u32 minimum, SConstantMemory& out) override
+				{
+					bytes = core::max_(bytes, minimum);
+					D3D12_HEAP_PROPERTIES heap = {};
+					heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+					D3D12_RESOURCE_DESC desc = {};
+					desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+					desc.Width = bytes;
+					desc.Height = desc.DepthOrArraySize = desc.MipLevels = 1;
+					desc.SampleDesc.Count = 1;
+					desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+					ComPtr<ID3D12Resource> buffer;
+					const D3D12_RANGE noRead = { 0, 0 };
+					void* mapped = nullptr;
+					if (FAILED(Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+						D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&buffer))) ||
+						FAILED(buffer->Map(0, &noRead, &mapped)))
+					{
+						os::Printer::log("CD3D12Driver: no memory for the constant buffers of the materials", ELL_ERROR);
+						return false;
+					}
+					out.Buffer = reinterpret_cast<u64>(buffer.Get());
+					out.Address = buffer->GetGPUVirtualAddress();
+					out.Mapped = static_cast<u8*>(mapped);
+					Buffers.push_back(std::move(buffer));
+					return true;
+				}
+
+				virtual void destroy() override
+				{
+					Buffers.clear();
+					Device.Reset();
+				}
+
+			private:
+				ComPtr<ID3D12Device> Device;
+				std::vector<ComPtr<ID3D12Resource>> Buffers;
+			};
+		}
+
 		bool CD3D12Driver::createFrameDrawResources()
 		{
+			ConstantRecorder.setHeap(std::make_shared<CD3D12ConstantHeap>(Device.Get()),
+				[this](const void* data, u32 bytes, SConstantAddress& out)
+				{
+					out.Address = allocateConstant(data, bytes);
+					return out.Address != 0;
+				});
 			CBVSRVUAVDescriptorSize = Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
 			D3D12_HEAP_PROPERTIES uploadHeapProps = {};
@@ -3304,7 +3360,7 @@ namespace irr
 			return destGPU;
 		}
 
-		D3D12_GPU_DESCRIPTOR_HANDLE CD3D12Driver::allocateUserCBVTable(const std::vector<SShaderConstantBuffer>& buffers, UINT space)
+		D3D12_GPU_DESCRIPTOR_HANDLE CD3D12Driver::allocateUserCBVTable(const std::vector<SShaderConstantBuffer>& buffers, UINT space, size_t index)
 		{
 			D3D12_GPU_DESCRIPTOR_HANDLE nullHandle = {};
 
@@ -3315,6 +3371,27 @@ namespace irr
 			// then kept the PREVIOUS draw's handle -- see the comment over there.
 
 			SD3D12FrameContext& frame = Frames[CurrentFrameIndex];
+			CMaterialConstantBuffers::STable wanted;
+			static_assert(_countof(wanted.Addresses) == MaxUserShaderCBVSlotsPerStage, "one address per register");
+			wanted.Recording = ConstantRecorder.getRecording();
+			wanted.Heap = frame.ShaderVisibleSRVHeapStartGPU.ptr;
+			UINT sizes[MaxUserShaderCBVSlotsPerStage] = {};
+			for (const SShaderConstantBuffer& buffer : buffers)
+			{
+				if (buffer.Register >= MaxUserShaderCBVSlotsPerStage || buffer.Space != space || !buffer.Size)
+					continue;
+				SConstantAddress address;
+				if (!ConstantRecorder.getAddress(buffer, address))
+					return nullHandle;
+				wanted.Addresses[buffer.Register] = address.Address;
+				sizes[buffer.Register] = (buffer.Size + D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1) &
+					~(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1);
+			}
+			CMaterialConstantBuffers::STable* const known = ConstantRecorder.getTable(index);
+			if (known && known->Recording == wanted.Recording && known->Heap == wanted.Heap &&
+				!memcmp(known->Addresses, wanted.Addresses, sizeof(known->Addresses)))
+				return D3D12_GPU_DESCRIPTOR_HANDLE{ known->Table };
+
 			if (frame.ShaderVisibleSRVNext + MaxUserShaderCBVSlotsPerStage > frame.ShaderVisibleSRVCapacity)
 			{
 				if (!growShaderVisibleSRVHeap(frame, frame.ShaderVisibleSRVNext + MaxUserShaderCBVSlotsPerStage))
@@ -3336,30 +3413,18 @@ namespace irr
 				D3D12_CPU_DESCRIPTOR_HANDLE destCPU = frame.ShaderVisibleSRVHeapStartCPU;
 				destCPU.ptr += static_cast<SIZE_T>(baseSlot + slot) * CBVSRVUAVDescriptorSize;
 
-				const SShaderConstantBuffer* match = nullptr;
-				for (const SShaderConstantBuffer& buf : buffers)
-				{
-					if (buf.Register == slot && buf.Space == space)
-					{
-						match = &buf;
-						break;
-					}
-				}
-
-				D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc = {};
-				if (match && match->Size)
-				{
-					D3D12_GPU_VIRTUAL_ADDRESS va = allocateConstant(ConstantRecorder.get().getData(*match), match->Size);
-					const UINT64 alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
-					cbvDesc.BufferLocation = va;
-					cbvDesc.SizeInBytes = static_cast<UINT>((match->Size + alignment - 1) & ~(alignment - 1));
-				}
-				// match == nullptr (register not declared by this shader): cbvDesc stays {0, 0},
-				// a valid null CBV (see D3D12_CONSTANT_BUFFER_VIEW_DESC) -- the entire table must
-				// stay valid even when the shader only reads a subset of the 8 registers.
+				// A register that this shader does not declare stays {0, 0}, a valid null CBV (see
+				// D3D12_CONSTANT_BUFFER_VIEW_DESC) -- the entire table must stay valid even when
+				// the shader only reads a subset of the 8 registers.
+				const D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc = { wanted.Addresses[slot], sizes[slot] };
 				Device->CreateConstantBufferView(&cbvDesc, destCPU);
 			}
 
+			// The heap is another one if it had to grow.
+			wanted.Heap = frame.ShaderVisibleSRVHeapStartGPU.ptr;
+			wanted.Table = tableStart.ptr;
+			if (known)
+				*known = wanted;
 			return tableStart;
 		}
 
@@ -3789,9 +3854,15 @@ namespace irr
 			// Either way no table in the bound signature can survive a draw un-rewritten.
 			if (activeRenderer)
 			{
-				for (const SD3D12UserCBVTable& table : activeRenderer->UserCBVTables)
-					CommandList->SetGraphicsRootDescriptorTable(table.RootSlot,
-						allocateUserCBVTable(activeRenderer->getStageBuffers(table.Stage), table.Space));
+				for (size_t i = 0; i < activeRenderer->UserCBVTables.size(); ++i)
+				{
+					const SD3D12UserCBVTable& table = activeRenderer->UserCBVTables[i];
+					const D3D12_GPU_DESCRIPTOR_HANDLE handle =
+						allocateUserCBVTable(activeRenderer->getStageBuffers(table.Stage), table.Space, i);
+					if (!handle.ptr)
+						return false;
+					CommandList->SetGraphicsRootDescriptorTable(table.RootSlot, handle);
+				}
 				if (activeRenderer->UsesPixelUAVs)
 					CommandList->SetGraphicsRootDescriptorTable(activeRenderer->PixelUAVRootSlot,
 						allocatePixelUAVTable(*activeRenderer));
@@ -5909,7 +5980,7 @@ namespace irr
 
 			// Same sequence as CNullDriver::runOcclusionQuery() through the ordinary draw path: each buffer draws
 			// with its own material when visible, and the driver state it touches is restored afterwards.
-			const SMaterial savedMaterial = Material;
+			const SDrawnMaterial savedMaterial = Material;
 			const core::matrix4 savedWorld = Matrices[ETS_WORLD];
 			Matrices[ETS_WORLD] = node->getAbsoluteTransformation();
 
@@ -7395,6 +7466,7 @@ namespace irr
 			// par command list (ici, pas par draw) pour que SetGraphicsRootDescriptorTable()
 			// dans drawMeshBuffer() puisse resoudre ses handles GPU.
 			frame.ConstantRingOffset = 0;
+			ConstantRecorder.startRecording(frame.ConstantRecording);
 			frame.ShaderVisibleSRVNext = 0;
 			BindlessTable.Heap = nullptr;
 			frame.VertexRingOffset = 0;

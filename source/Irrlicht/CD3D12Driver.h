@@ -195,6 +195,9 @@ namespace irr
 			//! Named by the frame's commands, released when its allocator is reset. Also right for a
 			//! deferred context's recording, which may run many of the owner's fence values later.
 			std::vector<ComPtr<ID3D12DeviceChild>> Keep;
+
+			//! CShaderConstantRecorder::startRecording()
+			u64 ConstantRecording = 0;
 		};
 
 		//! Depth/stencil buffer dedicated to a render-target-texture (see
@@ -1556,14 +1559,16 @@ namespace irr
 			//! shader-visible heap (same CBV/SRV/UAV heap as allocateSRVTableSlot(), different descriptor
 			//! type) for the ONE table at register space `space` (0..MaxUserShaderRegisterSpaces-1):
 			//! one descriptor per buffer entry whose Space matches, placed at slot
-			//! SShaderConstantBuffer::Register, its values from ConstantRecorder uploaded into the
-			//! constant ring via allocateConstant() -- entries for a DIFFERENT space in `buffers` are skipped, since
+			//! SShaderConstantBuffer::Register: the constant buffer that the material has for it. A material
+			//! whose buffers are the same as in an earlier draw of the frame has its table from there; `index`
+			//! is that of the table among those of the material.
+			//! Entries for a DIFFERENT space in `buffers` are skipped, since
 			//! each space gets its own root-signature table/call (see bindDrawState()). Remaining
 			//! slots left as a null CBV (BufferLocation=0) so the whole bound table stays valid even
 			//! if the shader doesn't read every register. Grows the frame's shader-visible heap on
 			//! demand (growShaderVisibleSRVHeap()) if needed. Returns a null handle if no buffer
 			//! matches `space` or if this growth fails.
-			D3D12_GPU_DESCRIPTOR_HANDLE allocateUserCBVTable(const std::vector<SShaderConstantBuffer>& buffers, UINT space);
+			D3D12_GPU_DESCRIPTOR_HANDLE allocateUserCBVTable(const std::vector<SShaderConstantBuffer>& buffers, UINT space, size_t index);
 
 			//! Translates an SMaterialLayer's filtering/addressing settings into a D3D12_SAMPLER_DESC.
 			//! Takes the MaxUserShaderTextureSlots layers (s0..s8, see
@@ -2431,7 +2436,7 @@ namespace irr
 			// default implementation in CNullDriverCommon -- each driver carries its own state, like
 			// CD3D11Driver::Matrices/Material). ---
 			core::matrix4 Matrices[ETS_COUNT];
-			SMaterial Material;
+			SDrawnMaterial Material;
 
 			//! See setClipPlane()/enableClipPlane() above. Three planes, same as CD3D11Driver
 			//! (MaxUserClipPlanes has never exceeded 3 on any driver in this fork); uploaded to b2 on

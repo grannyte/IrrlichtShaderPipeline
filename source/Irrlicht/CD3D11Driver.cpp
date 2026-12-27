@@ -165,6 +165,7 @@ namespace irr
 
 			if (BridgeCalls)
 				delete BridgeCalls;
+			ConstantRecorder.closeHeap();
 
 			// Set windowed mode before release swap chain
 			if (SwapChain)
@@ -580,6 +581,7 @@ namespace irr
 
 			if (!BridgeCalls)
 				BridgeCalls = new CD3D11CallBridge(Device, this);
+			createConstantHeap();
 
 			// init creates vertex descriptors based on the driver for built-in vertex structures.
 			createVertexDescriptors();
@@ -1532,6 +1534,72 @@ namespace irr
 			return true;
 		}
 
+		namespace
+		{
+			//! Each constant buffer is one of its own: a context can write a new version of a whole one at any time.
+			class CD3D11ConstantHeap : public CConstantHeap
+			{
+			public:
+				CD3D11ConstantHeap(ID3D11Device* device, CD3D11Driver& driver) : Device(device), Driver(driver) {}
+
+				virtual bool isRenamed() const override { return true; }
+
+				virtual bool write(SConstantMemory& memory, const void* data, u32 bytes) override
+				{
+					ID3D11Buffer* const buffer = reinterpret_cast<ID3D11Buffer*>(memory.Buffer);
+					D3D11_MAPPED_SUBRESOURCE mapped = {};
+					ID3D11DeviceContext* const context = Driver.getContext();
+					const HRESULT hr = context->Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+					if (FAILED(hr))
+					{
+						logFormatError(hr, "Could not map constant buffer");
+						return false;
+					}
+					memcpy(mapped.pData, data, bytes);
+					context->Unmap(buffer, 0);
+					return true;
+				}
+
+			protected:
+				virtual bool create(u32& bytes, u32 minimum, SConstantMemory& out) override
+				{
+					bytes = minimum;
+					D3D11_BUFFER_DESC desc = {};
+					desc.ByteWidth = minimum;
+					desc.Usage = D3D11_USAGE_DYNAMIC;
+					desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+					desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+					ID3D11Buffer* buffer = nullptr;
+					const HRESULT hr = Device->CreateBuffer(&desc, nullptr, &buffer);
+					if (FAILED(hr))
+					{
+						logFormatError(hr, "Could not create constant buffer");
+						return false;
+					}
+					Buffers.push_back(buffer);
+					out.Buffer = reinterpret_cast<u64>(buffer);
+					return true;
+				}
+
+				virtual void destroy() override
+				{
+					for (ID3D11Buffer* buffer : Buffers)
+						buffer->Release();
+					Buffers.clear();
+				}
+
+			private:
+				ID3D11Device* const Device; // both only until close(), which the driver calls
+				CD3D11Driver& Driver;
+				std::vector<ID3D11Buffer*> Buffers;
+			};
+		}
+
+		void CD3D11Driver::createConstantHeap()
+		{
+			ConstantRecorder.setHeap(std::make_shared<CD3D11ConstantHeap>(Device, *this));
+		}
+
 		//! sets a material
 		void CD3D11Driver::setMaterial(const SMaterial& material)
 		{
@@ -1553,6 +1621,12 @@ namespace irr
 
 		bool CD3D11Driver::bindMeshBuffer(const scene::IMeshBuffer* mb, CD3D11HardwareBuffer* instances, u32 instanceStride)
 		{
+			// Ahead of the buffers: the callback of the material may draw something else. It can leave another material as well.
+			const s32 type = Material.MaterialType;
+			if (!setRenderStates3DMode((CD3D11VertexDescriptor*)mb->getVertexDescriptor()) || type < 0)
+				return false;
+			IMaterialRenderer* const renderer = getRendererFor(type);
+
 			std::array<ID3D11Buffer*, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> vbuffers = {};
 			std::array<u32, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> strides = {};
 			std::array<UINT, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> offsets = {};
@@ -1603,10 +1677,7 @@ namespace irr
 			else
 				Context->IASetIndexBuffer(NULL, DXGI_FORMAT_R32_UINT, 0);
 
-			if (!setRenderStates3DMode((CD3D11VertexDescriptor*)mb->getVertexDescriptor()) || Material.MaterialType < 0)
-				return false;
-
-			BridgeCalls->setInputLayout(mb->getVertexDescriptor(), getRendererFor(Material.MaterialType));
+			BridgeCalls->setInputLayout(mb->getVertexDescriptor(), renderer);
 			return true;
 		}
 
@@ -3501,7 +3572,7 @@ namespace irr
 
 		void CD3D11Driver::drawWithMaterial(const SMaterial& material, const core::array<S3DVertex>& vertices, const core::array<u32>& indices)
 		{
-			const SMaterial before = Material;
+			const SDrawnMaterial before = Material;
 			setMaterial(material);
 			if (setRenderStates3DMode((CD3D11VertexDescriptor*)getVertexDescriptor(EVT_STANDARD)))
 				draw2DVertexPrimitiveList(vertices.const_pointer(), vertices.size(), indices.const_pointer(), indices.size() / 3,

@@ -69,9 +69,62 @@ struct SConstantBufferCallback : public video::IShaderConstantSetCallBack
 	}
 };
 
+//! Everything from the state of the context that draws, so one material can be drawn by two at once.
+struct SConstantStateCallback : public video::IShaderConstantSetCallBack
+{
+	virtual void OnSetConstants(video::IMaterialRendererServices* s, s32)
+	{
+		s->setVertexShaderConstant(s->getVertexShaderConstantID("world"), s->getVideoDriver()->getTransform(video::ETS_WORLD).pointer(), 16);
+		const f32 g = s->getVideoDriver()->getTransform(video::ETS_VIEW)[0], tint[4] = { g, g, g, 1 };
+		s->setPixelShaderConstant(s->getPixelShaderConstantID("tint"), tint, 4);
+	}
+};
+//! Sets the colour only when it changes, as a callback of a type can that all objects have the same values with
+struct SConstantOnceCallback : public video::IShaderConstantSetCallBack
+{
+	u32 Grey = 0;
+	bool Changed = true;
+	virtual void OnSetConstants(video::IMaterialRendererServices* s, s32)
+	{
+		s->setVertexShaderConstant(s->getVertexShaderConstantID("world"), core::IdentityMatrix.pointer(), 16);
+		if (!Changed)
+			return;
+		Changed = false;
+		const f32 tint[4] = { Grey / 255.f, Grey / 255.f, Grey / 255.f, 1 };
+		s->setPixelShaderConstant(s->getPixelShaderConstantID("tint"), tint, 4);
+	}
+};
+
+//! Draws another object of the type in the middle of its own constants
+struct SConstantNestedCallback : public video::IShaderConstantSetCallBack
+{
+	u32 Grey = 0;
+	video::SMaterial* Outer = 0;
+	const video::SMaterial* Inner = 0;
+	Mesh* Quad = 0;
+	bool Inside = false;
+	virtual void OnSetConstants(video::IMaterialRendererServices* s, s32)
+	{
+		const f32 g = (Inside ? 255 - Grey : Grey) / 255.f, tint[4] = { g, g, g, 1 };
+		s->setPixelShaderConstant(s->getPixelShaderConstantID("tint"), tint, 4);
+		if (!Inside)
+		{
+			Inside = true;
+			// Then only the driver has the constants of the outer one, until it is given the inner one.
+			if (Grey & 1)
+				Outer->Constants.clear();
+			s->getVideoDriver()->setMaterial(*Inner);
+			s->getVideoDriver()->drawMeshBuffer(Quad);
+			Inside = false;
+		}
+		s->setVertexShaderConstant(s->getVertexShaderConstantID("world"), core::IdentityMatrix.pointer(), 16);
+	}
+};
+
 static void constantChecks(video::E_DRIVER_TYPE type)
 {
 	using namespace video;
+	SMaterial survivor; // of the driver
 	SRasterLog log;
 	SIrrlichtCreationParameters params;
 	params.DriverType = type;
@@ -96,9 +149,14 @@ static void constantChecks(video::E_DRIVER_TYPE type)
 	SConstantBufferCallback* wholeCallback = new SConstantBufferCallback();
 	const s32 alone = graphics(kConstantObject, 0), called = graphics(kConstantObject, callback);
 	const s32 whole = graphics(kConstantObject, wholeCallback), shared = graphics(kConstantShared, 0), loose = graphics(kConstantLoose, 0);
+	SConstantStateCallback* stateCallback = new SConstantStateCallback();
+	SConstantOnceCallback* onceCallback = new SConstantOnceCallback();
+	SConstantNestedCallback* nestedCallback = new SConstantNestedCallback();
+	const s32 state = graphics(kConstantObject, stateCallback), once = graphics(kConstantObject, onceCallback);
+	const s32 nested = graphics(kConstantObject, nestedCallback);
 	const s32 matrices = gpu->addComputeShader(kConstantMatrices, "main", ECST_CS_5_0, 0);
 	const s32 adds = gpu->addComputeShader(kAdd, "main", ECST_CS_5_0, 0);
-	check(alone >= 0 && called >= 0 && whole >= 0 && shared >= 0 && loose >= 0 && matrices >= 0 && adds >= 0, "constants: materials");
+	check(alone >= 0 && called >= 0 && state >= 0 && once >= 0 && nested >= 0 && whole >= 0 && shared >= 0 && loose >= 0 && matrices >= 0 && adds >= 0, "constants: materials");
 
 	auto grey = [](u32 g) { return SColor(255, g, g, g); };
 	const core::dimension2d<u32> size(32, 32);
@@ -251,7 +309,6 @@ static void constantChecks(video::E_DRIVER_TYPE type)
 		std::vector<SMaterial> own(256, make(called));
 		for (u32 i = 0; i < 256; ++i)
 			tint(own[i], i);
-		const std::vector<SMaterial> before = own;
 		callback->Calls = 0;
 		frame([&]
 		{
@@ -277,10 +334,228 @@ static void constantChecks(video::E_DRIVER_TYPE type)
 		bad = wrong(t[0], [](u32 i) { return 255 - i; }) + wrong(t[1], [](u32 i) { return i; });
 		check(bad == 0, "constants of the object under those of a callback, two threads: wrong cells", bad, 0);
 		check(callback->Calls == 512, "one call per draw", callback->Calls, 512);
+	}
+
+	// What the shaders of a material have for a constant, transposed for a matrix
+	auto value = [](const SMaterial& m, const c8* buffer, u32 at, E_SHADER_TYPE stage)
+	{
+		const s32 id = m.Constants.getBufferID(buffer, stage);
+		f32 v = -1;
+		if (id >= 0)
+			memcpy(&v, m.Constants.getData(m.Constants.getLayout()->getBuffers(stage)[id]) + at * 4, 4);
+		return v;
+	};
+	auto moveX = [](IVideoDriver* on, f32 x)
+	{
+		core::matrix4 world;
+		world.setTranslation(core::vector3df(x, 0, 0));
+		on->setTransform(ETS_WORLD, world);
+	};
+
+	// ---- what the callback sets is in the material that the application drew, also in one that had no constants
+	{
+		SMaterial own = make(called), none = flat(called), untouched = flat(called);
+		tint(own, 45);
+		const SMaterial fresh = none;
+		frame([&]
+		{
+			for (u32 pass = 0; pass < 2; ++pass)
+			{
+				IVideoDriver* const on = pass ? ctx : d;
+				on->setRenderTarget(t[pass], true, true, grey(0));
+				moveX(on, 3 + 10.f * pass);
+				on->setMaterial(own);
+				on->drawMeshBuffer(quad);
+				moveX(on, 4 + 10.f * pass);
+				on->setMaterial(none);
+				on->drawMeshBuffer(quad);
+				check(value(own, "Object", 3, EST_VERTEX_SHADER) == 3 + 10.f * pass && value(none, "Object", 3, EST_VERTEX_SHADER) == 4 + 10.f * pass,
+					pass ? "the callback sets the constants of the material, deferred" : "the callback sets the constants of the material",
+					(long)value(own, "Object", 3, EST_VERTEX_SHADER), (long)(3 + 10 * pass));
+				on->setTransform(ETS_WORLD, core::IdentityMatrix);
+				back(on);
+			}
+		});
+		check(fabsf(value(own, "Look", 0, EST_PIXEL_SHADER) - 45 / 255.f) < .001f && untouched.Constants.empty(), "and no other one");
+		check(none == fresh && fresh.Constants.empty() && !none.Constants.empty(), "constants from drawing do not make a material another one");
+		SMaterial copy = none;
+		check(value(copy, "Object", 3, EST_VERTEX_SHADER) == 14 && tint(copy, 70) && value(none, "Look", 0, EST_PIXEL_SHADER) == 0,
+			"a copy of it has its own");
+		// From here on the application's: the next draw keeps the colour.
+		frame([&]
+		{
+			for (u32 pass = 0; pass < 2; ++pass)
+				cells(pass ? ctx : d, t[pass], [&](u32 i) -> const SMaterial& { return i & 1 ? copy : none; });
+		});
+		bad = wrong(t[0], [](u32 i) { return i & 1 ? 70 : 0; }) + wrong(t[1], [](u32 i) { return i & 1 ? 70 : 0; });
+		check(bad == 0, "changed by the application after a draw: wrong cells", bad, 0);
+	}
+
+	// ---- a buffer is written when its values change, and else only bound. The first draws write it more than once: only what
+	// ---- stays the same gets a buffer of the material.
+	{
+		SMaterial still = make(alone), moving = make(called);
+		place(still);
+		tint(still, 80);
+		tint(moving, 80);
+		auto draws = [&](IVideoDriver* on, ITexture* target, SMaterial& m)
+		{
+			const u32 before = m.Constants.getUploadCount();
+			for (u32 i = 0; i < 5; ++i)
+				frame([&] { cells(on, target, [&](u32) -> const SMaterial& { return m; }); });
+			return (long)(m.Constants.getUploadCount() - before);
+		};
+		long got = draws(d, t[0], still);
+		check(got >= 2 && got <= 6, "5 * 256 draws of an unchanged material write its two buffers at first", got, 6);
+		got = draws(d, t[0], still);
+		check(got == 0, "and then never again", got, 0);
+		tint(still, 81);
+		got = draws(d, t[0], still);
+		check(got >= 1 && got <= 2, "a change of one buffer writes that one", got, 2);
+		tint(still, 81);
+		got = draws(d, t[0], still);
+		check(got == 0, "setting the same value again none", got, 0);
+		got = draws(d, t[1], moving);
+		check(got <= 6, "nor does a callback that sets the same values", got, 6);
+		got = draws(d, t[1], moving);
+		check(got == 0, "none any more in the end", got, 0);
+		bad = wrong(t[0], [](u32) { return 81; }) + wrong(t[1], [](u32) { return 80; });
+		check(bad == 0, "and what they draw: wrong cells", bad, 0);
+		got = draws(ctx, t[0], still);
+		check(got <= (type == EDT_DIRECT3D11 ? 20 : 4), "deferred: at first, on Direct3D 11 in each recording", got, type == EDT_DIRECT3D11 ? 20 : 4);
+		SMaterial same = still;
+		got = draws(d, t[0], same);
+		same = still;
+		same = moving;
+		check(got <= 6, "a copy has buffers of its own", got, 6);
+		SMaterial one = make(alone);
+		place(one);
+		tint(one, 5);
+		const u32 before = one.Constants.getUploadCount();
+		frame([&] { cells(d, t[0], [&](u32 i) -> const SMaterial& { tint(one, i); return one; }); });
+		got = (long)(one.Constants.getUploadCount() - before);
+		check(got <= 256 + 3 && got >= 255, "one buffer of two changes for each draw: only that one is written", got, 259);
+		bad = wrong(t[0], [](u32 i) { return i; });
+		check(bad == 0, "and what that draws: wrong cells", bad, 0);
+	}
+
+	// ---- the callback of a type sets what all its objects share, once
+	{
+		SMaterial objects[2] = { flat(once), flat(once) };
 		bad = 0;
-		for (u32 i = 0; i < 256; ++i)
-			bad += own[i] != before[i];
-		check(bad == 0, "what the callback sets is not kept in the material", bad, 0);
+		for (u32 g : { 60u, 120u, 180u })
+		{
+			onceCallback->Grey = g;
+			onceCallback->Changed = true;
+			frame([&] { cells(d, t[0], [&](u32 i) -> const SMaterial& { return objects[i & 1]; }); });
+			bad += wrong(t[0], [g](u32) { return g; });
+		}
+		check(bad == 0, "a callback that only sets what changes: wrong cells", bad, 0);
+	}
+
+	// ---- a callback that draws another object of the type before it is done
+	{
+		SMaterial outer = flat(nested), inner = flat(nested);
+		nestedCallback->Outer = &outer;
+		nestedCallback->Inner = &inner;
+		nestedCallback->Quad = quad;
+		bad = 0;
+		for (u32 round = 0; round < 3; ++round)
+		{
+			frame([&]
+			{
+				for (u32 pass = 0; pass < 2; ++pass)
+					cells(pass ? ctx : d, t[pass], [&](u32 i) -> const SMaterial& { nestedCallback->Grey = i; return outer; });
+			});
+			bad += wrong(t[0], [](u32 i) { return i; }) + wrong(t[1], [](u32 i) { return i; });
+		}
+		check(bad == 0, "a callback that draws in the middle of its constants: wrong cells", bad, 0);
+	}
+
+	// ---- one material, drawn by two threads at once with other values for each draw
+	{
+		SMaterial none = flat(state), own = make(state);
+		tint(own, 0, "extra");
+		for (SMaterial* m : { &none, &own })
+		{
+			bad = 0;
+			for (u32 round = 0; round < 6; ++round)
+			{
+				frame([&]
+				{
+					auto draw = [&](IVideoDriver* on, ITexture* target, u32 flip)
+					{
+						cells(on, target, [&](u32 i) -> const SMaterial&
+						{
+							core::matrix4 view;
+							view[0] = (i ^ flip) / 255.f;
+							on->setTransform(ETS_VIEW, view);
+							return *m;
+						});
+						on->setTransform(ETS_VIEW, core::IdentityMatrix);
+					};
+					std::thread worker([&] { draw(ctx, t[0], 255); });
+					draw(d, t[1], 0);
+					worker.join();
+				});
+				bad += wrong(t[0], [](u32 i) { return i ^ 255; }) + wrong(t[1], [](u32 i) { return i; });
+			}
+			check(bad == 0, m == &own ? "one material with its own constants, drawn by two threads at once: wrong cells" :
+				"one material without, drawn by two threads at once: wrong cells", bad, 0);
+		}
+	}
+
+	// ---- recorded first and executed last: the recording keeps what it was given
+	{
+		SMaterial m = make(alone);
+		place(m);
+		bad = 0;
+		for (u32 round = 0; round < 6; ++round)
+		{
+			const u32 first = 20 + round, second = 120 + round;
+			frame([&]
+			{
+				tint(m, first);
+				cells(ctx, t[0], [&](u32) -> const SMaterial& { return m; });
+				tint(m, second);
+				cells(d, t[1], [&](u32) -> const SMaterial& { return m; });
+			});
+			bad += wrong(t[0], [=](u32) { return first; }) + wrong(t[1], [=](u32) { return second; });
+			// Not changed since the recording that is executed second
+			frame([&]
+			{
+				cells(ctx, t[0], [&](u32) -> const SMaterial& { return m; });
+				cells(d, t[1], [&](u32) -> const SMaterial& { return m; });
+			});
+			bad += wrong(t[0], [=](u32) { return second; }) + wrong(t[1], [=](u32) { return second; });
+		}
+		check(bad == 0, "changed between a recording and its execution: wrong cells", bad, 0);
+	}
+
+	// ---- gone before the device draws it
+	{
+		bad = 0;
+		for (u32 round = 0; round < 4; ++round)
+		{
+			std::unique_ptr<SMaterial> gone[2];
+			auto draw = [&](IVideoDriver* on, ITexture* target, u32 which)
+			{
+				cells(on, target, [&](u32 i) -> const SMaterial&
+				{
+					gone[which].reset(new SMaterial(objects[(i + round) & 255]));
+					return *gone[which];
+				});
+				gone[which].reset();
+			};
+			frame([&]
+			{
+				std::thread worker([&] { draw(ctx, t[0], 0); });
+				draw(d, t[1], 1);
+				worker.join();
+			});
+			bad += wrong(t[0], [=](u32 i) { return (i + round) & 255; }) + wrong(t[1], [=](u32 i) { return (i + round) & 255; });
+		}
+		check(bad == 0, "materials deleted right after they are drawn: wrong cells", bad, 0);
 	}
 
 	// ---- between a material with its own and one without: neither sees the values of the other
@@ -566,8 +841,13 @@ static void constantChecks(video::E_DRIVER_TYPE type)
 		}
 	}
 
+	survivor = objects[0];
+	frame([&] { for (IVideoDriver* on : { d, ctx }) cells(on, t[0], [&](u32) -> const SMaterial& { return survivor; }); });
 	callback->drop();
 	wholeCallback->drop();
+	stateCallback->drop();
+	onceCallback->drop();
+	nestedCallback->drop();
 	quad->drop();
 	objects.clear();
 	ctx->drop();
@@ -576,4 +856,5 @@ static void constantChecks(video::E_DRIVER_TYPE type)
 		gQueue->Release();
 	gQueue = 0;
 	device->drop();
+	check(survivor.Constants.getID("tint", EST_PIXEL_SHADER) == tintID && tint(survivor, 5), "a material that outlives its driver");
 }

@@ -444,8 +444,21 @@ namespace irr
 			if (CallBack)
 				CallBack->OnSetConstants(service, UserData);
 			for (u32 stage = 0; stage < EST_COUNT; ++stage)
-				if (stages[stage])
-					stages[stage]->upload(service->getContext(), layout->getBuffers((E_SHADER_TYPE)stage), recorder.get());
+			{
+				if (!stages[stage])
+					continue;
+				ID3D11Buffer* buffers[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT] = {};
+				u32 count = 0;
+				for (const SShaderConstantBuffer& declared : layout->getBuffers((E_SHADER_TYPE)stage))
+				{
+					SConstantAddress address;
+					if (declared.Register >= _countof(buffers) || !recorder.getAddress(declared, address))
+						continue;
+					buffers[declared.Register] = reinterpret_cast<ID3D11Buffer*>(address.Buffer);
+					count = core::max_(count, declared.Register + 1);
+				}
+				service->getBridgeCalls()->setConstantBuffers((E_SHADER_TYPE)stage, buffers, count);
+			}
 		}
 
 		bool CD3D11MaterialRenderer::OnRender(IMaterialRendererServices* service, IVertexDescriptor* vtxtype)
@@ -675,70 +688,6 @@ namespace irr
 			return true;
 		}
 
-		SShaderBuffer* CD3D11MaterialRenderer::createConstantBuffer(D3D11_SHADER_BUFFER_DESC& bufferDesc, E_SHADER_TYPE  type)
-		{
-			SShaderBuffer* sBuffer = NULL;
-
-			// take the same buffer from the other shader if it has the same name
-
-			SShader* shader = shaders[type];
-
-			if (shader == NULL)
-				return NULL;
-
-			bool found = false;
-
-			for (u32 j = 0; j < shader->bufferArray.size(); ++j)
-			{
-				if (shader->bufferArray[j]->name == bufferDesc.Name)
-				{
-					sBuffer = shader->bufferArray[j];
-					sBuffer->AddRef();
-					found = true;
-					break;
-				}
-			}
-
-			// no buffer found so create a new one
-			if (!sBuffer)
-			{
-				sBuffer = new SShaderBuffer();
-				sBuffer->name = bufferDesc.Name;
-				sBuffer->size = bufferDesc.Size;
-			}
-
-			if (!sBuffer->data)
-			{
-				D3D11_BUFFER_DESC cbDesc;
-				cbDesc.ByteWidth = sBuffer->size;
-				cbDesc.Usage = D3D11_USAGE_DYNAMIC;
-				cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-				cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-				cbDesc.MiscFlags = 0;
-				cbDesc.StructureByteStride = 0;
-
-				// Create the buffer.
-				const std::vector<u8> zeros(sBuffer->size);
-				const D3D11_SUBRESOURCE_DATA initial = { zeros.data() };
-				HRESULT hr = Device->CreateBuffer(&cbDesc, &initial, &sBuffer->data);
-
-				if (FAILED(hr) || !sBuffer->data)
-				{
-					core::stringc error = "Could not create constant buffer \"";
-					error += sBuffer->name;
-					error += "\"";
-
-					logFormatError(hr, error);
-
-					delete sBuffer;
-
-					return NULL;
-				}
-			}
-
-			return sBuffer;
-		}
-
 		void CD3D11MaterialRenderer::createResources(ID3DBlob* code, E_SHADER_TYPE type)
 		{
 			// D3DXCompile
@@ -775,49 +724,33 @@ namespace irr
 					ZeroMemory(&bufferDesc, sizeof(D3D11_SHADER_BUFFER_DESC));
 					reflectionBuffer->GetDesc(&bufferDesc);
 
-					SShaderBuffer* sBuffer = createConstantBuffer(bufferDesc, type);
+					SShaderConstantBuffer constants;
+					constants.Name = bufferDesc.Name;
+					constants.Register = resourceDesc.BindPoint;
+					constants.Size = bufferDesc.Size;
+					const s32 constantBuffer = Constants->addBuffer(type, constants, false);
 
-					if (sBuffer)
+					// add vars to shader
+					for (u32 j = 0; j < bufferDesc.Variables; j++)
 					{
-						irr::core::stringc bufferstring = sBuffer->name;
-						bufferstring += " Bind Point : ";
-						bufferstring += resourceDesc.BindPoint;
+						ID3D11ShaderReflectionVariable* var = reflectionBuffer->GetVariableByIndex(j);
 
-						os::Printer::log(bufferstring.c_str(), irr::ELL_DEBUG);
-						sBuffer->bindPoint = resourceDesc.BindPoint;
-						sh->bufferArray.push_back(sBuffer);
-						if (sh->buffs.size() <= sBuffer->bindPoint)
-							sh->buffs.resize(sBuffer->bindPoint + 1);
-						sh->buffs[sBuffer->bindPoint] = sBuffer->data;
+						D3D11_SHADER_VARIABLE_DESC varDesc;
+						ZeroMemory(&varDesc, sizeof(D3D11_SHADER_VARIABLE_DESC));
+						var->GetDesc(&varDesc);
 
-						SShaderConstantBuffer constants;
-						constants.Name = sBuffer->name;
-						constants.Register = sBuffer->bindPoint;
-						constants.Size = sBuffer->size;
-						const s32 constantBuffer = Constants->addBuffer(type, constants, false);
+						D3D11_SHADER_TYPE_DESC typeDesc;
+						ZeroMemory(&typeDesc, sizeof(D3D11_SHADER_TYPE_DESC));
+						var->GetType()->GetDesc(&typeDesc);
 
-						// add vars to shader
-						for (u32 j = 0; j < bufferDesc.Variables; j++)
-						{
-							ID3D11ShaderReflectionVariable* var = reflectionBuffer->GetVariableByIndex(j);
-
-							D3D11_SHADER_VARIABLE_DESC varDesc;
-							ZeroMemory(&varDesc, sizeof(D3D11_SHADER_VARIABLE_DESC));
-							var->GetDesc(&varDesc);
-
-							D3D11_SHADER_TYPE_DESC typeDesc;
-							ZeroMemory(&typeDesc, sizeof(D3D11_SHADER_TYPE_DESC));
-							var->GetType()->GetDesc(&typeDesc);
-
-							SShaderConstant constant;
-							constant.Name = varDesc.Name;
-							constant.Buffer = constantBuffer;
-							constant.Offset = varDesc.StartOffset;
-							constant.Size = varDesc.Size;
-							if (typeDesc.Class == D3D_SVC_MATRIX_COLUMNS && typeDesc.Type == D3D_SVT_FLOAT && typeDesc.Columns >= 3)
-								constant.TransposeFloats = (u8)(4 * typeDesc.Columns);
-							Constants->addConstant(type, constant);
-						}
+						SShaderConstant constant;
+						constant.Name = varDesc.Name;
+						constant.Buffer = constantBuffer;
+						constant.Offset = varDesc.StartOffset;
+						constant.Size = varDesc.Size;
+						if (typeDesc.Class == D3D_SVC_MATRIX_COLUMNS && typeDesc.Type == D3D_SVT_FLOAT && typeDesc.Columns >= 3)
+							constant.TransposeFloats = (u8)(4 * typeDesc.Columns);
+						Constants->addConstant(type, constant);
 					}
 
 					break;

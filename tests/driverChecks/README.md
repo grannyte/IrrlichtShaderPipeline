@@ -85,7 +85,9 @@ All but the last may run side by side, and so may the three drivers.
 - `threads.inl`: draws, mips, dispatches, copies and tickets of one scene from several threads in turn, and a thread that
   loads textures and buffers meanwhile
 - `constants.inl`: `SMaterial::Constants`: objects of one material type set and drawn by several threads, with and without
-  a callback, dispatches, whole buffers, every kind of matrix; lit normal and parallax maps; prints what a draw costs
+  a callback, dispatches, whole buffers, every kind of matrix; what a callback leaves in the material; how often a buffer is
+  written; materials that change or go away between recording and execution; lit normal and parallax maps; prints what a draw
+  costs
 - `fixedfunction.inl`: every built-in material type with textures and colors, fog, lights, texture coordinates, clip planes
   and 2D against the formulas of Direct3D 9, on the driver and in a deferred context; prints what a draw costs
 - `windowmode.inl`: `IrrlichtDevice::setWindowMode()` and the size of everything after it

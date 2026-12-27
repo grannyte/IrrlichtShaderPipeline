@@ -6,19 +6,149 @@
 
 #include "IMaterialRendererServices.h"
 #include "SMaterial.h"
+#include <deque>
+#include <functional>
+#include <mutex>
 #include <unordered_map>
 
 namespace irr
 {
 	namespace video
 	{
-		//! The shader constants of what one driver or deferred context records
-		/** A material without SMaterial::Constants takes those kept here for its type, which stay from one draw to the
-		next. One with them is drawn with its own; the callback of its type, if any, writes over a copy. */
-		class CShaderConstantRecorder
+		//! Where a constant buffer is on the device
+		struct SConstantAddress
+		{
+			u64 Buffer = 0;			//!< the native buffer
+			u64 Address = 0;		//!< in Direct3D 12 on the device, in Vulkan from the start of the buffer
+		};
+
+		//! Room for one constant buffer on the device
+		struct SConstantMemory : public SConstantAddress
+		{
+			u8* Mapped = nullptr;	//!< null where it can not be written directly
+			u32 Class = 0;			//!< of its size
+		};
+
+		//! The memory of the constant buffers of the materials, for one driver or deferred context
+		/** The materials it drew hold on to what they use, on whatever thread they are deleted, also after the driver. */
+		class CConstantHeap
 		{
 		public:
-			//! One draw or dispatch, from ahead of its callback until its constants are uploaded
+			virtual ~CConstantHeap() {}
+
+			//! Whether writing over memory leaves what was drawn with it before as it is, as Direct3D 11 does.
+			/** It is then only good for the recording that it was written in. Else a change takes new memory. */
+			virtual bool isRenamed() const { return false; }
+
+			virtual bool write(SConstantMemory& memory, const void* data, u32 bytes);
+
+			//! \return Null when there is none left
+			SConstantMemory* take(u32 bytes);
+
+			//! \param recording The last one that used it. It is not given out again before that is done.
+			void give(SConstantMemory* memory, u64 recording);
+
+			//! The device is done with this recording and those before it.
+			void complete(u64 recording);
+
+			//! Destroys all of it. The device has to be done with it; what materials still hold is never touched again.
+			void close();
+
+		protected:
+			//! Makes a buffer. \param bytes What it should have, and what it got: at least `minimum`
+			virtual bool create(u32& bytes, u32 minimum, SConstantMemory& out) = 0;
+			virtual void destroy() = 0;
+
+		private:
+			std::mutex Mutex;
+			std::deque<SConstantMemory> Memory;
+			std::vector<SConstantMemory*> Free[32];	//!< by the logarithm of the size
+			std::vector<std::pair<u64, SConstantMemory*> > Used;	//!< with the recording to wait for
+			u32 PageSize[32] = {};
+			bool Closed = false;
+		};
+
+		//! The constant buffers of a material in one context
+		/** Only what stays the same from one draw to the next gets a buffer of the material. What is new goes through memory
+		that all materials share, as most of it changes with every draw: a buffer that is written over each time costs more
+		than one for all of them does, with Direct3D 11 a lot more. */
+		class CMaterialConstantBuffers : public IMaterialConstantBuffers
+		{
+		public:
+			struct SBuffer
+			{
+				u64 Version = 0;	//!< SMaterialConstantBlock::getVersion() of the last draw
+				u64 Drawn = 0;		//!< the recording of the last draw
+				u64 Written = 0;	//!< the recording that Memory was written in, 0: not with these values
+				SConstantAddress Address;
+				SConstantMemory* Memory = nullptr;
+			};
+
+			CMaterialConstantBuffers(const std::shared_ptr<const void>& context, const std::shared_ptr<CConstantHeap>& heap, u32 count);
+			virtual ~CMaterialConstantBuffers();
+			virtual bool isOrphan() const override { return Alive.expired(); }
+
+			SBuffer& getBuffer(u32 memory) { return More ? More[memory] : Few[memory]; }
+
+			u64 Drawn = 0;	//!< the recording of the last draw
+
+			//! For Direct3D 12: a descriptor table with these buffers, good for one recording and one heap
+			struct STable
+			{
+				u64 Recording = 0;
+				u64 Heap = 0;
+				u64 Table = 0;
+				u64 Addresses[8] = {};
+			};
+			std::vector<STable> Tables;
+
+		private:
+			SBuffer Few[4];					//!< side by side with the rest, as this is read for every draw
+			std::unique_ptr<SBuffer[]> More;	//!< instead, for more than that
+			const u32 Count;
+			const std::weak_ptr<const void> Alive;	//!< holds on to the address, so no other context can have it
+			const std::shared_ptr<CConstantHeap> Heap;
+		};
+
+		//! The shader constants of what one driver or deferred context records
+		/** A draw takes those of its material, SMaterial::Constants, and the callback of the material type writes there. A
+		material that the application gave none has them from its first draw on (SMaterialConstants::prepare()). Those of
+		the built-in types are kept here for each type. */
+		class CShaderConstantRecorder
+		{
+			//! What there is for each material type
+			struct SEntry
+			{
+				struct SShared
+				{
+					SConstantMemory* Memory = nullptr;
+					u64 Written = 0;	//!< the recording
+				};
+				std::vector<SShared> Shared;	//!< for the values that change, where memory is renamed: by SShaderConstantBuffer::Memory
+				std::vector<u8> Values;			//!< what is in there
+
+				SMaterialConstantBlock* Kept = nullptr;	//!< what the last draw of the type had
+				bool KeptChanged = false;				//!< without new versions: those are only for a draw of Kept itself
+			};
+			struct SCurrent
+			{
+				SMaterialConstantBlock* Written = nullptr;
+				SMaterialConstantBlock* Read = nullptr;
+				SEntry* Entry = nullptr;
+				CMaterialConstantBuffers* Buffers = nullptr;
+				bool Searched = false;					//!< Buffers is what there is
+				bool Again = false;						//!< it was drawn in this recording already
+				bool Settles = false;					//!< takes what the callback leaves out from the last draw of the type
+				bool Locked = false;
+			};
+
+		public:
+			CShaderConstantRecorder() : Context(std::make_shared<char>()) {}
+			~CShaderConstantRecorder();
+			CShaderConstantRecorder(const CShaderConstantRecorder&) = delete;
+			CShaderConstantRecorder& operator=(const CShaderConstantRecorder&) = delete;
+
+			//! One draw or dispatch, from ahead of its callback until its constant buffers are bound
 			/** Outside of it the setters do nothing. A callback may draw something else meanwhile. */
 			class CScope
 			{
@@ -27,56 +157,112 @@ namespace irr
 				\param callback Whether something is going to set constants before the upload. */
 				CScope(CShaderConstantRecorder& recorder, const std::shared_ptr<const SShaderConstantLayout>& layout,
 					const SMaterial& material, bool callback)
-					: Recorder(recorder), Written(recorder.Written), Read(recorder.Read)
+					: Recorder(recorder), Outer(recorder.Current)
 				{
+					++recorder.Depth;
 					recorder.begin(layout, material, callback);
 				}
 				~CScope()
 				{
-					Recorder.Written = Written;
-					Recorder.Read = Read;
+					Recorder.end();
+					Recorder.Current = Outer;
+					--Recorder.Depth;
 				}
 				CScope(const CScope&) = delete;
 				CScope& operator=(const CScope&) = delete;
 
 			private:
 				CShaderConstantRecorder& Recorder;
-				SMaterialConstants* const Written;
-				const SMaterialConstants* const Read;
+				const SCurrent Outer;
 			};
 
-			//! What to upload. Only in a CScope with a layout.
-			const SMaterialConstants& get() const { return *Read; }
-
-			//! What the setters write to: null outside a draw, and while a material is drawn with its own as they are.
-			SMaterialConstants* getWritten() const { return Written; }
-
-			//! Whether `material` has constants for the shaders of this layout
-			static bool isOwn(const std::shared_ptr<const SShaderConstantLayout>& layout, const SMaterial& material)
+			//! What the draw has. Only in a CScope with a layout.
+			const SMaterialConstantBlock& get()
 			{
-				return layout && material.Constants.getLayout() == layout;
+				settle();
+				return *Current.Read;
 			}
+
+			//! What the setters write to: null outside a draw, and in one without a callback.
+			SMaterialConstantBlock* getWritten() const { return Current.Written; }
+
+			//! What to bind for this draw, written first if the values have changed
+			/** \return False when out of memory */
+			bool getAddress(const SShaderConstantBuffer& buffer, SConstantAddress& out);
+
+			//! The table of this draw at an index of its own, null unless the material is drawn more than once in a recording.
+			CMaterialConstantBuffers::STable* getTable(size_t index);
+
+			//! Another frame, or another recording of a deferred context
+			/** \param slot Of what the device is done with: the number of the recording that was in there, 0 at first. Takes that of
+			the new one. */
+			void startRecording(u64& slot)
+			{
+				if (Heap)
+					Heap->complete(slot);
+				slot = ++Recording;
+			}
+			u64 getRecording() const { return Recording; }
+
+			//! Copies values to memory that is good for this frame only
+			typedef std::function<bool(const void* data, u32 bytes, SConstantAddress& out)> CStream;
+
+			//! Only once, before the first draw
+			/** \param stream Not where the memory of the heap is renamed */
+			void setHeap(const std::shared_ptr<CConstantHeap>& heap, const CStream& stream = CStream())
+			{
+				Heap = heap;
+				Stream = stream;
+			}
+			//! Once the device is done with all of it
+			void closeHeap();
 
 			//! The id of a variable of the material being drawn. Says so once per name if there is none.
 			s32 getID(const c8* name, E_SHADER_TYPE stage) const;
-			s32 getBufferID(const c8* name, E_SHADER_TYPE stage) const { return Read ? Read->getBufferID(name, stage) : -1; }
+			s32 getBufferID(const c8* name, E_SHADER_TYPE stage) const
+			{
+				return Current.Read ? Current.Read->getLayout()->getBufferID(name, stage) : -1;
+			}
 
 		private:
-			struct SEntry
-			{
-				SMaterialConstants Kept;	//!< for the materials without their own
-				SMaterialConstants Copy;	//!< of those of a material, for the callback to write over
-			};
 			std::unordered_map<const SShaderConstantLayout*, SEntry> Entries;
-			SMaterialConstants* Written = nullptr;
-			const SMaterialConstants* Read = nullptr;
+			SCurrent Current;
+			std::shared_ptr<const void> Context;	//!< who this is, for the materials
+			std::shared_ptr<CConstantHeap> Heap;
+			CStream Stream;
+			u64 Recording = 1;
+			std::vector<std::vector<u64> > Touched;	//!< of this draw and those around it, see SMaterialConstantBlock::note()
+			size_t Depth = 0;
 			bool WarnedLayout = false;
 
 			void begin(const std::shared_ptr<const SShaderConstantLayout>& layout, const SMaterial& material, bool callback);
+			void end();
+			void settle();
+			//! Null for the first draw of a material: many are gone after it.
+			CMaterialConstantBuffers* getBuffers();
+			bool writeShared(const SShaderConstantBuffer& declared, SConstantAddress& out);
+		};
+
+		//! The material that a driver draws with. It has the constants of the one it was set from, not a copy of them.
+		struct SDrawnMaterial : public SMaterial
+		{
+			SDrawnMaterial() { Constants.setRefers(); }
+			SDrawnMaterial(const SMaterial& material) : SDrawnMaterial() { *this = material; }
+			SDrawnMaterial(const SDrawnMaterial& other) : SDrawnMaterial() { *this = other; }
+			SDrawnMaterial& operator=(const SDrawnMaterial& other) { return *this = static_cast<const SMaterial&>(other); }
+
+			SDrawnMaterial& operator=(const SMaterial& material)
+			{
+				// The built-in types set theirs themselves.
+				if (material.MaterialType > EMT_ONETEXTURE_BLEND)
+					material.Constants.prepare();
+				SMaterial::operator=(material);
+				return *this;
+			}
 		};
 
 		//! \param constants Null outside a draw
-		void setConstantRegisters(SMaterialConstants* constants, const f32* values, s32 startRegister, s32 count, E_SHADER_TYPE stage);
+		void setConstantRegisters(SMaterialConstantBlock* constants, const f32* values, s32 startRegister, s32 count, E_SHADER_TYPE stage);
 
 		//! The part of IMaterialRendererServices about constants, the same for Direct3D 11, 12 and Vulkan
 		/** \tparam T IMaterialRendererServices or an interface derived from it */

@@ -612,7 +612,8 @@ namespace irr
 			};
 			E_RENDER_MODE CurrentRenderMode;
 
-			SMaterial Material, LastMaterial;
+			SDrawnMaterial Material, LastMaterial;
+			void createConstantHeap();
 			bool ResetRenderStates; // bool to make all renderstates be reseted if set.
 			bool Transformation3DChanged;
 			//! Target size the 2D projection was made for.

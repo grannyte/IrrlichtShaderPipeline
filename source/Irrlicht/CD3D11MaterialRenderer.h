@@ -40,46 +40,6 @@ namespace irr
 		class CD3D11VertexDeclaration;
 		class CD3D11CallBridge;
 
-		struct SShaderBuffer
-		{
-			SShaderBuffer()
-				: data(NULL), name(""), size(-1)
-			{
-			}
-
-			~SShaderBuffer()
-			{
-				os::Printer::log((irr::core::stringc("SShaderBuffer:") + name).c_str());
-			}
-
-			void AddRef()
-			{
-				if (data)
-					data->AddRef();
-			};
-
-			void Release()
-			{
-				if (data)
-					if (!data->Release())
-					{
-						delete this;
-					}
-			};
-
-			// name of the buffer
-			core::stringc name;
-
-			// size in bytes
-			s32 size;
-
-			// size in bytes
-			u32 bindPoint;
-
-			// data on the gpu
-			ID3D11Buffer* data;
-		};
-
 		struct SShader
 		{
 			SShader()
@@ -91,62 +51,21 @@ namespace irr
 				typedBuffersUsed = 0;
 			}
 
-			~SShader()
-			{
-				bufferArray.clear();
-			}
-
 			void AddRef()
 			{
-				const u32 size = bufferArray.size();
-
-				for (u32 i = 0; i < size; ++i)
-					bufferArray[i]->AddRef();
-
 				if (shader)
 					shader->AddRef();
 			}
 
 			void Release()
 			{
-				const u32 size = bufferArray.size();
-
-				for (u32 i = 0; i < size; ++i)
-				{
-					bufferArray[i]->Release();
-				}
-
 				if (shader)
 					if (!shader->Release())
 					{
 						delete this;
 					}
 			}
-			//! Writes the values of a draw to the constant buffers.
-			/** \param layout Those of this stage, in the order of bufferArray */
-			void upload(ID3D11DeviceContext* context, const std::vector<SShaderConstantBuffer>& layout, const SMaterialConstants& values) const
-			{
-				for (size_t i = 0; i < bufferArray.size(); ++i)
-				{
-					D3D11_MAPPED_SUBRESOURCE mappedData;
-					ZeroMemory(&mappedData, sizeof(D3D11_MAPPED_SUBRESOURCE));
-					const HRESULT hr = context->Map(bufferArray[i]->data, 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedData);
-					if (FAILED(hr))
-					{
-						logFormatError(hr, core::stringc("Could not map constant buffer ") + bufferArray[i]->name);
-						return;
-					}
-					memcpy(mappedData.pData, values.getData(layout[i]), layout[i].Size);
-					context->Unmap(bufferArray[i]->data, 0);
-				}
-			}
 
-			// constant buffers in the shader
-			std::vector<SShaderBuffer*> bufferArray;
-
-			//! The same by register, null where there is none
-			std::vector<ID3D11Buffer*> buffs;
-			//
 			u32 samplersUsed;
 			u32 texturesUsed;
 			//! t# registers of a StructuredBuffer, ByteAddressBuffer or Buffer<T>; the last kind again apart.
@@ -230,7 +149,6 @@ namespace irr
 
 			bool createShader(const char* code, const char* entryPointName, const char* targetName, UINT flags, E_SHADER_TYPE type);
 
-			SShaderBuffer* createConstantBuffer(D3D11_SHADER_BUFFER_DESC& bufferDesc, E_SHADER_TYPE  type);
 
 			void createResources(ID3D10Blob* program, E_SHADER_TYPE type);
 

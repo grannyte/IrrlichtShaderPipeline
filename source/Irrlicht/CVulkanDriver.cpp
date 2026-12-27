@@ -2047,8 +2047,58 @@ namespace irr
 			return true;
 		}
 
+		namespace
+		{
+			//! The constant buffers of the materials: mapped once, and written once until they are given back
+			class CVulkanConstantHeap : public CConstantHeap
+			{
+			public:
+				CVulkanConstantHeap(const SVulkanContext& context) : Context(context) {}
+
+			protected:
+				virtual bool create(u32& bytes, u32 minimum, SConstantMemory& out) override
+				{
+					bytes = core::max_(bytes, minimum);
+					VkBuffer buffer = VK_NULL_HANDLE;
+					VkDeviceMemory memory = VK_NULL_HANDLE;
+					if (!createVulkanBuffer(Context, bytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+						VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, buffer, memory))
+						return false;
+					Buffers.push_back(std::make_pair(buffer, memory));
+					void* mapped = nullptr;
+					if (vulkanFailed("CVulkanDriver: constant buffer map",
+						vk::MapMemory(Context.Device, memory, 0, bytes, 0, &mapped)))
+						return false;
+					out.Buffer = reinterpret_cast<u64>(buffer);
+					out.Mapped = static_cast<u8*>(mapped);
+					return true;
+				}
+
+				virtual void destroy() override
+				{
+					for (const std::pair<VkBuffer, VkDeviceMemory>& buffer : Buffers)
+					{
+						vk::DestroyBuffer(Context.Device, buffer.first, nullptr);
+						vk::FreeMemory(Context.Device, buffer.second, nullptr);
+					}
+					Buffers.clear();
+				}
+
+			private:
+				const SVulkanContext& Context; // the driver's, only until close()
+				std::vector<std::pair<VkBuffer, VkDeviceMemory>> Buffers;
+			};
+		}
+
 		bool CVulkanDriver::createFrameContexts()
 		{
+			ConstantRecorder.setHeap(std::make_shared<CVulkanConstantHeap>(Context),
+				[this](const void* data, u32 bytes, SConstantAddress& out)
+				{
+					out.Address = allocateUniform(data, bytes);
+					out.Buffer = reinterpret_cast<u64>(Frames[CurrentFrameIndex].UniformRing); // behind the call, which may replace it
+					return out.Address != VK_WHOLE_SIZE;
+				});
 			for (u32 i = 0; i < FrameCount; ++i)
 			{
 				SVulkanFrameContext& frame = Frames[i];
@@ -2129,6 +2179,7 @@ namespace irr
 					vk::DestroyCommandPool(Context.Device, frame.CommandPool, nullptr);
 				frame = SVulkanFrameContext();
 			}
+			ConstantRecorder.closeHeap();
 			if (FlushFence)
 				vk::DestroyFence(Context.Device, FlushFence, nullptr);
 			FlushFence = VK_NULL_HANDLE;
@@ -2159,6 +2210,7 @@ namespace irr
 				vk::ResetDescriptorPool(Context.Device, frame.DescriptorPools[p], 0);
 			frame.CurrentDescriptorPool = 0;
 			frame.UniformRingNext = 0;
+			ConstantRecorder.startRecording(frame.ConstantRecording);
 			for (size_t r = 0; r < frame.Retired.size(); ++r)
 				destroyRetired(frame.Retired[r]);
 			frame.Retired.clear();
@@ -4559,14 +4611,12 @@ namespace irr
 			return !shader || !shader->UsesBindless || prepareBindless(frame.CommandBuffer);
 		}
 
-		// Per-draw upload of a user shader's uniform blocks, the counterpart of the D3D12 driver's
-		// CBV table loop: each one is copied from what ConstantRecorder has into the frame's ring
-		// here, one descriptor set per used set.
+		// Binds the uniform blocks of a user shader, with the buffers that the material has for them,
+		// and its other resources: one descriptor set per used set.
 		bool CVulkanDriver::bindUserMaterialDescriptors(CVulkanUserMaterial& shader,
 			const SMaterial& material, const SVulkanUserLayout& layout)
 		{
 			SVulkanFrameContext& frame = Frames[CurrentFrameIndex];
-			const SMaterialConstants& constants = ConstantRecorder.get();
 
 			for (u32 set = 0; set < MaxUserDescriptorSets; ++set)
 			{
@@ -4596,27 +4646,6 @@ namespace irr
 				sceneWrites.reserve(bindingCount);
 				writes.reserve(bindingCount);
 
-				// Same reason as bindDriverUniforms(): every uniform binding in this set has to end
-				// up in the ring that the writes below name, so the whole set's worth is reserved
-				// before the first allocateUniform().
-				const VkDeviceSize alignment = Context.DeviceProperties.limits.minUniformBufferOffsetAlignment;
-				VkDeviceSize uniformBytes = 0;
-				for (size_t i = 0; i < bindingCount; ++i)
-				{
-					const SVulkanUserDescriptorBinding& binding = shader.DescriptorBindings[i];
-					if (binding.Set != set)
-						continue;
-					if (binding.Type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
-						binding.Type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)
-						continue;
-
-					// 16 is the padding block an unreflected binding falls back to below.
-					const SShaderConstantBuffer* const block = shader.findBlock(set, binding.Binding, 0);
-					uniformBytes += (core::max_(block ? block->Size : 0u, 16u) + alignment) * binding.Count;
-				}
-				if (uniformBytes && !reserveUniforms(uniformBytes))
-					return false;
-
 				for (size_t i = 0; i < bindingCount; ++i)
 				{
 					const SVulkanUserDescriptorBinding& binding = shader.DescriptorBindings[i];
@@ -4640,18 +4669,25 @@ namespace irr
 							// A binding with no reflected block still has to point at real memory: a
 							// descriptor the shader reads and nobody wrote is undefined.
 							const SShaderConstantBuffer* const block = shader.findBlock(set, binding.Binding, element);
-							const u8 padding[16] = {};
-							const void* const data = block ? constants.getData(*block) : padding;
-							const size_t sizeBytes = block ? block->Size : sizeof(padding);
-
-							const VkDeviceSize offset = allocateUniform(data, sizeBytes);
-							if (offset == VK_WHOLE_SIZE)
-								return false;
-
 							VkDescriptorBufferInfo info = {};
-							info.buffer = frame.UniformRing;
-							info.offset = offset;
-							info.range = sizeBytes;
+							if (block)
+							{
+								SConstantAddress address;
+								if (!ConstantRecorder.getAddress(*block, address))
+									return false;
+								info.buffer = reinterpret_cast<VkBuffer>(address.Buffer);
+								info.offset = address.Address;
+								info.range = block->Size;
+							}
+							else
+							{
+								const u8 padding[16] = {};
+								info.offset = allocateUniform(padding, sizeof(padding));
+								if (info.offset == VK_WHOLE_SIZE)
+									return false;
+								info.buffer = frame.UniformRing; // behind the call, which may replace it
+								info.range = sizeof(padding);
+							}
 							buffers.push_back(info);
 						}
 					}
@@ -4822,7 +4858,7 @@ namespace irr
 			if (shader.PushConstantSize)
 				if (const SShaderConstantBuffer* const block = shader.findBlock(SShaderConstantBuffer::PUSH_CONSTANTS, 0, 0))
 					vk::CmdPushConstants(frame.CommandBuffer, layout.PipelineLayout, shader.PushConstantStages,
-						0, block->Size, constants.getData(*block));
+						0, block->Size, ConstantRecorder.get().getData(*block));
 			return true;
 		}
 
@@ -6919,7 +6955,7 @@ namespace irr
 			if (Occlusion->getPendingRecord(node) != RecordSerial)
 				updateOcclusionQuery(node, true);
 
-			const SMaterial savedMaterial = Material;
+			const SDrawnMaterial savedMaterial = Material;
 			const core::matrix4 savedWorld = Matrices[ETS_WORLD];
 			Matrices[ETS_WORLD] = node->getAbsoluteTransformation();
 

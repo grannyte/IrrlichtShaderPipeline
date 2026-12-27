@@ -122,7 +122,7 @@ namespace irr
 		//! What a dispatch reads that is bound to no slot of the driver's own table
 		struct SVulkanComputeConstants
 		{
-			const SMaterialConstants* Values = nullptr;	//!< with the layout of the material
+			const SMaterialConstantBlock* Values = nullptr;	//!< with the layout of the material
 			//! For a material with ReadsAccelerationStructures, by t# slot. All of them valid.
 			VkAccelerationStructureKHR RayScenes[VulkanComputeUavBindingBase] = {};
 		};

@@ -56,6 +56,7 @@ CD3D11DeferredContext::CD3D11DeferredContext(CD3D11Driver* immediate)
 	// always actually emits the D3D11 call. See CD3D11CallBridge's
 	// explicitContext parameter (added for this purpose).
 	BridgeCalls = new CD3D11CallBridge(Device, this, Context);
+	createConstantHeap();
 
 	// Device/adapter-capability fields -- describe the physical device, not
 	// bound state, so copying (not sharing) is correct and sufficient.
@@ -143,6 +144,9 @@ void CD3D11DeferredContext::execute(IVideoDriver* driver)
 
 	ID3D11CommandList* commandList = NULL;
 	HRESULT hr = Context->FinishCommandList(FALSE, &commandList);
+	// The next recording can not tell what is in the buffers when it runs: it writes those it uses again.
+	u64 executed = 0;
+	ConstantRecorder.startRecording(executed);
 	if (FAILED(hr))
 	{
 		os::Printer::log("CD3D11DeferredContext::execute: FinishCommandList failed", ELL_ERROR);

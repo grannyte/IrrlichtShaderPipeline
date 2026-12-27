@@ -17,7 +17,8 @@ namespace video
 //! Interface making it possible to set constants for gpu programs every frame.
 /** Implement this interface in an own class and pass a pointer to it to one of
 the methods in IGPUProgrammingServices when creating a shader. The
-OnSetConstants method will be called every frame now.
+OnSetConstants method will be called every frame now. What it sets is set in
+SMaterial::Constants of the material that is drawn, and stays there.
 
 One callback serves every material of its type, on every deferred context, and two threads that record at once
 call it at once: a member that OnSetMaterial() writes and OnSetConstants() reads is then not safe. Values that
