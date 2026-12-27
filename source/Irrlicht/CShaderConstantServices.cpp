@@ -27,6 +27,9 @@ namespace irr
 			if (Closed)
 				return nullptr;
 			std::vector<SConstantMemory*>& free = Free[size];
+			// Without frames nothing else does it.
+			if (free.empty())
+				reclaim();
 			if (free.empty())
 			{
 				const u32 step = 1u << size;
@@ -51,7 +54,7 @@ namespace irr
 			return memory;
 		}
 
-		void CConstantHeap::give(SConstantMemory* memory, u64 recording)
+		void CConstantHeap::give(SConstantMemory* memory, const SConstantUses& uses)
 		{
 			std::lock_guard<std::mutex> lock(Mutex);
 			if (Closed)
@@ -59,15 +62,34 @@ namespace irr
 			if (isRenamed())
 				Free[memory->Class].push_back(memory);
 			else
-				Used.push_back(std::make_pair(recording, memory));
+				Used.push_back(std::make_pair(uses, memory));
 		}
 
 		void CConstantHeap::complete(u64 recording)
 		{
 			std::lock_guard<std::mutex> lock(Mutex);
+			Completed[ECQ_FRAME] = core::max_(Completed[ECQ_FRAME], recording);
+			if (!Closed)
+				reclaim();
+		}
+
+		void CConstantHeap::reclaim()
+		{
+			bool asked[ECQ_COUNT] = { true };
 			for (size_t i = 0; i < Used.size();)
 			{
-				if (Used[i].first > recording)
+				bool done = true;
+				for (u32 queue = 0; done && queue < ECQ_COUNT; ++queue)
+				{
+					const u64 last = Used[i].first.Last[queue];
+					if (last > Completed[queue] && !asked[queue])
+					{
+						asked[queue] = true;
+						Completed[queue] = getCompleted((E_CONSTANT_QUEUE)queue);
+					}
+					done = last <= Completed[queue];
+				}
+				if (!done)
 				{
 					++i;
 					continue;
@@ -97,7 +119,7 @@ namespace irr
 		{
 			for (u32 i = 0; i < Count; ++i)
 				if (SConstantMemory* const memory = getBuffer(i).Memory)
-					Heap->give(memory, Drawn);
+					Heap->give(memory, Uses);
 		}
 
 		CShaderConstantRecorder::~CShaderConstantRecorder()
@@ -111,7 +133,7 @@ namespace irr
 				if (entry.second.Kept)
 					entry.second.Kept->drop();
 			Entries.clear();
-			Stream = CStream();
+			Stream = CConstantStream();
 			if (Heap)
 				Heap->close();
 		}
@@ -225,8 +247,7 @@ namespace irr
 				block.Buffers.reset(found);
 			}
 			Current.Buffers = static_cast<CMaterialConstantBuffers*>(found);
-			Current.Again = Current.Buffers->Drawn == Recording;
-			Current.Buffers->Drawn = Recording;
+			Current.Again = Current.Buffers->Uses.Last[ECQ_FRAME] == Recording;
 			return Current.Buffers;
 		}
 
@@ -240,15 +261,16 @@ namespace irr
 			return &buffers->Tables[index];
 		}
 
-		bool CShaderConstantRecorder::writeShared(const SShaderConstantBuffer& declared, SConstantAddress& out)
+		bool CShaderConstantRecorder::writeShared(const SShaderConstantBuffer& declared, const CConstantStream& stream,
+			SConstantAddress& out)
 		{
 			SMaterialConstantBlock& block = *Current.Read;
 			const u32 bytes = block.getLayout()->getMemorySize(declared.Memory);
 			const u8* const values = block.getData(declared);
-			if (Stream)
+			if (stream)
 			{
 				++block.Uploads;
-				return Stream(values, bytes, out);
+				return stream(values, bytes, out);
 			}
 
 			SEntry& entry = *Current.Entry;
@@ -278,12 +300,15 @@ namespace irr
 			return true;
 		}
 
-		bool CShaderConstantRecorder::getAddress(const SShaderConstantBuffer& declared, SConstantAddress& out)
+		bool CShaderConstantRecorder::getAddress(const SShaderConstantBuffer& declared, SConstantAddress& out, const STarget* target)
 		{
 			settle();
+			const CConstantStream& stream = target ? target->Stream : Stream;
 			CMaterialConstantBuffers* const buffers = getBuffers();
 			if (!buffers)
-				return writeShared(declared, out);
+				return writeShared(declared, stream, out);
+			const SConstantUses before = buffers->Uses;
+			buffers->Uses.Last[target ? target->Queue : ECQ_FRAME] = target ? target->Value : Recording;
 
 			SMaterialConstantBlock& block = *Current.Read;
 			CMaterialConstantBuffers::SBuffer& buffer = buffers->getBuffer(declared.Memory);
@@ -296,7 +321,7 @@ namespace irr
 			{
 				buffer.Version = version;
 				buffer.Written = 0;
-				return writeShared(declared, out);
+				return writeShared(declared, stream, out);
 			}
 
 			if (!buffer.Written || (renamed && buffer.Written != Recording))
@@ -308,7 +333,7 @@ namespace irr
 					if (!memory)
 						return false;
 					if (buffer.Memory)
-						Heap->give(buffer.Memory, Recording);
+						Heap->give(buffer.Memory, before);
 					buffer.Memory = memory;
 					buffer.Address = *memory;
 				}

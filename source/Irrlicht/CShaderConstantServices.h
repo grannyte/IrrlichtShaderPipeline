@@ -29,6 +29,23 @@ namespace irr
 			u32 Class = 0;			//!< of its size
 		};
 
+		//! Copies values to memory that is good for the commands recorded now only
+		typedef std::function<bool(const void* data, u32 bytes, SConstantAddress& out)> CConstantStream;
+
+		//! What the commands that use a constant buffer are recorded for. The device is done with each at its own pace.
+		enum E_CONSTANT_QUEUE
+		{
+			ECQ_FRAME = 0,	//!< the frame, or the recording of a deferred context: CShaderConstantRecorder::startRecording()
+			ECQ_PENDING,	//!< what the driver submits ahead of the frame
+			ECQ_COMPUTE,	//!< the compute queue
+			ECQ_COUNT
+		};
+		//! The last use on each queue, by the number that the device reaches when it is done. 0: none
+		struct SConstantUses
+		{
+			u64 Last[ECQ_COUNT] = {};
+		};
+
 		//! The memory of the constant buffers of the materials, for one driver or deferred context
 		/** The materials it drew hold on to what they use, on whatever thread they are deleted, also after the driver. */
 		class CConstantHeap
@@ -45,10 +62,10 @@ namespace irr
 			//! \return Null when there is none left
 			SConstantMemory* take(u32 bytes);
 
-			//! \param recording The last one that used it. It is not given out again before that is done.
-			void give(SConstantMemory* memory, u64 recording);
+			//! It is not given out again before the device is done with all of these.
+			void give(SConstantMemory* memory, const SConstantUses& uses);
 
-			//! The device is done with this recording and those before it.
+			//! The device is done with this recording of ECQ_FRAME and those before it.
 			void complete(u64 recording);
 
 			//! Destroys all of it. The device has to be done with it; what materials still hold is never touched again.
@@ -58,12 +75,17 @@ namespace irr
 			//! Makes a buffer. \param bytes What it should have, and what it got: at least `minimum`
 			virtual bool create(u32& bytes, u32 minimum, SConstantMemory& out) = 0;
 			virtual void destroy() = 0;
+			//! What the device has reached on a queue other than ECQ_FRAME
+			virtual u64 getCompleted(E_CONSTANT_QUEUE queue) const { return 0; }
 
 		private:
+			void reclaim();
+
 			std::mutex Mutex;
 			std::deque<SConstantMemory> Memory;
 			std::vector<SConstantMemory*> Free[32];	//!< by the logarithm of the size
-			std::vector<std::pair<u64, SConstantMemory*> > Used;	//!< with the recording to wait for
+			std::vector<std::pair<SConstantUses, SConstantMemory*> > Used;	//!< with what to wait for
+			u64 Completed[ECQ_COUNT] = {};
 			u32 PageSize[32] = {};
 			bool Closed = false;
 		};
@@ -90,7 +112,7 @@ namespace irr
 
 			SBuffer& getBuffer(u32 memory) { return More ? More[memory] : Few[memory]; }
 
-			u64 Drawn = 0;	//!< the recording of the last draw
+			SConstantUses Uses;
 
 			//! For Direct3D 12: a descriptor table with these buffers, good for one recording and one heap
 			struct STable
@@ -186,9 +208,18 @@ namespace irr
 			//! What the setters write to: null outside a draw, and in one without a callback.
 			SMaterialConstantBlock* getWritten() const { return Current.Written; }
 
-			//! What to bind for this draw, written first if the values have changed
-			/** \return False when out of memory */
-			bool getAddress(const SShaderConstantBuffer& buffer, SConstantAddress& out);
+			//! Where a dispatch goes that is not recorded with the draws
+			struct STarget
+			{
+				E_CONSTANT_QUEUE Queue;
+				u64 Value;						//!< see SConstantUses
+				const CConstantStream& Stream;	//!< for these commands
+			};
+
+			//! What to bind for this draw or dispatch, written first if the values have changed
+			/** \param target Null: with the draws
+			\return False when out of memory */
+			bool getAddress(const SShaderConstantBuffer& buffer, SConstantAddress& out, const STarget* target = nullptr);
 
 			//! The table of this draw at an index of its own, null unless the material is drawn more than once in a recording.
 			CMaterialConstantBuffers::STable* getTable(size_t index);
@@ -204,12 +235,9 @@ namespace irr
 			}
 			u64 getRecording() const { return Recording; }
 
-			//! Copies values to memory that is good for this frame only
-			typedef std::function<bool(const void* data, u32 bytes, SConstantAddress& out)> CStream;
-
 			//! Only once, before the first draw
 			/** \param stream Not where the memory of the heap is renamed */
-			void setHeap(const std::shared_ptr<CConstantHeap>& heap, const CStream& stream = CStream())
+			void setHeap(const std::shared_ptr<CConstantHeap>& heap, const CConstantStream& stream = CConstantStream())
 			{
 				Heap = heap;
 				Stream = stream;
@@ -229,7 +257,7 @@ namespace irr
 			SCurrent Current;
 			std::shared_ptr<const void> Context;	//!< who this is, for the materials
 			std::shared_ptr<CConstantHeap> Heap;
-			CStream Stream;
+			CConstantStream Stream;	//!< for the draws
 			u64 Recording = 1;
 			std::vector<std::vector<u64> > Touched;	//!< of this draw and those around it, see SMaterialConstantBlock::note()
 			size_t Depth = 0;
@@ -240,7 +268,7 @@ namespace irr
 			void settle();
 			//! Null for the first draw of a material: many are gone after it.
 			CMaterialConstantBuffers* getBuffers();
-			bool writeShared(const SShaderConstantBuffer& declared, SConstantAddress& out);
+			bool writeShared(const SShaderConstantBuffer& declared, const CConstantStream& stream, SConstantAddress& out);
 		};
 
 		//! The material that a driver draws with. It has the constants of the one it was set from, not a copy of them.

@@ -1105,6 +1105,8 @@ namespace irr
 			UINT64 getRecorderFenceCompleted(UINT slot) const;
 			//! Completed value of the shared upload / pending-compute fence.
 			UINT64 getUploadFenceCompleted() const { return UploadFence ? UploadFence->GetCompletedValue() : 0; }
+			//! The same of the compute queue, whose ComputeFenceValue it is
+			UINT64 getComputeFenceCompleted() const { return ResourceOwner->ComputeFence ? ResourceOwner->ComputeFence->GetCompletedValue() : 0; }
 
 			//! The DEFAULT root signature -- the built-in material layout, see createRootSignature()
 			//! and the header comment of CD3D12PSOCache.h. NOT the signature every PSO uses: a user

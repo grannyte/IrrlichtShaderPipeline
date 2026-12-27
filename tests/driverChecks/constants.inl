@@ -95,6 +95,21 @@ struct SConstantOnceCallback : public video::IShaderConstantSetCallBack
 	}
 };
 
+//! For the dispatches: another amount each time
+struct SConstantAmountCallback : public video::IShaderConstantSetCallBack
+{
+	u32 Amount = 0;
+	virtual void OnSetConstants(video::IMaterialRendererServices* s, s32)
+	{
+		s->setComputeShaderConstant(s->getComputeShaderConstantID("amount"), &Amount, 1);
+	}
+};
+// As kAdd with a larger buffer, and a thousand times as much
+static const char* kConstantAddMore =
+	"cbuffer Params : register(b0) { float4x4 unused; uint3 pad; uint amount; };\n"
+	"RWStructuredBuffer<uint> data : register(u0);\n"
+	"[numthreads(16, 1, 1)] void main(uint3 id : SV_DispatchThreadID) { data[id.x] += amount * 1000 + (uint)unused[0][0]; }\n";
+
 //! Draws another object of the type in the middle of its own constants
 struct SConstantNestedCallback : public video::IShaderConstantSetCallBack
 {
@@ -674,6 +689,135 @@ static void constantChecks(video::E_DRIVER_TYPE type)
 			check(sums[i]->getElement(3) == 1275, i ? "50 dispatches with their own constants" : "50 dispatches with their own constants, deferred", sums[i]->getElement(3), 1275);
 			sums[i]->drop();
 		}
+	}
+
+	// ---- a compute material keeps its buffers as well, wherever the dispatch goes: beside a frame, in it, in a deferred
+	// ---- context, on the compute queue
+	{
+		enum { ALONE, IN_FRAME, DEFERRED, QUEUE, PLACES };
+		static const char* const places[PLACES] = { "outside of a frame", "in a frame", "in a deferred context", "on the compute queue" };
+		auto amount = [](SMaterial& m, u32 v) { m.Constants.set("amount", &v, 1, EST_COMPUTE_SHADER); };
+		auto at = [&](u32 place, const std::function<void(IVideoDriver*)>& work)
+		{
+			if (place == IN_FRAME || place == DEFERRED)
+				frame([&] { work(place == DEFERRED ? ctx : d); });
+			else
+			{
+				if (place == QUEUE)
+					d->beginQueue(EGQ_COMPUTE);
+				work(d);
+				if (place == QUEUE)
+					d->waitForTicket(d->endQueue());
+			}
+		};
+		for (u32 place = 0; place < PLACES; ++place)
+		{
+			SMaterial m = make(adds);
+			Buffer* sum = buffer();
+			auto uploads = [&](u32 rounds)
+			{
+				const u32 before = m.Constants.getUploadCount();
+				for (u32 round = 0; round < rounds; ++round)
+					at(place, [&](IVideoDriver* on) { for (u32 i = 0; i < 10; ++i) dispatch(on, m, sum); });
+				return (long)(m.Constants.getUploadCount() - before);
+			};
+			amount(m, 3);
+			// A deferred context of Direct3D 11 writes them again in each recording.
+			const bool again = type == EDT_DIRECT3D11 && place == DEFERRED;
+			const long first = uploads(3), later = uploads(3);
+			amount(m, 4);
+			const long changed = uploads(1);
+			core::stringc what = "an unchanged compute material is only bound ";
+			what += places[place];
+			check(first >= 1 && first <= (again ? 6 : 3) && later <= (again ? 6 : 0) && changed >= 1 && changed <= 2, what.c_str(),
+				first * 10000 + later * 100 + changed, again ? 60602 : 30002);
+			sum->downloadFromGPU();
+			what = "and what it adds up to ";
+			what += places[place];
+			check(sum->getElement(3) == 60 * 3 + 10 * 4, what.c_str(), sum->getElement(3), 60 * 3 + 10 * 4);
+			sum->drop();
+		}
+
+		// Each value is used twice, so it gets a buffer of the material, which the next value then replaces while the
+		// device can still be reading it. One material in all the places in turn; nothing waits.
+		SMaterial m = make(adds);
+		Buffer* sum = buffer();
+		u32 want = 0, value = 1;
+		for (u32 round = 0; round < 60; ++round)
+			for (u32 place = 0; place < PLACES; ++place)
+			{
+				auto work = [&](IVideoDriver* on)
+				{
+					for (u32 i = 0; i < 5; ++i, value = value * 7 % 1009)
+					{
+						amount(m, value);
+						for (u32 k = 0; k < 3; ++k, want += value)
+							dispatch(on, m, sum);
+					}
+				};
+				if (place == QUEUE)
+				{
+					d->beginQueue(EGQ_COMPUTE);
+					work(d);
+					d->endQueue();
+				}
+				else
+					at(place, work);
+			}
+		sum->downloadFromGPU();
+		check(sum->getElement(3) == want, "one compute material in all of these places, with new values all the time", sum->getElement(3), want);
+
+		// With a callback: a material for each dispatch that is gone at once, and one that changes its type each time
+		SConstantAmountCallback* amounts = new SConstantAmountCallback();
+		const s32 types[2] = { gpu->addComputeShader(kAdd, "main", ECST_CS_5_0, amounts), gpu->addComputeShader(kConstantAddMore, "main", ECST_CS_5_0, amounts) };
+		SMaterial switched;
+		for (u32 place = 0; place < PLACES; ++place)
+			at(place, [&](IVideoDriver* on)
+			{
+				for (u32 i = 0; i < 20; ++i)
+				{
+					amounts->Amount = i + 1;
+					switched.MaterialType = (E_MATERIAL_TYPE)types[i & 1];
+					dispatch(on, switched, sum);
+					SMaterial brief;
+					brief.MaterialType = switched.MaterialType;
+					dispatch(on, brief, sum);
+					want += 2 * (i + 1) * (i & 1 ? 1000 : 1);
+				}
+			});
+		sum->downloadFromGPU();
+		check(types[0] >= 0 && types[1] >= 0 && sum->getElement(3) == want, "a callback, with materials that are gone at once and one that changes its type", sum->getElement(3), want);
+		amounts->drop();
+
+		// The material and the context go away before the device has run what they were used for.
+		{
+			// What a context is given between two recordings goes to the driver, except on Direct3D 11.
+			const bool passes = type != EDT_DIRECT3D11;
+			IVideoDriver* gone = d->createDeferredContext();
+			frame([&] { d->executeDeferredContext(gone->getDeferredContextControl()); });
+			SMaterial* brief = new SMaterial(make(adds));
+			amount(*brief, 9);
+			d->beginQueue(EGQ_COMPUTE);
+			for (u32 i = 0; i < 4; ++i, want += passes ? 18 : 9)
+			{
+				if (passes)
+					dispatch(gone, *brief, sum);
+				dispatch(d, *brief, sum);
+			}
+			delete brief;
+			gone->drop();
+			std::vector<SMaterial> next(64, make(adds));
+			for (SMaterial& other : next)
+			{
+				amount(other, 1);
+				for (u32 k = 0; k < 2; ++k, ++want)
+					dispatch(d, other, sum);
+			}
+			d->endQueue();
+			sum->downloadFromGPU();
+			check(sum->getElement(3) == want, "a material and a context that go away before the work is done", sum->getElement(3), want);
+		}
+		sum->drop();
 	}
 
 	// ---- matrices: v * M as in core::matrix4, for every kind that HLSL has

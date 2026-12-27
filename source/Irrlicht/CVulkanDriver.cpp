@@ -2053,7 +2053,9 @@ namespace irr
 			class CVulkanConstantHeap : public CConstantHeap
 			{
 			public:
-				CVulkanConstantHeap(const SVulkanContext& context) : Context(context) {}
+				typedef std::function<u64(E_CONSTANT_QUEUE queue)> CCompleted;
+
+				CVulkanConstantHeap(const SVulkanContext& context, const CCompleted& completed) : Context(context), Completed(completed) {}
 
 			protected:
 				virtual bool create(u32& bytes, u32 minimum, SConstantMemory& out) override
@@ -2084,15 +2086,19 @@ namespace irr
 					Buffers.clear();
 				}
 
+				virtual u64 getCompleted(E_CONSTANT_QUEUE queue) const override { return Completed(queue); }
+
 			private:
 				const SVulkanContext& Context; // the driver's, only until close()
+				const CCompleted Completed;
 				std::vector<std::pair<VkBuffer, VkDeviceMemory>> Buffers;
 			};
 		}
 
 		bool CVulkanDriver::createFrameContexts()
 		{
-			ConstantRecorder.setHeap(std::make_shared<CVulkanConstantHeap>(Context),
+			ConstantRecorder.setHeap(std::make_shared<CVulkanConstantHeap>(Context,
+				[this](E_CONSTANT_QUEUE queue) { return getConstantsCompleted(queue); }),
 				[this](const void* data, u32 bytes, SConstantAddress& out)
 				{
 					out.Address = allocateUniform(data, bytes);

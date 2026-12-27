@@ -679,7 +679,7 @@ namespace irr
 			std::vector<SVulkanUpload> FreeUploads;
 			VkDeviceSize PendingStagingBytes = 0;
 			u64 UploadSerial = 0;
-			u64 CompletedUploadSerial = 0;
+			std::atomic<u64> CompletedUploadSerial{ 0 };
 			//! Recycles every finished submission, waiting for those up to `waitSerial`. Takes the lock.
 			void reclaimUploads(u64 waitSerial);
 			//! Frees everything the one-shot submissions and retire() still hold; the device is idle.
@@ -790,6 +790,11 @@ namespace irr
 			u64 FrameComputeWait = 0;	//!< The batch those commands have to follow.
 			void createComputeQueue();
 			void destroyComputeQueue();
+			//! For the constant buffers of the materials: what the device has reached, see SVulkanComputeConstants
+			u64 getConstantsCompleted(E_CONSTANT_QUEUE queue) const
+			{
+				return queue == ECQ_COMPUTE ? ResourceOwner->CompletedCompute : ResourceOwner->CompletedUploadSerial;
+			}
 			bool onComputeQueue() const { return ComputeQueue && ComputeThread.load() == std::this_thread::get_id(); }
 			//! Makes OpenBatch one that runs behind everything issued so far.
 			bool openBatch();

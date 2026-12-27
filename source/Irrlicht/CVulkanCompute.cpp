@@ -1268,49 +1268,6 @@ namespace irr
 			return true;
 		}
 
-		bool CVulkanCompute::uploadUniformBlocks(CVulkanComputeArena& arena, const CVulkanComputeMaterial* material,
-			const SVulkanComputeConstants& constants,
-			VkBuffer& outBuffer, std::vector<VkDeviceSize>& outOffsets)
-		{
-			outBuffer = VK_NULL_HANDLE;
-			outOffsets.clear();
-			const std::vector<SShaderConstantBuffer>& blocks = material->getBlocks();
-			if (blocks.empty())
-				return true;
-
-			// Every block at an offset the device accepts for a uniform descriptor.
-			const VkDeviceSize alignment = Context.DeviceProperties.limits.minUniformBufferOffsetAlignment
-				? Context.DeviceProperties.limits.minUniformBufferOffsetAlignment : 16;
-			VkDeviceSize total = 0;
-			for (size_t b = 0; b < blocks.size(); ++b)
-			{
-				outOffsets.push_back(total);
-				if (blocks[b].Space != SShaderConstantBuffer::PUSH_CONSTANTS)
-					total += (blocks[b].Size + alignment - 1) & ~(alignment - 1);
-			}
-
-			if (total == 0)
-				return true;
-
-			VkDeviceSize base = 0;
-			u8* mapped = arena.allocateUniform(total, outBuffer, base);
-			if (!mapped)
-			{
-				outOffsets.clear();
-				return false;
-			}
-
-			// HOST_COHERENT memory, so no explicit flush is needed before the queue reads it.
-			for (size_t b = 0; b < blocks.size(); ++b)
-			{
-				if (blocks[b].Space == SShaderConstantBuffer::PUSH_CONSTANTS)
-					continue;
-				memcpy(mapped + outOffsets[b], constants.Values->getData(blocks[b]), blocks[b].Size);
-				outOffsets[b] += base;
-			}
-			return true;
-		}
-
 		void CVulkanCompute::findOrdinalBindings(const CVulkanComputeMaterial* material,
 			const SVulkanComputeBinding*& outFirstBuffer, const SVulkanComputeBinding*& outSecondBuffer,
 			const SVulkanComputeBinding*& outImage) const
@@ -1405,10 +1362,20 @@ namespace irr
 			const VkPipelineStageFlags stage = material->getPipelineStage();
 			const VkPipelineBindPoint bindPoint = material->getBindPoint();
 
-			VkBuffer uniformBuffer = VK_NULL_HANDLE;
-			std::vector<VkDeviceSize> uniformOffsets;
-			if (!uploadUniformBlocks(arena, material, constants, uniformBuffer, uniformOffsets))
-				return false;
+			// Values that are new. HOST_COHERENT memory, so no explicit flush is needed before the queue reads it.
+			const CConstantStream stream = [&arena](const void* data, u32 bytes, SConstantAddress& out)
+			{
+				VkBuffer buffer = VK_NULL_HANDLE;
+				VkDeviceSize offset = 0;
+				u8* const mapped = arena.allocateUniform(bytes, buffer, offset);
+				if (!mapped)
+					return false;
+				memcpy(mapped, data, bytes);
+				out.Buffer = reinterpret_cast<u64>(buffer);
+				out.Address = offset;
+				return true;
+			};
+			const CShaderConstantRecorder::STarget target = { constants.Queue, constants.Serial, stream };
 
 			// Reserved up front: the write structs point into these.
 			const size_t bindingCount = material->Bindings.size();
@@ -1465,13 +1432,17 @@ namespace irr
 					{
 					case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
 					{
-						// Uniform blocks come from the recording driver's constants, never from the slots.
+						// Uniform blocks come from the constants of the material, never from the slots.
 						const s32 block = material->findBlock(binding, element);
 						if (block < 0)
 							return false;
+						SConstantAddress address;
+						if (!constants.Recorder->getAddress(material->getBlocks()[block], address,
+							constants.Queue == ECQ_FRAME ? nullptr : &target))
+							return false;
 						VkDescriptorBufferInfo info = {};
-						info.buffer = uniformBuffer;
-						info.offset = uniformOffsets[block];
+						info.buffer = reinterpret_cast<VkBuffer>(address.Buffer);
+						info.offset = address.Address;
 						info.range = material->getBlocks()[block].Size;
 						buffers.push_back(info);
 						break;
@@ -1645,7 +1616,7 @@ namespace irr
 			for (const SShaderConstantBuffer& block : material->getBlocks())
 				if (block.Space == SShaderConstantBuffer::PUSH_CONSTANTS)
 					vk::CmdPushConstants(cmd, material->PipelineLayout, material->getShaderStages(), 0,
-						block.Size, constants.Values->getData(block));
+						block.Size, constants.Recorder->get().getData(block));
 			if (indirectBuffer != VK_NULL_HANDLE)
 				vk::CmdDispatchIndirect(cmd, indirectBuffer, indirectOffset);
 			else if (material->Rays)

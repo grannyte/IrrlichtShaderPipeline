@@ -2365,7 +2365,7 @@ namespace irr
 			class CD3D12ConstantHeap : public CConstantHeap
 			{
 			public:
-				CD3D12ConstantHeap(ID3D12Device* device) : Device(device) {}
+				CD3D12ConstantHeap(ID3D12Device* device, CD3D12Driver& driver) : Device(device), Driver(driver) {}
 
 			protected:
 				virtual bool create(u32& bytes, u32 minimum, SConstantMemory& out) override
@@ -2398,19 +2398,28 @@ namespace irr
 
 				virtual void destroy() override
 				{
+					// A deferred context leaves the dispatches behind that it gave to the immediate driver.
+					for (ComPtr<ID3D12Resource>& buffer : Buffers)
+						Driver.retireResource(std::move(buffer));
 					Buffers.clear();
 					Device.Reset();
 				}
 
+				virtual u64 getCompleted(E_CONSTANT_QUEUE queue) const override
+				{
+					return queue == ECQ_COMPUTE ? Driver.getComputeFenceCompleted() : Driver.getUploadFenceCompleted();
+				}
+
 			private:
 				ComPtr<ID3D12Device> Device;
+				CD3D12Driver& Driver; // only until close()
 				std::vector<ComPtr<ID3D12Resource>> Buffers;
 			};
 		}
 
 		bool CD3D12Driver::createFrameDrawResources()
 		{
-			ConstantRecorder.setHeap(std::make_shared<CD3D12ConstantHeap>(Device.Get()),
+			ConstantRecorder.setHeap(std::make_shared<CD3D12ConstantHeap>(Device.Get(), *this),
 				[this](const void* data, u32 bytes, SConstantAddress& out)
 				{
 					out.Address = allocateConstant(data, bytes);
@@ -8610,6 +8619,23 @@ namespace irr
 				renderer->CallBack->OnSetConstants(this, renderer->UserData);
 			}
 
+			// Not on the list of a frame: values that are new go with the pending list, which has a fence of its own.
+			const CConstantStream pendingStream = [this](const void* data, u32 bytes, SConstantAddress& out)
+			{
+				ID3D12Resource* ring = nullptr;
+				UINT64 offset = 0;
+				u8* mapped = nullptr;
+				const UINT64 room = (bytes + D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1) &
+					~(UINT64)(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1);
+				if (!allocatePendingUploadLocked(room, ring, offset, mapped))
+					return false;
+				memcpy(mapped, data, bytes);
+				out.Address = ring->GetGPUVirtualAddress() + offset;
+				return true;
+			};
+			const CShaderConstantRecorder::STarget pendingTarget = { async ? ECQ_COMPUTE : ECQ_PENDING,
+				onOwnList ? 0 : ResourceOwner->pendingComputeFenceLocked(), pendingStream };
+
 			// CBV b0..b7 of space0, the same table allocateUserCBVTable() builds, in this heap. A
 			// register the shader does not declare gets a null CBV; the whole table must be valid.
 			for (UINT slot = 0; slot < MaxUserShaderCBVSlotsPerStage; ++slot)
@@ -8627,30 +8653,15 @@ namespace irr
 				D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc = {};
 				if (match && match->Size)
 				{
-					const u8* const constants = ConstantRecorder.get().getData(*match);
 					const UINT64 alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
-					const UINT64 room = (match->Size + alignment - 1) & ~(alignment - 1);
-					D3D12_GPU_VIRTUAL_ADDRESS va = 0;
-					if (onOwnList)
-						va = allocateConstant(constants, match->Size);
-					else
-					{
-						ID3D12Resource* ring = nullptr;
-						UINT64 offset = 0;
-						u8* mapped = nullptr;
-						if (allocatePendingUploadLocked(room, ring, offset, mapped))
-						{
-							memcpy(mapped, constants, match->Size);
-							va = ring->GetGPUVirtualAddress() + offset;
-						}
-					}
-					if (!va)
+					SConstantAddress address;
+					if (!ConstantRecorder.getAddress(*match, address, onOwnList ? nullptr : &pendingTarget))
 					{
 						os::Printer::log("CD3D12Driver::dispatchComputeShaderBound: no memory for the constants", ELL_ERROR);
 						return false;
 					}
-					cbvDesc.BufferLocation = va;
-					cbvDesc.SizeInBytes = static_cast<UINT>(room);
+					cbvDesc.BufferLocation = address.Address;
+					cbvDesc.SizeInBytes = static_cast<UINT>((match->Size + alignment - 1) & ~(alignment - 1));
 				}
 				Device->CreateConstantBufferView(&cbvDesc, destCPU);
 				destCPU.ptr += CBVSRVUAVDescriptorSize;

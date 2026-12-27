@@ -53,6 +53,7 @@
 #include "CVulkanHelpers.h"
 #include "CSubresourceStates.h"
 #include "CAccelerationStructure.h"
+#include "CShaderConstantServices.h"
 
 namespace irr
 {
@@ -122,7 +123,9 @@ namespace irr
 		//! What a dispatch reads that is bound to no slot of the driver's own table
 		struct SVulkanComputeConstants
 		{
-			const SMaterialConstantBlock* Values = nullptr;	//!< with the layout of the material
+			CShaderConstantRecorder* Recorder = nullptr;	//!< in its CScope for the material
+			E_CONSTANT_QUEUE Queue = ECQ_FRAME;	//!< what the command buffer belongs to, and
+			u64 Serial = 0;						//!< the number of it, but for ECQ_FRAME
 			//! For a material with ReadsAccelerationStructures, by t# slot. All of them valid.
 			VkAccelerationStructureKHR RayScenes[VulkanComputeUavBindingBase] = {};
 		};
@@ -423,13 +426,6 @@ namespace irr
 			bool isReady() const { return Ready; }
 
 		private:
-			//! Copies every block's values into one uniform buffer of `arena`, an aligned range per
-			//! block, and fills `outOffsets` (in the order of getBlocks()). False on an allocation failure only; a
-			//! material without blocks succeeds with an empty table.
-			bool uploadUniformBlocks(CVulkanComputeArena& arena, const CVulkanComputeMaterial* material,
-				const SVulkanComputeConstants& constants,
-				VkBuffer& outBuffer, std::vector<VkDeviceSize>& outOffsets);
-
 			//! The lowest-numbered storage buffer bindings and the first storage image, for the
 			//! ordinal dispatches.
 			void findOrdinalBindings(const CVulkanComputeMaterial* material,

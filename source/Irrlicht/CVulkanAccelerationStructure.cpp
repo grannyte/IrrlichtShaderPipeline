@@ -488,7 +488,19 @@ void CVulkanDriver::getRayScenes(VkAccelerationStructureKHR* scenes) const
 SVulkanComputeConstants CVulkanDriver::prepareComputeConstants(VkCommandBuffer commandBuffer, const CVulkanComputeMaterial& material)
 {
 	SVulkanComputeConstants constants;
-	constants.Values = &ConstantRecorder.get();
+	constants.Recorder = &ConstantRecorder;
+	// As getComputeArena()
+	if (onComputeQueue() && commandBuffer == OpenBatch.CommandBuffer)
+	{
+		constants.Queue = ECQ_COMPUTE;
+		constants.Serial = ComputeSerial + 1;
+	}
+	else if (!canRecordIntoFrame() || commandBuffer != Frames[CurrentFrameIndex].CommandBuffer)
+	{
+		// The innermost upload, so the next one that is submitted.
+		constants.Queue = ECQ_PENDING;
+		constants.Serial = ResourceOwner->UploadSerial + 1;
+	}
 	if (material.ReadsAccelerationStructures)
 	{
 		noteUse(commandBuffer, ResourceOwner->RayUse, false);

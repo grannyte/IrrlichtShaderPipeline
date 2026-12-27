@@ -2,8 +2,8 @@
 
 `SMaterial::Constants` holds every constant buffer that the shaders of a material declare: the values, and the buffers on the
 device. Objects with one material type each have their own, any thread can set the values, and drawing the object needs no
-callback. A draw writes the values that have changed since the last one and binds the other buffers as they are. It works the
-same on the Direct3D 11, Direct3D 12 and Vulkan drivers, for graphics, mesh, compute and ray tracing materials.
+callback. A draw or dispatch writes the values that have changed since the last one and binds the other buffers as they are.
+It works the same on the Direct3D 11, Direct3D 12 and Vulkan drivers, for graphics, mesh, compute and ray tracing materials.
 
 ```cpp
 video::SMaterial& material = node->getMaterial(0);
@@ -106,7 +106,10 @@ The memory of the materials is from a `CConstantHeap`, one for each context:
   memory is one buffer for each that the material type declares. A deferred context writes what it uses again in each recording,
   as nobody knows what is in the buffers when it is executed.
 - Direct3D 12 and Vulkan never write over memory that a command may read. A buffer of a material that has to change is another
-  one, and the old one is free again when the device is done with the last frame that used it. `startRecording()` numbers the
+  one, and the old one is free again when the device is done with everything that used it. `startRecording()` numbers the
   frames and says which one that is. The shared memory is that of the frame.
 
-Compute and ray tracing dispatches on Direct3D 12 and Vulkan still copy the values of the material for each dispatch.
+A compute or ray tracing material is one like any other. On Direct3D 12 and Vulkan its dispatches do not always go with the
+draws: some are submitted ahead of the frame, and those between `beginQueue(EGQ_COMPUTE)` and `endQueue()` to another queue. The
+device gets done with each of these at its own time, so `SConstantUses` has a number for each, and `getAddress()` is told where
+the dispatch goes and which memory is good for values that are new there.
