@@ -444,7 +444,7 @@ namespace irr
 			if (CallBack)
 				CallBack->OnSetConstants(service, UserData);
 			for (u32 stage = 0; stage < EST_COUNT; ++stage)
-				if (stages[stage])
+				if (stages[stage] && (ConstantStages & (1u << stage)))
 					stages[stage]->upload(service->getContext(), layout->getBuffers((E_SHADER_TYPE)stage), recorder.get());
 		}
 
@@ -718,7 +718,9 @@ namespace irr
 				cbDesc.StructureByteStride = 0;
 
 				// Create the buffer.
-				HRESULT hr = Device->CreateBuffer(&cbDesc, NULL, &sBuffer->data);
+				const std::vector<u8> zeros(sBuffer->size);
+				const D3D11_SUBRESOURCE_DATA initial = { zeros.data() };
+				HRESULT hr = Device->CreateBuffer(&cbDesc, &initial, &sBuffer->data);
 
 				if (FAILED(hr) || !sBuffer->data)
 				{

@@ -636,6 +636,7 @@ CD3D11FixedPipelineRenderer::CD3D11FixedPipelineRenderer( ID3D11Device* device, 
 	setDebugName("CD3D11FixedPipelineRenderer");
 #endif
 	CallBack = this;
+	ConstantStages = 1u << EST_VERTEX_SHADER; // OnSetConstants() sets no others
 
 	if (IMaterialRenderer* solidRend = Driver->getMaterialRenderer(EMT_SOLID))
 	{

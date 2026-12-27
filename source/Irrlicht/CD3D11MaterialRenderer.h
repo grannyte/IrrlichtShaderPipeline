@@ -270,6 +270,9 @@ namespace irr
 			//! Whether the engine sets all the constants, and an application can not.
 			bool BuiltIn = false;
 
+			//! The stages whose constants are uploaded, 1 << E_SHADER_TYPE each. Those of the others stay 0.
+			u32 ConstantStages = ~0u;
+
 			CD3D11CallBridge* BridgeCalls;
 
 			CD3D11VertexDescriptor* StreamOutputFormat;
