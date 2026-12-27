@@ -21,6 +21,7 @@
 #include "CDisplayHDRInfo.h"
 #include "IMaterialRendererServices.h"
 #include "ID3D11MaterialRendererServices.h"
+#include "CShaderConstantServices.h"
 #include "CD3D11CallBridge.h"
 #include "IDeferredContext.h"
 #include "CTiledResourceHelpers.h"
@@ -157,7 +158,7 @@ namespace irr
 
 
 
-		class CD3D11Driver : public CNullDriver, public ID3D11MaterialRendererServices, public IDeferredContext
+		class CD3D11Driver : public CNullDriver, public CShaderConstantServices<ID3D11MaterialRendererServices>, public IDeferredContext
 		{
 
 		public:
@@ -489,102 +490,6 @@ namespace irr
 
 			//! Returns the transformation set by setTransform
 			virtual const core::matrix4& getTransform(E_TRANSFORMATION_STATE state) const;
-
-			//! Get a vertex shader constant index.
-			virtual s32 getVertexShaderConstantID(const c8* name) _IRR_OVERRIDE_;
-
-			//! Get a pixel shader constant index.
-			virtual s32 getPixelShaderConstantID(const c8* name) _IRR_OVERRIDE_;
-
-			//! Get a geometry shader constant index.
-			virtual s32 getGeometryShaderConstantID(const c8* name) _IRR_OVERRIDE_;
-
-			//! Get a hull shader constant index.
-			virtual s32 getHullShaderConstantID(const c8* name) _IRR_OVERRIDE_;
-
-			//! Get a domain shader constant index.
-			virtual s32 getDomainShaderConstantID(const c8* name) _IRR_OVERRIDE_;
-
-			//! Get a compute shader constant index.
-			virtual s32 getComputeShaderConstantID(const c8* name) _IRR_OVERRIDE_;
-
-			//! Sets a vertex shader constant.
-			virtual void setVertexShaderConstant(const f32* data, s32 startRegister, s32 constantAmount = 1) _IRR_OVERRIDE_;
-
-			//! Sets a pixel shader constant.
-			virtual void setPixelShaderConstant(const f32* data, s32 startRegister, s32 constantAmount = 1) _IRR_OVERRIDE_;
-
-			//! Sets a geometry shader constant.
-			virtual void setGeometryShaderConstant(const f32* data, s32 startRegister, s32 constantAmount = 1) _IRR_OVERRIDE_;
-
-			//! Sets a hull shader constant.
-			virtual void setHullShaderConstant(const f32* data, s32 startRegister, s32 constantAmount = 1) _IRR_OVERRIDE_;
-
-			//! Sets a Domain shader constant.
-			virtual void setDomainShaderConstant(const f32* data, s32 startRegister, s32 constantAmount = 1) _IRR_OVERRIDE_;
-
-			//! Sets a constant for the vertex shader based on a name.
-			virtual bool setVertexShaderConstant(s32 index, const f32* floats, int count) _IRR_OVERRIDE_;
-
-			//! Sets a constant for the pixel shader based on a name.
-			virtual bool setPixelShaderConstant(s32 index, const f32* floats, int count) _IRR_OVERRIDE_;
-
-			//! Sets a constant for the geometry shader based on a name.
-			virtual bool setGeometryShaderConstant(s32 index, const f32* floats, int count) _IRR_OVERRIDE_;
-
-			//! Int interface for the above.
-			virtual bool setGeometryShaderConstant(s32 index, const s32* ints, int count) _IRR_OVERRIDE_;
-
-			//! Sets a constant for the hull shader based on a name.
-			virtual bool setHullShaderConstant(s32 index, const f32* floats, int count) _IRR_OVERRIDE_;
-
-			//! Int interface for the above.
-			virtual bool setHullShaderConstant(s32 index, const s32* ints, int count) _IRR_OVERRIDE_;
-
-			//! Sets a constant for the domain shader based on a name.
-			virtual bool setDomainShaderConstant(s32 index, const f32* floats, int count) _IRR_OVERRIDE_;
-
-			//! Int interface for the above.
-			virtual bool setDomainShaderConstant(s32 index, const s32* ints, int count) _IRR_OVERRIDE_;
-
-			//! Sets a constant for the compute shader based on a name.
-			virtual bool setComputeShaderConstant(s32 index, const f32* floats, int count) _IRR_OVERRIDE_;
-
-			//! Int interface for the above.
-			virtual bool setComputeShaderConstant(s32 index, const s32* ints, int count) _IRR_OVERRIDE_;
-
-			//! Wider scalar types, every stage. Shader model decides what is usable, not the API.
-			virtual bool setVertexShaderConstant(s32 index, const u32* uints, int count) _IRR_OVERRIDE_;
-			virtual bool setVertexShaderConstant(s32 index, const f64* doubles, int count) _IRR_OVERRIDE_;
-			virtual bool setVertexShaderConstant(s32 index, const s64* longs, int count) _IRR_OVERRIDE_;
-			virtual bool setVertexShaderConstant(s32 index, const u64* ulongs, int count) _IRR_OVERRIDE_;
-			virtual bool setPixelShaderConstant(s32 index, const u32* uints, int count) _IRR_OVERRIDE_;
-			virtual bool setPixelShaderConstant(s32 index, const f64* doubles, int count) _IRR_OVERRIDE_;
-			virtual bool setPixelShaderConstant(s32 index, const s64* longs, int count) _IRR_OVERRIDE_;
-			virtual bool setPixelShaderConstant(s32 index, const u64* ulongs, int count) _IRR_OVERRIDE_;
-			virtual bool setGeometryShaderConstant(s32 index, const u32* uints, int count) _IRR_OVERRIDE_;
-			virtual bool setGeometryShaderConstant(s32 index, const f64* doubles, int count) _IRR_OVERRIDE_;
-			virtual bool setGeometryShaderConstant(s32 index, const s64* longs, int count) _IRR_OVERRIDE_;
-			virtual bool setGeometryShaderConstant(s32 index, const u64* ulongs, int count) _IRR_OVERRIDE_;
-			virtual bool setHullShaderConstant(s32 index, const u32* uints, int count) _IRR_OVERRIDE_;
-			virtual bool setHullShaderConstant(s32 index, const f64* doubles, int count) _IRR_OVERRIDE_;
-			virtual bool setHullShaderConstant(s32 index, const s64* longs, int count) _IRR_OVERRIDE_;
-			virtual bool setHullShaderConstant(s32 index, const u64* ulongs, int count) _IRR_OVERRIDE_;
-			virtual bool setDomainShaderConstant(s32 index, const u32* uints, int count) _IRR_OVERRIDE_;
-			virtual bool setDomainShaderConstant(s32 index, const f64* doubles, int count) _IRR_OVERRIDE_;
-			virtual bool setDomainShaderConstant(s32 index, const s64* longs, int count) _IRR_OVERRIDE_;
-			virtual bool setDomainShaderConstant(s32 index, const u64* ulongs, int count) _IRR_OVERRIDE_;
-			virtual bool setComputeShaderConstant(s32 index, const u32* uints, int count) _IRR_OVERRIDE_;
-			virtual bool setComputeShaderConstant(s32 index, const f64* doubles, int count) _IRR_OVERRIDE_;
-			virtual bool setComputeShaderConstant(s32 index, const s64* longs, int count) _IRR_OVERRIDE_;
-			virtual bool setComputeShaderConstant(s32 index, const u64* ulongs, int count) _IRR_OVERRIDE_;
-
-
-			//! Int interface for the above.
-			virtual bool setVertexShaderConstant(s32 index, const s32* ints, int count) _IRR_OVERRIDE_;
-
-			//! Int interface for the above.
-			virtual bool setPixelShaderConstant(s32 index, const s32* ints, int count) _IRR_OVERRIDE_;
 
 			//! Set hardware buffer for stream output stage
 			virtual bool setStreamOutputBuffer(scene::IVertexBuffer* buffer) _IRR_OVERRIDE_;
@@ -1046,6 +951,7 @@ namespace irr
 			//! take it off first.
 			bool addsBoxToSource() const;
 			virtual const SMaterial& getDrawnMaterial() const override { return Material; }
+			virtual CShaderConstantRecorder& getConstantRecorder() override { return ConstantRecorder; }
 
 		protected:
 			// Every draw-time material renderer lookup goes through this

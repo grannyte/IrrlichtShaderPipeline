@@ -27,8 +27,6 @@ public:
 		s32& outMaterialTypeNr, IMaterialRenderer* baseMaterial);
 	virtual ~CD3D11ParallaxMapRenderer();
 	
-	virtual void OnSetMaterial(const SMaterial& material)_IRR_OVERRIDE_;
-
 	virtual bool OnRender(IMaterialRendererServices* service, IVertexDescriptor* vtxtype)_IRR_OVERRIDE_;
 
 	//! Returns the render capability of the material.
@@ -37,20 +35,19 @@ public:
 	virtual void OnSetConstants( IMaterialRendererServices* services, s32 userData )_IRR_OVERRIDE_;
 
 private:
-	s32 cbPerFrameId;
-	f32 currentScale;
-
 	struct SCbPerFrame
 	{
 		core::matrix4 g_mWorld;
 		core::matrix4 g_mWorldViewProj;
 		SColorf	g_lightColor1;
 		SColorf	g_lightColor2;
-		core::vector3df g_eyePosition;		
+		core::vector3df g_eyePosition;
+		f32 pad1;	// a float3 does not start in the last float of a register
 		core::vector3df g_lightPos1;
+		f32 pad2;
 		core::vector3df g_lightPos2;
 		f32 g_scaleFactor;
-	} cbPerFrame;
+	};
 };
 
 } // end namespace video

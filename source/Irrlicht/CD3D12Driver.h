@@ -28,7 +28,7 @@
 #include "SIrrCreationParameters.h"
 #include "CDisplayHDRInfo.h"
 #include "CDXGIFrameLatency.h"
-#include "IMaterialRendererServices.h"
+#include "CShaderConstantServices.h"
 #include "IMaterialRenderer.h"
 #include "IShaderConstantSetCallBack.h"
 #include "IVertexBuffer.h"
@@ -275,7 +275,7 @@ namespace irr
 		//! vertex descriptors and driver attributes all come from the base class -- only the D3D12
 		//! specifics are redefined here. The single entry point to hook for textures is
 		//! createDeviceDependentTexture() (see below).
-		class CD3D12Driver : public CNullDriver, public IMaterialRendererServices
+		class CD3D12Driver : public CNullDriver, public CShaderConstantServices<IMaterialRendererServices>
 		{
 		public:
 			// CD3D12DeferredContext shares the device/queue/root signature/default shaders with the
@@ -1025,17 +1025,6 @@ namespace irr
 			//! allocate their descriptors.
 			ID3D12Device2* getDevice() const { return Device.Get(); }
 
-			//! CPU mirror of a material's cbuffer, zeros at first: the constant setters write into it
-			//! and each draw or dispatch copies it into the constant ring. Per driver, so that a
-			//! deferred context and the immediate driver can use one material from two threads.
-			std::vector<u8>& getConstants(const SD3D12UserShaderCBuffer& buffer)
-			{
-				std::vector<u8>& bytes = Constants[&buffer];
-				if (bytes.size() != buffer.Size)
-					bytes.assign(buffer.Size, 0);
-				return bytes;
-			}
-
 			//! Textures and buffers register here, see CLiveDeviceObjects.
 			const std::shared_ptr<CLiveDeviceObjects>& getLiveObjects() const { return LiveObjects; }
 			CD3D12DescriptorHeapAllocator& getRTVHeap() { return RTVHeap; }
@@ -1181,77 +1170,9 @@ namespace irr
 				std::vector<D3D12_INPUT_ELEMENT_DESC>& storage,
 				const D3D12_INPUT_ELEMENT_DESC*& outElements, UINT& outCount) const;
 
-			// --- IMaterialRendererServices, the IShaderConstantSetCallBack side of the API
-			// (see addHighLevelShaderMaterial() above). All the methods below only make sense during
-			// the call to CallBack->OnSetConstants() from bindDrawState() (see CD3D12Driver.cpp):
-			// ActiveUserShader points at the active user shader's registration there, nullptr otherwise.
+			// --- IMaterialRendererServices, but for the constants, see CShaderConstantServices.
 			virtual void setBasicRenderStates(const SMaterial& material, const SMaterial& lastMaterial,
 				bool resetAllRenderstates) _IRR_OVERRIDE_ {}
-			virtual s32 getVertexShaderConstantID(const c8* name) _IRR_OVERRIDE_;
-			virtual s32 getPixelShaderConstantID(const c8* name) _IRR_OVERRIDE_;
-			virtual bool setVertexShaderConstant(s32 index, const f32* floats, int count) _IRR_OVERRIDE_;
-			virtual bool setVertexShaderConstant(s32 index, const s32* ints, int count) _IRR_OVERRIDE_;
-			virtual bool setPixelShaderConstant(s32 index, const f32* floats, int count) _IRR_OVERRIDE_;
-			virtual bool setPixelShaderConstant(s32 index, const s32* ints, int count) _IRR_OVERRIDE_;
-			//! GS-side counterparts of VS/PS above.
-			virtual s32 getGeometryShaderConstantID(const c8* name) _IRR_OVERRIDE_;
-			virtual bool setGeometryShaderConstant(s32 index, const f32* floats, int count) _IRR_OVERRIDE_;
-
-			//! Int interface for the above.
-			virtual bool setGeometryShaderConstant(s32 index, const s32* ints, int count) _IRR_OVERRIDE_;
-			//! Same, for HS/DS (same -1/false defaults as IMaterialRendererServices.h for CS, not yet
-			//! overridden below).
-			virtual s32 getHullShaderConstantID(const c8* name) _IRR_OVERRIDE_;
-			virtual bool setHullShaderConstant(s32 index, const f32* floats, int count) _IRR_OVERRIDE_;
-
-			//! Int interface for the above.
-			virtual bool setHullShaderConstant(s32 index, const s32* ints, int count) _IRR_OVERRIDE_;
-			virtual s32 getDomainShaderConstantID(const c8* name) _IRR_OVERRIDE_;
-			virtual bool setDomainShaderConstant(s32 index, const f32* floats, int count) _IRR_OVERRIDE_;
-
-			//! Int interface for the above.
-			virtual bool setDomainShaderConstant(s32 index, const s32* ints, int count) _IRR_OVERRIDE_;
-			//! Same, for CS. ActiveMaterialRendererIndex (see dispatchComputeShader()) is updated
-			//! before calling CallBack->OnSetConstants(), same convention as bindDrawState() for the
-			//! graphics stages.
-			virtual s32 getComputeShaderConstantID(const c8* name) _IRR_OVERRIDE_;
-			virtual bool setComputeShaderConstant(s32 index, const f32* floats, int count) _IRR_OVERRIDE_;
-
-			//! Int interface for the above.
-			virtual bool setComputeShaderConstant(s32 index, const s32* ints, int count) _IRR_OVERRIDE_;
-
-			//! Wider scalar types, every stage. Shader model decides what is usable, not the API.
-			virtual bool setVertexShaderConstant(s32 index, const u32* uints, int count) _IRR_OVERRIDE_;
-			virtual bool setVertexShaderConstant(s32 index, const f64* doubles, int count) _IRR_OVERRIDE_;
-			virtual bool setVertexShaderConstant(s32 index, const s64* longs, int count) _IRR_OVERRIDE_;
-			virtual bool setVertexShaderConstant(s32 index, const u64* ulongs, int count) _IRR_OVERRIDE_;
-			virtual bool setPixelShaderConstant(s32 index, const u32* uints, int count) _IRR_OVERRIDE_;
-			virtual bool setPixelShaderConstant(s32 index, const f64* doubles, int count) _IRR_OVERRIDE_;
-			virtual bool setPixelShaderConstant(s32 index, const s64* longs, int count) _IRR_OVERRIDE_;
-			virtual bool setPixelShaderConstant(s32 index, const u64* ulongs, int count) _IRR_OVERRIDE_;
-			virtual bool setGeometryShaderConstant(s32 index, const u32* uints, int count) _IRR_OVERRIDE_;
-			virtual bool setGeometryShaderConstant(s32 index, const f64* doubles, int count) _IRR_OVERRIDE_;
-			virtual bool setGeometryShaderConstant(s32 index, const s64* longs, int count) _IRR_OVERRIDE_;
-			virtual bool setGeometryShaderConstant(s32 index, const u64* ulongs, int count) _IRR_OVERRIDE_;
-			virtual bool setHullShaderConstant(s32 index, const u32* uints, int count) _IRR_OVERRIDE_;
-			virtual bool setHullShaderConstant(s32 index, const f64* doubles, int count) _IRR_OVERRIDE_;
-			virtual bool setHullShaderConstant(s32 index, const s64* longs, int count) _IRR_OVERRIDE_;
-			virtual bool setHullShaderConstant(s32 index, const u64* ulongs, int count) _IRR_OVERRIDE_;
-			virtual bool setDomainShaderConstant(s32 index, const u32* uints, int count) _IRR_OVERRIDE_;
-			virtual bool setDomainShaderConstant(s32 index, const f64* doubles, int count) _IRR_OVERRIDE_;
-			virtual bool setDomainShaderConstant(s32 index, const s64* longs, int count) _IRR_OVERRIDE_;
-			virtual bool setDomainShaderConstant(s32 index, const u64* ulongs, int count) _IRR_OVERRIDE_;
-			virtual bool setComputeShaderConstant(s32 index, const u32* uints, int count) _IRR_OVERRIDE_;
-			virtual bool setComputeShaderConstant(s32 index, const f64* doubles, int count) _IRR_OVERRIDE_;
-			virtual bool setComputeShaderConstant(s32 index, const s64* longs, int count) _IRR_OVERRIDE_;
-			virtual bool setComputeShaderConstant(s32 index, const u64* ulongs, int count) _IRR_OVERRIDE_;
-
-			//! Register-based path (assembly shaders): not applicable here, see addShaderMaterial().
-			virtual void setVertexShaderConstant(const f32* data, s32 startRegister, s32 constantAmount = 1) _IRR_OVERRIDE_;
-			virtual void setPixelShaderConstant(const f32* data, s32 startRegister, s32 constantAmount = 1) _IRR_OVERRIDE_;
-			virtual void setGeometryShaderConstant(const f32* data, s32 startRegister, s32 constantAmount = 1) _IRR_OVERRIDE_;
-			virtual void setHullShaderConstant(const f32* data, s32 startRegister, s32 constantAmount = 1) _IRR_OVERRIDE_;
-			virtual void setDomainShaderConstant(const f32* data, s32 startRegister, s32 constantAmount = 1) _IRR_OVERRIDE_;
 			virtual IVideoDriver* getVideoDriver() _IRR_OVERRIDE_ { return this; }
 
 		private:
@@ -1642,14 +1563,14 @@ namespace irr
 			//! shader-visible heap (same CBV/SRV/UAV heap as allocateSRVTableSlot(), different descriptor
 			//! type) for the ONE table at register space `space` (0..MaxUserShaderRegisterSpaces-1):
 			//! one descriptor per buffer entry whose Space matches, placed at slot
-			//! SD3D12UserShaderCBuffer::BindPoint (previously uploaded into the constant ring via
-			//! allocateConstant()) -- entries for a DIFFERENT space in `buffers` are skipped, since
+			//! SShaderConstantBuffer::Register, its values from ConstantRecorder uploaded into the
+			//! constant ring via allocateConstant() -- entries for a DIFFERENT space in `buffers` are skipped, since
 			//! each space gets its own root-signature table/call (see bindDrawState()). Remaining
 			//! slots left as a null CBV (BufferLocation=0) so the whole bound table stays valid even
 			//! if the shader doesn't read every register. Grows the frame's shader-visible heap on
 			//! demand (growShaderVisibleSRVHeap()) if needed. Returns a null handle if no buffer
 			//! matches `space` or if this growth fails.
-			D3D12_GPU_DESCRIPTOR_HANDLE allocateUserCBVTable(const std::vector<SD3D12UserShaderCBuffer>& buffers, UINT space);
+			D3D12_GPU_DESCRIPTOR_HANDLE allocateUserCBVTable(const std::vector<SShaderConstantBuffer>& buffers, UINT space);
 
 			//! Translates an SMaterialLayer's filtering/addressing settings into a D3D12_SAMPLER_DESC.
 			//! Takes the MaxUserShaderTextureSlots layers (s0..s8, see
@@ -2259,8 +2180,6 @@ namespace irr
 			//! object instead of each creating its own -- see getOrCreateRootSignature(). Owns the
 			//! signatures; CD3D12MaterialRenderer::RootSignature is a counted reference into this.
 			std::unordered_map<u32, ComPtr<ID3D12RootSignature>> RootSignatureCache;
-			//! See getConstants(). Keyed by the reflected cbuffer, fixed once its material is registered.
-			std::unordered_map<const SD3D12UserShaderCBuffer*, std::vector<u8>> Constants;
 			CD3D12PSOCache PSOCache;
 			//! The immediate driver's is the one in use, see ResourceOwner.
 			CD3D12PipelineLibrary PipelineLibrary;
@@ -2523,13 +2442,6 @@ namespace irr
 					return nullptr;
 				return renderers[idx];
 			}
-			//! MaterialType of the active material (the one whose PSO was just bound in
-			//! bindDrawState()), or -1 -- see setVertexShaderConstant()/getVertexShaderConstantID() etc.,
-			//! which read MaterialRenderers[ActiveMaterialRendererIndex].Native. Valid (non-negative) for
-			//! both built-in and user materials, but Native only has reflected cbuffers/variables for a
-			//! user shader (see createBuiltInMaterialRenderers(): VSBuffers/PSBuffers/VSVariables/
-			//! PSVariables stay empty for built-in types).
-			s32 ActiveMaterialRendererIndex = -1;
 
 			// --- Current transform/material state (IVideoDriver::setTransform/setMaterial have no
 			// default implementation in CNullDriverCommon -- each driver carries its own state, like

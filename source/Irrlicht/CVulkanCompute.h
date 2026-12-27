@@ -20,7 +20,7 @@
 // shifts DXC's HLSL registers accordingly (t# -> #, u# -> 16 + #, b# -> 32 + #, s# -> 48 + #):
 //   binding  0..15 : SRV slot 0..15 -- read-only storage buffers and sampled textures
 //   binding 16..31 : UAV slot 0..15 -- read/write storage buffers and storage images
-//   binding 32..47 : uniform blocks (every block is uploaded from its CPU scratch, whatever the binding)
+//   binding 32..47 : uniform blocks (every block is uploaded from the constants, whatever the binding)
 //   binding 48..63 : separate samplers; those of the material layers 0..15
 // Arrays of resources take consecutive slots; a register space becomes the descriptor set and does
 // not change the slot. Buffer<T>/RWBuffer<T> read the bound buffer through a view, in the format of
@@ -119,42 +119,10 @@ namespace irr
 			VkDeviceSize ChunkNext = 0;
 		};
 
-		//! A reflected block member: the Name -> {block, offset, size} table the setters look up in.
-		struct SVulkanComputeVariable
-		{
-			core::stringc Name;
-			s32 Block = 0; //!< Index into CVulkanComputeMaterial::Blocks, not the SPIR-V binding.
-			u32 Offset = 0;
-			u32 Size = 0;
-			//! Only a 32-bit float 4x4 or 4x3 decorated RowMajor, what DXC emits for HLSL's default
-			//! column_major and core::matrix4 wants transposed. A GLSL mat4 must NOT be.
-			u8 TransposeFloats = 0; // 16 for a float4x4, 12 for a float4x3
-
-			bool operator==(const SVulkanComputeVariable& other) const
-			{
-				return Name == other.Name && Block == other.Block && Offset == other.Offset && Size == other.Size &&
-					TransposeFloats == other.TransposeFloats;
-			}
-		};
-
-		//! A reflected uniform block; its values are in the SVulkanComputeConstants of the driver that
-		//! dispatches.
-		struct SVulkanComputeUniformBlock
-		{
-			core::stringc Name;
-			u32 Set = 0;
-			u32 Binding = 0;
-			u32 Size = 0; //!< Bytes; the std140 size the reflector computed.
-			//! Index in an array of blocks, each a block of its own here named "lights[i]".
-			u32 Element = 0;
-			bool PushConstant = false; //!< Travels in the command buffer, on no set or binding.
-		};
-
-		//! The CPU mirror of a kernel's uniform blocks, same indices as CVulkanComputeMaterial::Blocks.
-		//! One per recording driver, as SVulkanUserConstants is for the graphics stages.
+		//! What a dispatch reads that is bound to no slot of the driver's own table
 		struct SVulkanComputeConstants
 		{
-			std::vector<std::vector<u8>> Blocks;
+			const SMaterialConstants* Values = nullptr;	//!< with the layout of the material
 			//! For a material with ReadsAccelerationStructures, by t# slot. All of them valid.
 			VkAccelerationStructureKHR RayScenes[VulkanComputeUavBindingBase] = {};
 		};
@@ -292,9 +260,10 @@ namespace irr
 					VK_SHADER_STAGE_ANY_HIT_BIT_KHR : VK_SHADER_STAGE_COMPUTE_BIT;
 			}
 
-			//! Every uniform block the shader declares, read-only once registered.
-			std::vector<SVulkanComputeUniformBlock> Blocks;
-			std::vector<SVulkanComputeVariable> Variables;
+			//! The uniform blocks and what is in them, all in the compute stage; see CVulkanUserMaterial::Constants.
+			std::shared_ptr<SShaderConstantLayout> Constants = std::make_shared<SShaderConstantLayout>();
+			const std::vector<SShaderConstantBuffer>& getBlocks() const { return Constants->getBuffers(EST_COMPUTE_SHADER); }
+			virtual std::shared_ptr<const SShaderConstantLayout> getConstantLayout() const override { return Constants; }
 			//! Every descriptor, uniform blocks included, sorted by set and binding number.
 			std::vector<SVulkanComputeBinding> Bindings;
 			u32 SetCount = 0;         //!< One past the highest set declared.
@@ -341,25 +310,8 @@ namespace irr
 			//! The declared descriptor with this (source) name, or 0.
 			const SVulkanComputeBinding* findBindingByName(const c8* name) const;
 
-			//! Index into Blocks of the block behind one element of a uniform descriptor, or -1.
+			//! Index into getBlocks() of the block behind one element of a uniform descriptor, or -1.
 			s32 findBlock(const SVulkanComputeBinding& binding, u32 element) const;
-
-			s32 getConstantBufferID(const c8* name) const; //!< Index into Blocks, or -1.
-
-			void initConstants(SVulkanComputeConstants& constants) const; //!< Every block, zeroed.
-
-			bool setConstantBuffer(SVulkanComputeConstants& constants, s32 id, const void* data,
-				size_t dataSizeBytes) const;
-
-			s32 getVariableID(const c8* name) const; //!< Index into Variables, or -1.
-
-			//! Writes at the variable's offset, transposing when TransposeFloats says so, truncating
-			//! rather than overflowing.
-			bool setVariable(SVulkanComputeConstants& constants, s32 id, const f32* floats, int count) const;
-			bool setVariable(SVulkanComputeConstants& constants, s32 id, const s32* ints, int count) const;
-
-			//! Width-agnostic sibling of the above, which assume 4-byte elements. Never transposes.
-			bool setVariableRaw(SVulkanComputeConstants& constants, s32 id, const void* data, u32 byteCount) const;
 
 		private:
 			//! Compiles, reflects and makes the module. Null (logged) on failure.
@@ -471,8 +423,8 @@ namespace irr
 			bool isReady() const { return Ready; }
 
 		private:
-			//! Copies every block's scratch into one uniform buffer of `arena`, an aligned range per
-			//! block, and fills `outOffsets` (Blocks order). False on an allocation failure only; a
+			//! Copies every block's values into one uniform buffer of `arena`, an aligned range per
+			//! block, and fills `outOffsets` (in the order of getBlocks()). False on an allocation failure only; a
 			//! material without blocks succeeds with an empty table.
 			bool uploadUniformBlocks(CVulkanComputeArena& arena, const CVulkanComputeMaterial* material,
 				const SVulkanComputeConstants& constants,

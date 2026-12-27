@@ -485,12 +485,16 @@ void CVulkanDriver::getRayScenes(VkAccelerationStructureKHR* scenes) const
 	}
 }
 
-void CVulkanDriver::prepareRayScenes(VkCommandBuffer commandBuffer, const CVulkanComputeMaterial& material)
+SVulkanComputeConstants CVulkanDriver::prepareComputeConstants(VkCommandBuffer commandBuffer, const CVulkanComputeMaterial& material)
 {
-	if (!material.ReadsAccelerationStructures)
-		return;
-	noteUse(commandBuffer, ResourceOwner->RayUse, false);
-	getRayScenes(getConstants(material).RayScenes);
+	SVulkanComputeConstants constants;
+	constants.Values = &ConstantRecorder.get();
+	if (material.ReadsAccelerationStructures)
+	{
+		noteUse(commandBuffer, ResourceOwner->RayUse, false);
+		getRayScenes(constants.RayScenes);
+	}
+	return constants;
 }
 
 bool CVulkanDriver::createRayTables(CVulkanComputeMaterial& material)

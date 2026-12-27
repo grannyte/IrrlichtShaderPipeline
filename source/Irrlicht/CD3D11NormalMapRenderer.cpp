@@ -136,7 +136,7 @@ namespace video
 		"}\n";
 
 CD3D11NormalMapRenderer::CD3D11NormalMapRenderer(ID3D11Device* device, video::IVideoDriver* driver, CD3D11CallBridge* bridgeCalls, s32& outMaterialTypeNr, IMaterialRenderer* baseRenderer)
-	: CD3D11MaterialRenderer(device, driver, bridgeCalls, NULL, baseRenderer), cbPerFrameId(-1)
+	: CD3D11MaterialRenderer(device, driver, bridgeCalls, NULL, baseRenderer)
 {
 #ifdef _DEBUG
 	setDebugName("CD3D11NormalMapRenderer");
@@ -165,7 +165,7 @@ CD3D11NormalMapRenderer::CD3D11NormalMapRenderer(ID3D11Device* device, video::IV
 		if(buffer)
 			buffer->AddRef();
 
-		cbPerFrameId = r->cbPerFrameId;
+		Constants = r->Constants;
 	}
 	else
 	{
@@ -181,8 +181,6 @@ CD3D11NormalMapRenderer::CD3D11NormalMapRenderer(ID3D11Device* device, video::IV
 				NORMAL_MAP_SHADER, "PS", EPST_PS_4_1))
 				return;
 		}
-
-		cbPerFrameId = getConstantBufferID("cbPerFrame", EST_VERTEX_SHADER);
 	}
 
 	// register myself as new material
@@ -219,7 +217,8 @@ s32 CD3D11NormalMapRenderer::getRenderCapability() const
 void CD3D11NormalMapRenderer::OnSetConstants( IMaterialRendererServices* services, s32 userData )
 {
 	// Read from the caller, not the captured immediate driver -- see ID3D11MaterialRendererServices.
-	video::IVideoDriver* driver = services ? services->getVideoDriver() : Driver;
+	video::IVideoDriver* driver = services->getVideoDriver();
+	SCbPerFrame cbPerFrame = {};
 
 	// Set matrices
 	cbPerFrame.g_mWorld = driver->getTransform(video::ETS_WORLD).getTransposed();
@@ -262,13 +261,7 @@ void CD3D11NormalMapRenderer::OnSetConstants( IMaterialRendererServices* service
 	cbPerFrame.g_lightPos2 = light.Position;
 	cbPerFrame.g_lightColor2 = light.DiffuseColor;
 
-	ID3D11MaterialRendererServices* d3dServices = static_cast<ID3D11MaterialRendererServices*>(services);
-	setConstantBuffer(cbPerFrameId, &cbPerFrame, EST_VERTEX_SHADER, d3dServices ? d3dServices->getContext() : nullptr);
-}
-
-void CD3D11NormalMapRenderer::OnSetMaterial( const SMaterial& material )
-{
-	CurrentMaterial = material;
+	services->setShaderConstantBuffer(services->getShaderConstantBufferID("cbPerFrame", EST_VERTEX_SHADER), &cbPerFrame, sizeof(cbPerFrame), EST_VERTEX_SHADER);
 }
 }
 }

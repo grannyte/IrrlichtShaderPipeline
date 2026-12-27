@@ -33,11 +33,7 @@ public:
 	//! Returns the render capability of the material.
 	virtual s32 getRenderCapability() const;
 
-	virtual void OnSetMaterial( const SMaterial& material )_IRR_OVERRIDE_;
-
 private:
-	s32 cbPerFrameId;
-
 	struct SCbPerFrame
 	{
 		core::matrix4 g_mWorld;
@@ -45,8 +41,9 @@ private:
 		SColorf	g_lightColor1;
 		SColorf	g_lightColor2;
 		core::vector3df g_lightPos1;
+		f32 pad;	// a float3 does not start in the last float of a register
 		core::vector3df g_lightPos2;
-	} cbPerFrame;
+	};
 };
 
 } // end namespace video

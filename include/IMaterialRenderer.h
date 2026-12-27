@@ -14,6 +14,7 @@ namespace irr
 namespace video
 {
 
+class IVertexDescriptor;
 class IVideoDriver;
 class IMaterialRendererServices;
 
@@ -93,6 +94,10 @@ public:
 	Fixed function pipeline materials should return 0 in most cases, parallax mapped
 	material will only return 0 when at least pixel shader 1.4 is available on that machine. */
 	virtual s32 getRenderCapability() const { return 0; }
+
+	//! Returns which constants the shaders of the material have.
+	/** \return Null for the built-in materials and on drivers without SMaterial::Constants. */
+	virtual std::shared_ptr<const SShaderConstantLayout> getConstantLayout() const { return std::shared_ptr<const SShaderConstantLayout>(); }
 };
 
 

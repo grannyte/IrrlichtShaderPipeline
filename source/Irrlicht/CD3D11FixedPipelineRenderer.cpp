@@ -630,130 +630,46 @@ namespace video
 		"}\n";
 
 CD3D11FixedPipelineRenderer::CD3D11FixedPipelineRenderer( ID3D11Device* device, IVideoDriver* driver, CD3D11CallBridge* bridgeCalls) 
-	: CD3D11MaterialRenderer(device, driver, bridgeCalls, NULL, NULL),
-	cbPerFrameId(-1), cbPerTechniqueId(-1), cbLightsId(-1),
-	vsStandardShader(NULL), vsCoords2TShader(NULL), vsTangentsShader(NULL),
-	psStandardShader(NULL), psCoords2TShader(NULL), psTangentsShader(NULL),
-	standardBuffer(NULL), tangentsBuffer(NULL), coords2TBuffer(NULL)
+	: CD3D11MaterialRenderer(device, driver, bridgeCalls, NULL, NULL)
 {
 #ifdef _DEBUG
 	setDebugName("CD3D11FixedPipelineRenderer");
 #endif
 	CallBack = this;
 
-	IMaterialRenderer* solidRend = Driver->getMaterialRenderer(EMT_SOLID);
-
-	if (solidRend)
+	if (IMaterialRenderer* solidRend = Driver->getMaterialRenderer(EMT_SOLID))
 	{
-		CD3D11FixedPipelineRenderer* r = static_cast<CD3D11FixedPipelineRenderer*>(solidRend);
+		const CD3D11FixedPipelineRenderer* r = static_cast<CD3D11FixedPipelineRenderer*>(solidRend);
 
-		vsStandardShader = r->vsStandardShader;
-
-		if(vsStandardShader)
-			vsStandardShader->AddRef();
-
-		psStandardShader = r->psStandardShader;
-
-		if(psStandardShader)
-			psStandardShader->AddRef();
-
-		vsTangentsShader = r->vsTangentsShader;
-
-		if(vsTangentsShader)
-			vsTangentsShader->AddRef();
-
-		psTangentsShader = r->psTangentsShader;
-
-		if(psTangentsShader)
-			psTangentsShader->AddRef();
-
-		vsCoords2TShader = r->vsCoords2TShader;
-
-		if(vsCoords2TShader)
-			vsCoords2TShader->AddRef();
-
-		psCoords2TShader = r->psCoords2TShader;
-
-		if(psCoords2TShader)
-			psCoords2TShader->AddRef();
-
-		standardBuffer = r->standardBuffer;
-
-		if(standardBuffer)
-			standardBuffer->AddRef();
-
-		tangentsBuffer = r->tangentsBuffer;
-
-		if(tangentsBuffer)
-			tangentsBuffer->AddRef();
-
-		coords2TBuffer = r->coords2TBuffer;
-
-		if(coords2TBuffer)
-			coords2TBuffer->AddRef();
-
-		cbPerFrameId = r->cbPerFrameId;
-		cbLightsId = r->cbLightsId;
-		cbPerTechniqueId = r->cbPerTechniqueId;
-	}
-	else
-	{
-		if(driver->queryFeature(EVDF_VERTEX_SHADER_5_0))
-		{	
-			if(!init(FIXED_FUNCTION_SHADER, "standardVS", EVST_VS_5_0,
-				FIXED_FUNCTION_SHADER, "standardPS", EPST_PS_5_0))
-				return;
-
-			vsStandardShader = shaders[EST_VERTEX_SHADER];
-			psStandardShader = shaders[EST_PIXEL_SHADER];
-			standardBuffer = buffer;
-
-			if(!init(FIXED_FUNCTION_SHADER, "coords2TVS", EVST_VS_5_0,
-				FIXED_FUNCTION_SHADER, "coords2TPS", EPST_PS_5_0))
-				return;
-
-			vsCoords2TShader = shaders[EST_VERTEX_SHADER];
-			psCoords2TShader = shaders[EST_PIXEL_SHADER];
-			coords2TBuffer = buffer;
-
-			if(!init(FIXED_FUNCTION_SHADER, "tangentsVS", EVST_VS_5_0,
-				FIXED_FUNCTION_SHADER, "tangentsPS", EPST_PS_5_0))
-				return;
-
-			vsTangentsShader = shaders[EST_VERTEX_SHADER];
-			psTangentsShader = shaders[EST_PIXEL_SHADER];
-			tangentsBuffer = buffer;
-		}
-		else
+		for (u32 i = 0; i <= EVT_TANGENTS; ++i)
 		{
-			if(!init(FIXED_FUNCTION_SHADER, "standardVS", EVST_VS_4_1,
-				FIXED_FUNCTION_SHADER, "standardPS", EPST_PS_4_1))
-				return;
-
-			vsStandardShader = shaders[EST_VERTEX_SHADER];
-			psStandardShader = shaders[EST_PIXEL_SHADER];
-			standardBuffer = buffer;
-
-			if(!init(FIXED_FUNCTION_SHADER, "coords2TVS", EVST_VS_4_1,
-				FIXED_FUNCTION_SHADER, "coords2TPS", EPST_PS_4_1))
-				return;
-
-			vsCoords2TShader = shaders[EST_VERTEX_SHADER];
-			psCoords2TShader = shaders[EST_PIXEL_SHADER];
-			coords2TBuffer = buffer;
-		
-			if(!init(FIXED_FUNCTION_SHADER, "tangentsVS", EVST_VS_4_1,
-				FIXED_FUNCTION_SHADER, "tangentsPS", EPST_PS_4_1))
-				return;
-
-			vsTangentsShader = shaders[EST_VERTEX_SHADER];
-			psTangentsShader = shaders[EST_PIXEL_SHADER];
-			tangentsBuffer = buffer;
+			Variants[i] = r->Variants[i];
+			if (Variants[i].Vertex)
+				Variants[i].Vertex->AddRef();
+			if (Variants[i].Pixel)
+				Variants[i].Pixel->AddRef();
+			if (Variants[i].Code)
+				Variants[i].Code->AddRef();
 		}
+		return;
+	}
 
-		cbPerFrameId = getConstantBufferID("cbPerFrame", EST_VERTEX_SHADER);
-		cbPerTechniqueId = getConstantBufferID("cbPerTechnique", EST_VERTEX_SHADER);
-		cbLightsId = getConstantBufferID("cbLights", EST_VERTEX_SHADER);
+	const bool sm5 = driver->queryFeature(EVDF_VERTEX_SHADER_5_0);
+	static const c8* const entryPoints[EVT_TANGENTS + 1][2] =
+		{ { "standardVS", "standardPS" }, { "coords2TVS", "coords2TPS" }, { "tangentsVS", "tangentsPS" } };
+	for (u32 i = 0; i <= EVT_TANGENTS; ++i)
+	{
+		if (!init(FIXED_FUNCTION_SHADER, entryPoints[i][0], sm5 ? EVST_VS_5_0 : EVST_VS_4_1,
+			FIXED_FUNCTION_SHADER, entryPoints[i][1], sm5 ? EPST_PS_5_0 : EPST_PS_4_1))
+			return;
+
+		Variants[i].Vertex = shaders[EST_VERTEX_SHADER];
+		Variants[i].Pixel = shaders[EST_PIXEL_SHADER];
+		Variants[i].Code = buffer;
+		Variants[i].Constants = Constants;
+		shaders[EST_VERTEX_SHADER] = NULL;
+		shaders[EST_PIXEL_SHADER] = NULL;
+		buffer = NULL;
 	}
 }
 
@@ -762,80 +678,60 @@ CD3D11FixedPipelineRenderer::~CD3D11FixedPipelineRenderer()
 	if(CallBack == this)
 		CallBack = NULL;
 
-	shaders[EST_VERTEX_SHADER] = NULL;
-	shaders[EST_PIXEL_SHADER] = NULL;
-	buffer = NULL;
+	for (SVariant& variant : Variants)
+	{
+		if (variant.Vertex)
+			variant.Vertex->Release();
+		if (variant.Pixel)
+			variant.Pixel->Release();
+		if (variant.Code)
+			variant.Code->Release();
+	}
+}
 
-	if(vsStandardShader)
-		vsStandardShader->Release();
+const CD3D11FixedPipelineRenderer::SVariant* CD3D11FixedPipelineRenderer::getVariant(IVertexDescriptor* vtxtype) const
+{
+	const u32 type = vtxtype->getID();
+	if (type <= EVT_TANGENTS)
+		return &Variants[type];
+	// Another layout with the attributes of the standard one, whatever their types: as on D3D12 and Vulkan.
+	if (vtxtype->getAttributeBySemantic(EVAS_POSITION) && vtxtype->getAttributeBySemantic(EVAS_NORMAL) &&
+		vtxtype->getAttributeBySemantic(EVAS_COLOR) && vtxtype->getAttributeBySemantic(EVAS_TEXCOORD0))
+		return &Variants[EVT_STANDARD];
+	return NULL;
+}
 
-	if(psStandardShader)
-		psStandardShader->Release();
-
-	if(vsTangentsShader)
-		vsTangentsShader->Release();
-
-	if(psTangentsShader)
-		psTangentsShader->Release();
-
-	if(vsCoords2TShader)
-		vsCoords2TShader->Release();
-
-	if(psCoords2TShader)
-		psCoords2TShader->Release();
-
-	if(standardBuffer)
-		standardBuffer->Release();
-
-	if(tangentsBuffer)
-		tangentsBuffer->Release();
-
-	if(coords2TBuffer)
-		coords2TBuffer->Release();
+ID3D10Blob* CD3D11FixedPipelineRenderer::getSignature(IVertexDescriptor* vtxtype) const
+{
+	const SVariant* const variant = getVariant(vtxtype);
+	return variant ? variant->Code : NULL;
 }
 
 bool CD3D11FixedPipelineRenderer::OnRender(IMaterialRendererServices* service, IVertexDescriptor* vtxtype)
 {
-	u32 type = vtxtype->getID();
-	// Another layout with the attributes of the standard one, whatever their types: as on D3D12 and Vulkan.
-	if (type > EVT_TANGENTS && vtxtype->getAttributeBySemantic(EVAS_POSITION) && vtxtype->getAttributeBySemantic(EVAS_NORMAL) &&
-		vtxtype->getAttributeBySemantic(EVAS_COLOR) && vtxtype->getAttributeBySemantic(EVAS_TEXCOORD0))
-		type = EVT_STANDARD;
-
-	switch (type)
+	const SVariant* const variant = getVariant(vtxtype);
+	if (!variant)
 	{
-	case EVT_STANDARD:
-		shaders[EST_VERTEX_SHADER] = vsStandardShader;
-		shaders[EST_PIXEL_SHADER] = psStandardShader;
-		buffer = standardBuffer;
-		break;
-	case EVT_2TCOORDS:
-		shaders[EST_VERTEX_SHADER] = vsCoords2TShader;
-		shaders[EST_PIXEL_SHADER] = psCoords2TShader;
-		buffer = coords2TBuffer;
-		break;
-	case EVT_TANGENTS:
-		shaders[EST_VERTEX_SHADER] = vsTangentsShader;
-		shaders[EST_PIXEL_SHADER] = psTangentsShader;
-		buffer = tangentsBuffer;
-		break;
-	default:
-		shaders[EST_VERTEX_SHADER] = NULL;
-		shaders[EST_PIXEL_SHADER] = NULL;
 		os::Printer::log("Error: vertextype is not supported by FixedPipelineRenderer", ELL_ERROR);
 		return false;
-		break;
 	}
 
-	return CD3D11MaterialRenderer::OnRender(service, vtxtype);
+	SShader* stages[EST_COUNT] = {};
+	stages[EST_VERTEX_SHADER] = variant->Vertex;
+	stages[EST_PIXEL_SHADER] = variant->Pixel;
+	return render(service, vtxtype, stages, variant->Constants);
 }
 
 void CD3D11FixedPipelineRenderer::OnSetConstants( IMaterialRendererServices* service, s32 userData )
 {
 	// Read state from the caller, not the immediate driver captured at construction -- a deferred
 	// recording context carries its own transforms/fog/lights. See ID3D11MaterialRendererServices.
-	video::IVideoDriver* driver = service ? service->getVideoDriver() : Driver;
-	const SMaterial& drawn = service ? static_cast<ID3D11MaterialRendererServices*>(service)->getDrawnMaterial() : CurrentMaterial;
+	video::IVideoDriver* driver = service->getVideoDriver();
+	const SMaterial& drawn = static_cast<ID3D11MaterialRendererServices*>(service)->getDrawnMaterial();
+
+	SCbPerFrame cbPerFrame = {};
+	SCbPerTechnique cbPerTechnique = {};
+	SCbLights cbLights = {};
 
 	// set fog
 	SColor fogColor;
@@ -907,17 +803,13 @@ void CD3D11FixedPipelineRenderer::OnSetConstants( IMaterialRendererServices* ser
 	mat = driver->getTransform( video::ETS_WORLD );
 	cbPerFrame.mWorld = mat.getTransposed();
 
-	ID3D11MaterialRendererServices* d3dService = static_cast<ID3D11MaterialRendererServices*>(service);
-	ID3D11DeviceContext* context = d3dService ? d3dService->getContext() : nullptr;
-
-	setConstantBuffer(cbPerFrameId, &cbPerFrame, EST_VERTEX_SHADER, context);
-	setConstantBuffer(cbPerTechniqueId, &cbPerTechnique, EST_VERTEX_SHADER, context);
-	setConstantBuffer(cbLightsId, &cbLights, EST_VERTEX_SHADER, context);
+	service->setShaderConstantBuffer(service->getShaderConstantBufferID("cbPerFrame", EST_VERTEX_SHADER), &cbPerFrame, sizeof(cbPerFrame), EST_VERTEX_SHADER);
+	service->setShaderConstantBuffer(service->getShaderConstantBufferID("cbPerTechnique", EST_VERTEX_SHADER), &cbPerTechnique, sizeof(cbPerTechnique), EST_VERTEX_SHADER);
+	service->setShaderConstantBuffer(service->getShaderConstantBufferID("cbLights", EST_VERTEX_SHADER), &cbLights, sizeof(cbLights), EST_VERTEX_SHADER);
 }
 
 void CD3D11FixedPipelineRenderer::OnSetMaterial( const SMaterial& material )
 {
-	CurrentMaterial = material;
 	if (CallBack&& CallBack != this)
 		CallBack->OnSetMaterial(material);
 }

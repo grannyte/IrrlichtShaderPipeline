@@ -1079,7 +1079,7 @@ namespace irr
 			//   [7..] Descriptor tables, CBV b0..b7 (see MaxUserShaderCBVSlotsPerStage) -- user
 			//       cbuffers, ONE PER (stage, register space) PAIR SET IN layoutKey, i.e. one per pair
 			//       the shader actually declares a cbuffer at (see reflectCBuffer()/
-			//       SD3D12UserShaderCBuffer::Space). Walked stage-major/space-ascending below, which is
+			//       SShaderConstantBuffer::Space). Walked stage-major/space-ascending below, which is
 			//       the order buildMaterialRootSignature() mirrors when filling
 			//       CD3D12MaterialRenderer::UserCBVTables -- the two MUST stay in step, since that
 			//       vector is what bindDrawState() feeds to SetGraphicsRootDescriptorTable().
@@ -1363,12 +1363,7 @@ namespace irr
 				if (stagePresent[stage])
 					layoutKey |= 1u << (UserCBVLayoutStageBit + stage);
 
-				const std::vector<SD3D12UserShaderCBuffer>* buffers =
-					renderer->getStageBuffers(static_cast<E_D3D12_USER_CBV_STAGE>(stage));
-				if (!buffers)
-					continue;
-
-				for (const SD3D12UserShaderCBuffer& buffer : *buffers)
+				for (const SShaderConstantBuffer& buffer : renderer->getStageBuffers(static_cast<E_D3D12_USER_CBV_STAGE>(stage)))
 				{
 					// reflectCBuffer() already rejects a cbuffer outside [0, MaxUserShaderRegisterSpaces)
 					// with a clear error, so this is belt-and-braces -- but an out-of-range space here
@@ -3354,7 +3349,7 @@ namespace irr
 			return destGPU;
 		}
 
-		D3D12_GPU_DESCRIPTOR_HANDLE CD3D12Driver::allocateUserCBVTable(const std::vector<SD3D12UserShaderCBuffer>& buffers, UINT space)
+		D3D12_GPU_DESCRIPTOR_HANDLE CD3D12Driver::allocateUserCBVTable(const std::vector<SShaderConstantBuffer>& buffers, UINT space)
 		{
 			D3D12_GPU_DESCRIPTOR_HANDLE nullHandle = {};
 
@@ -3386,10 +3381,10 @@ namespace irr
 				D3D12_CPU_DESCRIPTOR_HANDLE destCPU = frame.ShaderVisibleSRVHeapStartCPU;
 				destCPU.ptr += static_cast<SIZE_T>(baseSlot + slot) * CBVSRVUAVDescriptorSize;
 
-				const SD3D12UserShaderCBuffer* match = nullptr;
-				for (const SD3D12UserShaderCBuffer& buf : buffers)
+				const SShaderConstantBuffer* match = nullptr;
+				for (const SShaderConstantBuffer& buf : buffers)
 				{
-					if (buf.BindPoint == slot && buf.Space == space)
+					if (buf.Register == slot && buf.Space == space)
 					{
 						match = &buf;
 						break;
@@ -3399,11 +3394,10 @@ namespace irr
 				D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc = {};
 				if (match && match->Size)
 				{
-					const std::vector<u8>& constants = getConstants(*match);
-					D3D12_GPU_VIRTUAL_ADDRESS va = allocateConstant(constants.data(), constants.size());
+					D3D12_GPU_VIRTUAL_ADDRESS va = allocateConstant(ConstantRecorder.get().getData(*match), match->Size);
 					const UINT64 alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
 					cbvDesc.BufferLocation = va;
-					cbvDesc.SizeInBytes = static_cast<UINT>((constants.size() + alignment - 1) & ~(alignment - 1));
+					cbvDesc.SizeInBytes = static_cast<UINT>((match->Size + alignment - 1) & ~(alignment - 1));
 				}
 				// match == nullptr (register not declared by this shader): cbvDesc stays {0, 0},
 				// a valid null CBV (see D3D12_CONSTANT_BUFFER_VIEW_DESC) -- the entire table must
@@ -3904,13 +3898,9 @@ namespace irr
 				return false;
 
 			// Active material -- see getNativeMaterialRenderer()/SD3D12MaterialRendererEntry.
-			// ActiveMaterialRendererIndex conditions setVertexShaderConstant()/
-			// getVertexShaderConstantID() etc. (IMaterialRendererServices, see further below in this
-			// file) during the call to OnSetConstants() below. Equals material.MaterialType
-			// both for a built-in type and for a user shader (unified registry); only a
-			// user shader has a CallBack/non-empty cbuffers (see
-			// createBuiltInMaterialRenderers()), so the blocks below are a no-op for a
-			// built-in material without needing to distinguish them explicitly here.
+			// Only a user shader has a CallBack and constants (see createBuiltInMaterialRenderers()),
+			// so the blocks below are a no-op for a built-in material without needing to distinguish
+			// them explicitly here.
 			// Bound against the owner's (ResourceOwner) registry, not ours: a deferred context
 			// has an empty MaterialRenderers and delegates everything to the immediate driver.
 			//
@@ -3919,11 +3909,7 @@ namespace irr
 			// signature declares) instead of on one driver-wide layout. Same renderer
 			// getPSOForMaterial() resolved just above via getNativeMaterialRenderer(), which is
 			// getNativeRenderer(material.MaterialType).
-			ActiveMaterialRendererIndex = -1;
-			if (material.MaterialType >= 0 && static_cast<u32>(material.MaterialType) < getMaterialRendererCount())
-				ActiveMaterialRendererIndex = material.MaterialType;
-
-			CD3D12MaterialRenderer* activeRenderer = getNativeRenderer(ActiveMaterialRendererIndex);
+			CD3D12MaterialRenderer* activeRenderer = getNativeRenderer(material.MaterialType);
 
 			// Reserves ALL of the descriptors this draw can consume in one shot (the SRV table plus
 			// one CBV table per entry in UserCBVTables): if the heap needs to grow, it grows HERE,
@@ -3968,6 +3954,8 @@ namespace irr
 					core::clamp(material.DepthBoundsMax, 0.f, 1.f));
 			setShadingRate(getShadingRate(material, ShadingRates));
 
+			const CShaderConstantRecorder::CScope constants(ConstantRecorder, activeRenderer ? activeRenderer->Constants : nullptr,
+				material, activeRenderer && activeRenderer->CallBack);
 			if (activeRenderer && activeRenderer->CallBack)
 			{
 				activeRenderer->CallBack->OnSetMaterial(material);
@@ -4006,9 +3994,8 @@ namespace irr
 			// just above.
 			bindFog(material);
 
-			// Upload + bind of the CBV b0..b7 tables -- after bindTransformsAndTexture() since the
-			// content was just written into the scratch buffers by OnSetConstants() above
-			// (setVertexShaderConstant() etc. memcpy into getConstants(), see further below).
+			// Upload + bind of the CBV b0..b7 tables, with what ConstantRecorder has: the constants of
+			// the material, or what OnSetConstants() above set.
 			//
 			// EXACTLY the tables this material's root signature declares, no more: UserCBVTables holds
 			// one entry per (stage, register space) pair its shaders reflect a cbuffer at, in root
@@ -4032,13 +4019,8 @@ namespace irr
 			if (activeRenderer)
 			{
 				for (const SD3D12UserCBVTable& table : activeRenderer->UserCBVTables)
-				{
-					const std::vector<SD3D12UserShaderCBuffer>* buffers = activeRenderer->getStageBuffers(table.Stage);
-					if (!buffers)
-						continue;
 					CommandList->SetGraphicsRootDescriptorTable(table.RootSlot,
-						allocateUserCBVTable(*buffers, table.Space));
-				}
+						allocateUserCBVTable(activeRenderer->getStageBuffers(table.Stage), table.Space));
 				if (activeRenderer->UsesPixelUAVs)
 					CommandList->SetGraphicsRootDescriptorTable(activeRenderer->PixelUAVRootSlot,
 						allocatePixelUAVTable(*activeRenderer));
@@ -8777,11 +8759,8 @@ namespace irr
 			else if (SUCCEEDED(cmdList->QueryInterface(IID_PPV_ARGS(&rayList))))
 				rayList->SetPipelineState1(renderer->Rays->Object.Get());
 
-			// Same convention as bindDrawState(): ActiveMaterialRendererIndex is set before the
-			// callback so getComputeShaderConstantID()/setComputeShaderConstant() (called from
-			// OnSetConstants()) know which renderer is active -- and before the CBVs below are
-			// filled from the scratch that callback writes.
-			ActiveMaterialRendererIndex = Material.MaterialType;
+			// As in bindDrawState(): the callback sets what the CBVs below are filled from.
+			const CShaderConstantRecorder::CScope recorded(ConstantRecorder, renderer->Constants, Material, renderer->CallBack != nullptr);
 			if (renderer->CallBack)
 			{
 				renderer->CallBack->OnSetMaterial(Material);
@@ -8792,10 +8771,10 @@ namespace irr
 			// register the shader does not declare gets a null CBV; the whole table must be valid.
 			for (UINT slot = 0; slot < MaxUserShaderCBVSlotsPerStage; ++slot)
 			{
-				const SD3D12UserShaderCBuffer* match = nullptr;
-				for (const SD3D12UserShaderCBuffer& buf : renderer->CSBuffers)
+				const SShaderConstantBuffer* match = nullptr;
+				for (const SShaderConstantBuffer& buf : renderer->Constants->getBuffers(EST_COMPUTE_SHADER))
 				{
-					if (buf.BindPoint == slot && buf.Space == UserShaderRegisterSpace)
+					if (buf.Register == slot && buf.Space == UserShaderRegisterSpace)
 					{
 						match = &buf;
 						break;
@@ -8805,30 +8784,30 @@ namespace irr
 				D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc = {};
 				if (match && match->Size)
 				{
-					const std::vector<u8>& constants = getConstants(*match);
+					const u8* const constants = ConstantRecorder.get().getData(*match);
 					const UINT64 alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
+					const UINT64 room = (match->Size + alignment - 1) & ~(alignment - 1);
 					D3D12_GPU_VIRTUAL_ADDRESS va = 0;
 					if (onOwnList)
-						va = allocateConstant(constants.data(), constants.size());
+						va = allocateConstant(constants, match->Size);
 					else
 					{
 						ID3D12Resource* ring = nullptr;
 						UINT64 offset = 0;
 						u8* mapped = nullptr;
-						if (allocatePendingUploadLocked((constants.size() + alignment - 1) & ~(alignment - 1), ring, offset, mapped))
+						if (allocatePendingUploadLocked(room, ring, offset, mapped))
 						{
-							memcpy(mapped, constants.data(), constants.size());
+							memcpy(mapped, constants, match->Size);
 							va = ring->GetGPUVirtualAddress() + offset;
 						}
 					}
 					if (!va)
 					{
 						os::Printer::log("CD3D12Driver::dispatchComputeShaderBound: no memory for the constants", ELL_ERROR);
-						ActiveMaterialRendererIndex = -1;
 						return false;
 					}
 					cbvDesc.BufferLocation = va;
-					cbvDesc.SizeInBytes = static_cast<UINT>((constants.size() + alignment - 1) & ~(alignment - 1));
+					cbvDesc.SizeInBytes = static_cast<UINT>(room);
 				}
 				Device->CreateConstantBufferView(&cbvDesc, destCPU);
 				destCPU.ptr += CBVSRVUAVDescriptorSize;
@@ -8891,7 +8870,6 @@ namespace irr
 				if (indirectArgs)
 					indirectArgs->transitionTo(cmdList, argsState);
 			}
-			ActiveMaterialRendererIndex = -1;
 			return !rays || rayList;
 		}
 
@@ -10305,7 +10283,7 @@ namespace irr
 			E_MATERIAL_TYPE baseMaterial, s32 userData)
 		{
 			// Root signature propre a ce shader, construite a partir de la reflexion que
-			// compileFromHLSL() vient de faire (VSBuffers/PSBuffers/GSBuffers/HSBuffers/DSBuffers) :
+			// compileFromHLSL() vient de faire (CD3D12MaterialRenderer::Constants) :
 			// les 7 parametres fixes du driver plus une table CBV par couple (etage, espace de
 			// registres) reellement declare — voir buildMaterialRootSignature(). Doit venir APRES la
 			// compilation (rien a reflechir avant) et AVANT addMaterialRenderer() : sans elle
@@ -10536,557 +10514,6 @@ namespace irr
 				return -1;
 
 			return addComputeShader(csSource.c_str(), computeShaderEntryPointName, csCompileTarget, callback, userData);
-		}
-
-		// --- IMaterialRendererServices : voir bindDrawState() pour quand
-		// ActiveMaterialRendererIndex est mis a jour. var.Buffer indexe VSBuffers/PSBuffers (plusieurs
-		// cbuffers par etage possibles depuis le passage aux tables space1, voir
-		// CD3D12MaterialRenderer::reflectCBuffer()). Un materiau integre a un Native valide mais des
-		// VSVariables/PSVariables vides (voir createBuiltInMaterialRenderers()), donc ces methodes
-		// echouent proprement (-1/false) sans avoir besoin de les distinguer explicitement d'un
-		// shader utilisateur.
-
-		namespace
-		{
-			//! Un nom de constante introuvable dans la reflexion fait echouer l'ecriture EN SILENCE :
-			//! la variable garde 0 cote shader et le rendu est faux sans le moindre message (cas reel :
-			//! "STemp" dans Star.hlsl, coordonnee de lecture du degrade de temperature -- a 0 l'etoile
-			//! echantillonne le mauvais bout de la rampe et ressort de la mauvaise couleur). On le
-			//! signale donc, une fois par nom pour ne pas inonder le log a chaque draw.
-			void warnUnknownShaderConstantOnce(const char* stage, const c8* name)
-			{
-				static std::mutex mutex;
-				static std::set<core::stringc> alreadyWarned;
-
-				std::lock_guard<std::mutex> lock(mutex);
-				if (!alreadyWarned.insert(core::stringc(name)).second)
-					return;
-
-				core::stringc msg = "CD3D12Driver: constante de shader introuvable dans la reflexion (";
-				msg += stage;
-				msg += ") : \"";
-				msg += name;
-				msg += "\" -- ecriture ignoree, la variable restera a 0 cote shader";
-				os::Printer::log(msg.c_str(), ELL_WARNING);
-			}
-		}
-
-		s32 CD3D12Driver::getVertexShaderConstantID(const c8* name)
-		{
-			if (ActiveMaterialRendererIndex < 0 || !name)
-				return -1;
-			const CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
-			if (!renderer)
-				return -1;
-			const auto& vars = renderer->VSVariables;
-			for (size_t i = 0; i < vars.size(); ++i)
-				if (vars[i].Name == name)
-					return static_cast<s32>(i);
-			warnUnknownShaderConstantOnce("VS", name);
-			return -1;
-		}
-
-		s32 CD3D12Driver::getPixelShaderConstantID(const c8* name)
-		{
-			if (ActiveMaterialRendererIndex < 0 || !name)
-				return -1;
-			const CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
-			if (!renderer)
-				return -1;
-			const auto& vars = renderer->PSVariables;
-			for (size_t i = 0; i < vars.size(); ++i)
-				if (vars[i].Name == name)
-					return static_cast<s32>(i);
-			warnUnknownShaderConstantOnce("PS", name);
-			return -1;
-		}
-
-		s32 CD3D12Driver::getGeometryShaderConstantID(const c8* name)
-		{
-			if (ActiveMaterialRendererIndex < 0 || !name)
-				return -1;
-			const CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
-			if (!renderer)
-				return -1;
-			const auto& vars = renderer->GSVariables;
-			for (size_t i = 0; i < vars.size(); ++i)
-				if (vars[i].Name == name)
-					return static_cast<s32>(i);
-			return -1;
-		}
-
-		namespace
-		{
-			//! Ecrit `count` floats dans le miroir CPU (getConstants()) du cbuffer auquel appartient la
-			//! variable `index`, en TRANSPOSANT si c'est un float4x4 column-major (voir
-			//! SD3D12UserShaderVariable::TransposeFloats) -- meme regle que
-			//! CD3D11MaterialRenderer::setVariable(), dont dependent tous les shaders du moteur.
-			//! Factorise les six setters (VS/PS/GS/HS/DS/CS), qui n'avaient que ce corps en commun.
-			//! Width-aware sibling of writeUserShaderConstant: the typed one assumes 4-byte elements,
-			//! so a 64-bit type set through it would copy only half its bytes.
-			bool writeUserShaderConstantRaw(CD3D12Driver& driver, const std::vector<SD3D12UserShaderCBuffer>& buffers,
-				const std::vector<SD3D12UserShaderVariable>& vars, s32 index, const void* data, u32 byteCount)
-			{
-				if (!data || byteCount == 0)
-					return false;
-				if (index < 0 || static_cast<size_t>(index) >= vars.size())
-					return false;
-				const SD3D12UserShaderVariable& var = vars[index];
-				if (var.Buffer < 0 || static_cast<size_t>(var.Buffer) >= buffers.size())
-					return false;
-				std::vector<u8>& scratch = driver.getConstants(buffers[var.Buffer]);
-				if (var.Offset >= scratch.size())
-					return false;
-
-				size_t bytes = byteCount;
-				const size_t avail = scratch.size() - var.Offset;
-				if (bytes > avail)
-					bytes = avail;
-
-				memcpy(scratch.data() + var.Offset, data, bytes);
-				return true;
-			}
-
-			bool writeUserShaderConstant(CD3D12Driver& driver, const std::vector<SD3D12UserShaderCBuffer>& buffers,
-				const std::vector<SD3D12UserShaderVariable>& vars, s32 index, const f32* floats, int count)
-			{
-				if (!floats || count <= 0)
-					return false;
-				if (index < 0 || static_cast<size_t>(index) >= vars.size())
-					return false;
-				const SD3D12UserShaderVariable& var = vars[index];
-				if (var.Buffer < 0 || static_cast<size_t>(var.Buffer) >= buffers.size())
-					return false;
-				std::vector<u8>& scratch = driver.getConstants(buffers[var.Buffer]);
-				if (var.Offset >= scratch.size())
-					return false;
-
-				size_t bytes = static_cast<size_t>(count) * sizeof(f32);
-				const size_t avail = scratch.size() - var.Offset;
-				if (bytes > avail)
-					bytes = avail;
-
-				if (var.TransposeFloats && count >= var.TransposeFloats && bytes >= sizeof(f32) * var.TransposeFloats)
-				{
-					// Transposed in a local copy: the caller may use its matrix again. It is a whole
-					// core::matrix4 for a float4x3 as well, as on D3D11.
-					core::matrix4 m;
-					memcpy(m.pointer(), floats, sizeof(f32) * 16);
-					const core::matrix4 transposed = m.getTransposed();
-					memcpy(scratch.data() + var.Offset, transposed.pointer(), sizeof(f32) * var.TransposeFloats);
-					return true;
-				}
-
-				memcpy(scratch.data() + var.Offset, floats, bytes);
-				return true;
-			}
-		}
-
-		bool CD3D12Driver::setGeometryShaderConstant(s32 index, const f32* floats, int count)
-		{
-			if (ActiveMaterialRendererIndex < 0)
-				return false;
-			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
-			if (!renderer)
-				return false;
-			return writeUserShaderConstant(*this, renderer->GSBuffers, renderer->GSVariables, index, floats, count);
-		}
-
-		s32 CD3D12Driver::getHullShaderConstantID(const c8* name)
-		{
-			if (ActiveMaterialRendererIndex < 0 || !name)
-				return -1;
-			const CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
-			if (!renderer)
-				return -1;
-			const auto& vars = renderer->HSVariables;
-			for (size_t i = 0; i < vars.size(); ++i)
-				if (vars[i].Name == name)
-					return static_cast<s32>(i);
-			return -1;
-		}
-
-		bool CD3D12Driver::setHullShaderConstant(s32 index, const f32* floats, int count)
-		{
-			if (ActiveMaterialRendererIndex < 0)
-				return false;
-			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
-			if (!renderer)
-				return false;
-			return writeUserShaderConstant(*this, renderer->HSBuffers, renderer->HSVariables, index, floats, count);
-		}
-
-		s32 CD3D12Driver::getDomainShaderConstantID(const c8* name)
-		{
-			if (ActiveMaterialRendererIndex < 0 || !name)
-				return -1;
-			const CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
-			if (!renderer)
-				return -1;
-			const auto& vars = renderer->DSVariables;
-			for (size_t i = 0; i < vars.size(); ++i)
-				if (vars[i].Name == name)
-					return static_cast<s32>(i);
-			return -1;
-		}
-
-		bool CD3D12Driver::setDomainShaderConstant(s32 index, const f32* floats, int count)
-		{
-			if (ActiveMaterialRendererIndex < 0)
-				return false;
-			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
-			if (!renderer)
-				return false;
-			return writeUserShaderConstant(*this, renderer->DSBuffers, renderer->DSVariables, index, floats, count);
-		}
-
-		s32 CD3D12Driver::getComputeShaderConstantID(const c8* name)
-		{
-			if (ActiveMaterialRendererIndex < 0 || !name)
-				return -1;
-			const CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
-			if (!renderer)
-				return -1;
-			const auto& vars = renderer->CSVariables;
-			for (size_t i = 0; i < vars.size(); ++i)
-				if (vars[i].Name == name)
-					return static_cast<s32>(i);
-			return -1;
-		}
-
-		bool CD3D12Driver::setComputeShaderConstant(s32 index, const f32* floats, int count)
-		{
-			if (ActiveMaterialRendererIndex < 0)
-				return false;
-			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
-			if (!renderer)
-				return false;
-			return writeUserShaderConstant(*this, renderer->CSBuffers, renderer->CSVariables, index, floats, count);
-		}
-
-		bool CD3D12Driver::setVertexShaderConstant(s32 index, const u32* uints, int count)
-		{
-			if (ActiveMaterialRendererIndex < 0)
-				return false;
-			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
-			if (!renderer)
-				return false;
-			return writeUserShaderConstantRaw(*this, renderer->VSBuffers, renderer->VSVariables, index, uints, (u32)(count * sizeof(u32)));
-		}
-
-		bool CD3D12Driver::setVertexShaderConstant(s32 index, const f64* doubles, int count)
-		{
-			if (ActiveMaterialRendererIndex < 0)
-				return false;
-			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
-			if (!renderer)
-				return false;
-			return writeUserShaderConstantRaw(*this, renderer->VSBuffers, renderer->VSVariables, index, doubles, (u32)(count * sizeof(f64)));
-		}
-
-		bool CD3D12Driver::setVertexShaderConstant(s32 index, const s64* longs, int count)
-		{
-			if (ActiveMaterialRendererIndex < 0)
-				return false;
-			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
-			if (!renderer)
-				return false;
-			return writeUserShaderConstantRaw(*this, renderer->VSBuffers, renderer->VSVariables, index, longs, (u32)(count * sizeof(s64)));
-		}
-
-		bool CD3D12Driver::setVertexShaderConstant(s32 index, const u64* ulongs, int count)
-		{
-			if (ActiveMaterialRendererIndex < 0)
-				return false;
-			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
-			if (!renderer)
-				return false;
-			return writeUserShaderConstantRaw(*this, renderer->VSBuffers, renderer->VSVariables, index, ulongs, (u32)(count * sizeof(u64)));
-		}
-
-		bool CD3D12Driver::setPixelShaderConstant(s32 index, const u32* uints, int count)
-		{
-			if (ActiveMaterialRendererIndex < 0)
-				return false;
-			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
-			if (!renderer)
-				return false;
-			return writeUserShaderConstantRaw(*this, renderer->PSBuffers, renderer->PSVariables, index, uints, (u32)(count * sizeof(u32)));
-		}
-
-		bool CD3D12Driver::setPixelShaderConstant(s32 index, const f64* doubles, int count)
-		{
-			if (ActiveMaterialRendererIndex < 0)
-				return false;
-			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
-			if (!renderer)
-				return false;
-			return writeUserShaderConstantRaw(*this, renderer->PSBuffers, renderer->PSVariables, index, doubles, (u32)(count * sizeof(f64)));
-		}
-
-		bool CD3D12Driver::setPixelShaderConstant(s32 index, const s64* longs, int count)
-		{
-			if (ActiveMaterialRendererIndex < 0)
-				return false;
-			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
-			if (!renderer)
-				return false;
-			return writeUserShaderConstantRaw(*this, renderer->PSBuffers, renderer->PSVariables, index, longs, (u32)(count * sizeof(s64)));
-		}
-
-		bool CD3D12Driver::setPixelShaderConstant(s32 index, const u64* ulongs, int count)
-		{
-			if (ActiveMaterialRendererIndex < 0)
-				return false;
-			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
-			if (!renderer)
-				return false;
-			return writeUserShaderConstantRaw(*this, renderer->PSBuffers, renderer->PSVariables, index, ulongs, (u32)(count * sizeof(u64)));
-		}
-
-		bool CD3D12Driver::setGeometryShaderConstant(s32 index, const u32* uints, int count)
-		{
-			if (ActiveMaterialRendererIndex < 0)
-				return false;
-			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
-			if (!renderer)
-				return false;
-			return writeUserShaderConstantRaw(*this, renderer->GSBuffers, renderer->GSVariables, index, uints, (u32)(count * sizeof(u32)));
-		}
-
-		bool CD3D12Driver::setGeometryShaderConstant(s32 index, const f64* doubles, int count)
-		{
-			if (ActiveMaterialRendererIndex < 0)
-				return false;
-			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
-			if (!renderer)
-				return false;
-			return writeUserShaderConstantRaw(*this, renderer->GSBuffers, renderer->GSVariables, index, doubles, (u32)(count * sizeof(f64)));
-		}
-
-		bool CD3D12Driver::setGeometryShaderConstant(s32 index, const s64* longs, int count)
-		{
-			if (ActiveMaterialRendererIndex < 0)
-				return false;
-			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
-			if (!renderer)
-				return false;
-			return writeUserShaderConstantRaw(*this, renderer->GSBuffers, renderer->GSVariables, index, longs, (u32)(count * sizeof(s64)));
-		}
-
-		bool CD3D12Driver::setGeometryShaderConstant(s32 index, const u64* ulongs, int count)
-		{
-			if (ActiveMaterialRendererIndex < 0)
-				return false;
-			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
-			if (!renderer)
-				return false;
-			return writeUserShaderConstantRaw(*this, renderer->GSBuffers, renderer->GSVariables, index, ulongs, (u32)(count * sizeof(u64)));
-		}
-
-		bool CD3D12Driver::setHullShaderConstant(s32 index, const u32* uints, int count)
-		{
-			if (ActiveMaterialRendererIndex < 0)
-				return false;
-			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
-			if (!renderer)
-				return false;
-			return writeUserShaderConstantRaw(*this, renderer->HSBuffers, renderer->HSVariables, index, uints, (u32)(count * sizeof(u32)));
-		}
-
-		bool CD3D12Driver::setHullShaderConstant(s32 index, const f64* doubles, int count)
-		{
-			if (ActiveMaterialRendererIndex < 0)
-				return false;
-			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
-			if (!renderer)
-				return false;
-			return writeUserShaderConstantRaw(*this, renderer->HSBuffers, renderer->HSVariables, index, doubles, (u32)(count * sizeof(f64)));
-		}
-
-		bool CD3D12Driver::setHullShaderConstant(s32 index, const s64* longs, int count)
-		{
-			if (ActiveMaterialRendererIndex < 0)
-				return false;
-			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
-			if (!renderer)
-				return false;
-			return writeUserShaderConstantRaw(*this, renderer->HSBuffers, renderer->HSVariables, index, longs, (u32)(count * sizeof(s64)));
-		}
-
-		bool CD3D12Driver::setHullShaderConstant(s32 index, const u64* ulongs, int count)
-		{
-			if (ActiveMaterialRendererIndex < 0)
-				return false;
-			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
-			if (!renderer)
-				return false;
-			return writeUserShaderConstantRaw(*this, renderer->HSBuffers, renderer->HSVariables, index, ulongs, (u32)(count * sizeof(u64)));
-		}
-
-		bool CD3D12Driver::setDomainShaderConstant(s32 index, const u32* uints, int count)
-		{
-			if (ActiveMaterialRendererIndex < 0)
-				return false;
-			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
-			if (!renderer)
-				return false;
-			return writeUserShaderConstantRaw(*this, renderer->DSBuffers, renderer->DSVariables, index, uints, (u32)(count * sizeof(u32)));
-		}
-
-		bool CD3D12Driver::setDomainShaderConstant(s32 index, const f64* doubles, int count)
-		{
-			if (ActiveMaterialRendererIndex < 0)
-				return false;
-			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
-			if (!renderer)
-				return false;
-			return writeUserShaderConstantRaw(*this, renderer->DSBuffers, renderer->DSVariables, index, doubles, (u32)(count * sizeof(f64)));
-		}
-
-		bool CD3D12Driver::setDomainShaderConstant(s32 index, const s64* longs, int count)
-		{
-			if (ActiveMaterialRendererIndex < 0)
-				return false;
-			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
-			if (!renderer)
-				return false;
-			return writeUserShaderConstantRaw(*this, renderer->DSBuffers, renderer->DSVariables, index, longs, (u32)(count * sizeof(s64)));
-		}
-
-		bool CD3D12Driver::setDomainShaderConstant(s32 index, const u64* ulongs, int count)
-		{
-			if (ActiveMaterialRendererIndex < 0)
-				return false;
-			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
-			if (!renderer)
-				return false;
-			return writeUserShaderConstantRaw(*this, renderer->DSBuffers, renderer->DSVariables, index, ulongs, (u32)(count * sizeof(u64)));
-		}
-
-		bool CD3D12Driver::setComputeShaderConstant(s32 index, const u32* uints, int count)
-		{
-			if (ActiveMaterialRendererIndex < 0)
-				return false;
-			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
-			if (!renderer)
-				return false;
-			return writeUserShaderConstantRaw(*this, renderer->CSBuffers, renderer->CSVariables, index, uints, (u32)(count * sizeof(u32)));
-		}
-
-		bool CD3D12Driver::setComputeShaderConstant(s32 index, const f64* doubles, int count)
-		{
-			if (ActiveMaterialRendererIndex < 0)
-				return false;
-			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
-			if (!renderer)
-				return false;
-			return writeUserShaderConstantRaw(*this, renderer->CSBuffers, renderer->CSVariables, index, doubles, (u32)(count * sizeof(f64)));
-		}
-
-		bool CD3D12Driver::setComputeShaderConstant(s32 index, const s64* longs, int count)
-		{
-			if (ActiveMaterialRendererIndex < 0)
-				return false;
-			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
-			if (!renderer)
-				return false;
-			return writeUserShaderConstantRaw(*this, renderer->CSBuffers, renderer->CSVariables, index, longs, (u32)(count * sizeof(s64)));
-		}
-
-		bool CD3D12Driver::setComputeShaderConstant(s32 index, const u64* ulongs, int count)
-		{
-			if (ActiveMaterialRendererIndex < 0)
-				return false;
-			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
-			if (!renderer)
-				return false;
-			return writeUserShaderConstantRaw(*this, renderer->CSBuffers, renderer->CSVariables, index, ulongs, (u32)(count * sizeof(u64)));
-		}
-
-		bool CD3D12Driver::setComputeShaderConstant(s32 index, const s32* ints, int count)
-		{
-			return setComputeShaderConstant(index, reinterpret_cast<const f32*>(ints), count);
-		}
-
-		bool CD3D12Driver::setGeometryShaderConstant(s32 index, const s32* ints, int count)
-		{
-			return setGeometryShaderConstant(index, reinterpret_cast<const f32*>(ints), count);
-		}
-
-		bool CD3D12Driver::setHullShaderConstant(s32 index, const s32* ints, int count)
-		{
-			return setHullShaderConstant(index, reinterpret_cast<const f32*>(ints), count);
-		}
-
-		bool CD3D12Driver::setDomainShaderConstant(s32 index, const s32* ints, int count)
-		{
-			return setDomainShaderConstant(index, reinterpret_cast<const f32*>(ints), count);
-		}
-
-		// Note : les implementations ci-dessous tronquent silencieusement (au lieu de deborder)
-		// si le shader declare une variable plus petite que ce que l'appelant fournit — meme
-		// esprit defensif que le reste de ce driver (ex. allocateConstant() qui log plutot que
-		// planter quand l'anneau est plein).
-
-		bool CD3D12Driver::setVertexShaderConstant(s32 index, const f32* floats, int count)
-		{
-			if (ActiveMaterialRendererIndex < 0)
-				return false;
-			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
-			if (!renderer)
-				return false;
-			return writeUserShaderConstant(*this, renderer->VSBuffers, renderer->VSVariables, index, floats, count);
-		}
-
-		bool CD3D12Driver::setVertexShaderConstant(s32 index, const s32* ints, int count)
-		{
-			return setVertexShaderConstant(index, reinterpret_cast<const f32*>(ints), count);
-		}
-
-		bool CD3D12Driver::setPixelShaderConstant(s32 index, const f32* floats, int count)
-		{
-			if (ActiveMaterialRendererIndex < 0 || !floats)
-				return false;
-			CD3D12MaterialRenderer* renderer = getNativeRenderer(ActiveMaterialRendererIndex);
-			if (!renderer)
-				return false;
-			return writeUserShaderConstant(*this, renderer->PSBuffers, renderer->PSVariables, index, floats, count);
-		}
-
-		bool CD3D12Driver::setPixelShaderConstant(s32 index, const s32* ints, int count)
-		{
-			return setPixelShaderConstant(index, reinterpret_cast<const f32*>(ints), count);
-		}
-
-		void CD3D12Driver::setVertexShaderConstant(const f32* data, s32 startRegister, s32 constantAmount)
-		{
-			os::Printer::log("CD3D12Driver::setVertexShaderConstant(register): shaders assembleur non "
-				"supportes, utiliser la variante par nom (HLSL)", ELL_ERROR);
-		}
-
-		void CD3D12Driver::setPixelShaderConstant(const f32* data, s32 startRegister, s32 constantAmount)
-		{
-			os::Printer::log("CD3D12Driver::setPixelShaderConstant(register): shaders assembleur non "
-				"supportes, utiliser la variante par nom (HLSL)", ELL_ERROR);
-		}
-
-		void CD3D12Driver::setGeometryShaderConstant(const f32* data, s32 startRegister, s32 constantAmount)
-		{
-			os::Printer::log("CD3D12Driver::setGeometryShaderConstant(register): shaders assembleur non "
-				"supportes, utiliser la variante par nom (HLSL)", ELL_ERROR);
-		}
-
-		void CD3D12Driver::setHullShaderConstant(const f32* data, s32 startRegister, s32 constantAmount)
-		{
-			os::Printer::log("CD3D12Driver::setHullShaderConstant(register): shaders assembleur non "
-				"supportes, utiliser la variante par nom (HLSL)", ELL_ERROR);
-		}
-
-		void CD3D12Driver::setDomainShaderConstant(const f32* data, s32 startRegister, s32 constantAmount)
-		{
-			os::Printer::log("CD3D12Driver::setDomainShaderConstant(register): shaders assembleur non "
-				"supportes, utiliser la variante par nom (HLSL)", ELL_ERROR);
 		}
 
 	} // end namespace video

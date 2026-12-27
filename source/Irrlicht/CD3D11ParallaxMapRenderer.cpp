@@ -157,8 +157,7 @@ namespace video
 CD3D11ParallaxMapRenderer::CD3D11ParallaxMapRenderer(
 	ID3D11Device* device, video::IVideoDriver* driver, CD3D11CallBridge* bridgeCalls,
 	s32& outMaterialTypeNr, IMaterialRenderer* baseRenderer)
-	: CD3D11MaterialRenderer(device, driver, bridgeCalls, NULL, baseRenderer),
-	currentScale(0.0f), cbPerFrameId(-1)
+	: CD3D11MaterialRenderer(device, driver, bridgeCalls, NULL, baseRenderer)
 {
 #ifdef _DEBUG
 	setDebugName("CD3D11ParallaxMapRenderer");
@@ -188,7 +187,7 @@ CD3D11ParallaxMapRenderer::CD3D11ParallaxMapRenderer(
 		if(buffer)
 			buffer->AddRef();
 
-		cbPerFrameId = r->cbPerFrameId;
+		Constants = r->Constants;
 	}
 	else
 	{
@@ -204,8 +203,6 @@ CD3D11ParallaxMapRenderer::CD3D11ParallaxMapRenderer(
 				PARALLAX_MAP_SHADER, "PS", EPST_PS_4_1))
 				return;
 		}	
-
-		cbPerFrameId = getConstantBufferID("cbPerFrame", EST_VERTEX_SHADER);
 	}
 
 	// register myself as new material
@@ -242,7 +239,8 @@ s32 CD3D11ParallaxMapRenderer::getRenderCapability() const
 void CD3D11ParallaxMapRenderer::OnSetConstants( IMaterialRendererServices* services, s32 userData )
 {
 	// Read from the caller, not the captured immediate driver -- see ID3D11MaterialRendererServices.
-	video::IVideoDriver* driver = services ? services->getVideoDriver() : Driver;
+	video::IVideoDriver* driver = services->getVideoDriver();
+	SCbPerFrame cbPerFrame = {};
 
 	// Set matrices
 	cbPerFrame.g_mWorld = driver->getTransform(video::ETS_WORLD).getTransposed();
@@ -293,21 +291,12 @@ void CD3D11ParallaxMapRenderer::OnSetConstants( IMaterialRendererServices* servi
 	cbPerFrame.g_lightColor2 = light.DiffuseColor;
 
 	// set scale factor
-	f32 factor = 0.02f; // default value
-	if (currentScale != 0)
-		factor = currentScale;
+	const f32 scale = static_cast<ID3D11MaterialRendererServices*>(services)->getDrawnMaterial().MaterialTypeParam;
+	cbPerFrame.g_scaleFactor = scale != 0 ? scale : 0.02f;
 
-	cbPerFrame.g_scaleFactor = factor;
-
-	ID3D11MaterialRendererServices* d3dServices = static_cast<ID3D11MaterialRendererServices*>(services);
-	setConstantBuffer(cbPerFrameId, &cbPerFrame, EST_VERTEX_SHADER, d3dServices ? d3dServices->getContext() : nullptr);
-}
-
-void CD3D11ParallaxMapRenderer::OnSetMaterial( const SMaterial& material )
-{
-	currentScale = material.MaterialTypeParam;
-
-	CurrentMaterial = material;
+	// The pixel shader reads the scale factor.
+	for (E_SHADER_TYPE stage : { EST_VERTEX_SHADER, EST_PIXEL_SHADER })
+		services->setShaderConstantBuffer(services->getShaderConstantBufferID("cbPerFrame", stage), &cbPerFrame, sizeof(cbPerFrame), stage);
 }
 
 } // end namespace video

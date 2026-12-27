@@ -1406,6 +1406,7 @@
     <ClInclude Include="..\..\include\SExposedVideoData.h" />
     <ClInclude Include="..\..\include\SLight.h" />
     <ClInclude Include="..\..\include\SMaterial.h" />
+    <ClInclude Include="..\..\include\SMaterialConstants.h" />
     <ClInclude Include="..\..\include\SMaterialLayer.h" />
     <ClInclude Include="..\..\include\aabbox3d.h" />
     <ClInclude Include="..\..\include\coreutil.h" />
@@ -1665,6 +1666,7 @@
     <ClInclude Include="CMeshCache.h" />
     <ClInclude Include="CMeshManipulator.h" />
     <ClInclude Include="CNullDriverCommon.h" />
+    <ClInclude Include="CShaderConstantServices.h" />
     <ClInclude Include="SSamplePositions.h" />
     <ClInclude Include="COpenGLCgMaterialRenderer.h" />
     <ClInclude Include="CProfiler.h" />
@@ -2041,6 +2043,7 @@
     <ClCompile Include="CMeshCache.cpp" />
     <ClCompile Include="CMeshManipulator.cpp" />
     <ClCompile Include="CNullDriverCommon.cpp" />
+    <ClCompile Include="CShaderConstantServices.cpp" />
     <ClCompile Include="COpenGLCgMaterialRenderer.cpp" />
     <ClCompile Include="CSceneManager.cpp" />
     <ClCompile Include="C3DSMeshFileLoader.cpp" />

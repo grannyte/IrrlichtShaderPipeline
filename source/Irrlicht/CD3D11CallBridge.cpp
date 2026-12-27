@@ -300,7 +300,6 @@ namespace irr
 
 					if (size != 0)
 					{
-						shader->RealocateBufferPointers();
 						Context->VSSetConstantBuffers(0, (UINT)shader->buffs.size(), &shader->buffs[0]);
 					}
 				}
@@ -330,7 +329,6 @@ namespace irr
 
 					if (size != 0)
 					{
-						shader->RealocateBufferPointers();
 						Context->PSSetConstantBuffers(0, (UINT)shader->buffs.size(), &shader->buffs[0]);
 					}
 				}
@@ -359,8 +357,6 @@ namespace irr
 
 					if (size != 0)
 					{
-						shader->RealocateBufferPointers();
-
 						Context->GSSetConstantBuffers(0, (UINT)shader->buffs.size(), &shader->buffs[0]);
 					}
 				}
@@ -390,7 +386,6 @@ namespace irr
 
 					if (size != 0)
 					{
-						shader->RealocateBufferPointers();
 						Context->HSSetConstantBuffers(0, (UINT)shader->buffs.size(), &shader->buffs[0]);
 					}
 				}
@@ -416,7 +411,6 @@ namespace irr
 
 					if (size != 0)
 					{
-						shader->RealocateBufferPointers();
 						Context->DSSetConstantBuffers(0, (UINT)shader->buffs.size(), &shader->buffs[0]);
 					}
 				}
@@ -442,8 +436,6 @@ namespace irr
 
 					if (size != 0)
 					{
-						shader->RealocateBufferPointers();
-
 						Context->CSSetConstantBuffers(0, (UINT)shader->buffs.size(), &shader->buffs[0]);
 					}
 				}
@@ -707,15 +699,17 @@ namespace irr
 
 		void CD3D11CallBridge::setInputLayout(IVertexDescriptor* vtxDescriptor, IMaterialRenderer* r)
 		{
-			CD3D11MaterialRenderer* renderer = (CD3D11MaterialRenderer*)r;
+			ID3D10Blob* const code = static_cast<CD3D11MaterialRenderer*>(r)->getSignature(vtxDescriptor);
+			void* const shaderByteCode = code ? code->GetBufferPointer() : NULL;
+			const u32 shaderByteCodeSize = code ? (u32)code->GetBufferSize() : 0;
 
 			const size_t stepRates = vtxDescriptor ? static_cast<CD3D11VertexDescriptor*>(vtxDescriptor)->getStepRateHash() : 0;
-			if (VtxDescriptor != vtxDescriptor || StepRateHash != stepRates || renderer->getShaderByteCode() != ShaderByteCode || renderer->getShaderByteCodeSize() != ShaderByteCodeSize)
+			if (VtxDescriptor != vtxDescriptor || StepRateHash != stepRates || shaderByteCode != ShaderByteCode || shaderByteCodeSize != ShaderByteCodeSize)
 			{
 				VtxDescriptor = vtxDescriptor;
 				StepRateHash = stepRates;
-				ShaderByteCode = renderer->getShaderByteCode();
-				ShaderByteCodeSize = renderer->getShaderByteCodeSize();
+				ShaderByteCode = shaderByteCode;
+				ShaderByteCodeSize = shaderByteCodeSize;
 
 				ID3D11InputLayout* state = NULL;
 
@@ -731,7 +725,7 @@ namespace irr
 
 					HRESULT hr;
 					if (SUCCEEDED(hr = Device->CreateInputLayout(inputLayoutDesc.pointer(), inputLayoutDesc.size(),
-						renderer->getShaderByteCode(), renderer->getShaderByteCodeSize(), &state)))
+						shaderByteCode, shaderByteCodeSize, &state)))
 					{
 						LayoutMap[signature] = state;
 					}

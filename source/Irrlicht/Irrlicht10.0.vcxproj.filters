@@ -210,6 +210,9 @@
     <ClInclude Include="..\..\include\SMaterial.h">
       <Filter>include\video</Filter>
     </ClInclude>
+    <ClInclude Include="..\..\include\SMaterialConstants.h">
+      <Filter>include\video</Filter>
+    </ClInclude>
     <ClInclude Include="..\..\include\SMaterialLayer.h">
       <Filter>include\video</Filter>
     </ClInclude>
@@ -1541,6 +1544,9 @@
     <ClInclude Include="SSamplePositions.h">
       <Filter>Irrlicht\video\Null</Filter>
     </ClInclude>
+    <ClInclude Include="CShaderConstantServices.h">
+      <Filter>Irrlicht\video\Null</Filter>
+    </ClInclude>
     <ClInclude Include="CNullDriverCommon.h">
       <Filter>Irrlicht\video\Null</Filter>
     </ClInclude>
@@ -2642,6 +2648,9 @@
       <Filter>Irrlicht\video\Direct3D11</Filter>
     </ClCompile>
     <ClCompile Include="CCommandBufferDriver.cpp">
+      <Filter>Irrlicht\video\Null</Filter>
+    </ClCompile>
+    <ClCompile Include="CShaderConstantServices.cpp">
       <Filter>Irrlicht\video\Null</Filter>
     </ClCompile>
     <ClCompile Include="CNullDriverCommon.cpp" />

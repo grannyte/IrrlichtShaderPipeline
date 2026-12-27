@@ -237,6 +237,21 @@ namespace irr
 			{
 				return setDomainShaderConstant(getDomainShaderConstantID(name), ints, count);
 			}
+
+			//! Get the index of a whole constant buffer, for setShaderConstantBuffer().
+			/** \param name Its name in the shader
+			\param stage Which shader
+			\return -1 if there is none of this name. Direct3D 11, Direct3D 12 and Vulkan. */
+			virtual s32 getShaderConstantBufferID(const c8* name, E_SHADER_TYPE stage) { return -1; }
+
+			//! Sets a whole constant buffer from a struct that is laid out as in the shader.
+			/** \param id See getShaderConstantBufferID()
+			\param data The struct. Matrices are taken as they are, not transposed.
+			\param bytes Its size. What does not fit in the buffer is left out.
+			\param stage Which shader
+			\return True if successful. */
+			virtual bool setShaderConstantBuffer(s32 id, const void* data, u32 bytes, E_SHADER_TYPE stage) { return false; }
+
 			//! Get pointer to the IVideoDriver interface
 			/** \return Pointer to the IVideoDriver interface */
 			virtual IVideoDriver* getVideoDriver() = 0;
